@@ -35,8 +35,9 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
+import { proxyLogLine } from "./proxy-log.js";
 
 /** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it: with an underscore, which no
  *  saved MCP server's name may have (tool-names.ts MCP_SERVER_NAME), so an agent's own server never takes its place. */
@@ -96,6 +97,9 @@ export type PtyPaneJailed = {
   /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
    *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
   readonly unjailed?: string;
+  /** Its words when even the network-only jail can't hold it (a CLI that listens: that jail takes no listening socket
+   *  either): its network is open then, saying why. */
+  readonly networkOpen?: string;
   readonly path: string;
   readonly read: readonly string[];
   readonly write: readonly string[];
@@ -145,8 +149,59 @@ export type PtyPane = { stop(): Promise<void>; readonly ended: Promise<string>; 
  *  the terminal's names among them), or as it is. */
 export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[] }): PtyProgram {
   const env = { ...TERMINAL_ENV, ...program.env };
-  if (isolation.tier === "none") return { ...program, env };
-  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }), cwd: program.cwd, env };
+  if (!inJail(isolation)) return { ...program, env };
+  // With none, in the network-only jail: its ports alone, no file confined.
+  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }, process.pid, isolation.tier === "none"), cwd: program.cwd, env };
+}
+
+/** The most of the jail's own lines, and of their bytes, that jailHead takes from the head of a terminal's output. */
+export const JAIL_HEAD_LINES = 16;
+export const JAIL_HEAD_BYTES = 8192;
+
+/** A terminal's output, chunk by chunk, without the jail's own lines at its head: the jail says its gate (the runner's
+ *  kernel, its Landlock ABI, the CLI's loopback ports) on its stderr, which under a terminal is the screen, before it
+ *  starts the CLI. Those are the runner's, for its log (`said`), never the person's screen or the screen kept for the
+ *  next viewer. Only the head is read: once a byte is not one of the jail's lines (or JAIL_HEAD_LINES lines or
+ *  JAIL_HEAD_BYTES bytes are taken), every chunk passes as it is. A CLI that starts its own output with the jail's
+ *  prefix can put that much in the log, as the jail's, and no more. One per terminal. */
+export function jailHead(said: (line: string) => void): (chunk: string) => string {
+  const mark = "agentrun-jail: ";
+  let held = "";
+  let taken = 0;
+  let lines = 0;
+  let done = false;
+  const pass = () => {
+    done = true;
+    const out = held;
+    held = "";
+    return out;
+  };
+  return (chunk) => {
+    if (done) return chunk;
+    held += chunk;
+    for (;;) {
+      // Too short to tell yet: held until the next chunk says.
+      if (held.length < mark.length) return mark.startsWith(held) ? "" : pass();
+      if (!held.startsWith(mark)) return pass();
+      const end = held.indexOf("\n");
+      // Counted in UTF-8 bytes, as the jail wrote them: a line of wide characters is bounded as its bytes are.
+      if (end < 0) return taken + Buffer.byteLength(held) > JAIL_HEAD_BYTES ? pass() : "";
+      taken += Buffer.byteLength(held.slice(0, end + 1));
+      if (taken > JAIL_HEAD_BYTES) return pass();
+      said(held.slice(0, end).replace(/\r$/, ""));
+      held = held.slice(end + 1);
+      if (++lines >= JAIL_HEAD_LINES) return pass();
+      if (!held) return "";
+    }
+  };
+}
+
+/** A terminal's mask: the jail's head taken first, then the pane's values cut from what is left. */
+function paneMask(head: ((chunk: string) => string) | undefined, values: ((chunk: string) => string) | undefined): (chunk: string) => string {
+  return (chunk) => {
+    const shown = head ? head(chunk) : chunk;
+    return values ? values(shown) : shown;
+  };
 }
 
 export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
@@ -168,7 +223,8 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
     // Asked first: a jail that fails its probe fails the pane before anything else starts.
     const jail = opts.jail ?? PANE_JAIL;
-    const isolation = ptyIsolation(await paneIsolation(jail, { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] }), opts.jailed);
+    const probe = { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] };
+    const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe, opts.jailed.networkOpen);
     say?.(paneIsolationLine(isolation));
 
     // Let go on the session's one clock, as Codex's and pi's are: never while a tool or a model turn runs. A sandbox its
@@ -203,7 +259,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
         redact,
         // Its run named on each line: a session's input bound lines (model proxy: input bound) are read by run.
-        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`${tag} run ${opts.runId} model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine(`${tag} run ${opts.runId} model: `, message, detail)) } : {}),
         // The key from the session's CLIs alone, never from another process that read it (the proxy's peer check): each
         // terminal's CLI is admitted as it starts. Under tier A the CLI is the jail's uid, whose sockets the key admits.
         // Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV), as every adapter's proxy.
@@ -215,17 +271,20 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
 
     const program = await opts.configure({ bridge, sandbox: { name: SANDBOX_MCP, url: files.url, token: files.token, tools: files.tools }, proxy: { url: proxy.url, key } });
     const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
+    const jailed = inJail(isolation);
     const host = await startPtyHost({
       program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
       // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
-      spawned: (pid) => proxy.admitProcess(isolation.tier === "none" ? pid : jailedProcessOf(pid)),
+      spawned: (pid) => proxy.admitProcess(jailed ? jailedProcessOf(pid) : pid),
       ...(opts.live ? { bind: opts.live.bind } : {}),
       touch: clock.attach,
       ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),
       ...(opts.spawn ? { spawn: opts.spawn } : {}),
       // A value a command of the pane was given is cut from what its viewers are shown, and from the screen kept for
       // the next one, beside the bridge's own cut of what the CLI is sent.
-      ...(opts.secrets ? { mask: () => streamMask(() => opts.secrets!.shown()) } : {}),
+      // In a jail, the jail's own lines at the head of each terminal (its gate: the runner's kernel, the CLI's ports) go
+      // to the run's log, never the screen.
+      ...(opts.secrets || jailed ? { mask: () => paneMask(jailed ? jailHead((line) => say?.(redact(line).slice(0, 600))) : undefined, opts.secrets && streamMask(() => opts.secrets!.shown())) } : {}),
     });
     stops.push(() => host.stop());
 

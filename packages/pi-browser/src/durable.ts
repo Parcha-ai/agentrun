@@ -10,6 +10,7 @@ import { forModel } from "./durable/result.js";
 import type { Decisions } from "./core/decisions.js";
 import type { EvidenceSink } from "./core/evidence.js";
 import { EffectObserver, effectDecider, observerFailure } from "./core/effects.js";
+import { SendWatch, type SendMeter } from "./core/sends.js";
 import { browserFailure, classifyBrowserError, isRefusal } from "./core/failures.js";
 import type { DownloadsWorkspace } from "./core/downloads.js";
 import type { RepeatGuard } from "./core/guard.js";
@@ -90,6 +91,12 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
   beforeCreate?: BeforeCreate;
   /** How the request observer attaches (default `EffectObserver.open`); a seam for tests that have no Chrome. */
   openObserver?: typeof EffectObserver.open;
+  /** The host's meter of the agent's sends (core/sends.ts): each session's send watch asks it once per agent action that
+   *  sends, and a refusal fails the send before it leaves and is told to the model. Absent: nothing is counted. A session
+   *  whose watch cannot attach is not used: what it sends could not be counted. */
+  sends?: SendMeter;
+  /** How the send watch attaches (default `SendWatch.open`); a seam for tests that have no Chrome. */
+  openSendWatch?: typeof SendWatch.open;
   /** Called synchronously at two moments of a page action, for a host that kills the process there to test a resume:
    *  `browser.between-actions` once a page action's answer is committed, before the next page action dispatches, and
    *  `browser.action-returned` once the driver call returned (or threw) and the action's entry is marked finished,
@@ -105,6 +112,11 @@ export type BrowserExtensionHandle = {
   extension: Extension;
   docs: { Config: ConversationDocToken<BrowserConfig>; Sessions: ConversationDocToken<SessionsState>; Inventory: SessionDocToken<{ rows: Record<string, InventoryRow> }> };
   tools: readonly ToolRegistration[];
+  /** The prompt text pi's section renders, for a host that hands these tools to another harness and writes its system
+   *  prompt itself: for an agent whose tools are `tools` (by name), undefined when none is this extension's. `policy`: the
+   *  idle release the conversation's Config holds, DEFAULT_BROWSER_POLICY's when not given. Render it in one place only:
+   *  pi renders it for this extension already. */
+  section(tools: readonly string[], policy?: { readonly idleReleaseS: number }): string | undefined;
   /** Shutdown path (pi has no conversation-end event): closes the conversation's drivers and commits `releasing` and a
    *  release task; it does not wait for the task. A commit that throws still releases the conversation's sessions at
    *  the provider, then rejects with the commit's error. */
@@ -211,6 +223,7 @@ type Custody<D extends PageDriver> = Readers<D> & {
 class Attachments<D extends PageDriver> {
   private readonly drivers = new Map<string, D>();
   private readonly observers = new Map<string, EffectObserver | null>();
+  private readonly watches = new Map<string, SendWatch>();
 
   driver(tag: string): D | undefined {
     return this.drivers.get(tag);
@@ -220,10 +233,16 @@ class Attachments<D extends PageDriver> {
     return this.observers.get(tag);
   }
 
+  watch(tag: string): SendWatch | undefined {
+    return this.watches.get(tag);
+  }
+
   private readonly captures = new Map<string, () => Promise<void>>();
 
-  attach(tag: string, driver: D, observer: EffectObserver | null, capture: (() => Promise<void>) | null = null): void {
+  attach(tag: string, driver: D, observer: EffectObserver | null, capture: (() => Promise<void>) | null = null, watch: SendWatch | null = null): void {
     this.observers.set(tag, observer);
+    if (watch) this.watches.set(tag, watch);
+    else this.watches.delete(tag);
     this.drivers.set(tag, driver);
     if (capture && !this.captures.has(tag)) this.captures.set(tag, capture);
   }
@@ -238,13 +257,15 @@ class Attachments<D extends PageDriver> {
     this.drivers.delete(tag);
     this.observers.get(tag)?.close();
     this.observers.delete(tag);
+    this.watches.get(tag)?.close();
+    this.watches.delete(tag);
     if (driver) await closeDriver(driver);
   }
 
   /** Let go of a dead driver connection and nothing else: a healthy observer stays attached, so a page that sends
    *  something before the next call is still held. When the observer is dead too, both go. */
   async detachDriver(tag: string): Promise<void> {
-    if (this.observers.get(tag)?.closed) return this.detach(tag);
+    if (this.observers.get(tag)?.closed || this.watches.get(tag)?.closed) return this.detach(tag);
     const driver = this.drivers.get(tag);
     this.drivers.delete(tag);
     if (driver) await closeDriver(driver);
@@ -314,7 +335,7 @@ async function attachLive<D extends PageDriver>(c: Custody<D>, scope: Scope, rec
   }
   const held = c.held.driver(record.tag);
   // An observer whose socket closed holds nothing: driver and observer are attached again together.
-  if (held && !c.held.observer(record.tag)?.closed) return held;
+  if (held && !c.held.observer(record.tag)?.closed && !c.held.watch(record.tag)?.closed) return held;
   if (held) await c.held.detach(record.tag);
   const provider = await scopeProvider(c, scope);
   const ref: LeaseRef = { id: record.resourceId!, tag: record.tag };
@@ -333,7 +354,22 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   const target = await provider.attach(ref, scope.signal);
   // A kept sign-in is put back before the driver, and so before any page, attaches.
   if (afterAttach) await afterAttach(target);
-  const driver = await c.options.driver(target, scope.signal, { batchTimeoutMs });
+  // The send watch attaches before the driver, so the driver's first action is watched; a healthy one is kept. One that
+  // cannot attach leaves the session unused: what it sends could not be counted.
+  const keptWatch = c.held.watch(ref.tag);
+  const meter = c.options.sends;
+  const openWatch = c.options.openSendWatch ?? SendWatch.open.bind(SendWatch);
+  const watch = !meter ? null : keptWatch && !keptWatch.closed ? keptWatch : await openWatch(target, meter).catch(() => null);
+  if (meter && !watch) throw new BrowserFailureError(browserFailure("browser_unavailable", "The browser's send watch could not attach, and this run counts what its browser sends; the browser is not used without it.", { retryable: true }));
+  // A watch opened here and left unheld by a failure below is closed, so no retry leaves a second one on the browser.
+  const dropWatch = () => { if (watch && watch !== keptWatch) watch.close(); };
+  let driver: D;
+  try {
+    driver = await c.options.driver(target, scope.signal, { batchTimeoutMs, ...(watch ? { input: () => watch.input() } : {}) });
+  } catch (error) {
+    dropWatch();
+    throw error;
+  }
   let unattached: unknown = null;
   // A healthy observer that outlived its driver's connection is kept, not opened a second time.
   const kept = c.held.observer(ref.tag);
@@ -341,6 +377,7 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   const observer = kept && !kept.closed ? kept : policy ? await open(target, policy === "allow" ? null : effectDecider(policy, c.options.decisions), batchTimeoutMs).catch((error) => { unattached = error; return null; }) : null;
   // A policy that holds requests never degrades to browsing without the hold.
   if (policy && policy !== "allow" && !observer) {
+    dropWatch();
     await closeDriver(driver);
     throw new BrowserFailureError(browserFailure("browser_unavailable", "The browser's request observer could not attach, and this run's action policy needs it to hold requests; the browser is not used without it.", { retryable: true }));
   }
@@ -350,7 +387,7 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
     if (!c.opened) return config.vault;
     try { return (await c.opened.harness.snapshot(c.Config, scope.cid, c.opened.context))?.vault; } catch { return config.vault; }
   };
-  c.held.attach(ref.tag, driver, observer, c.vault ? captureFor(c.vault, currentVault, provider, ref, { vaulted, ...(holdBack ? { holdBack } : {}), gate: () => personOn(c.options.gates ?? drivingGates, ref.tag) }) : null);
+  c.held.attach(ref.tag, driver, observer, c.vault ? captureFor(c.vault, currentVault, provider, ref, { vaulted, ...(holdBack ? { holdBack } : {}), gate: () => personOn(c.options.gates ?? drivingGates, ref.tag) }) : null, watch);
   if (policy === "allow" && !observer) await emitObserver(c, { conversationId: scope.cid, label: config.label, tag: ref.tag, session_id: ref.id, policy, code: observerFailure(unattached) });
   return driver;
 }
@@ -459,7 +496,7 @@ async function attached<D extends PageDriver>(c: Custody<D>, scope: Scope, recor
   const interrupted = cutOf(cuts);
   const provider = await scopeProvider(c, scope);
   const fence = fresh.fence ?? 0;
-  return { driver: fenced(driver, fence, () => c.fences.get(record.tag)), tag: record.tag, sessionId: fresh.resourceId!, record: fresh, notice: notice || null, interrupted, cuts, recorded: Boolean(provider.recordings), effects: c.held.observer(record.tag) ?? null, fence, downloads: provider.downloads ?? null, replaced: replacedOf(state, scope.plane, fresh) };
+  return { driver: fenced(driver, fence, () => c.fences.get(record.tag)), tag: record.tag, sessionId: fresh.resourceId!, record: fresh, notice: notice || null, interrupted, cuts, recorded: Boolean(provider.recordings), effects: c.held.observer(record.tag) ?? null, sends: c.held.watch(record.tag) ?? null, fence, downloads: provider.downloads ?? null, replaced: replacedOf(state, scope.plane, fresh) };
 }
 
 /** The session the current one replaced after a release the model did not ask for, while the current one has loaded no
@@ -824,7 +861,7 @@ const withSessionTime = (own: ToolOutput["usage"], charged: ToolUsage | null): T
 };
 
 function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<string, ToolImpl<D>>>): ToolRegistration[] {
-  return browserToolsFor(c.options.signIns ?? !!c.options.sessionVault)
+  return browserToolsFor(c.options.signIns ?? !!c.options.sessionVault, c.options.driver)
     .filter((contract) => impls[contract.name] && listedFor(contract, { downloads: !!c.options.workspace, upload: !!c.options.files, handoff: !!c.options.handoff }))
     .map((contract) => defineTool({
       name: contract.name,
@@ -837,7 +874,7 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
         c.idle.activity(api.conversationId, +1, (config?.policy.idleReleaseS ?? 0) * 1000);
         try {
           const workspace = c.options.workspace?.(api.conversationId);
-          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files: c.options.files };
+          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
           const out = await (async () => impls[contract.name]!(args, portFor(c, api, context), call))().catch((error): ToolOutput => {
             // A throw would reach pi's diagnostic unscrubbed: every failure comes back as the typed envelope, redacted.
@@ -859,14 +896,23 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
     }));
 }
 
+/** The extension's prompt text for an agent whose tools are `tools` (by name): undefined when none of them is this
+ *  extension's. One text for every host that renders it: pi's section (sectionFor) and a host that hands the tools to
+ *  another harness and writes its own system prompt (BrowserExtensionHandle.section). */
+function sectionText<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>, tools: readonly string[], policy: { readonly idleReleaseS: number }): string | undefined {
+  if (!tools.some((tool) => names.has(tool))) return undefined;
+  const offered = (tool: string) => names.has(tool) && tools.includes(tool);
+  return [browserSection(policy, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault, driver: c.options.driver }), c.options.section?.addendum].filter(Boolean).join("\n\n");
+}
+
 function sectionFor<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>): PromptSection {
   return {
     key: c.name,
     async render(input, context) {
-      if (!input.agent.tools.some((tool) => names.has(tool.name))) return undefined;
+      const tools = input.agent.tools.map((tool) => tool.name);
+      if (!tools.some((tool) => names.has(tool))) return undefined;
       const config = await input.read.snapshot(c.Config, input.conversationId, context);
-      const offered = (tool: string) => input.agent.tools.some((t) => t.name === tool && names.has(tool));
-      return [browserSection({ idleReleaseS: config?.policy.idleReleaseS ?? UNCONFIGURED.policy.idleReleaseS }, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault }), c.options.section?.addendum].filter(Boolean).join("\n\n");
+      return sectionText(c, names, tools, { idleReleaseS: config?.policy.idleReleaseS ?? UNCONFIGURED.policy.idleReleaseS });
     },
   };
 }
@@ -945,6 +991,7 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
     extension: defineExtension({ name, tools, sections: [sectionFor(c, names)], tasks: [store.ReleaseTask, store.HandoffTask] }),
     docs: { Config, Sessions, Inventory: store.Inventory },
     tools,
+    section: (offered, policy = UNCONFIGURED.policy) => sectionText(c, names, offered, policy),
     release: (conversation, reason, context) => releasePlane(c, conversation, reason, context),
     charge: (conversation, context) => chargeOpen(c, conversation, context),
     async reconcile(harness, isActive, context) {

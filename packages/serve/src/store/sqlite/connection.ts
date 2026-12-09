@@ -74,6 +74,12 @@ export interface SqliteDatabase extends SqliteExecutor {
  *  `expect` (a fence, a final run) rolls the transaction back when it changes no row. */
 export interface Tx extends SqliteExecutor {
   step(statement: Statement): Promise<StatementResult>;
+  /** Postgres only: sends a statement whose answer the transaction needs only to have succeeded (no `expect`: refused).
+   *  The callback may return before it is answered: the COMMIT is sent behind it (one round trip for both), and the
+   *  transaction resolves only once it and the COMMIT have answered. If it failed, nothing of the transaction landed and
+   *  the transaction rejects with its error. Its own promise settles with its answer. SQLite has none: there each
+   *  statement is awaited (its worker is in this process). */
+  later?(statement: Statement): Promise<StatementResult>;
   /** What this database's SQL says differently, and its locks (store/dialect.ts). */
   readonly dialect: Dialect;
 }
@@ -123,6 +129,10 @@ export interface StoreConnection {
   /** A transaction the callback steps through its handle; it commits when the callback resolves, rolls back when it
    *  rejects. */
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options?: TransactionOptions): Promise<T>;
+  /** Postgres alone: statements each on its own (autocommit) on the lease connection, bounded together by the wall clock
+   *  from the call (PgConnection.leaseAll), so a claim renew is one round trip that a hold of this process's event loop
+   *  after it was sent can't roll back. SQLite has none: its renew is a transaction on its own lease connection. */
+  leaseAll?<T extends object>(statements: readonly { readonly sql: string; readonly params: readonly SqliteValue[] }[], deadlineMs?: number): Promise<T[][]>;
   close(): Promise<void>;
   /** A database other processes share (Postgres): tells them run `runId` was just committed queued. A hint, after the
    *  commit, never the write's failure. SQLite has none: a runner in another process finds the run at its poll. */

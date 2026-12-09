@@ -189,7 +189,10 @@ async function consoleImportsOutside() {
     for (const [, spec] of text.matchAll(RELATIVE_IMPORT)) {
       if (rawInTest(inApp, spec)) continue;
       const target = resolve(dirname(file), spec.replace(/\?.*$/, ""));
-      if (relative(CONSOLE, target).startsWith("..")) outside.add(relative(ROOT, target));
+      if (relative(CONSOLE, target).startsWith("..")) {
+        const source = !existsSync(target) && existsSync(`${target}.ts`) ? `${target}.ts` : target;
+        outside.add(relative(ROOT, source));
+      }
     }
   }
   return [...outside].sort();
@@ -332,7 +335,8 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   assert.ok(content.length >= 2 && content.every((path) => (path.startsWith("./") && !path.includes("..")) || copiedFolder(path)), `Tailwind's content stays inside apps/console or a folder the stage copies: ${content.join(", ")}`);
   const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
-  assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");
+  const scriptImports = [...new Set((await withImports("scripts/build-console.mjs")).concat(imported.filter((path) => path.startsWith("scripts/"))))].sort();
+  assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), scriptImports, "so the stage copies the scripts the build and console import, and no other");
 });
 
 test("the build stage builds the workspace from the checkout without the console, then takes the console its stage built into the server's dist", async () => {
@@ -377,9 +381,10 @@ test("the image's packages are laid from the archives the release packs: packed 
     "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
-    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/",
+    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/",
     "scripts/is-main.mjs scripts/",
   ], "of the checkout, the layout's tools and the image's own additions alone");
+  assert.ok(runs(layout).includes("RUN node packages/serve/scripts/bundle-runner.mjs && test -f packages/serve/dist/runner-bundle/bin.js"), "the runner's bundle, from the laid serve package, which the image's runners start from");
   assert.deepEqual([...layout.matchAll(/^COPY --from=(computerd|phoned) (\S+)/gm)].map(([, stage, path]) => `${stage} ${path}`), [
     "computerd /src/packages/computer/dist/computerd-fixture-linux-amd64",
     "phoned /src/packages/computer/dist/phoned.jar",

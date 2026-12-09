@@ -38,10 +38,8 @@
 // and again after it: a claim takes a row only after its claim, so one not yet there once the row reads ending, ended or
 // gone can no longer take a machine of this end's. A read that fails, or finds no run, can't tell whether a later claim
 // has the run, and a machine's old label can't either: the end lets nothing go then too (before the mark, it marks
-// nothing), said in the log. What is left goes at the run's next end or the computer janitor's sweep. That sweep skips a
-// provider whose vendor ends its own machines (its capabilities().lifetime is "vendor"; VENDOR_ENDS_ITS_OWN below names
-// them): there the janitor ends only a machine a park kept, by its row, and any other machine left runs until the
-// vendor's own lifetime ends it.
+// nothing), said in the log. A later end can try again. The janitor can recover a machine when it can verify that it
+// belongs to this server and that its run is terminal and unheld.
 // A machine kept on Archil has its park's mount credential removed before its row is marked ended
 // (computer-janitor.ts keptMountRevoke, as the janitor's kept pass removes it): an ended row is one no janitor pass
 // removes a credential for, so one marked ended first would leave it valid for its ttl with no machine. A remove that
@@ -51,8 +49,7 @@
 // The plane's browser sessions go here too (runner/plane-browser.ts): a run whose revision binds the browser and whose
 // claim had no browser computer had its runner open them at the plane's vendor (Browserbase, Kernel), on the keys the
 // runner reads for it, under the run's labels. A claim ends the ones it made at its release, but a runner that died
-// first ended none, and the janitor skips those vendors (they end their own: Kernel only once a session sits idle, which
-// a holder of its CDP URL can put off without end). So once the run is final, each such vendor whose keys this runner
+// first ended none. Once the run is final, each such vendor whose keys this runner
 // reads for the run lists the run's sessions by its label, and every one at or below the ending claim's epoch is deleted
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
@@ -62,24 +59,20 @@ import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
+import { serverIdOf } from "./agent-computer.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { keptMountRevoke } from "./computer-janitor.js";
 import { endingKept, finishedKept, forgetEnded, type KeptMountRevoke } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type ComputerSetting, providerKeys } from "./resolve-computer.js";
 import { endingDeletes, intervalWrites } from "./computer-intervals.js";
+import { redactedProviderText } from "./provider-error-words.js";
 
 /** The longest a run's end may spend on its computers, every try with its pauses: past it the provider's calls are cut
  *  (one that takes no signal, a release, left to finish on its own) and the run's end goes on, said in the log. */
 export const RUN_END_COMPUTERS_MS = 120_000;
 /** The pause before a run's end asks a provider that did not answer again. */
 export const RUN_END_RETRY_MS = 5_000;
-
-/** The providers whose vendor ends its own machines at their lifetime (their capabilities().lifetime is "vendor"), by
- *  their labels: the janitor's provider sweep skips them (computer-janitor.ts sweepServerComputers), so there it ends
- *  only a machine a park kept (its kept pass, on any provider). Kept by hand, and held to the registry by
- *  run-end-computers-vendor-list.test.mjs: a provider added with lifetime "vendor" must be named here too. */
-const VENDOR_ENDS_ITS_OWN = "E2B, Daytona, Modal, Morph, Render, Vercel Sandbox, Browserbase, Kernel or the phone harness";
 
 /** Why a run's end can't have its provider here, which no later try changes: its keys or options. */
 class NoProviderHere extends Error {}
@@ -184,13 +177,16 @@ export interface RunEndComputersDeps {
  *  is said in the log. */
 export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly runId: string; readonly epoch: number }) => Promise<void> {
   const { store, computers, log } = deps;
+  let serverId: string | undefined;
+  const releaseForStore = async (provider: ComputerProvider, runId: string, epoch: number, signal: AbortSignal) => {
+    serverId ??= await serverIdOf(store).catch(() => undefined);
+    return releaseOlder(provider, runId, epoch + 1, { signal, serverId });
+  };
   /** Each computer let go here ends its interval (computer-intervals.ts), on its provider's ok alone. */
   const writes = intervalWrites(store, log);
-  /** The remove of a kept row's Archil mount credential, its ttl judged on the store's clock. */
-  const revokeMount = deps.env !== undefined ? keptMountRevoke({ settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
   /** The provider the run's computers are on, by the agent's setting; undefined where none of them is this end's to let
    *  go (none, the agent's own, a paired computer, --faux's). */
-  const providerOf = async (runId: string, epoch: number) => {
+  const providerOf = async (runId: string, epoch: number, secrets: string[]) => {
     const run = await store.runs.get(runId);
     if (!run) return undefined;
     // A run with no launch row was never claimed: a claim builds its spec from that row, so none made a computer.
@@ -206,6 +202,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
     const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
+    secrets.push(...Object.values(keys));
     const options = providerOptions(entry.id, keys, await providerSettingsNow(computers.settings, store, deps.env), computers.keyTable ?? KEY_TABLE);
     if (!options.ok) throw new NoProviderHere(options.error.message);
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
@@ -221,7 +218,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       (error: unknown) => ({ why: error instanceof Error ? error.message : String(error) }),
     );
     if ("why" in read) {
-      log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or the computer janitor (on ${VENDOR_ENDS_ITS_OWN} it ends only a machine a park kept: any other there runs until the vendor's own lifetime ends it)`);
+      log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or a janitor sweep that can verify they are eligible for recovery`);
       return true;
     }
     if (read.run.epoch <= epoch + 1) {
@@ -255,6 +252,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
   };
   /** endPlaneBrowsers' reads and deletes, each vendor's under `signal`. Never throws. */
   const planeBrowsersEnd = async (runId: string, epoch: number, run: { readonly revisionId: string; readonly epoch: number }, signal: AbortSignal): Promise<void> => {
+    const secrets: string[] = [];
     try {
       const { FAUX_ENV } = await import("../model.js");
       if (deps.env?.[FAUX_ENV]) return;
@@ -264,21 +262,22 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       const { BROWSER_KEYS } = await import("../tool-plane.js");
       const { planeComputer } = await import("../browser-computer.js");
       const keys = await planeBrowserKeys({ store: { sealedKeys: store.sealedKeys, runs: store.runs }, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}) }, revision as never, runId);
+      secrets.push(...Object.values(keys));
       const vendors = Object.entries(BROWSER_KEYS).filter(([, names]) => names.every((name) => Boolean(keys[name])));
       if (vendors.length === 0) return;
       const base: NodeJS.ProcessEnv = {};
       for (const [name, value] of Object.entries(deps.env ?? {})) if (!PLANE_BROWSER_KEYS.includes(name)) base[name] = value;
       for (const [vendor] of vendors) {
         try {
-          const released = await releaseOlder(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch + 1, { signal });
-          if (!released.ok) log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${released.error.message}`);
+          const released = await releaseForStore(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch, signal);
+          if (!released.ok) log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${redactedProviderText(released.error, secrets)}`);
           else if (released.value.released.length > 0) log(`run ${runId} is over: let go of ${released.value.released.length === 1 ? "the browser session" : "the browser sessions"} its claims left on ${vendor}, ${released.value.released.map((ref) => ref.id).join(", ")}`);
         } catch (error) {
-          log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${error instanceof Error ? error.message : String(error)}`);
+          log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
         }
       }
     } catch (error) {
-      log(`run ${runId} is over, but its browser sessions could not be read: ${error instanceof Error ? error.message : String(error)}`);
+      log(`run ${runId} is over, but its browser sessions could not be read: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
     }
   };
   return async ({ runId, epoch }) => {
@@ -323,11 +322,13 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const kept = marked.kind === "marked" ? marked.kept : undefined;
     const seen = { listed: false };
     let finished = false;
+    const mountSecrets = new Set<string>();
+    const revokeMount = deps.env !== undefined ? keptMountRevoke({ settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock(), mountSecrets) : undefined;
     const revoked: KeptMountRevoke | undefined = revokeMount && (async (id, row) => {
       try {
         await revokeMount(id, row);
       } catch (error) {
-        log(`run ${runId} is over and its kept ${row.kind} ${row.id} is gone, but its mount credential could not be removed (${error instanceof Error ? error.message : String(error)}): its row is left ending, and the computer janitor's next pass removes it`);
+        log(`run ${runId} is over and its kept ${row.kind} ${row.id} is gone, but its mount credential could not be removed (${redactedProviderText(error instanceof Error ? error : String(error), [...mountSecrets])}): its row is left ending, and the computer janitor's next pass removes it`);
         throw error;
       }
     });
@@ -337,15 +338,16 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       await finishedKept(store.settings, runId, kept, revoked);
     };
     /** The last try's failure, for the line said at the bound. */
-    let why = `its provider did not answer within ${bound / 1000} s`;
+    let why = () => `its provider did not answer within ${bound / 1000} s`;
     const tries = async () => {
       for (;;) {
+        const secrets: string[] = [];
         try {
-          const found = await providerOf(runId, epoch);
+          const found = await providerOf(runId, epoch, secrets);
           if (!found) return;
           const provider = spared !== undefined ? sparing(found, spared, epoch) : kept ? finishing(found, kept.id, seen, gone) : found;
           // Every claim's at or below this one's: a computer of a later epoch fences the call (a later claim holds the run).
-          const released = await releaseOlder(provider, runId, epoch + 1, { signal });
+          const released = await releaseForStore(provider, runId, epoch, signal);
           if (released.ok) {
             const names = released.value.released.map((ref) => ref.name);
             if (names.length > 0) log(`run ${runId} is over: let go of ${names.length === 1 ? "the computer" : "the computers"} an earlier claim left on ${provider.id}, ${names.join(", ")}`);
@@ -353,13 +355,13 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
             if (leftovers.length > 0) log(`run ${runId} is over: removed what its claims left with no computer on ${provider.id}, ${leftovers.join(", ")}`);
             return;
           }
-          why = `on ${provider.id}, ${released.error.message}`;
-          if (FINAL_CODES.has(released.error.code)) return failed(why);
+          why = () => `on ${provider.id}, ${redactedProviderText(released.error, secrets)}`;
+          if (FINAL_CODES.has(released.error.code)) return failed(why());
         } catch (error) {
-          why = error instanceof Error ? error.message : String(error);
-          if (error instanceof NoProviderHere) return failed(why);
+          why = () => redactedProviderText(error instanceof Error ? error : String(error), secrets);
+          if (error instanceof NoProviderHere) return failed(why());
         }
-        if (!(await pause(deps.retryMs ?? RUN_END_RETRY_MS, signal))) return failed(`${why} (asked until its bound)`);
+        if (!(await pause(deps.retryMs ?? RUN_END_RETRY_MS, signal))) return failed(`${why()} (asked until its bound)`);
       }
     };
     // A release takes no signal, and a Docker delete has no timeout of its own: at the bound the run's end is answered
@@ -367,7 +369,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     let stop = () => {};
     const cut = new Promise<void>((resolve) => {
       stop = () => {
-        failed(`${why} (asked until its bound)`);
+        failed(`${why()} (asked until its bound)`);
         resolve();
       };
       signal.addEventListener("abort", stop, { once: true });

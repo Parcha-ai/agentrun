@@ -179,9 +179,15 @@ const fromHost = (a: Obj) => {
 registerLabel("web_save", (a, result) => `${unfetched(result) ? "Tried to save" : "Saved"} ${savedAt(a, result)}${fromHost(a)}`, { many: (n) => `Saved ${n} files from the web`, subject: (input) => input ?? undefined }, { name: "Save files from the web" });
 registerOutcome("web_save", fetchOutcome);
 registerLabel("web_search", (a) => {
-  // Its first keyword query, else its objective, else the deprecated query alone.
+  // Its first keyword query, else its objective, else the deprecated query alone. A provider's own search can open a page
+  // (`url`) or look for words on one (`url`, `pattern`) instead: that page, and the words.
   const query = (Array.isArray(a.queries) ? a.queries.map(str).find(Boolean) : undefined) ?? str(a.objective) ?? str(a.query);
-  return query ? `Searched the web for "${cut(scrubUrls(query), 60)}"` : "Searched the web";
+  if (query) return `Searched the web for "${cut(scrubUrls(query), 60)}"`;
+  const url = str(a.url);
+  const pattern = str(a.pattern);
+  if (url && pattern) return `Looked for "${cut(scrubUrls(pattern), 40)}" on ${where(url)}`;
+  if (url) return `Opened ${where(url)}`;
+  return "Searched the web";
 }, { many: (n) => `Searched the web ${n} times`, subject: (input) => (input ? `"${cut(input, 40)}"` : undefined) }, { name: "Search the web" });
 // web_search answers its results and a line asking for citations, or `{error}` when the search gave no answer: failed.
 registerOutcome("web_search", (result) => {
@@ -206,6 +212,34 @@ const browserRefused = (result: ToolResultView | undefined): boolean => {
   const failure = result?.isError === true ? obj(json(result.text)) : undefined;
   return str(failure?.code) === "refused" && str(failure?.effect) === "none";
 };
+const ACTED = "acted on the page";
+/** One action of a run's batch, in plain words: where a goto went, how a scroll, wait or back moved the page, and any act
+ *  on an element as the page acted on. */
+const actionWords = (action: Obj | undefined): string => {
+  const [url, to] = [str(action?.url), str(action?.to)];
+  if (action?.op === "goto" && url) return `opened ${where(url)}`;
+  if (action?.op === "scroll") return to === "down" || to === "up" ? `scrolled ${to}` : to === "top" || to === "bottom" ? `scrolled to the ${to}` : "scrolled";
+  if (action?.op === "wait") return typeof action.seconds === "number" ? `waited ${action.seconds} second${action.seconds === 1 ? "" : "s"}` : "waited";
+  return action?.op === "back" ? "went back a page" : ACTED;
+};
+/** The actions of a run's batch that it reached: a failed batch's, up to the one that failed (its failure's `completed`
+ *  ran before it); and of one that stopped because an action moved to another tab, those before the rest it says were not run. */
+const reached = (actions: unknown, result: ToolResultView | undefined): unknown[] => {
+  const all = Array.isArray(actions) ? actions : [];
+  if (!result) return all;
+  if (result.isError) {
+    const completed = obj(json(result.text))?.completed;
+    return all.slice(0, (typeof completed === "number" ? completed : 0) + 1);
+  }
+  const unrun = Number([...result.text.matchAll(/^\[stopped\] (\d+) more actions? not run/gm)].at(-1)?.[1] ?? 0);
+  return all.slice(0, Math.max(1, all.length - unrun));
+};
+/** A run's batch as one line: each thing it did, said once where it repeats in a row ("Opened a.example, waited 5 seconds"). */
+const batchWords = (actions: unknown[]): string => {
+  const words = actions.map((action) => actionWords(obj(action))).filter((word, i, all) => word !== all[i - 1]);
+  const said = words.length ? list(words) : ACTED;
+  return said.charAt(0).toUpperCase() + said.slice(1);
+};
 registerLabel(
   "run",
   (a, result) => {
@@ -217,7 +251,8 @@ registerLabel(
     const requests = Array.isArray(sent)
       ? sent.flatMap((request) => { const r = obj(request); const [method, url] = [str(r?.method), str(r?.url)]; return method && url ? `${method} ${where(url)}` : []; })
       : [];
-    return requests.length ? `Acted on the page (${requests.length} request${requests.length === 1 ? "" : "s"} sent: ${list(requests)})` : "Acted on the page";
+    const did = batchWords(reached(a.actions, result));
+    return requests.length ? `${did} (${requests.length} request${requests.length === 1 ? "" : "s"} sent: ${list(requests)})` : did;
   },
   { many: (n) => `Acted on the page ${n} times` },
   { name: "Open or act on a page in the browser", saysFailure: browserRefused },

@@ -51,6 +51,18 @@ test("a sandbox's gpu is { type, count } in checkGpu's words: a GPU type name an
   for (const count of [0, 1.5, "1", undefined]) assert.deepEqual(issues({ type: "H100", count }), [["definition.computer.gpu.count", "wrong_type"]], JSON.stringify(count));
 });
 
+test("a sandbox's volumes map absolute paths to volume names, in checkVolumes' words; only a sandbox takes them", () => {
+  const issues = (volumes, kind = "sandbox") => computerIssues({ kind, provider: "modal", volumes }, "definition.computer").map((issue) => [issue.field, issue.reason]);
+  assert.deepEqual(issues({ "/data": "cache-1", "/models": "weights.v2" }), []);
+  assert.deepEqual(issues({ "/data": "cache-1" }, "desktop"), [["definition.computer", "not_allowed"]]);
+  for (const volumes of [{}, { data: "v" }, { "/proc/x": "v" }, { "/workspace": "v" }, { "/a/../b": "v" }, { "/data": "../v" }, { "/data": "-v" }, { "/a": "v", "/b": "v" }, { "/a": "v", "/a/b": "w" }, { "/data": "v".repeat(48) }, "cache", []]) {
+    assert.deepEqual(issues(volumes).map(([field]) => field), ["definition.computer.volumes"], JSON.stringify(volumes));
+  }
+  // 47 characters at most: the server names each at its provider with its owner's tag before it (volume-owner.ts).
+  assert.deepEqual(issues({ "/data": "v".repeat(47) }), []);
+  assert.match(computerIssues({ kind: "sandbox", provider: "modal", volumes: { "/data": "v".repeat(63) } }, "definition.computer")[0]?.message ?? "", /47 at most/);
+});
+
 test("a desktop's or a phone's computer may say its surface (code or tools) and exec (false: no shell); no other kind takes either", () => {
   const issues = (value) => computerIssues(value, "definition.computer").map((issue) => [issue.field, issue.reason]);
   for (const kind of ["desktop", "phone"]) {

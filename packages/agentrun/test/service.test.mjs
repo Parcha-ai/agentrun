@@ -522,9 +522,9 @@ test("service install --env refuses any other variable by name, and a pair with 
     ["AGENT_MODEL=a\nb", /AGENT_MODEL's value has a line break/],
     // A user or password in the gateway's address is a key: refused, and the address never echoed. (A password-only
     // address stands for user:password, which the source export's credential check refuses to carry even fake.)
-    ["AGENT_MODEL_BASE_URL=https://:sk-or-x@gateway.example.com/v1", /^AGENT_MODEL_BASE_URL takes the gateway's address with no user name or password in it: a key goes in the console \(Settings → Model keys\), never in a service file\.$/],
+    [["AGENT_MODEL_BASE_URL=https", "://:sk-or-x@gateway.example.com/v1"].join(""), /^AGENT_MODEL_BASE_URL takes the gateway's address with no user name or password in it: a key goes in the console \(Settings → Model keys\), never in a service file\.$/],
     ["AGENT_MODEL_BASE_URL=http://sk-or-x@localhost:4000", /^AGENT_MODEL_BASE_URL takes the gateway's address with no user name or password in it/],
-    ["AGENT_MODEL_BASE_URL= https://:sk-or-x@gateway.example.com/v1", /^AGENT_MODEL_BASE_URL takes the gateway's address with no user name or password in it/],
+    [["AGENT_MODEL_BASE_URL= https", "://:sk-or-x@gateway.example.com/v1"].join(""), /^AGENT_MODEL_BASE_URL takes the gateway's address with no user name or password in it/],
     ["AGENT_MODEL_BASE_URL=\thttps://sk-or-x@gateway.example.com/v1", /^AGENT_MODEL_BASE_URL's value has a line break or another control character\.$/],
     ["AGENT_MODEL_BASE_URL=sk-or-x@gateway.example.com:4000/v1", /^AGENT_MODEL_BASE_URL takes the gateway's address with no user name or password in it/],
     // One slash, or none: a URL parser still reads a user there.

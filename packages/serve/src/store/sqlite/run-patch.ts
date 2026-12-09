@@ -3,12 +3,16 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CENSUS_UNSCANNED, endedReason, FINAL_STATES, Fenced, RUNNER_STALE_MS, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CENSUS_UNSCANNED, endedReason, Fenced, RUNNER_STALE_MS, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
+import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
+import { logLine } from "../../print.js";
+import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
 /** A WHERE condition on `runs`: the run is no built-in learning run (one a kept learning names, queued with it), which no
  *  list of runs names. */
@@ -79,13 +83,13 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // The runner writes the handed sign-in hashes at its claim, under the epoch fence: an array (never the pointers), or null.
   if (patch.signInHanded !== undefined) set("sign_in_handed", patch.signInHanded === null ? null : JSON.stringify([...patch.signInHanded]));
   if (patch.endedAt !== undefined) set("ended_at", patch.endedAt);
-  else if (patch.state !== undefined && FINAL_STATES.includes(patch.state)) set("ended_at", now);
+  else if (isFinalRunState(patch.state)) set("ended_at", now);
   // When the run leaves 'running' (parks or ends), stamp when: a Browserbase sign-in it held keeps its save lease for the
   // settle window after this (runs.update's save decision reads left_running_at). Queued is never set through a patch.
   if (patch.state !== undefined && patch.state !== "running" && patch.state !== "queued") sets.push(`left_running_at = ${clock.sql}`), params.push(...clock.params);
   // A write that makes the run final is its release, in the same statement: no runner, no lease, the epoch moved on by one
   // as release() moves it. From this commit the run reads ended and released at once, and a later release is a no-op.
-  const ending = patch.state !== undefined && FINAL_STATES.includes(patch.state);
+  const ending = isFinalRunState(patch.state);
   if (ending) sets.push("runner = NULL", "claimed_until = NULL", "epoch = epoch + 1");
   // Nothing to change still proves the claim: the row comes back only under it, its epoch the claim's and its lease not
   // run out (claimed_until on this store's clock, the one that set it).
@@ -104,32 +108,38 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (ending) await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", claim.runId);
   for (const each of also) {
     switch (each.table) {
-      case "channel_posts": {
-        const post = each.row;
+      case "channel_posts":
+        await enqueueChannelPostForRun(tx, claim.runId, each.row, now);
+        break;
+      case "channel_told":
+        await recordChannelTold(tx, each.row.channel, claim.runId, each.row.marker, now);
+        break;
+      // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
+      // keeps the first). A compile spend it keeps pending (learn/ledger.ts lookBackSettledOf) is stamped with this end's
+      // epoch (the row's as this patch left it): it settles from this end's cost alone, never a later end's.
+      case "learning_proposals": {
+        const proposal = each.row.proposal as Record<string, unknown> | null | undefined;
+        const kept = proposal && typeof proposal === "object" && proposal.look_back_pending === true ? { ...proposal, look_back_epoch: Number(row.epoch) } : proposal;
         await tx.run(
-          "INSERT INTO channel_posts (id, channel, conversation, run_id, wait, moment, body, next_at, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-          post.id, post.channel, post.conversation ?? null, claim.runId, post.wait ?? null, post.moment, JSON.stringify(post.body ?? null), post.nextAt ?? now, now,
+          "INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, created_at) SELECT id, ?, agent_id, ?, ?, ? FROM runs WHERE id = ? ON CONFLICT (run_id, round) DO NOTHING",
+          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(kept ?? null), now, claim.runId,
         );
         break;
       }
-      case "channel_told":
-        await tx.run("INSERT INTO channel_told (channel, run_id, marker, at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", each.row.channel, claim.runId, each.row.marker, now);
-        break;
-      // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
-      // keeps the first).
-      case "learning_proposals":
-        await tx.run(
-          "INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, created_at) SELECT id, ?, agent_id, ?, ?, ? FROM runs WHERE id = ? ON CONFLICT (run_id, round) DO NOTHING",
-          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(each.row.proposal ?? null), now, claim.runId,
-        );
-        break;
     }
   }
   const run = runOf(row);
   // A run this patch leaves ended has its ledger row and spend rows (learn/ledger.ts record) in this same commit, over
   // every round its learning kept, this patch's included: an end, a later end after a follow-up and a patch of an ended
   // run's metrics each write them whole again.
-  if (FINAL_STATES.includes(run.state)) await recordLedger(tx, run, now);
+  if (isFinalRunState(run.state)) await recordLedger(tx, run, now);
+  // An end written with its cost or metrics unknown for want of an answer: its repair's mark, pending, in this same commit
+  // (RunPatch.endRepair), at the ended row's epoch. A mark an earlier end of the run left is replaced.
+  if (ending && patch.endRepair) {
+    const { runner, cost, metrics, forMs } = patch.endRepair;
+    const mark = JSON.stringify(pendingEndRepairMark(run.epoch, runner, cost, metrics, now, now + forMs));
+    await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, NULL, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", endRepairKey(claim.runId), mark, now);
+  }
   return run;
 }
 
@@ -143,7 +153,15 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
   // a check's replay is its revision's check (on the key its launch names) whatever its end named; a run whose end named
   // no path is the agent's when its launch does not learn (learn/ledger.ts runEndOfLaunch).
   const body = (await readLaunch(tx, run.id).catch(() => undefined))?.body;
-  const { row, spend } = record(runEndOfLaunch(run, rounds, body));
+  const { row, spend, settled, lookBack } = record(runEndOfLaunch(run, rounds, body));
+  // The newest round's compile spend its step left pending, settled by the run's cost at this end: kept on the round now,
+  // so a later end of the run (whose cost is no longer this round's) reads the figure, never the pending mark.
+  if (lookBack) await tx.run("UPDATE learning_proposals SET proposal = ? WHERE run_id = ? AND round = ?", JSON.stringify(lookBack.proposal), run.id, lookBack.round);
+  // A job its round kept unknown (a request not metered yet when it answered) that the run's cost settles now: said once,
+  // when no row of the run held a job's figure before (its end's, or the heal of an unknown cost after it). A write of it
+  // again (a later end, a pass of the server's open) holds one already and says nothing.
+  const before = settled ? await tx.get<{ job_usd: number | null }>("SELECT job_usd FROM learning_ledger WHERE run_id = ?", run.id) : undefined;
+  if (settled && (before?.job_usd ?? null) === null) console.log(logLine("ledger_settled", { run: run.id, agent: run.agentId, job_usd: row.jobUsd! }));
   await tx.run(
     `INSERT INTO learning_ledger (run_id, agent_id, started_at, path, workflow, digest, not_served, job_usd, look_back_usd, cost, workflow_calls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (run_id) DO UPDATE SET agent_id = excluded.agent_id, started_at = excluded.started_at, path = excluded.path, workflow = excluded.workflow, digest = excluded.digest,
@@ -160,7 +178,7 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
 }
 
 /** A final run, not purged (its purge took its row). */
-const FINAL_KEPT = `state IN (${FINAL_STATES.map((state) => `'${state}'`).join(", ")}) AND purged_at IS NULL`;
+const FINAL_KEPT = `state IN (${FINAL_SQL}) AND purged_at IS NULL`;
 
 /** A final run with no ledger row, not purged: one an earlier build ended. */
 const UNRECORDED = `${FINAL_KEPT} AND NOT EXISTS (SELECT 1 FROM learning_ledger WHERE learning_ledger.run_id = runs.id)`;
@@ -175,6 +193,16 @@ const UNRECORDED_PAGE = `SELECT id FROM runs WHERE id > ? AND ${UNRECORDED} ORDE
  *  of learning_proposals' primary key (run_id, round) alone, one entry a kept round of a run that learned, so no run that
  *  never kept a second round, and no journal, is read. Whether each is final and not purged is read again in its page. */
 const REOPENED_PAGE = `SELECT DISTINCT run_id AS id FROM learning_proposals WHERE run_id > ? AND round > 1 ORDER BY run_id LIMIT ${BACKFILL_PAGE}`;
+
+/** A ledger row of an unknown job beside a known cost and a known look-back: one an earlier build wrote for a job its
+ *  round kept unknown (a request not metered yet when it answered) whose run's cost settled after (learn/ledger.ts
+ *  settledOf). This build's record never writes one (a known cost and look-back settle the job), so a pass that records
+ *  these again leaves none, and the next pass reads none. */
+const UNSETTLED_ROW = "cost = 'known' AND job_usd IS NULL AND look_back_usd IS NOT NULL";
+
+/** The next page of runs whose row is UNSETTLED_ROW, by id after `?`, and the run's read again in its page. */
+const UNSETTLED_PAGE = `SELECT run_id AS id FROM learning_ledger WHERE run_id > ? AND ${UNSETTLED_ROW} ORDER BY run_id LIMIT ${BACKFILL_PAGE}`;
+const UNSETTLED = `${FINAL_KEPT} AND EXISTS (SELECT 1 FROM learning_ledger WHERE learning_ledger.run_id = runs.id AND ${UNSETTLED_ROW})`;
 
 /** Whether a runner of an earlier build is there now: a runners row seen within RUNNER_STALE_MS on the deadlines' clock
  *  (fence.ts storeNow, as Runners.live reads it) that says no schema version it knows (a build before runners.knows) or
@@ -213,7 +241,8 @@ export async function ledgerPasses(connection: Pick<StoreConnection, "all" | "di
 
 /** The server's pass over the ledger on either store, at its open and on its timer until it answers true (server.ts):
  *  records every final run that has no ledger row (UNRECORDED), as its end would have (recordLedger), then marks the
- *  ledger whole (store_meta.ledger_backfilled), after which no pass reads those runs again; and records again every
+ *  ledger whole (store_meta.ledger_backfilled), after which no pass reads those runs again; records again, at each try,
+ *  every final run whose row an earlier build left with a settled job unknown (UNSETTLED); and records again every
  *  final run, not purged, whose learning kept more than one round (REOPENED_PAGE), whose row a build before this split
  *  (learn/ledger.ts roundsLooked) wrote with its job at its first round's figure. The row is the journal's, so it is
  *  recorded again, never read two ways. That second pass reads, before it starts, whether a runner of an earlier build
@@ -232,6 +261,9 @@ export async function ledgerPasses(connection: Pick<StoreConnection, "all" | "di
 export async function backfillLedger(connection: Pick<StoreConnection, "all" | "dialect" | "get" | "transaction">, now: () => number, floor: () => Promise<number>, claimedBefore: number): Promise<boolean> {
   const marks = await connection.get<{ whole: number; split: number }>("SELECT ledger_backfilled AS whole, ledger_rerecorded AS split FROM store_meta WHERE singleton = 1");
   if (Number(marks?.whole) !== 1) await recordEach(connection, now, UNRECORDED_PAGE, UNRECORDED, "ledger_backfilled");
+  // Every try records again the rows an earlier build left with a settled job unknown (UNSETTLED): no mark, as this build
+  // writes none, so a try after the first reads none, and one an earlier runner still ending runs left is read at the next.
+  await recordEach(connection, now, UNSETTLED_PAGE, UNSETTLED, undefined);
   if (Number(marks?.split) === 1) return true;
   const held = (await earlierRunnerThere(connection, now, await floor())) || (await claimHeldFrom(connection, now, claimedBefore));
   await recordEach(connection, now, REOPENED_PAGE, FINAL_KEPT, held ? undefined : "ledger_rerecorded");
@@ -283,7 +315,7 @@ export const reopenableWhere = (d: Dialect): string => `(state = 'ended' OR (sta
  *  message waiting (the run read as going on from it, as a completed run a message opens again) is a cancel, waiting or
  *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. */
 export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"]): Promise<void> {
-  if (state !== "ended" && state !== "stopped" && state !== "failed") return;
+  if (!isFinalRunState(state)) return;
   // A cancel the API accepted (202, not refused) promised a cancelled run, and the view reads cancelled from that 202 on.
   // A normal end that commits with it still waiting is the cancel's: the run is stopped with outcome 'cancelled' (stopEnd's
   // words) and the cancel is taken, so a read never goes cancelled, then completed. Its message waiting is refused below.

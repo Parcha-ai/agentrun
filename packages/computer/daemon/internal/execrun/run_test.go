@@ -147,6 +147,30 @@ func TestEnvAddsToAMinimalDefault(t *testing.T) {
 	}
 }
 
+// An image built from a caller's spec declares its env in a file (image-spec.ts): every program gets it, its PATH over
+// the daemon's, under the account's HOME and the request's own; a line that is no NAME=value is skipped; no file, none.
+func TestTheImagesDeclaredEnvIsEveryPrograms(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "image.env")
+	if err := os.WriteFile(file, []byte("APP_MODE=eval\nPATH=/x:/usr/bin:/bin\nQUOTE=a \"q\" \\ z=1\nnot a line\nHOME=/image\nOVER=image\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	execrun.SetImageEnvPath(t, file)
+	res := run(t, execrun.Spec{Argv: []string{"env"}, Env: map[string]string{"OVER": "request", "HOME": "/tmp"}})
+	out := "\n" + string(res.Stdout)
+	for _, want := range []string{"\nAPP_MODE=eval\n", "\nPATH=/x:/usr/bin:/bin\n", "\nQUOTE=a \"q\" \\ z=1\n", "\nOVER=request\n", "\nHOME=/tmp\n"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("env lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "not a line") {
+		t.Fatalf("a line with no = was taken:\n%s", out)
+	}
+	execrun.SetImageEnvPath(t, filepath.Join(t.TempDir(), "none"))
+	if out := string(run(t, execrun.Spec{Argv: []string{"env"}}).Stdout); strings.Contains(out, "APP_MODE") {
+		t.Fatalf("no file, yet the image's env:\n%s", out)
+	}
+}
+
 func TestPathComesFromTheGivenEnv(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "only-here"), []byte("#!/bin/sh\necho found\n"), 0o755); err != nil {

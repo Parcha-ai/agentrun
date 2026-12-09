@@ -15,6 +15,9 @@ export const BOXD = defineProvider({
 		{ name: "BOXD_REGION", option: "region", required: false },
 	],
 	metered: true,
+	// Its create sizes every VM with the provider's own vcpu and memory options, never a request's (size catalog 12-07:
+	// not honored by the adapter).
+	unsized: "a boxd computer has the size this server's provider options set for every one",
 	mounts: [],
 	// None: its programs run in a network of their own (isolation.ts OWN_NETWORK_ONLY).
 	network: ["none"],

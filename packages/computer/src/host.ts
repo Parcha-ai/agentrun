@@ -9,7 +9,8 @@
 // the words of every refusal. These doc comments are the contract a new vendor reads (PROVIDERS.md, "The eleven
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
-import type { ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
+import type { ImageSpec } from "./image-spec.js";
+import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -60,6 +61,11 @@ export interface MachineHost {
 	 * answers none, twice running (a machine get reads gone is still going, and holds the wait).
 	 */
 	delete(id: string, ctx: HostCall): Promise<void>;
+	/**
+	 * Deletes the account's named volume (MachineRequest.volumes), its files with it: true where there was one, false
+	 * where the account has none of that name. A host whose configuration declares volumes has it.
+	 */
+	deleteVolume?(name: string, ctx: HostCall): Promise<boolean>;
 	/**
 	 * Starts argv in the machine as root (the vendor's own command user when it is root, else one with passwordless
 	 * sudo), the vendor's agent's own process, outside the computer's tools, and answers once it has started.
@@ -150,6 +156,13 @@ export interface MachineHost {
 	 */
 	extend?(id: string, endsAt: Date, ctx: HostCall): Promise<void>;
 	/**
+	 * The vendor's tunnel to `port` of the running machine, in the machine's own network (where the adapter's relay
+	 * listens: ./hosted/provider.ts port): its HTTPS URL and the vendor's guard on it (PortAuth), a token the vendor checks
+	 * at its edge. Asked again, it answers the port again. It closes with the machine. Optional, exactly where the host's
+	 * descriptor declares ports: a vendor that answers no token for a port never has it.
+	 */
+	port?(id: string, port: number, ctx: HostCall): Promise<PortOpen>;
+	/**
 	 * The vendor's own rules of a spec, over the adapter's shared ones: an image name it takes, a GPU's image. No call. The
 	 * spec is an object, as the caller gave it: its fields are not checked yet (an image may be a number).
 	 */
@@ -168,6 +181,20 @@ export interface MachineHost {
 	 * Optional: a host without it installs the daemon in every machine.
 	 */
 	readonly bake?: MachineBake;
+	/**
+	 * Builds a caller's image from a spec (image-spec.ts) at the vendor, named name (image-spec.ts builtImageName: its
+	 * digest's), and answers the image a create takes as MachineRequest.image: Modal's im- id, the Daytona snapshot's or
+	 * the E2B template's name. One the vendor holds already under that name, or by that definition, is answered with no
+	 * new build. say: the build's progress in words, where the vendor reads it out. Optional: its descriptor's
+	 * images.builds says it has it.
+	 */
+	buildImage?(spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string>;
+	/**
+	 * Whether the vendor still holds `image`, one buildImage answered: false where it is gone (deleted, expired), so a
+	 * create from it fails and a caller that pinned it builds the spec again. Throws where the vendor can't say. A host
+	 * with buildImage has it.
+	 */
+	hasImage?(image: string, ctx: HostCall): Promise<boolean>;
 }
 
 /**
@@ -248,6 +275,10 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only used by list(): the create knows which version of the name it wrote. */
+	exactName?: true;
+	/** Only used by list(): filter by vendor name before opening a guest. */
+	recovery?: BulkRecoveryFilter;
 }
 
 /**
@@ -280,6 +311,8 @@ export interface MachineRequest {
 	command?: readonly string[];
 	/** A GPU computer's GPUs; the adapter records them in a label too, so no vendor reads them back. */
 	gpu?: GpuSpec;
+	/** The account's named volumes by mount path (ComputerSpec.volumes, checkVolumes): each made where missing, mounted there. */
+	volumes?: Record<string, string>;
 	cpus?: number;
 	memoryMb?: number;
 	/** With facts.user: the spec's user, uid:gid. */
@@ -341,7 +374,7 @@ export interface MachineProcess {
  * What the host reads of its provider's descriptor: its id and label, its network forms and mounts, and its
  * configurations, each kind's groups and GPUs.
  */
-export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities">;
+export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities" | "ports">;
 
 /**
  * What a vendor's machines are, static: with its descriptor (network, mounts, each kind's groups and GPUs) and the
@@ -381,7 +414,7 @@ export interface HostFacts {
 	 * name's labels. Its first check and convergence ask by the name alone: they look for the request's machine whatever
 	 * run or epoch it was made with.
 	 */
-	labels?: { count?: number; bytes?: number; packed?: { valueBytes?: number; unpacked?: true }; named?: true };
+	labels?: { count?: number; bytes?: number; packed?: { valueBytes?: number; unpacked?: true }; named?: true; runServerInName?: true };
 	/**
 	 * Paths of the vendor's image that root runs or reads and whose permissions its template build sets wider than
 	 * root's: create makes each root's alone (owned by root, writable by no group or other user), and everything under a

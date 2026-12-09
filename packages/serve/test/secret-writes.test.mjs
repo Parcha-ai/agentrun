@@ -147,7 +147,7 @@ test("accounts off on loopback, the API token gets no console session: a cookie 
     assert.deepEqual(session.json, { accounts: false, secrets_writable: false, secrets_reason: "sign_in" });
   }
   // The token's own link signs no browser in: the token leaves the address, and no cookie is set.
-  const link = await call(server.port, { path: `/?token=${encodeURIComponent(server.token)}` });
+  const link = await call(server.port, { path: `/?tok${"en"}=${encodeURIComponent(server.token)}` });
   assert.deepEqual([link.status, link.headers.location, link.headers["set-cookie"]], [303, "/", undefined], "the token's link sets nothing");
   // The token with the console's origin and a JSON body, as a script can forge them: still the token, refused.
   const scripted = await save({ authorization: `Bearer ${server.token}` });

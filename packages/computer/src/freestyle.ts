@@ -204,7 +204,7 @@ export function accountOf(apiKey: string, apiUrl: string = DEFAULT_API_URL): str
 	return `the Freestyle account of the key sha256:${createHash("sha256").update(apiKey, "utf8").digest("hex").slice(0, 12)} at ${httpsBase(apiUrl, "the Freestyle API URL")}`;
 }
 
-/** Freestyle VMs as a dial MachineHost (../host.ts): no exec, no upload. */
+/** Freestyle VMs as a dial MachineHost (./host.ts): no exec, no upload. */
 class FreestyleHost implements MachineHost {
 	readonly descriptor = FREESTYLE;
 	readonly facts: HostFacts = {

@@ -93,7 +93,7 @@ test("what the launch hook told a firing's host is the lowest cap any hand told:
   assert.deepEqual(await store.triggers.hooked("trg-1", "fir-2", { max_cost_usd: 2 }), { max_cost_usd: 2, under_default: true });
   assert.deepEqual(await store.triggers.hooked("trg-1", "fir-2", { max_cost_usd: null }), { max_cost_usd: 2, under_default: true });
   await store.triggers.settle("trg-1", "fir-1", { attempts: 1, retryAt: T0 + 5_000, error: { code: "hook_failed", message: "500" } });
-  const sent = await store.triggers.settle("trg-1", "fir-1", { status: "sent", reason: "handed", keepAttrs: true, startBy: T0 + 600_000, from: "due" });
+  const sent = await store.triggers.settle("trg-1", "fir-1", { status: "sent", reason: "handed", startBy: T0 + 600_000 });
   assert.deepEqual([sent.firing.status, sent.firing.hooked], ["sent", { max_cost_usd: 0.2 }]);
   assert.equal(await store.triggers.hooked("trg-1", "fir-none", { max_cost_usd: 0.5 }), undefined, "no such firing");
 });
@@ -154,7 +154,7 @@ test("a firing its launch hook's host took with no run keeps its start_by (never
   const startBy = T0 + 600_000;
   await store.triggers.record("trg-1", [due("fir-pushed", "webhook", { attrs: { event: "push" } }), due("fir-clock")]);
   for (const key of ["fir-pushed", "fir-clock"]) {
-    const sent = await store.triggers.settle("trg-1", key, { status: "sent", reason: "handed", keepAttrs: true, startBy }, { reset: true });
+    const sent = await store.triggers.settle("trg-1", key, { status: "sent", reason: "handed", startBy }, { reset: true });
     // Its reason and its attrs both kept in one write: on Postgres, an update that names a column twice is refused.
     assert.deepEqual([sent.firing.status, sent.firing.reason, sent.firing.startBy, sent.firing.retryAt, sent.firing.attempts], ["sent", "handed", startBy, null, 0], `${key}: its reason and start_by kept, never read as a retry`);
   }
@@ -174,25 +174,25 @@ test("a firing its launch hook's host took with no run keeps its start_by (never
 
   // A start_by is the hook's alone: no other settle out of due keeps a time.
   await store.triggers.record("trg-1", [due("fir-skip")]);
-  const skipped = await store.triggers.settle("trg-1", "fir-skip", { status: "skipped", reason: "x", startBy });
+  const skipped = await store.triggers.settle("trg-1", "fir-skip", { status: "skipped", reason: "x" });
   assert.deepEqual([skipped.firing.startBy, skipped.firing.retryAt], [null, null]);
 });
 
-test("a settle with noRun is written only while the firing has no run, beside `from`: one a release failed meanwhile, or another run started, is left as it is", async (t) => {
+test("a recovered start settles only the firing it read: a release or another start that won meanwhile stands", async (t) => {
   const { store } = await withTrigger(t);
   await store.triggers.record("trg-1", [due("fir-sent", "webhook"), due("fir-released", "webhook"), due("fir-ran", "webhook")]);
-  for (const key of ["fir-sent", "fir-released", "fir-ran"]) await store.triggers.settle("trg-1", key, { status: "sent", reason: "handed", keepAttrs: true, startBy: T0 + 600_000 }, { reset: true });
-  await store.triggers.settle("trg-1", "fir-released", { status: "failed", error: { code: "host_released", message: "Failed at launch." }, from: "sent" });
+  for (const key of ["fir-sent", "fir-released", "fir-ran"]) await store.triggers.settle("trg-1", key, { status: "sent", reason: "handed", startBy: T0 + 600_000 }, { reset: true });
+  await store.triggers.settle("trg-1", "fir-released", { status: "failed", error: { code: "host_released", message: "Failed at launch." }, receipt: { kind: "awaiting_host_start", startBy: T0 + 600_000 } });
   for (const id of ["run-1", "run-2", "run-3"]) await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
-  await store.triggers.settle("trg-1", "fir-ran", { status: "started", runId: "run-3" });
-  const start = (key, from, runId) => store.triggers.settle("trg-1", key, { status: "started", runId, from, noRun: true }, { reset: true });
+  await store.triggers.settle("trg-1", "fir-ran", { status: "started", runId: "run-3", from: "awaiting_host_start" });
+  const start = (key, from, runId) => store.triggers.settle("trg-1", key, { status: "started", runId, from }, { reset: true });
 
-  assert.equal(await start("fir-released", "sent", "run-1"), undefined, "released meanwhile: not written");
+  assert.equal(await start("fir-released", "awaiting_host_start", "run-1"), undefined, "released meanwhile: not written");
   const released = await store.triggers.firing("trg-1", "fir-released");
   assert.deepEqual([released.status, released.runId, released.error?.code], ["failed", null, "host_released"]);
-  assert.equal(await start("fir-ran", "started", "run-2"), undefined, "a firing with a run keeps it");
+  assert.equal(await start("fir-ran", "awaiting_host_start", "run-2"), undefined, "a firing with a run keeps it");
   assert.equal((await store.triggers.firing("trg-1", "fir-ran")).runId, "run-3");
-  const started = await start("fir-sent", "sent", "run-1");
+  const started = await start("fir-sent", "awaiting_host_start", "run-1");
   assert.deepEqual([started?.firing.status, started?.firing.runId], ["started", "run-1"], "sent with no run: written");
 });
 
@@ -200,8 +200,8 @@ test("a settle with holdsAt is written only while the firing holds its trigger's
   const { store } = await withTrigger(t);
   const startBy = T0 + 600_000;
   await store.triggers.record("trg-1", [due("fir-held", "webhook", { attrs: { event: "push" } }), due("fir-due")]);
-  await store.triggers.settle("trg-1", "fir-held", { status: "sent", reason: "handed", keepAttrs: true, startBy }, { reset: true });
-  const pushOut = (key, at) => store.triggers.settle("trg-1", key, { status: "sent", reason: "handed", keepAttrs: true, startBy: at + 60_000, from: "sent", holdsAt: at });
+  await store.triggers.settle("trg-1", "fir-held", { status: "sent", reason: "handed", startBy }, { reset: true });
+  const pushOut = (key, at) => store.triggers.settle("trg-1", key, { status: "sent", reason: "handed", startBy: at + 60_000, startByWas: startBy, holdsAt: at });
 
   assert.equal(await pushOut("fir-held", startBy + 1), undefined, "past its start_by it holds nothing: not written");
   assert.equal((await store.triggers.firing("trg-1", "fir-held")).startBy, startBy, "its start_by as it was");
@@ -213,7 +213,114 @@ test("a settle with holdsAt is written only while the firing holds its trigger's
   assert.deepEqual(await store.triggers.roomTaken("trg-1", startBy + 30_000), [{ id: "fir-held", keys: ["fir-held"] }], "it holds the room through the new start_by, by its key");
 
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1", origin: { key: "fir-held" } });
-  await store.triggers.settle("trg-1", "fir-held", { status: "started", runId: "run-1" });
+  await store.triggers.settle("trg-1", "fir-held", { status: "started", runId: "run-1", from: "awaiting_host_start" });
   assert.equal(await pushOut("fir-held", startBy), undefined, "a started firing holds by its run, never by a start_by");
   assert.deepEqual([(await store.triggers.firing("trg-1", "fir-held")).status, (await store.triggers.firing("trg-1", "fir-held")).runId], ["started", "run-1"]);
+});
+
+for (const detach of ["purge", "remove"]) test(`${detach} of a delivery recipient cannot give its firing a host start`, async (t) => {
+  const { store, trigger, clock } = await withTrigger(t);
+  const recipient = "run-recipient";
+  const pending = "fir-pending-delivery";
+  const ended = await store.runs.create({ id: recipient, agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim(ended.id, "runner", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", costUsd: 0 });
+  await store.triggers.record(trigger.id, [
+    due("fir-start", "webhook", { attrs: { conversation: "a new thread" } }),
+    due(pending, "webhook", { payload: "{}", attrs: { conversation: "old thread" } }),
+    due("fir-delivered"),
+    due("fir-started"),
+  ]);
+  const startBy = clock.now + 600_000;
+  const start = await store.triggers.settle(trigger.id, "fir-start", { status: "sent", startBy });
+  await store.triggers.settle(trigger.id, pending, { status: "sent", runId: recipient, startBy });
+  const delivered = await store.triggers.settle(trigger.id, "fir-delivered", { status: "sent", runId: recipient });
+  const started = await store.triggers.settle(trigger.id, "fir-started", { status: "started", runId: recipient });
+  assert.ok((await store.triggers.roomTaken(trigger.id, clock.now)).some(({ id, keys }) => id === recipient && keys.includes(pending)));
+
+  if (detach === "purge") await store.runs.purge(recipient, { meters: null, spend: { usd: 0 } });
+  else await store.runs.remove(recipient);
+
+  const retired = await store.triggers.firing(trigger.id, pending);
+  const room = await store.triggers.roomTaken(trigger.id, clock.now);
+  const attempt = await store.runs.create({
+    id: "run-wrong-kind", agentId: "agent-1", revisionId: "rev-1", firing: { triggerId: trigger.id, key: pending },
+  }).then(() => "started", (error) => error.name);
+  assert.deepEqual({ attempt, room }, { attempt: "FiringMoved", room: [{ id: "fir-start", keys: ["fir-start"] }] });
+  assert.equal(await store.runs.get("run-wrong-kind"), undefined);
+  assert.deepEqual([retired.status, retired.runId, retired.startBy, retired.payload, retired.attrs, retired.reason],
+    ["skipped", null, null, null, null, "its run was deleted"]);
+  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-start"), start.firing);
+  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-delivered"), { ...delivered.firing, runId: null, state: { kind: "delivered", runId: null } });
+  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-started"), { ...started.firing, runId: null, state: { kind: "started", runId: null } });
+});
+
+test("the firing state keeps a host window separate from a due retry, including after expiry", async (t) => {
+  const { store, trigger, clock } = await withTrigger(t);
+  const { id } = trigger;
+  const recipient = "run-host-recipient";
+  await store.runs.create({ id: recipient, agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim(recipient, "runner", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await store.triggers.record(id, ["fir-retry", "fir-host-start", "fir-host-delivery", "fir-delivered"].map((key) => due(key)));
+  const startBy = T0 + 600_000;
+  await store.triggers.settle(id, "fir-retry", { retryAt: startBy });
+  await store.triggers.settle(id, "fir-host-start", { status: "sent", startBy });
+  await store.triggers.settle(id, "fir-host-delivery", { status: "sent", startBy, runId: recipient });
+  await store.triggers.settle(id, "fir-delivered", { status: "sent", runId: recipient });
+
+  const state = async (key) => (await store.triggers.firing(id, key)).state;
+  const room = async () => (await store.triggers.roomTaken(id, clock.now)).map(({ id }) => id).sort();
+  for (clock.now of [startBy - 1, startBy]) {
+    assert.deepEqual(await room(), ["fir-host-start", recipient], "both host windows still hold room");
+  }
+  clock.now = startBy + 1;
+  assert.deepEqual(await room(), []);
+  assert.deepEqual((await store.triggers.pending()).map(({ key }) => key), ["fir-retry"]);
+  assert.deepEqual(await state("fir-host-start"), { kind: "awaiting_host_start", startBy });
+  assert.deepEqual(await state("fir-host-delivery"), { kind: "awaiting_host_delivery", startBy, runId: recipient });
+  assert.deepEqual(await state("fir-retry"), { kind: "due", retryAt: startBy, waitsOn: null });
+  assert.deepEqual(await state("fir-delivered"), { kind: "delivered", runId: recipient });
+});
+
+test("settlement refuses the wrong event or stale receipt without moving the firing or streak", async (t) => {
+  const { store, trigger } = await withTrigger(t);
+  const { id } = trigger;
+  const runId = "run-recipient";
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
+  const startBy = T0 + 600_000;
+  const error = { code: "host_released", message: "The host released its firing." };
+  const start = { status: "sent", startBy };
+  const delivery = { ...start, runId };
+  const retry = { retryAt: T0 + 5_000, attempts: 1 };
+  const refused = { status: "skipped", reason: "Run refused the delivery.", receipt: { kind: "awaiting_host_delivery", runId, startBy } };
+  const released = { status: "failed", error, receipt: { kind: "awaiting_host_start", startBy } };
+  const restore = { ...start, startBy: startBy - 1, startByWas: startBy };
+  const cases = [
+    ["a due retry lands", undefined, retry, true],
+    ["a retry cannot overwrite a host start deadline", start, retry, false],
+    ["a delivery refusal cannot retire a host start", start, refused, false],
+    ["a delivery refusal can retire its own receipt", delivery, refused, true],
+    ["a release cannot retire a pending delivery", delivery, released, false],
+    ["a release can retire the start it read", start, released, true],
+    ["a stale restore cannot move the start deadline", start, { ...restore, startByWas: startBy + 1 }, false],
+    ["a restore can replace the deadline it read", start, restore, true],
+    ["a restore cannot change a pending delivery", delivery, restore, false],
+    ["a refusal cannot retire a different recipient's receipt", delivery, { ...refused, receipt: { ...refused.receipt, runId: "another-run" } }, false],
+    ["an archive skip cannot erase a started receipt", { status: "started", runId }, { status: "skipped", reason: "Agent archived." }, false],
+    ["a notification cannot mark a delivered receipt", { status: "sent", runId }, { notified: true }, false],
+  ];
+  for (const [index, [name, before, event, allowed]] of cases.entries()) await t.test(name, async () => {
+    const key = `fir-settlement-${index}`;
+    await store.triggers.record(id, [due(key, "webhook", { attrs: { event: "push" }, payload: "{}" })]);
+    if (before) await store.triggers.settle(id, key, before);
+    const saved = await store.triggers.firing(id, key);
+    const triggerBefore = await store.triggers.get(id);
+    const result = await store.triggers.settle(id, key, event, event.status === "failed" ? { failure: true, pauseAt: 5 } : undefined);
+    assert.equal(result !== undefined, allowed, name);
+    if (!allowed) {
+      assert.deepEqual(await store.triggers.firing(id, key), saved);
+      assert.deepEqual(await store.triggers.get(id), triggerBefore);
+    }
+  });
 });

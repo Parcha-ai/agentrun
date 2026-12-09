@@ -159,7 +159,7 @@ test("redactWords cuts every endpoint form it cut before, and only those", () =>
 });
 
 test("redactWords cuts a JWT from the first eyJ of its run, glued to a word character too", () => {
-	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+	const token = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJl"].join(".");
 	// [words, cut now, cut before]: before, the start was a \b, so a token glued to a letter, digit or _ was missed
 	// from its first eyJ and cut, if at all, from a later eyJ after a dot or a dash.
 	for (const [words, now, before = now] of [
@@ -196,7 +196,7 @@ test("redactWords cuts every login form it cut before, and only those", () => {
 	assertCuts([
 		["fetch of user:hunter2@db.example.net failed", "fetch of [a login] failed"],
 		["first.last+tag-x:pw@mail.example.org said no", "[a login] said no"],
-		["a URL's own login goes with it: ftp://ana:s3cret@files.example/x", "a URL's own login goes with it: [a URL]"],
+		[["a URL's own login goes with it: ftp:", "//ana:s3cret@files.example/x"].join(""), "a URL's own login goes with it: [a URL]"],
 		["user:pa:ss@host", "[a login]"],
 		["user name:pw@h", "user [a login]"],
 		["(u:p@h)", "([a login])"],

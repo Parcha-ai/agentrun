@@ -138,7 +138,10 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
     const sample = kind === "batch" ? batchRunAt(Math.max(0, at - h.start)) : kind === "kyb" ? (h.story.review ? kybRun() : kybClean(kybRun())) : juryRun();
     const named = kind === "kyb" && merchant ? renamed(sample, "Corvane Analytics Inc.", merchant) : kind === "jury" && merchant ? renamed(sample, "Saltmarsh Outdoor Gear Co.", merchant) : sample;
     const g = retimed(named, h.start);
-    return { ...g, run: { ...g.run, id: h.story.id, agent: agent.id, revision: revisionOf(agent), paused: h.pausedAt !== undefined && !stopped && at < h.start + GRAPH_MS[kind], ...(stopped ? { status: h.cancelled ? "cancelled" : "stopped", endedAt: iso(h.stopAt!) } : {}) }, read_at: iso(now) };
+    // The elapsed total is the wall clock, as a server serves it: the time the run's pauses held it counts. A stop folds
+    // the pause it ended into pausedMs, so a stopped run keeps every pause before its stop.
+    const held = (h.pausedMs ?? 0) + (h.pausedAt !== undefined ? now - h.pausedAt : 0);
+    return { ...g, totals: { ...g.totals, elapsed_ms: g.totals.elapsed_ms === null ? null : g.totals.elapsed_ms + held }, run: { ...g.run, id: h.story.id, agent: agent.id, revision: revisionOf(agent), paused: h.pausedAt !== undefined && !stopped && at < h.start + GRAPH_MS[kind], ...(stopped ? { status: h.cancelled ? "cancelled" : "stopped", endedAt: iso(h.stopAt!) } : {}) }, read_at: iso(now) };
   };
 
   /** A run as GET /v2/runs/{id} says it at `now`. */
@@ -572,7 +575,7 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
     if (!run.learning) return null;
     const merged = run.learning.state === "merged";
     const graded = h.grade ? { ...h.grade, feedback_status: h.grade.feedback ? (run.learning.state === "reflecting" ? "running" as const : "ended" as const) : null } : undefined;
-    return { ...(graded ? { graded } : {}), run: run.run_id, state: run.learning.state, reason: run.learning.reason, detail: run.learning.detail, at: run.learning.at, seed: hex("learn:1"), seed_failed: null, seed_waited: null, learned_chars: 0, merged: merged ? hex("learn:2") : null, workflows: [], corrections: merged ? 1 : 0, dropped_lines: 0, correction_applies: null, problems: [], compiled: null, draft_errors: [], withheld: [], used: { workflows: h.story.path && h.story.path !== "agent" ? [{ name: LEARNING_WORKFLOW, calls: 1, failed: 0 }] : [] } };
+    return { ...(graded ? { graded } : {}), run: run.run_id, state: run.learning.state, reason: run.learning.reason, detail: run.learning.detail, at: run.learning.at, seed: hex("learn:1"), seed_failed: null, seed_waited: null, learned_chars: 0, merged: merged ? hex("learn:2") : null, workflows: [], corrections: merged ? 1 : 0, dropped_lines: 0, correction_applies: null, problems: [], compiled: null, draft_errors: [], compile: null, withheld: [], used: { workflows: h.story.path && h.story.path !== "agent" ? [{ name: LEARNING_WORKFLOW, calls: 1, failed: 0 }] : [] } };
   };
 
   // ---- Files ----

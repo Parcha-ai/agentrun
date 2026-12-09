@@ -10,11 +10,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
 import { gatewayRunKeyOf } from "../dist/gateway-run-key.js";
-import { FAL_TOOL } from "../dist/fal-gateway.js";
+import { FAL_TOOL, falSaveWarnings, falStartWords } from "../dist/fal-gateway.js";
+import { falModelsOf, falOperatorPrices } from "../dist/fal-gateway-models.js";
 import { TOOLS, toolsView } from "../dist/tools.js";
 import { isAskable, isHostTool, isTableTool, isWebHostTool, replayOf } from "../dist/tool-list.js";
 import { canonicalToolSettings, settingsIssues } from "../dist/tool-plane.js";
 import { webHostTools } from "../dist/runner/adapter-run-spec.js";
+import { serve, withEnv } from "./support.mjs";
+import { forRun, runEnv } from "../dist/runner/run-env.js";
 
 const KEY = "sk-run-key-1";
 const held = (origin, key = KEY) => ({ origin, key: () => key });
@@ -60,29 +63,85 @@ test("fal is a host tool of the table, every harness's, never replayed after a c
   }
 });
 
-test("an agent's fal models: its own setting, each an exact fal model id at a price per job", () => {
-  const good = { fal: { models: { "fal-ai/flux/schnell": 0.003, "bytedance/seedance-2.0/image-to-video": 1.2, "fal-ai/kling-video/v2.1/standard/text-to-video": 0.28 } } };
+test("an agent's fal models: its own setting, a list of exact fal model ids; the shape before ({id: price}) still reads, for its ids", () => {
+  const good = { fal: { models: ["fal-ai/flux/schnell", "bytedance/seedance-2.0/image-to-video", "fal-ai/kling-video/v2.1/standard/text-to-video"] } };
   assert.deepEqual(settingsIssues(good, "definition.tool_settings", "agent"), []);
-  assert.deepEqual(settingsIssues({ fal: { models: { "fal-ai/flux/schnell": 0 } } }, "", "agent"), [], "a free model may be listed");
+  const before = { fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0 } } };
+  assert.deepEqual(settingsIssues(before, "definition.tool_settings", "agent"), [], "the shape before reads, a $0 among it");
+  assert.deepEqual(falModelsOf(before.fal.models), ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"], "for its ids alone");
+  assert.deepEqual(falModelsOf(good.fal.models), good.fal.models);
   const issue = (value, layer = "agent") => settingsIssues(value, "t", layer);
-  assert.equal(issue(good, "server")[0]?.reason, "not_allowed", "never the server's: the price list travels with the agent");
-  assert.equal(issue({ web_save: { models: { "fal-ai/flux/schnell": 0.003 } } })[0]?.reason, "not_allowed", "on fal only");
-  for (const bad of [{}, [], "x", { "fal-ai/flux/schnell": -1 }, { "fal-ai/flux/schnell": "0.003" }, { "fal-ai/flux/schnell": Number.NaN }, { "fal-ai/flux/schnell": 1e6 }, { "fal-ai/flux/schnell%2F..%2Fdev": 0.003 }, { "fal-ai/flux/../dev": 0.003 }, { "fal-ai/flux/schnell/": 0.003 }, { "fal-ai": 0.003 }, { "fal-ai/flux/requests/x": 0.003 }]) {
+  assert.equal(issue(good, "server")[0]?.reason, "not_allowed", "never the server's settings");
+  assert.equal(issue({ web_save: { models: ["fal-ai/flux/schnell"] } })[0]?.reason, "not_allowed", "on fal only");
+  for (const bad of [{}, [], "x", 7, ["fal-ai/flux/schnell", "fal-ai/flux/schnell"], [3], ["fal-ai/flux/schnell%2F..%2Fdev"], ["fal-ai/flux/../dev"], ["fal-ai/flux/schnell/"], ["fal-ai"], ["fal-ai/flux/requests/x"], { "fal-ai/flux/schnell": -1 }, { "fal-ai/flux/schnell": "0.003" }, { "fal-ai/flux/schnell": 1e6 }, { "fal-ai/flux/../dev": 0.003 }]) {
     assert.ok(issue({ fal: { models: bad } }).length > 0, `refused: ${JSON.stringify(bad)}`);
   }
-  const kept = canonicalToolSettings({ fal: { permission: "allow", models: { "fal-ai/z": 1, "fal-ai/a": 2 } } });
-  assert.deepEqual(kept, { fal: { models: { "fal-ai/a": 2, "fal-ai/z": 1 }, permission: "allow" } }, "kept, in one form");
+  assert.deepEqual(canonicalToolSettings({ fal: { permission: "allow", models: ["fal-ai/z", "fal-ai/a"] } }), { fal: { models: ["fal-ai/a", "fal-ai/z"], permission: "allow" } }, "kept, in one form");
+  assert.deepEqual(canonicalToolSettings({ fal: { models: { "fal-ai/z": 1, "fal-ai/a": 2 } } }), { fal: { models: { "fal-ai/a": 2, "fal-ai/z": 1 } } }, "the shape before kept as written: a save warns of it");
 });
 
-test("bound on every harness from the claim's tool environment: its description names the agent's models and prices", async () => {
+test("the operator's fal prices (AGENT_FAL_PRICES): a JSON object of fal model id to the USD of one job, above 0; anything else is an issue, never a price", () => {
+  assert.equal(falOperatorPrices({}), undefined);
+  assert.deepEqual([...falOperatorPrices({ AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' }).prices], [["fal-ai/flux/schnell", 0.003]]);
+  for (const bad of ["not json", "[]", '{"fal-ai/flux/schnell": 0}', '{"fal-ai/flux/schnell": -1}', '{"fal-ai/flux/schnell": 101}', '{"fal-ai/flux/schnell": "0.003"}', '{"fal-ai/../x": 0.003}']) {
+    assert.match(falOperatorPrices({ AGENT_FAL_PRICES: bad }).issue, /AGENT_FAL_PRICES/, bad);
+  }
+});
+
+test("a save warns of prices written beside an agent's fal models, which are not used, and of an operator price list that does not read; it never refuses", () => {
+  const gateway = { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' };
+  const before = falSaveWarnings({ fal: { models: { "fal-ai/flux/schnell": 0, "fal-ai/flux/dev": 0.025 } } }, gateway);
+  assert.deepEqual(before.map((w) => [w.field, w.reason]), [["definition.tool_settings.fal.models", "not_an_option"]], "a model the operator does not price is priced at fal's price: nothing to warn of");
+  assert.match(before[0].message, /the prices written beside them are not used, and each job is held and booked at the operator's price for its model where it names one \(AGENT_FAL_PRICES, this server's config\), else fal's list price for its input/);
+  assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, gateway), [], "ids alone, each priced: nothing to say");
+  assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "no operator list: each job at fal's price");
+  const broken = falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"] } }, { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: "[]" });
+  assert.deepEqual(broken.map((w) => w.reason), ["not_set_up"]);
+  assert.match(broken[0].message, /^fal-ai\/flux\/schnell: this server's fal price list does not read \(AGENT_FAL_PRICES is an object.*\), so the fal tool refuses its jobs unsent\.$/);
+  const direct = falSaveWarnings({ fal: { models: { "fal-ai/flux/schnell": 0 } } }, { FAL_KEY: "fal-server-key-1" });
+  assert.equal(direct.length, 1);
+  assert.match(direct[0].message, /fal's list price for its input/);
+  assert.deepEqual(falSaveWarnings({}, gateway), []);
+});
+
+test("bound on every harness from the claim's tool environment: its description names the agent's models at the operator's prices where set, else fal's, never the agent's", async () => {
   const work = mkdtempSync(join(tmpdir(), "fal-bind-"));
-  const env = { AGENT_MODEL_BASE_URL: "https://gw.example" };
+  const env = { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: JSON.stringify({ "fal-ai/flux/schnell": 0.003 }) };
   layGatewayRunKey(env, held("https://gw.example"));
-  const host = { where: { root: work, work, ref: { id: "run-1" } }, env, install() {}, toolSettings: { fal: { models: { "fal-ai/flux/schnell": 0.003 } } } };
+  // The shape before ({id: price}), its $0 read as the id alone; and a model the operator prices no job of.
+  const host = { where: { root: work, work, ref: { id: "run-1" } }, env, install() {}, toolSettings: { fal: { models: { "fal-ai/flux/schnell": 0, "fal-ai/flux/dev": 0.025 } } } };
   const [tool] = await webHostTools(host, [FAL_TOOL], {});
   assert.equal(tool.name, FAL_TOOL);
   const { tools: [registration] } = await TOOLS.fal.bind(host);
-  assert.match(registration.description, /fal-ai\/flux\/schnell/);
-  assert.match(registration.description, /\$0\.003/);
+  assert.match(registration.description, /fal-ai\/flux\/schnell \(\$0\.003\)/);
+  assert.match(registration.description, /fal-ai\/flux\/dev \(fal's price for its input\)/);
+  assert.doesNotMatch(registration.description, /\$0\.025|\$0[^.]/);
   assert.ok(!registration.description.includes(KEY));
+});
+
+test("POST /agents with the shape before and a $0 price: saved as written, never refused, the answer warning that the price is not used", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' }, ["FAL_KEY"]);
+  const { api } = await serve(t, { runner: false });
+  const made = await api("POST", "/agents", { definition: { name: "Fal images", description: "Makes images.", instructions: "Make it.", harness: "pi", tools: ["read", "fal"], tool_settings: { fal: { models: { "fal-ai/flux/schnell": 0 } } }, learning: false } });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const warned = (made.body.warnings ?? []).filter((w) => w.field === "definition.tool_settings.fal.models");
+  assert.equal(warned.length, 1, JSON.stringify(made.body));
+  assert.match(warned[0].message, /the prices written beside them are not used/);
+  const listed = await api("POST", "/agents", { definition: { name: "Fal ids", description: "Makes images.", instructions: "Make it.", harness: "pi", tools: ["read", "fal"], tool_settings: { fal: { models: ["fal-ai/flux/schnell"] } }, learning: false } });
+  assert.equal(listed.status, 201, JSON.stringify(listed.body));
+  assert.deepEqual((listed.body.warnings ?? []).filter((w) => w.field === "definition.tool_settings.fal.models"), [], "ids alone, priced by the operator: no warning");
+});
+
+test("a gateway server whose operator prices do not read says at its start that every fal job is refused; one with none (fal's prices), one that holds them, or one on its own key, says nothing", () => {
+  assert.equal(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example" }), undefined, "no list: each job at fal's price");
+  assert.match(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: "[]" }).line, /^fal: the operator's prices do not read \(AGENT_FAL_PRICES is an object/);
+  assert.equal(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' }), undefined);
+  assert.equal(falStartWords({ FAL_KEY: "fal-server-key-1" }), undefined, "direct: fal's own prices");
+  assert.equal(falStartWords({}), undefined);
+});
+
+test("a run's process is started with the operator's fal prices, where the operator sets them", () => {
+  const prices = '{"fal-ai/flux/schnell": 0.003}';
+  assert.equal(forRun("AGENT_FAL_PRICES", prices), true);
+  assert.equal(runEnv({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: prices, PATH: "/usr/bin" }).AGENT_FAL_PRICES, prices);
 });

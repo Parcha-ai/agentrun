@@ -30,14 +30,15 @@ const spec = (tier) => ({ key: 'step:own', label: 'own', system: [], tools: [], 
 /** A stand-in for the binary, so the unit tests construct the adapter without Codex: they start no session. */
 const standIn = { command: process.execPath };
 
-test('Codex runs its own code mode only for a model its catalog marks code-mode only: the ChatGPT plan default and the newest models are not', () => {
+test('Codex runs its own code mode only for a model its catalog marks code-mode only: a model it lists as classic, or does not list, is not', () => {
   for (const [model, own] of [
     ['gpt-6-luna', true],
     ['gpt-6.1-sol', true],
     ['gpt-5.6-terra', true],
-    ['gpt-6.1-terra', false],
-    ['gpt-6.2-sol', false],
-    ['gpt-6.2-astra', false],
+    ['gpt-6.1-terra', true],
+    ['gpt-6.2-sol', true],
+    ['gpt-6.2-astra', true],
+    ['gpt-6.3-sol', false],
     ['gpt-5.5', false],
     ['claude-sonnet-5-5', false],
   ]) {
@@ -57,7 +58,8 @@ test('an id is found as Codex finds it: the longest catalog id it starts with, e
     ['xgpt-6.1-sol', false],
     ['openai/gpt-6.1-sol', true],
     ['A_b-1/gpt-6-luna', true],
-    ['openai/gpt-6.2-sol', false],
+    ['openai/gpt-5.5', false],
+    ['openai/gpt-6.3-sol', false],
     ['a/b/gpt-6-luna', false],
     ['a/gpt-6-luna/x', false],
     ['/gpt-6-luna', false],
@@ -66,7 +68,7 @@ test('an id is found as Codex finds it: the longest catalog id it starts with, e
 });
 
 test("a session of another tier is answered for that tier's model", () => {
-  const codex = codexAdapter({ model: { default: 'gpt-6-luna', fast: 'gpt-6.2-sol' }, provider, sessionsDir: ROOT, standIn });
+  const codex = codexAdapter({ model: { default: 'gpt-6-luna', fast: 'gpt-5.5' }, provider, sessionsDir: ROOT, standIn });
   assert.equal(codex.ownCodemode(spec()), true, 'the default tier runs code mode');
   assert.equal(codex.ownCodemode(spec('fast')), false, 'the fast tier is a classic model');
   assert.equal(codex.ownCodemode(spec('strong')), true, 'a tier with no model of its own is the default');
@@ -107,7 +109,7 @@ async function firstRequest(model) {
 }
 
 test("the adapter's answer is what the pinned Codex offers the model, on each catalog id and on ids Codex matches loosely", { skip, timeout: 180_000 }, async () => {
-  const ids = [...Object.keys(CODE_MODE_CATALOG), 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.1-sol-mini', 'openai/gpt-6.1-sol', 'a/b/gpt-6-luna', 'a/gpt-6-luna/x', 'gpt-5.5-sol', 'GPT-6-LUNA', 'classic-test'];
+  const ids = [...Object.keys(CODE_MODE_CATALOG), 'gpt-6.3-sol', 'gpt-6.2-sol-mini', 'gpt-6.1-sol-mini', 'openai/gpt-6.1-sol', 'a/b/gpt-6-luna', 'a/gpt-6-luna/x', 'gpt-5.5-sol', 'GPT-6-LUNA', 'classic-test'];
   // Five sessions at a time, so a loaded machine does not run twenty Codex processes at once.
   const seen = [];
   for (let at = 0; at < ids.length; at += 5) seen.push(...(await Promise.all(ids.slice(at, at + 5).map(async (model) => [model, await firstRequest(model)]))));

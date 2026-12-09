@@ -47,3 +47,37 @@ test("a lost claim's loop that never settles keeps its slot when its run is clai
   const before = faux.loops.length;
   await until(() => faux.loops.length > before, "a new loop once the stuck one settled", WAIT_MS);
 });
+
+// The same stuck loop at its runner's close: its run claimed again, it is no longer in `runs` but kept beside it until it
+// settles. Nothing of a run outlives its runner: at the end of the close's window it is told to kill its processes now
+// (Loop.killNow), as the new hold still going is.
+test("a lost claim's loop that never settles, its run claimed again, is still told to kill its processes at the end of its runner's close", async (t) => {
+  const faux = fauxLoops({ stubborn: true, turnMs: 15 });
+  const kills = [];
+  const createLoop = (deps) => {
+    const loop = faux.createLoop(deps);
+    const n = faux.loops.length - 1;
+    return Object.assign(loop, { killNow: () => void kills.push(n) });
+  };
+  const timing = { ...TIMING, leaseMs: 8_000, renewEveryMs: 1_000, stopMarginMs: 3_000 };
+  const opened = await stores({ runners: 1 });
+  const record = recorder();
+  await queue(opened.server, "run-1");
+  const clock = fakeClock();
+  const runner = startRunner({ store: observed(opened.runners[0], record), createLoop, name: "runner-a", loops: 2, clock, cleanupMs: 0, releaseMarginMs: 1_000, ...timing });
+  t.after(async () => {
+    for (const loop of faux.loops) loop.halted = true;
+    await runner.close();
+  });
+  await until(() => faux.loops.length === 1 && faux.loops[0].claim, "run-1's loop");
+  const stuck = faux.loops[0];
+  record.blockRenew.add("runner-a");
+  clock.advance(timing.leaseMs - timing.stopMarginMs);
+  await until(() => stuck.stopCalls[0], "the runner stops the loop", WAIT_MS);
+  record.blockRenew.delete("runner-a");
+  opened.clock.skewMs = timing.leaseMs * 2;
+  await until(() => faux.loops.length === 2, "run-1 claimed again", WAIT_MS);
+  await runner.close();
+  assert.ok(kills.includes(0), `the stuck loop, kept beside the new hold, was killed at the close's end: ${JSON.stringify(kills)}`);
+  assert.ok(kills.includes(1), `and the new hold still going: ${JSON.stringify(kills)}`);
+});

@@ -383,7 +383,7 @@ export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout
   try {
     result = await where.run(
       ["sh", "-c", SCRIPT, "sh", `${web}/${pull.repo}.git`, pull.head, pull.base ?? "", CHECKOUT_DIR, `${web}/`, claim],
-      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
+      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
   } catch (error) {
     // Cut short (a stop, a lost claim): the claim's release removes what the fetch made (`held`).
@@ -550,7 +550,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   try {
     result = await where.run(
       ["sh", "-c", REPO_SCRIPT, "sh", `${web}/${repo}.git`, CHECKOUT_DIR, `${web}/`, claim],
-      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
+      { env: checkoutEnv(), stdin: Buffer.from(`${header}\n`, "utf8"), secretStdin: true, timeoutMs: options.timeoutMs ?? CHECKOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
   } catch (error) {
     if (options.signal?.aborted) throw error;

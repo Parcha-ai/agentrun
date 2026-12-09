@@ -4,7 +4,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
+import { type DriveContext, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -35,7 +35,9 @@ import {
   type TranscriptEntry,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
-import { AppServer, type AppServerOptions, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { threadInstructions } from './catalog.js';
+import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -159,7 +161,8 @@ export interface CodexHarnessOptions {
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model?: string;
-  /** Developer instructions for the thread (`developerInstructions`). */
+  /** Developer instructions for the thread (`developerInstructions`). With the built-ins off, the thread's end with
+   *  NO_APPLY_PATCH (catalog.ts). */
   instructions?: string;
   /** This launch's withdrawable digests (SessionSpec.withdrawable). Codex keeps a thread's first developer instructions
    *  on every resume, so a thread started with a digest missing here is not resumed: a new thread starts, and the run is
@@ -219,6 +222,27 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
 
+/** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
+const WEB_SEARCH_STREAM = 'codex.web_search';
+
+/** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
+export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
+
+/**
+ * A Codex `webSearch` item's call input, as the timeline labels a web_search call: a search's query (and its queries,
+ * when Codex lists them), a page it opened (`url`), or what it looked for on one (`url`, `pattern`).
+ */
+export function webSearchInput(item: { query?: unknown; action?: unknown }): Record<string, unknown> {
+  const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
+  const action = (typeof item.action === 'object' && item.action !== null ? item.action : {}) as Record<string, unknown>;
+  const queries = Array.isArray(action.queries) ? action.queries.map(text).filter((q): q is string => q !== undefined) : [];
+  const url = text(action.url);
+  if (action.type === 'openPage' && url) return { url };
+  if (action.type === 'findInPage' && url) return { url, ...(text(action.pattern) ? { pattern: action.pattern } : {}) };
+  const query = text(action.query) ?? queries[0] ?? text(item.query);
+  return { ...(query ? { query } : {}), ...(queries.length ? { queries } : {}) };
+}
+
 /** A Codex item's replay policy: a command whose every action reads is `safe`; any other command, and every patch, `never`. */
 export function codexItemReplay(item: { type?: string; commandActions?: { type?: string }[] }): ReplayPolicy {
   if (item.type !== 'commandExecution') return 'never';
@@ -237,8 +261,6 @@ export function codexItemReplay(item: { type?: string; commandActions?: { type?:
  */
 export const KEY_ENV = 'HARNESS_CODEX_GATEWAY_KEY';
 
-/** How long the drive waits for a call's `function_call` line before it declines the call: `SYNC` and look again, this many times, with a growing pause. */
-const BARRIER_TRIES = 5;
 /** What the model is told when a call was declined because its line wasn't in the log yet. */
 export const LAGGING_NOTE = "[harness] The previous tool call was not run: the session's log had not caught up with it yet. Nothing happened; make the same call again.";
 /** A dynamic tool's result when its call was declined for the same reason. */
@@ -247,8 +269,14 @@ export const LAGGING_RESULT = "Not run: the session's log had not caught up with
 const COMMAND_MARGIN_MS = 25_000;
 /** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
 const DEFAULT_INVOCATION_MS = 10 * 60_000;
+/** How long a request app-server failed without an answer waits for its `closed` (which waits up to 1 s for the exit),
+ *  to tell its death from another failure, ms. */
+const APP_SERVER_GONE_MS = 2_000;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
 const MAX_RELINKS = 3;
+/** How often one turn rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run whose
+ *  own process died (serve's run-death.ts RUN_DEATH_RESUMES): the same two. Counted by the adapter, per turn. */
+export const APP_SERVER_RESTARTS = 2;
 /** The outcome of a command the invocation's deadline stopped. */
 export const TIMEOUT_TEXT = 'The command ran out of time in this invocation and was stopped: it may have partly taken effect. Check the state it left before running it again.';
 /** The outcome of a command approved too close to the invocation's end: declined, never run. */
@@ -782,6 +810,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         else machine.signal.addEventListener('abort', fail, { once: true });
       });
       let rpc!: AppServer;
+      /** The drive let app-server go itself (its input ended): its exit from here is no death. */
+      let finishing = false;
       let active: ActiveTurn | undefined;
       let turnEnds = 0;
       let stream = '';
@@ -840,9 +870,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
+      const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
-        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,
@@ -857,19 +889,18 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
-       * asynchronous, so the line is looked for again after each drain, a
-       * bounded number of times. False: it never came, and the call must be
-       * declined (it never ran; the model is told to make it again).
+       * asynchronous, so the line is looked for again after each drain, until
+       * the barrier's time bound (barrier.ts). False: it never came, and the
+       * call must be declined (it never ran; the model is told to make it again).
        */
       const barrier = async (callId: string): Promise<boolean> => {
-        for (let i = 0; ; i++) {
+        const look = async () => {
           await synced();
-          if (logged.has(callId)) {
-            await journal.flush();
-            return true;
-          }
-          if (i + 1 >= BARRIER_TRIES) break;
-          await sleep(50 * 2 ** i);
+          return logged.has(callId) || undefined;
+        };
+        if (await untilLogged(look, barrierWaitMs(), machine.signal)) {
+          await journal.flush();
+          return true;
         }
         log('codex: declined a call whose function_call line is not in the log', { callId });
         return false;
@@ -1000,12 +1031,49 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         driveFiles.changed({ tool: item.type === 'commandExecution' ? 'shell' : 'apply_patch', callId: item.id, ...(paths.length ? { paths } : {}) });
       };
 
+      /**
+       * A search the provider ran inside a model request (Codex's `webSearch` item, its web_search on), once Codex
+       * reports it done: a `web_search` call in the log, intent then outcome (the live events and a resume's note), and
+       * its row on the host's record (SessionIO.ownCalls), which the run's timeline shows as it shows a host's search.
+       * Nothing runs here, and the host's own web_search is never called for it. `safe`: its record says only what the
+       * model searched, and a resume repeats nothing.
+       *
+       * The search is kept first (WEB_SEARCH_STREAM, flushed), since Codex reports it once: a drive that stops before its
+       * call or its row is written writes them when the session opens again (below). Each write takes a call id once (the
+       * log's call returns its outcome, the host's record says nothing to a second start or end), so doing it again adds
+       * nothing.
+       */
+      const searched = async (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        if (!kept) {
+          journal.append(WEB_SEARCH_STREAM, search);
+          await journal.flush();
+        }
+        const start = await calls.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
+        if (start.run) await calls.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+        const own = options.ownCalls;
+        if (!own) return;
+        await own.opened(search.id, 'web_search', search.input);
+        await own.ended(search.id, WEB_SEARCH_OUTCOME, false);
+      };
+
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
+      /** Records a search on its way into the log; a turn ends only once it is in. */
+      const record = (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        ending.add(done);
+        void done.finally(() => ending.delete(done));
+      };
+      // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
+      for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
+        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown> }, true);
+      }
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
-        else if (n.method === 'item/completed' && p.item) {
+        else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
+          if (typeof p.item.id === 'string' && p.item.id) record({ id: p.item.id, input: webSearchInput(p.item) });
+        } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
           void done.finally(() => ending.delete(done));
@@ -1143,23 +1211,44 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       };
       // An early start's app-server is handed this drive's handlers: what it said before them (its start's notes) comes first.
       rpc = early ? early.take(handlers) : new AppServer(child, handlers);
+      // app-server died under the drive (killed, the kernel's OOM kill, a crash), never ended by it: the drive is rebuilt
+      // from the log in this process (`Restart`: a new app-server resumes the thread, and the turn resumes with its
+      // recovery note, a call with an intent and no outcome never run again), as the Claude harness restarts its CLI. Its
+      // driver counts the rebuilds, APP_SERVER_RESTARTS a turn at most (adapter.ts); past that, the turn fails naming the exit.
       const died = rpc.closed.then((err) => {
+        if (!finishing && !ctx.signal.aborted && !machine.signal.aborted) {
+          log('codex: app-server exited mid-drive; the drive is rebuilt from the log', { why: err.message.slice(0, 200), attempt: ctx.attempt });
+          throw new Restart(err.message);
+        }
         throw err;
       });
       stopped.catch(() => {});
       lost.catch(() => {});
       died.catch(() => {});
-      const guard = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost, died]);
+      // A request its app-server's death rejected (AppServer rejects what is pending a moment before `closed` resolves, and
+      // one sent once its stdin closed before that) takes the death's way, `died`: a Restart while the drive was not
+      // ending, never the turn failed with its restarts left. An answer that is an error (RpcError) stays that error.
+      const gone = async (): Promise<boolean> => {
+        let timer: NodeJS.Timeout | undefined;
+        const closed = await Promise.race([rpc.closed.then(() => true), new Promise<boolean>((resolve) => (timer = setTimeout(resolve, APP_SERVER_GONE_MS, false)))]);
+        clearTimeout(timer);
+        return closed;
+      };
+      const guard = <T>(p: Promise<T>): Promise<T> =>
+        Promise.race([p.catch(async (err: unknown) => (!(err instanceof RpcError) && (await gone()) ? died : Promise.reject(err))) as Promise<T>, stopped, lost, died]);
 
       const init = early ? early.init : await guard(rpc.initialize());
       const homes = [codexHome, ...(typeof init?.codexHome === 'string' ? [init.codexHome] : [])];
+      // With the built-ins off, the thread is told there is no apply_patch (catalog.ts NO_APPLY_PATCH): Codex's own
+      // instructions say to edit with it.
+      const developerInstructions = threadInstructions(options.instructions, builtinsOn);
       const threadParams = {
         model,
         cwd,
         approvalPolicy: 'untrusted',
         approvalsReviewer: 'user',
         sandbox: sandboxMode,
-        ...(options.instructions ? { developerInstructions: options.instructions } : {}),
+        ...(developerInstructions ? { developerInstructions } : {}),
         ...(options.baseInstructions ? { baseInstructions: options.baseInstructions } : {}),
       };
       if (resume) {
@@ -1371,6 +1460,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       await guard(steps.settleAbandoned());
 
       // Done: let app-server exit, keep whatever it wrote last (its exit is no failure now).
+      finishing = true;
       child.end();
       await Promise.race([child.exited, sleep(2000)]);
       if (!ctx.signal.aborted && !machine.signal.aborted) {

@@ -11,11 +11,12 @@ import { EventEmitter } from "node:events";
 import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
 import { fileURLToPath } from "node:url";
+import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openSqliteStore, openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
@@ -28,7 +29,7 @@ const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
-const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { KINDS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
 const { paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
@@ -51,7 +52,10 @@ const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
+const FAKE_CLAUDE_ASKS = fileURLToPath(new URL("./fixtures/fake-claude-asks.mjs", import.meta.url));
 const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
+const FAKE_AGY_GROWS = fileURLToPath(new URL("./fixtures/fake-agy-grows.mjs", import.meta.url));
+const FAKE_AGY_GROWS_PAST = fileURLToPath(new URL("./fixtures/fake-agy-grows-past.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pane";
 
@@ -69,6 +73,21 @@ const until = async (done, what, ms = 20_000) => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 };
+
+// This file's broad pane suite remains SQLite-only. `storeTest` is the one focused store-contract case that also runs in
+// the Postgres shard through store-target.mjs.
+const test = (name, options, run) =>
+  typeof options === "function"
+    ? nodeTest(name, { skip: onPostgres ? "the broad pane suite is SQLite-only" : false }, options)
+    : nodeTest(name, { ...options, skip: onPostgres ? "the broad pane suite is SQLite-only" : options.skip }, run);
+const storeTest = nodeTest;
+
+/** A person's terminal ends when its test does, including after a failed assertion. */
+function runTestPtyPane(t, run, options) {
+  const over = Promise.withResolvers();
+  t.after(() => over.resolve("test over"));
+  return run({ ...options, ended: over.promise });
+}
 
 test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an agent whose computer is a sandbox", () => {
   const on = { [CODEX_TUI_FLAG]: "1" };
@@ -496,10 +515,10 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
   const dir = scratch(t, "pane-run");
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const server = await storeOpen({ dataDir: dir, role: "server" });
+  const store = await storeOpen({ dataDir: dir, role: "runner" });
   t.after(async () => {
     await store.close().catch(() => {});
     await server.close().catch(() => {});
@@ -637,6 +656,9 @@ test("a pane on a host where the jail can't hold (neither tier) runs its CLI wit
   // Said in the runner's log too, with why, not only on the run's row.
   assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
+  // Its class, on the end the run's error is served from.
+  const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(failedView.error?.details, { reason: "harness_error" }, JSON.stringify(failedView.error));
 
   const jailed = await paneRun(t, {});
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
@@ -717,7 +739,7 @@ test("a Claude Code pane on the same loop: its CLI started by a person's termina
   const terminal = async (handover, hello, seen) => {
     let input;
     const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
     const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
     input(Buffer.from([0x1d]));
     assert.equal((await done).left, "escape");
@@ -764,7 +786,7 @@ for (const [given, bound, why] of [
     const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
     let input;
     const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
     const [, told] = await until(() => /NEW conv-\d+ OUTPUT (\S+)/.exec(screen.written), `the CLI's start on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
     input(Buffer.from([0x1d]));
     await done;
@@ -795,7 +817,7 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   const terminal = async (handover, hello, seen) => {
     let input;
     const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
     const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
     input(Buffer.from([0x1d]));
     assert.equal((await done).left, "escape");
@@ -822,6 +844,101 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   assert.equal(again, id, "the conversation the person had");
   assert.equal(bytes, "71000", "its file restored as it was, then gone on with");
   assert.equal(brain, "yes", "its brain folder restored with it");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane whose conversation grows past the state's budget over two claims keeps it across two redeploys: each claim's budget counts from its own base, and the third claim goes on with the conversation the person had", { timeout: 180_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { PANE_STATE, PANE_STATE_BUDGET } = await import("../dist/runner/pane-drivers.js");
+  const { agyModels } = await import("../dist/harness-agy.js");
+  const { MODEL_PROVIDER } = await import("../dist/model.js");
+  const [model] = agyModels();
+  // Each start adds this many fresh bytes to the conversation's store (fake-agy-grows.mjs): two claims' records together
+  // pass the budget (base64 in the journal, a third more), one claim's alone does not.
+  const grow = Math.floor(PANE_STATE_BUDGET * 0.45);
+  const { server, logged, entries, dir } = await paneRun(t, {
+    idleMs: 1_500,
+    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
+    hosted: { paneAgy: { binary: FAKE_AGY_GROWS } },
+  });
+  const said = () => logged.join("\n");
+  const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
+  const terminal = async (handover, hello, seen) => {
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    assert.equal((await done).left, "escape");
+    return found;
+  };
+  /** Parks the pane, takes its working directory away as another runner would not have it, and wakes it: a redeploy. */
+  const redeploy = async (what) => {
+    await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks (${what}): ${said()}`);
+    rmSync(join(dir, "pane-agy"), { recursive: true, force: true });
+    const woken = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
+    assert.ok(woken, `the attach found the woken session's hand-over (${what}): ${said()}`);
+    return woken;
+  };
+  const keptBytes = async () => (await states()).reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0);
+
+  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  const [, id] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP/);
+  const second = await redeploy("the first");
+  const [, once] = await terminal(second, {}, /(?:RESUMED|MISSING) (\S+)/);
+  assert.equal(once, id);
+  const third = await redeploy("the second");
+  // Before each claim had a base of its own, the second claim's mirror passed the run's one budget, stopped, and the
+  // third claim started agy on a home with no conversation in it (MISSING).
+  const [shown] = await terminal(third, {}, /(?:RESUMED|MISSING|NEW) \S+[^\r]*/);
+  assert.match(shown, new RegExp(`^RESUMED ${id} BYTES ${70_000 + grow + 2 * (1_000 + grow)} BRAIN yes`), `the conversation the person had, with both claims' growth: ${shown} ${said()}`);
+  assert.ok((await keptBytes()) > PANE_STATE_BUDGET, `the run's records passed one budget: ${await keptBytes()}`);
+  const kept = await states();
+  assert.equal(kept.filter((record) => record.base === true).length, 3, "a base at each claim's start");
+  assert.ok(!kept.some((record) => record.dropped === true), "no claim passed its own budget, and the run its ceiling");
+  assert.doesNotMatch(said(), /kept no more/, "nothing said of a mirror stopped");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane whose claim passes the state's budget says so in the run's timeline, in the same commit as the record of the drop: both are kept, or neither", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { PANE_STATE, PANE_STATE_BUDGET } = await import("../dist/runner/pane-drivers.js");
+  const { HOST_PHASE } = await import("../dist/timeline/index.js");
+  const { stateClaimPassed } = await import("@parcha/agentrun-harness-acp");
+  const { agyModels } = await import("../dist/harness-agy.js");
+  const { MODEL_PROVIDER } = await import("../dist/model.js");
+  const [model] = agyModels();
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
+    hosted: { paneAgy: { binary: FAKE_AGY_GROWS_PAST } },
+  });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await until(() => /NEW \S+/.exec(screen.written), `the conversation began: ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  const words = stateClaimPassed(PANE_STATE_BUDGET);
+  const kept = await until(async () => {
+    const all = await entries();
+    const drop = all.findIndex((e) => e.kind === PANE_STATE && e.data?.dropped === true);
+    return drop >= 0 ? { all, drop } : undefined;
+  }, `the claim's drop kept: ${said()}`);
+  const { all, drop } = kept;
+  assert.equal(all[drop].data.limit, PANE_STATE_BUDGET, "a claim's budget, not the run's ceiling");
+  assert.equal(all[drop].data.run, undefined);
+  const phases = all.filter((e) => e.kind === HOST_PHASE && e.data?.summary === words);
+  assert.equal(phases.length, 1, `said once in the timeline: ${JSON.stringify(all.filter((e) => e.kind === HOST_PHASE).map((e) => e.data))}`);
+  assert.equal(all[drop + 1], phases[0], "the words right after the drop's record: one commit");
+  assert.match(said(), new RegExp(`passed the claim's budget[^\\n]*"bytes":\\d+,"limit":${PANE_STATE_BUDGET}`), "the log line names the bytes");
 
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
@@ -857,7 +974,7 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   let input;
   const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
   let ended;
-  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
   await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written) || ended, "both turns asked").catch((error) => assert.fail(`${error.message}: ${JSON.stringify(screen.written)} ${said()}`));
   assert.equal(ended, undefined, `the terminal ended: ${JSON.stringify(ended)} ${JSON.stringify(screen.written)} ${said()}`);
   input(Buffer.from([0x1d]));
@@ -873,6 +990,59 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
   assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
 });
+
+for (const [stated, usd, basis, why] of [
+  [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
+  [{}, (4000 * 2 + 300 * 10) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
+]) {
+  test(`a Claude Code pane on OpenRouter's Claude, through the translated route, books each request at what OpenRouter says it charged: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+    const { routeOf } = await import("../dist/runner/model-route.js");
+    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+    const { WebSocket } = await import("ws");
+    // OpenRouter's Messages API, as the route's translation asks it for Claude: one answer, 4000 tokens in and 300 out,
+    // and `stated` beside them in its usage (OpenRouter's usage accounting), or nothing more.
+    const asked = [];
+    const openRouter = async (_url, init) => {
+      asked.push(JSON.parse(String(init.body)).model);
+      const events = [
+        { type: "message_start", message: { id: "gen-1", type: "message", role: "assistant", model: "anthropic/claude-sonnet-5.5", content: [], stop_reason: null, usage: { input_tokens: 4000, output_tokens: 1 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { input_tokens: 4000, output_tokens: 300, ...stated } },
+        { type: "message_stop" },
+      ];
+      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter);
+    const { server, logged, entries } = await paneRun(t, {
+      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, maxCostUsd: 2 },
+      hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ASKS } },
+    });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+    await until(() => /ASKED [^\r]*\r/.exec(screen.written), `the CLI asked: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    await done;
+    assert.match(screen.written, /ASKED 200 Done\./, `answered: ${JSON.stringify(screen.written)} ${said()}`);
+    assert.deepEqual(asked, ["anthropic/claude-sonnet-5.5"], said());
+    const turns = await until(async () => {
+      const now = (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+      return now.length >= 1 ? now : undefined;
+    }, `the request booked: ${said()}`);
+    assert.equal(turns.length, 1, JSON.stringify(turns));
+    assert.equal(turns[0].bookedUsd ?? turns[0].usd, usd, `booked at ${usd}: ${JSON.stringify(turns[0])}`);
+    const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.equal(cost.usd, usd, JSON.stringify(cost));
+    assert.equal(cost.basis, basis, JSON.stringify(cost));
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
 
 test("a live pane's run reads working while its turn works and between turns once it ends, for a codex pane and an agy pane", { timeout: 120_000 }, async (t) => {
   const statusOf = async (server) => {
@@ -925,12 +1095,94 @@ test("an agy pane's run reads working while its turn asks its model and between 
   assert.equal(await statusOf(), "working/idle", "a live pane nobody has asked anything reads between turns");
   let input;
   const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
   await until(() => asked === 1, `agy asked its model: ${JSON.stringify(screen.written)} ${said()}`);
   assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf()), "working/working", "an agy pane mid-turn reads working");
   release();
   await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written), `both turns answered: ${JSON.stringify(screen.written)}`);
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf()), "working/idle", "the turn's end reaches the run: between turns");
+  input(Buffer.from([0x1d]));
+  await done;
+});
+
+storeTest("a pane retries a busy turn whose journal commit failed before the next turn, on either store", { timeout: 120_000 }, async (t) => {
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const storeOpen = (options) => openStore({
+    ...options,
+    url: PG_URL ?? "",
+    env: { ...process.env, ...(schema ? { AGENTRUN_STORE_SCHEMA: schema } : {}) },
+  });
+  let failed = 0;
+  const journalOf = (real) => new Proxy(real, {
+    get(target, key) {
+      if (key === "commit") {
+        return async (batches, ...rest) => {
+          const busy = batches.flat().some((write) => write.type === "entry" && write.value.kind === PANE_TURN && write.value.data?.busy === true);
+          if (busy && failed === 0) {
+            failed = 1;
+            throw new Error("the busy turn write was refused");
+          }
+          return target.commit(batches, ...rest);
+        };
+      }
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  let releaseSecond;
+  const held = new Promise((resolve) => (releaseSecond = resolve));
+  let sawSecond;
+  const second = new Promise((resolve) => (sawSecond = resolve));
+  let asked = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    asked += 1;
+    if (asked === 2) {
+      sawSecond();
+      await held;
+    }
+    const chunks = [
+      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: asked === 1 ? "one" : "two" }, finish_reason: null }] },
+      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 } },
+    ];
+    return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  let pane;
+  try {
+    pane = await paneRun(t, {
+      storeOpen,
+      journalOf,
+      turnSettleMs: 5_000,
+      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+      hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+      hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+    });
+  } catch (error) {
+    if (schema) await dropSchema(schema);
+    throw error;
+  }
+  if (schema) t.after(() => dropSchema(schema));
+  const said = () => pane.logged.join("\n");
+  const statusOf = async () => {
+    const now = await viewOverStore(pane.server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    return `${now.status}/${now.state}`;
+  };
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(pane.server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await Promise.race([second, new Promise((_, reject) => setTimeout(() => reject(new Error(`the second request did not start: ${said()}`)), 10_000))]);
+  assert.equal(failed, 1, "the first busy write was refused once");
+  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the second turn reads busy", 5_000).catch(statusOf), "working/working");
+  releaseSecond();
+  assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
+  assert.deepEqual((await pane.entries()).filter((entry) => entry.kind === PANE_TURN).map((entry) => entry.data.busy), [true, false], "the successful start and end are each committed once, in order");
   input(Buffer.from([0x1d]));
   await done;
 });
@@ -1441,7 +1693,7 @@ test("a Claude Code pane on its workspace's disk is told the workspace's and its
   const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
   let input;
   const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
-  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
   const [, told] = await until(() => /TOLD (\[[^\]]*\])/.exec(screen.written), `what Claude Code was told, on its screen: ${JSON.stringify(screen.written)} ${said()}`);
   input(Buffer.from([0x1d]));
   await done;

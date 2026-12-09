@@ -1,14 +1,16 @@
 // An agent's own computer: the one its computer setting asks for with `persistent: true`, kept between its runs. The
 // provider keeps it under an owner (the computer package's spec.owner: this server's id and the agent's), and this
 // server keeps one record per agent in its store's settings (agent_computer:<agent id>): the provider, the
-// configuration's image, the computer, and whether a run holds it. The claim writes the record (computer-for-claim.ts),
+// configuration's image, the size its setting asked, the computer, and whether a run holds it. The claim writes the record (computer-for-claim.ts),
 // the agent's view shows it (GET /agents/{agent_id}'s own_computer), and reconcileAgentComputer deletes the computer
-// once the agent has no use for it: archived, persistent turned off, or a setting on another provider or image. The
+// once the agent has no use for it: archived, persistent turned off, or a setting on another provider, image or size. The
 // janitor asks the same question of an owner it lists (ownerGoneOf). Nothing here knows a vendor: a provider is made by the caller.
 import { randomBytes } from "node:crypto";
 import { type ComputerOwner, type ComputerProvider, type ComputerSettingKind, configurationOf, PROVIDERS, type Result, serves } from "@parcha/agentrun-computer";
-import type { Store } from "../store/index.js";
+import { agentComputerHoldKey as holdKey, agentComputerRecordKey as recordKey, type AgentComputerRecordChange, type Store } from "../store/store.js";
 import { asOwnWords, ownWords } from "./provider-error-words.js";
+
+export { agentComputerHoldKey } from "../store/store.js";
 
 /** The settings key of this server's id. */
 export const SERVER_ID_KEY = "server_id";
@@ -26,8 +28,15 @@ export async function serverIdOf(store: { settings: Pick<Store["settings"], "put
  *  delete failed). */
 export type AgentComputerState = "held" | "detached" | "deleting";
 
-/** An agent's computer as this server records it. `image`: the configuration's, absent for the provider's default. */
-export interface AgentComputerRecord {
+/** The size an agent's computer setting asks for (its cpus and memory_mb), each absent where it names none. */
+export interface AgentComputerSize {
+  readonly cpus?: number;
+  readonly memory_mb?: number;
+}
+
+/** An agent's computer as this server records it. `image`: the configuration's, absent for the provider's default.
+ *  `cpus` and `memory_mb`: the size its setting asked for, absent where it asked none. */
+export interface AgentComputerRecord extends AgentComputerSize {
   readonly v: 1;
   readonly provider: string;
   readonly image?: string;
@@ -42,20 +51,21 @@ export interface AgentComputerRecord {
   readonly why?: string;
 }
 
-type Settings = { settings: Pick<Store["settings"], "get" | "put"> };
-
-const recordKey = (agentId: string): string => `agent_computer:${agentId}`;
 const STATES: readonly AgentComputerState[] = ["held", "detached", "deleting"];
 
 /** The agent's computer as recorded, or undefined when it has none (or the row does not read as one). */
 export async function agentComputerOf(store: { settings: Pick<Store["settings"], "get"> }, agentId: string): Promise<AgentComputerRecord | undefined> {
-  const row = (await store.settings.get(recordKey(agentId))) as Partial<AgentComputerRecord> | null | undefined;
+  return readRecord(await store.settings.get(recordKey(agentId)));
+}
+
+function readRecord(value: unknown): AgentComputerRecord | undefined {
+  const row = value as Partial<AgentComputerRecord> | null | undefined;
   if (typeof row !== "object" || row === null || row.v !== 1) return undefined;
   if (typeof row.provider !== "string" || typeof row.id !== "string" || typeof row.name !== "string" || typeof row.at !== "string" || !STATES.includes(row.state as AgentComputerState)) return undefined;
   return row as AgentComputerRecord;
 }
 
-type Computer = { readonly provider: string; readonly image?: string | undefined; readonly id: string; readonly name: string };
+type Computer = AgentComputerSize & { readonly provider: string; readonly image?: string | undefined; readonly id: string; readonly name: string };
 
 /** The record of `computer` in `state` now: held by `run`, or detached or deleting with none. */
 function recordOf(computer: Computer, state: AgentComputerState, extra: { readonly run?: string; readonly why?: string } = {}): AgentComputerRecord {
@@ -63,6 +73,8 @@ function recordOf(computer: Computer, state: AgentComputerState, extra: { readon
     v: 1,
     provider: computer.provider,
     ...(computer.image === undefined ? {} : { image: computer.image }),
+    ...(computer.cpus === undefined ? {} : { cpus: computer.cpus }),
+    ...(computer.memory_mb === undefined ? {} : { memory_mb: computer.memory_mb }),
     id: computer.id,
     name: computer.name,
     state,
@@ -72,22 +84,18 @@ function recordOf(computer: Computer, state: AgentComputerState, extra: { readon
   };
 }
 
-/** Records the agent's computer in `state` now, by the run that holds it (agentComputerHold): held by `run`, or detached. */
-export async function keepAgentComputer(store: Settings, agentId: string, computer: Computer, state: AgentComputerState, extra: { readonly run?: string; readonly why?: string } = {}): Promise<void> {
-  await store.settings.put(recordKey(agentId), recordOf(computer, state, extra));
+type RecordReader = { settings: Pick<Store["settings"], "agentComputerRecordText"> };
+type RecordWriter = (change: AgentComputerRecordChange) => Promise<boolean>;
+
+/** Capture the matching record before provider deletion. The returned action forgets it after a successful delete
+ *  if that record and its hold still match. */
+export async function prepareAgentComputerForget(store: RecordReader, agentId: string, id: string, write: RecordWriter): Promise<(() => Promise<boolean>) | undefined> {
+  const expected = await store.settings.agentComputerRecordText(agentId);
+  if (expected === undefined || readRecord(JSON.parse(expected))?.id !== id) return undefined;
+  return () => write({ kind: "remove", expected });
 }
 
-/** The agent's record goes, where it still names the computer `id` (a removeIf on the record as read): a record a later
- *  claim wrote of another computer is kept. */
-export async function forgetAgentComputer(store: { settings: Pick<Store["settings"], "get" | "removeIf"> }, agentId: string, id: string): Promise<void> {
-  const record = await agentComputerOf(store, agentId);
-  if (record?.id === id) await store.settings.removeIf(recordKey(agentId), record);
-}
-
-type Holding = { settings: Pick<Store["settings"], "get" | "putIfAbsent" | "replaceIf" | "removeIf"> };
-const holdKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
-/** The settings key of the hold on an agent's own computer (gone with the agent's delete: agent-delete.ts). */
-export const agentComputerHoldKey = holdKey;
+type Holding = RecordReader & { settings: Pick<Store["settings"], "get" | "putIfAbsent" | "replaceIf" | "removeIf" | "moveAgentComputerRecord"> };
 
 /** How long a hold that is letting go (its run detaching the computer at its end, or this server deleting it) keeps every
  *  other run off: the most a provider's detach or delete is waited on. A holder that died while letting go is taken over
@@ -128,12 +136,11 @@ const fencedBy = (run: string, epoch: number, mine: number): Error =>
 /** A run's hold on the agent's computer (holdAgentComputer). */
 export interface AgentComputerHold {
   readonly run: string;
-  /** Whether the hold row is still this take's: not let go, nor taken over (by another run, or a later claim of this one). */
-  holds(): Promise<boolean>;
-  /** Marks the hold as letting go, before the computer is detached at the run's end: no other run takes it over until it
-   *  lets go, or HOLD_RELEASE_MS passes. False, with nothing marked, when another run has taken it over since: the
-   *  computer is that run's now, and is left as it is. */
-  releasing(): Promise<boolean>;
+  /** Captures the exact hold for an operation that may finish after the provider answers. */
+  recordWriter(): RecordWriter;
+  recordHeld(computer: Computer): Promise<boolean>;
+  /** Starts the detach grace period and binds both writers to the releasing row. */
+  releasing(): Promise<{ recordDetached(computer: Computer): Promise<boolean>; write: RecordWriter } | undefined>;
   /** The hold row goes, where it is still this one, so the agent's next run takes the computer at once. */
   letGo(): Promise<void>;
 }
@@ -166,14 +173,21 @@ export async function holdAgentComputer(
     at: new Date().toISOString(),
     ...(until === undefined ? {} : { until: new Date(until).toISOString() }),
   };
+  // JSON.stringify of the hold this take wrote matches the stored text on both backends.
+  const writeUnder = (row: HoldRow): RecordWriter => {
+    const expected = JSON.stringify(row);
+    return (change) => store.settings.moveAgentComputerRecord(agentId, expected, change);
+  };
   const hold: AgentComputerHold = {
     run,
-    holds: async () => JSON.stringify((await store.settings.get(key)) ?? null) === JSON.stringify(mine),
+    recordWriter: () => writeUnder(mine),
+    recordHeld: (computer) => writeUnder(mine)({ kind: "publish", value: recordOf(computer, "held", { run }) }),
     async releasing() {
       const next: HoldRow = { ...mine, until: new Date(Date.now() + HOLD_RELEASE_MS).toISOString() };
-      if (!(await store.settings.replaceIf(key, mine, next))) return false;
+      if (!(await store.settings.replaceIf(key, mine, next))) return undefined;
       mine = next;
-      return true;
+      const write = writeUnder(next);
+      return { write, recordDetached: (computer) => write({ kind: "publish", value: recordOf(computer, "detached") }) };
     },
     async letGo() {
       await store.settings.removeIf(key, mine);
@@ -182,11 +196,8 @@ export async function holdAgentComputer(
   for (let tries = 0; tries < 3; tries++) {
     const held = (await store.settings.putIfAbsent(key, mine)) as Partial<HoldRow> | null | undefined;
     const holder = typeof held?.run === "string" ? held.run : undefined;
-    // This take's own row, put now: kept as the store reads it back, for the compare-and-sets that follow.
-    if (held?.id === mine.id) {
-      mine = held as HoldRow;
-      return hold;
-    }
+    // This take's own row is in the store with the bytes of the value just supplied.
+    if (held?.id === mine.id) return hold;
     if (holder === run && epoch !== undefined && typeof held?.epoch === "number" && held.epoch > epoch) throw fencedBy(run, held.epoch, epoch);
     if (holder !== undefined && typeof held?.until === "string" && Date.parse(held.until) > Date.now()) throw lettingGo(holder);
     if (holder !== undefined && holder !== run && (await isLive(holder))) throw heldBy(holder);
@@ -219,9 +230,10 @@ export async function deleteUnderHold(
     throw error;
   }
   try {
+    const forget = await prepareAgentComputerForget(store, agentId, id, hold.recordWriter());
     if (!(await due())) return { ok: false, error: { code: "refused", message: `the agent ${agentId} wants its computer again, so it is kept` } };
     const removed = await remove();
-    if (removed.ok) await forgetAgentComputer(store, agentId, id);
+    if (removed.ok) await forget?.();
     return removed;
   } finally {
     await hold.letGo();
@@ -254,23 +266,29 @@ function configurationImage(provider: string, kind: string, image: string | unde
   return configurationOf(entry.capabilities.filter((one) => serves(one, settingKind)), image, entry.defaultImage?.[settingKind])?.image ?? image;
 }
 
-/** The persistent setting the agent's current revision asks for (its provider and the image of the configuration it
- *  selects), or undefined when it asks for none (or the agent is archived, or this store has no such agent). */
-async function wantedSetting(store: Agents, agentId: string): Promise<{ readonly provider: string; readonly image?: string } | undefined> {
+/** The size a computer setting asks for, as the claim records it (AgentComputerSize). */
+export function agentComputerSize(computer: { readonly cpus?: unknown; readonly memory_mb?: unknown }): AgentComputerSize {
+  return { ...(typeof computer.cpus === "number" ? { cpus: computer.cpus } : {}), ...(typeof computer.memory_mb === "number" ? { memory_mb: computer.memory_mb } : {}) };
+}
+
+/** The persistent setting the agent's current revision asks for (its provider, the image of the configuration it
+ *  selects, and its size), or undefined when it asks for none (or the agent is archived, or this store has no such
+ *  agent). */
+async function wantedSetting(store: Agents, agentId: string): Promise<({ readonly provider: string; readonly image?: string } & AgentComputerSize) | undefined> {
   const agent = await store.agents.get(agentId);
   if (!agent || agent.archivedAt != null || agent.currentRevision === null) return undefined;
-  const body = (await store.agents.revision(agent.currentRevision))?.body as { computer?: { kind?: string; provider?: string; image?: string; persistent?: boolean } } | undefined;
+  const body = (await store.agents.revision(agent.currentRevision))?.body as { computer?: { kind?: string; provider?: string; image?: string; persistent?: boolean; cpus?: number; memory_mb?: number } } | undefined;
   const computer = body?.computer;
   if (computer?.persistent !== true || typeof computer.provider !== "string" || typeof computer.kind !== "string" || computer.kind === "none") return undefined;
   const image = configurationImage(computer.provider, computer.kind, computer.image);
-  return { provider: computer.provider, ...(image === undefined ? {} : { image }) };
+  return { provider: computer.provider, ...(image === undefined ? {} : { image }), ...agentComputerSize(computer) };
 }
 
-/** Whether the agent still has a use for a computer of `provider` and `image`: it is here, not archived, and its current
- *  setting is persistent on that provider and image. */
-export async function wantsComputer(store: Agents, agentId: string, provider: string, image: string | undefined): Promise<boolean> {
+/** Whether the agent still has a use for `computer` (its provider, image and size): it is here, not archived, and its
+ *  current setting is persistent on that provider and image, at that size. */
+export async function wantsComputer(store: Agents, agentId: string, computer: Pick<AgentComputerRecord, "provider" | "image" | "cpus" | "memory_mb">): Promise<boolean> {
   const wanted = await wantedSetting(store, agentId);
-  return wanted !== undefined && wanted.provider === provider && wanted.image === image;
+  return wanted !== undefined && wanted.provider === computer.provider && wanted.image === computer.image && wanted.cpus === computer.cpus && wanted.memory_mb === computer.memory_mb;
 }
 
 type Runs = { readonly runs?: Pick<Store["runs"], "get"> | undefined };
@@ -302,22 +320,18 @@ export async function wantsOn(store: Agents, agentId: string, provider: string):
 }
 
 /**
- * Deletes the agent's computer when the agent has no use for it any more (wantsComputer), under the agent's hold: given
- * `hold` (the run that holds it, at its end), under that one; else taken as a delete of this server's, and where a run
- * holds it, nothing is done now: that run's end reconciles again. The record is moved to deleting, and goes once the
- * provider has deleted the computer, each a replaceIf or removeIf on the record as read, so a record a later run wrote
- * (a replacement) is never erased. A delete that fails keeps it deleting, with the provider's words, for the next
- * reconcile or the janitor. `makeProvider` builds the computer's provider; it throws, in words, when it cannot. Answers
- * what happened, or undefined when there was nothing to do now.
+ * Deletes an unwanted computer under an existing hold's writer or a delete hold taken here. The mark, removal and
+ * failure update compare both the hold and the record. A failed delete keeps the record deleting with the provider's
+ * words so reconcile or the janitor can retry.
  */
 export async function reconcileAgentComputer(
-  store: Settings & Agents & Holding & Runs,
+  store: Agents & Holding & Runs,
   agentId: string,
   makeProvider: MakeProvider,
-  hold?: AgentComputerHold,
+  write?: RecordWriter,
 ): Promise<Reconciled | undefined> {
+  if (write) return deleteUnwanted(store, agentId, makeProvider, write);
   if (!(await unwantedRecord(store, agentId))) return undefined;
-  if (hold !== undefined) return (await hold.holds()) ? deleteUnwanted(store, agentId, makeProvider) : undefined;
   let own: AgentComputerHold;
   try {
     own = await holdAgentComputer(store, agentId, `${DELETER}${randomBytes(6).toString("hex")}`, liveHolderOf(store), { until: Date.now() + HOLD_RELEASE_MS });
@@ -326,7 +340,7 @@ export async function reconcileAgentComputer(
     throw error;
   }
   try {
-    return await deleteUnwanted(store, agentId, makeProvider);
+    return await deleteUnwanted(store, agentId, makeProvider, own.recordWriter());
   } finally {
     await own.letGo();
   }
@@ -336,29 +350,33 @@ type MakeProvider = (provider: string, image: string | undefined) => Promise<Pic
 type Reconciled = { readonly deleted: string } | { readonly failed: string };
 
 /** The agent's record, where the agent has no use for its computer any more; else undefined. */
-async function unwantedRecord(store: Settings & Agents, agentId: string): Promise<AgentComputerRecord | undefined> {
-  const record = await agentComputerOf(store, agentId);
-  return record && !(await wantsComputer(store, agentId, record.provider, record.image)) ? record : undefined;
+async function unwantedRecord(store: RecordReader & Agents, agentId: string) {
+  const expected = await store.settings.agentComputerRecordText(agentId);
+  if (expected === undefined) return undefined;
+  const record = readRecord(JSON.parse(expected));
+  return record && !(await wantsComputer(store, agentId, record)) ? { expected, record } : undefined;
 }
 
-/** reconcileAgentComputer's delete, once the caller holds the agent's computer: the record read again under the hold. */
-async function deleteUnwanted(store: Settings & Agents & Holding, agentId: string, makeProvider: MakeProvider): Promise<Reconciled | undefined> {
-  const record = await unwantedRecord(store, agentId);
-  if (!record) return undefined;
+/** Reconcile under the caller's hold, with the record read again after taking it. */
+async function deleteUnwanted(store: RecordReader & Agents, agentId: string, makeProvider: MakeProvider, write: RecordWriter): Promise<Reconciled | undefined> {
+  const found = await unwantedRecord(store, agentId);
+  if (!found) return undefined;
+  const { record, expected } = found;
   const deleting = recordOf(record, "deleting");
-  if (!(await store.settings.replaceIf(recordKey(agentId), record, deleting))) return undefined;
+  if (!(await write({ kind: "replace", expected, value: deleting }))) return undefined;
+  const marked = JSON.stringify(deleting);
   let why: string;
   try {
     const provider = await makeProvider(record.provider, record.image);
     const released = await provider.release({ id: record.id, name: record.name }, "delete");
     if (released.ok) {
-      await store.settings.removeIf(recordKey(agentId), deleting);
+      await write({ kind: "remove", expected: marked });
       return { deleted: record.name };
     }
     why = released.error.message;
   } catch (error) {
     why = error instanceof Error ? error.message : String(error);
   }
-  await store.settings.replaceIf(recordKey(agentId), deleting, recordOf(record, "deleting", { why }));
+  await write({ kind: "replace", expected: marked, value: recordOf(record, "deleting", { why }) });
   return { failed: why };
 }

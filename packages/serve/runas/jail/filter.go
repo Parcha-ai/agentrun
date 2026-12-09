@@ -22,7 +22,7 @@ type arch struct {
 
 var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: map[string]uint32{
 	"read": 0, "write": 1, "futex": 202, "execve": 59, "exit_group": 231,
-	"socket": 41, "socketpair": 53, "connect": 42, "sendto": 44, "sendmsg": 46, "sendmmsg": 307, "accept": 43, "accept4": 288, "bind": 49, "listen": 50,
+	"socket": 41, "socketpair": 53, "connect": 42, "sendto": 44, "sendmsg": 46, "sendmmsg": 307, "accept": 43, "accept4": 288, "bind": 49, "listen": 50, "setsockopt": 54,
 	"io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
 	"ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311, "pidfd_open": 434, "pidfd_getfd": 438,
 	"pidfd_send_signal": 424, "kcmp": 312, "process_madvise": 440, "process_mrelease": 448,
@@ -37,7 +37,7 @@ var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: m
 	"sched_setaffinity": 203, "sched_setscheduler": 144, "sched_setparam": 142, "sched_setattr": 314,
 	"sched_getparam": 143,
 	"migrate_pages":  256, "move_pages": 279, "get_robust_list": 274, "modify_ldt": 154, "personality": 135, "syslog": 103,
-	"prctl": 157,
+	"prctl": 157, "mmap": 9,
 	"fcntl": 72, "ioctl": 16, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452, "chown": 92, "fchown": 93,
 	"lchown": 94, "fchownat": 260, "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280, "setxattr": 188,
 	"lsetxattr": 189, "fsetxattr": 190, "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199, "truncate": 76,
@@ -48,7 +48,7 @@ var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: m
 
 var arm64 = &arch{name: "arm64", audit: 0xc00000b7, max: 462, nums: map[string]uint32{
 	"read": 63, "write": 64, "futex": 98, "execve": 221, "exit_group": 94,
-	"socket": 198, "socketpair": 199, "connect": 203, "sendto": 206, "sendmsg": 211, "sendmmsg": 269, "accept": 202, "accept4": 242, "bind": 200, "listen": 201,
+	"socket": 198, "socketpair": 199, "connect": 203, "sendto": 206, "sendmsg": 211, "sendmmsg": 269, "accept": 202, "accept4": 242, "bind": 200, "listen": 201, "setsockopt": 208,
 	"io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
 	"ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271, "pidfd_open": 434, "pidfd_getfd": 438,
 	"pidfd_send_signal": 424, "kcmp": 272, "process_madvise": 440, "process_mrelease": 448,
@@ -63,7 +63,7 @@ var arm64 = &arch{name: "arm64", audit: 0xc00000b7, max: 462, nums: map[string]u
 	"sched_setaffinity": 122, "sched_setscheduler": 119, "sched_setparam": 118, "sched_setattr": 274,
 	"sched_getparam": 121,
 	"migrate_pages":  238, "move_pages": 239, "get_robust_list": 100, "personality": 92, "syslog": 116,
-	"prctl": 167,
+	"prctl": 167, "mmap": 222,
 	"fcntl": 25, "ioctl": 29, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452, "fchown": 55, "fchownat": 54, "utimensat": 88,
 	"setxattr": 5, "lsetxattr": 6, "fsetxattr": 7, "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
 	"truncate": 45, "inotify_init1": 26, "inotify_add_watch": 27, "fanotify_init": 262, "fanotify_mark": 263,
@@ -119,6 +119,20 @@ const (
 	dnModify  = 0x2  // DN_MODIFY
 )
 
+// mmap of anonymous memory takes MAP_PRIVATE alone, and no mapping grows down: RLIMIT_DATA, the jail's bound on the
+// program's writable memory, counts private writable mappings that are no stack, never shared ones nor one growing down
+// (MAP_GROWSDOWN, which the kernel counts as a stack and bounds by RLIMIT_STACK only as it grows, never as it is
+// mapped), so a shared anonymous mapping (MAP_SHARED, or MAP_SHARED_VALIDATE) is refused, and so is MAP_GROWSDOWN on
+// any mapping (the kernel refuses it on a file's already). Thread stacks take MAP_STACK, which is counted. Every other
+// file mapping runs: a shared writable one needs a descriptor open to write, which Landlock refuses outside the
+// program's own reads.
+const (
+	mapAnonymous = 0x20  // MAP_ANONYMOUS, on amd64 and arm64 alike
+	mapGrowsDown = 0x100 // MAP_GROWSDOWN, on amd64 and arm64 alike
+	mapType      = 0x03  // MAP_SHARED | MAP_PRIVATE: MAP_SHARED_VALIDATE is both
+	mapPrivate   = 0x02
+)
+
 // prctl's PR_SET_PDEATHSIG is refused: the jail sets the parent-death signal (layers.go), and a program that cleared it
 // would outlive its caller. Every other option runs.
 const prSetPdeathsig = 1
@@ -135,6 +149,7 @@ const (
 	bpfJge   = 0x35
 	bpfJset  = 0x45
 	bpfRet   = 0x06 // BPF_RET | BPF_K
+	bpfAndK  = 0x54 // BPF_ALU | BPF_AND | BPF_K
 
 	retAllow = 0x7fff0000
 	retKill  = 0x80000000 // SECCOMP_RET_KILL_PROCESS
@@ -244,6 +259,7 @@ func program(a *arch, self uint32) ([]insn, error) {
 	guard("ioctl")
 	guard("personality")
 	guard("prctl")
+	guard("mmap")
 	p.emit(bpfRet, retAllow, "", "")
 
 	for _, name := range selfOrCaller {
@@ -288,6 +304,12 @@ func program(a *arch, self uint32) ([]insn, error) {
 	p.label("check prctl")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJeq, prSetPdeathsig, "eperm", "allow")
+	p.label("check mmap")
+	p.emit(bpfLdAbs, offArg0+24, "", "") // flags, args[3]
+	p.emit(bpfJset, mapGrowsDown, "eperm", "")
+	p.emit(bpfJset, mapAnonymous, "", "allow")
+	p.emit(bpfAndK, mapType, "", "")
+	p.emit(bpfJeq, mapPrivate, "allow", "eperm")
 	p.label("check clone")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneThread, "allow", "eperm")

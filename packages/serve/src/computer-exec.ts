@@ -43,6 +43,20 @@ export function execParams(args: Json): { params: Json } | { issue: ExecIssue } 
   return { params: { argv, ...(cwd === undefined ? {} : { cwd }), ...(env === undefined ? {} : { env }) } };
 }
 
+/** The methods whose params start a program, and so take an env (protocol.ts ExecRunParams, ProcessStartParams). */
+const STARTS = new Set(["exec.run", "process.start"]);
+
+/** POST /computers/held/{id}/call's body, on a computer sized `env` (computers-held.ts sizeEnv): an exec.run or a
+ *  process.start gets that env under its own params.env, which wins a name both set, as execRoute's command does. Any
+ *  other method, no size, params not an object, or an env not an object goes as sent, the computer refusing what it
+ *  refused before. */
+export function sizedCall(body: unknown, env: Readonly<Record<string, string>>): unknown {
+  if (!Object.keys(env).length || !isObject(body) || !STARTS.has(String(body.method)) || !isObject(body.params)) return body;
+  const own = body.params.env;
+  if (own !== undefined && !isObject(own)) return body;
+  return { ...body, params: { ...body.params, env: { ...env, ...(own ?? {}) } } };
+}
+
 /** A call route's answer (`{ok: true, value}` or `{ok: false, error}`, the computer's own) as a ProcessCall's: its
  *  value; the computer's refusal is 424 upstream_failed in its words, its error in details.computer_error. */
 export function valueOf(method: string, answered: unknown): Json {
@@ -54,17 +68,20 @@ export function valueOf(method: string, answered: unknown): Json {
 
 /** POST /computers/held/{id}/exec, once server.ts found computer `computerId` held (heldRunOf): the command in `body`
  *  started over `call` (the computer's call route, so its process.start is the owner's call and keeps the hold while it
- *  runs). Answers its process's id and pid. A field not right is 422 by field, nothing started; the computer's refusal
- *  424 upstream_failed (valueOf). */
-export async function execRoute(call: ProcessCall, computerId: string, body: unknown): Promise<Json> {
+ *  runs). `env`: what the command gets beside the body's own env, which wins a name both set (a sized computer's size,
+ *  computers-held.ts sizeEnv). Answers its process's id and pid. A field not right is 422 by field, nothing started;
+ *  the computer's refusal 424 upstream_failed (valueOf). */
+export async function execRoute(call: ProcessCall, computerId: string, body: unknown, env: Readonly<Record<string, string>> = {}): Promise<Json> {
   if (!isObject(body)) throw new ApiError("input_invalid", "the body is a JSON object: {argv, cwd?, env?}");
   const fields: readonly string[] = BODY_FIELDS.execHeldComputer;
   const extra = Object.keys(body).filter((key) => !fields.includes(key));
   if (extra.length) throw invalid(extra.map((field) => ({ field, reason: "not_allowed", message: `The body keeps no field ${field}: argv, cwd and env.` })));
   const checked = execParams(body);
   if ("issue" in checked) throw invalid([checked.issue]);
+  const own = body.env;
+  const params = Object.keys(env).length ? { ...checked.params, env: { ...env, ...(isObject(own) ? own : {}) } } : checked.params;
   try {
-    const started = await startExec(call, checked.params);
+    const started = await startExec(call, params);
     return { id: computerId, process_id: started.id, pid: started.pid };
   } catch (error) {
     if (error instanceof ExecError) throw new ApiError("upstream_failed", error.message);
@@ -149,4 +166,55 @@ export async function readExec(call: ProcessCall, processId: string, { tail = EX
 /** Kills process `processId` (process.signal KILL): a process that already ended is left as it was. */
 export async function killExec(call: ProcessCall, processId: string): Promise<void> {
   await call("process.signal", { id: processId, signal: "KILL" });
+}
+
+/** How a command's end came: it ended on its own (or by a signal of the caller's), or its computer was let go while it
+ *  ran and killed it then: by the owner's release, at the computer's `limits.max_seconds` (`cap`), or by its hold's
+ *  idle minutes (`idle`). */
+export type EndedBy = "itself" | "release" | "cap" | "idle";
+
+/** A command's read as its end is kept: each stream's size and its last bytes (as readExec read them), base64, from
+ *  offset `from`. */
+export function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
+  const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
+  return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
+}
+
+/** How long the ends taken before a computer is let go wait for a command they killed to read ended. */
+export const KILL_SETTLE_MS = 3_000;
+
+/** The end kept of a process whose end could not be read before its computer was let go (the read outlived its bound):
+ *  the computer's delete killed it, `letGoBy`'s; what it wrote is not known (`unread`, its streams empty). */
+export function unreadEnd(argv: readonly string[], startedAt: number, letGoBy: Exclude<EndedBy, "itself">): Json {
+  const none = { size: 0, from: 0, data: "" };
+  return { argv: [...argv], started_at: startedAt, ended_at: null, exit_code: null, signal: null, ended_by: letGoBy, unread: true, stdout: none, stderr: none };
+}
+
+/** Before a computer is let go, the end of each of the processes `ids` on it (endOf): one still running is killed
+ *  (process.signal KILL) and read until it ended (KILL_SETTLE_MS), its end said as `letGoBy`'s; one that had ended, as
+ *  its own. A process the computer can't read (gone, or no such process) has none. Each by its id, put in `ends` as it
+ *  is read, so a caller that stops waiting keeps those read by then. `beforeKill`, awaited before each kill: what a
+ *  caller marks first so a reader after it knows the kill is the let-go's (computers-held.ts markKilling). */
+export async function endsBefore(call: ProcessCall, ids: readonly string[], letGoBy: Exclude<EndedBy, "itself">, ends: Record<string, Json> = {}, beforeKill?: (processId: string) => Promise<void>): Promise<Record<string, Json>> {
+  await Promise.all(
+    ids.map(async (processId) => {
+      try {
+        let read = await readExec(call, processId);
+        let endedBy: EndedBy = "itself";
+        if (read.running) {
+          endedBy = letGoBy;
+          await beforeKill?.(processId);
+          await killExec(call, processId);
+          for (const until = Date.now() + KILL_SETTLE_MS; read.running && Date.now() < until; ) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            read = await readExec(call, processId);
+          }
+        }
+        ends[processId] = endOf(read, endedBy);
+      } catch (error) {
+        if (!(error instanceof ExecError)) throw error;
+      }
+    }),
+  );
+  return ends;
 }

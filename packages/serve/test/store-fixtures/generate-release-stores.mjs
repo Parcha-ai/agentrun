@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { fixtureVersions, withSeededRelease } from "./load-release-store.mjs";
+import { selectedFixtures, withSeededRelease } from "./load-release-store.mjs";
 
 const fixtures = dirname(fileURLToPath(import.meta.url));
 const output = resolve(process.argv[2] ?? fixtures);
@@ -37,7 +37,10 @@ function dump(file) {
 }
 
 await mkdir(output, { recursive: true });
-for (const version of fixtureVersions) {
-  await withSeededRelease(version, undefined, (dataDir) =>
-    writeFile(join(output, `store-v${version}.sql`), dump(join(dataDir, "store.sqlite"))));
+for (const { version, seed } of selectedFixtures("sqlite", process.argv.slice(3))) {
+  await withSeededRelease(version, undefined, (dataDir) => {
+    const file = join(dataDir, "store.sqlite");
+    const suffix = seed === "release" || seed === "legacy" ? "" : `-${seed}`;
+    return writeFile(join(output, `store-v${version}${suffix}.sql`), dump(file));
+  }, seed);
 }

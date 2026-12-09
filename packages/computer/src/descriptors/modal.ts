@@ -30,6 +30,11 @@ export const MODAL_GPU: Readonly<GpuCapability> = Object.freeze({
 	fence: "userns-netns",
 });
 
+// With no size asked its create sizes the computer at serve's box size, 2 CPUs and 4 GiB (modal.ts create:
+// `req.cpus ?? DEFAULT_CPUS`, `req.memoryMb ?? DEFAULT_MEMORY_MB`, drift.ts; route-size.test.mjs holds the two
+// equal): that is its default. A descriptor imports no adapter module, so the numbers are written here.
+const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } }, default: { name: "default", cpus: 2, memoryGb: 4 } };
+
 export const MODAL = defineProvider({
 	id: "modal",
 	label: "Modal",
@@ -46,6 +51,10 @@ export const MODAL = defineProvider({
 	],
 	connect: "either",
 	metered: true,
+	// Each sandbox and desktop sized as asked (modal.ts create: the CPUs as half as many physical cores, the memory in
+	// MiB, both limits), up to Modal's allocation ceilings, which can be lower on some hardware and for a GPU computer.
+	// Source: modal.com/docs/guide/sandbox-scale#sandbox-bursting (size catalog 12-07).
+	sizes: { sandbox: MODAL_SIZES, desktop: MODAL_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	mounts: ["archil"],
@@ -57,11 +66,17 @@ export const MODAL = defineProvider({
 	// xfwm4, started through computerd over the socket the sandbox dialed, at the adapter's default size of 2 CPUs and
 	// 4 GiB (modal.ts). The desktop's configuration selects dial itself, whatever modalConnect says: a provider on connect
 	// exec refuses kind desktop when it is made. A GPU computer's isolation is its gpu's (gVisor).
+	// A sandbox mounts the account's named Volumes (modal.ts create), with GPUs too, made where missing and kept after it.
 	capabilities: [
-		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU },
+		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU, volumes: { via: "Modal Volumes (v2 for one made here)" } },
 		{ ...LINUX_DESKTOP, isolation: "vm", options: { kind: "desktop", connect: "dial" } },
 	],
-	// No default image: every computer starts from the box image its prepareImage() answers.
+	// No default image: every computer starts from the box image its prepareImage() answers, unless its caller names one
+	// (a registry ref Modal pulls, or an image Modal holds by its id) or a spec its image builder builds (modal.ts
+	// buildImage: FROM the ref, the env, each step), whose im- id a later create starts from.
 	prepareImage: true,
+	// A port through a Modal connect token (modal.ts port), sent as a bearer; a computer whose network is none has none.
+	ports: "provider_token",
+	images: { names: "a public registry image for linux/amd64 (python:3.12-slim), or an image Modal holds by its id (im-...)", builds: true },
 	load: () => import("../modal.js"),
 });

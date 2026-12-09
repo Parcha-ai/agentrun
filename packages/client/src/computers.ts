@@ -4,6 +4,7 @@
 // Here the start is sent with wait: false (202 at once, the walk's id), then GET /computers/held/{id} is read every
 // pollMs, each read a request of its own that moves the start on, until the computer is up (200) or the start is
 // refused (its refusal thrown). The MCP endpoint's computers_start waits the same way.
+import { ComputerEnded } from "./errors.js";
 import { pause } from "./http.js";
 import type { GetHeldComputerResponse, Resources, StartHeldComputerBody, StartHeldComputerParams, StartHeldComputerResponse } from "./operations.generated.js";
 import type { RequestOptions } from "./types.js";
@@ -26,7 +27,8 @@ export type Computers = Omit<Resources["computers"], "start"> & {
    *  With `wait: false`, the route's answer: 202 at once with the start's id, read with computers.get. */
   start(body: StartHeldComputerBody & { wait: false }, params?: StartHeldComputerParams, options?: RequestOptions): Promise<StartHeldComputerResponse>;
   /** Otherwise the computer once it is up: the start sent with wait: false, then read (GET /computers/held/{id}) every
-   *  `pollMs` until it is up, or thrown as the server's refusal (computer_unavailable when no provider brought one up).
+   *  `pollMs` until it is up, or thrown as the server's refusal (computer_unavailable when no provider brought one up),
+   *  or as ComputerEnded when the computer it reads had already ended (its `ended_by` said).
    *  No request waits on the start, so none outlives `timeoutMs`; `signal` stops the reading, the start left as it is. */
   start(body: StartHeldComputerBody, params?: StartHeldComputerParams, options?: StartOptions): Promise<HeldComputer>;
 };
@@ -44,6 +46,8 @@ export function computersOf(generated: Resources["computers"]): Computers {
     const id = "state" in started ? started.id : (started.tried[0]?.run_id ?? started.id);
     for (;;) {
       const read = await generated.get(id, request);
+      // A computer that ended before this read (its cap between reads, a retry onto one let go) is no computer up.
+      if ("run_status" in read && read.state === "ended") throw new ComputerEnded(read.id, read.ended_by ?? null);
       if ("run_status" in read) return read;
       await pause(pollMs, request.signal);
     }

@@ -14,8 +14,8 @@ import { fakeSdk } from "@parcha/agentrun-harness-claude/testing";
 import { strictOptions } from "./strict-options.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { resolveHarness } = await import("../dist/runner/adapters/index.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
+const { productionCliHarness } = await import("./production-cli-adapter.mjs");
 
 // The package's stand-in CLI is for tests only: it asks for this under the test runner.
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = "1";
@@ -38,8 +38,11 @@ function hostTools(tools) {
 /** Every session the subject's adapters opened and nobody closed yet: a crash case's frozen loop never closes its own,
  *  so a test file closes these at its end. */
 export const openSessions = new Set();
+const harnesses = new Set();
 export async function closeOpenSessions() {
   for (const session of [...openSessions]) await session.close().catch(() => undefined);
+  for (const harness of [...harnesses]) await harness.close().catch(() => undefined);
+  harnesses.clear();
 }
 
 function tracked(adapter) {
@@ -80,22 +83,27 @@ function standInScript(script) {
 export function claudeAgentSpec(setup) {
   strictOptions("claudeAgentSpec's setup", setup, ["script", "tools", "hooks", "agentId", "endOfRun", "received"]);
   const { script, tools, hooks, agentId, endOfRun, received } = setup;
-  const harness = resolveHarness("claude-agent");
-  return async (_claim, run) => ({
-    ...(agentId ? { agentId } : {}),
-    ...(endOfRun ? { endOfRun } : {}),
-    adapter: tracked(await harness.adapter(
-      { run, model: MODEL, provider: { origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, price: () => 0, sessionsDir: SESSIONS },
-      { standIn: { command: process.execPath }, sdk: fakeSdk({ mirrorLagMs: 10, ...standInScript(script), ...(received ? { onMessage: ({ text, priority }) => received({ text, ...(priority ? { priority } : {}) }) } : {}) }) },
-    )),
-    facts,
-    record: harness.record,
-    session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
-    input: INPUT,
-    runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    hooks,
-    gate: (call) => (tools[call.tool]?.ask ? "ask" : "allow"),
-  });
+  return async () => {
+    const harness = await productionCliHarness("claude-agent", {
+      model: MODEL,
+      sessionsDir: SESSIONS,
+      env: { ANTHROPIC_API_KEY: `not-a-secret-${"x"}`, ANTHROPIC_BASE_URL: "https://faux.invalid" },
+      sdk: fakeSdk({ mirrorLagMs: 10, ...standInScript(script), ...(received ? { onMessage: ({ text, priority }) => received({ text, ...(priority ? { priority } : {}) }) } : {}) }),
+    });
+    harnesses.add(harness);
+    return {
+      ...(agentId ? { agentId } : {}),
+      ...(endOfRun ? { endOfRun } : {}),
+      adapter: tracked(harness.adapter),
+      facts,
+      record: harness.record,
+      session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
+      input: INPUT,
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+      hooks,
+      gate: (call) => (tools[call.tool]?.ask ? "ask" : "allow"),
+    };
+  };
 }
 
 /** The subject the suite runs: claude-agent through the runner. */
@@ -103,7 +111,7 @@ export const claudeAgentSubject = {
   name: "claude-agent through the runner",
   process: { module: import.meta.url, export: "claudeAgentSubject" },
   createLoop: (setup) => createAdapterLoop(claudeAgentSpec(setup), { restartLimit: MAX_RESTARTS }),
-  // What its adapter declares (steer false, rerunsStarted false, recoversCutAnswers 3): the suite derives the cases those
+  // What its adapter declares (steer, ownToolSearch, recoversCutAnswers 3): the suite derives the cases those
   // rule out.
   facts,
   unsupported: {

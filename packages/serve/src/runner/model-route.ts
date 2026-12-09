@@ -19,7 +19,8 @@ import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
-import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
+import { chooseModel, FAUX_PROVIDER, gatewayBilledCost, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
+import { PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, type Provider, providerFor } from "../provider.js";
@@ -29,6 +30,9 @@ import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
 import { keepText, type Redact, runnerSecrets, secretRedactor } from "./redact.js";
 import { type EdgeAsks, responsesFetch } from "./responses-fetch.js";
 import { callsOfText, type PiContext, toolsAsText } from "./text-tools.js";
+
+/** The providers whose Responses models are OpenAI's API (provider.ts providerFor's Responses branch). */
+const OPENAI_RESPONSES: ReadonlySet<string> = new Set(["openai", "openrouter", PLAN_PROVIDER, MODEL_PROVIDER]);
 
 /** What a request on a model costs, USD per million tokens, as pi-ai's catalog lists it (tiers included). */
 export type RouteCost = {
@@ -155,8 +159,10 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     const to = providerFor("anthropic-messages", env, chosen.model, "pi");
     return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}) }, like: settings };
   }
-  // A model pi-ai speaks Responses to, for a caller that speaks it: that wire itself, where main sends it (provider.ts).
-  if (target.api === "openai-responses" && wires.includes("openai-responses")) {
+  // A model pi-ai speaks Responses to at OpenAI's API (OpenAI's own, through OpenRouter, a ChatGPT plan's, the gateway's),
+  // for a caller that speaks it: that wire itself, where main sends it (provider.ts). Another vendor's Responses API
+  // (xAI's) is no endpoint providerFor sends to: its model goes through the translation below, pi-ai speaking it.
+  if (target.api === "openai-responses" && wires.includes("openai-responses") && OPENAI_RESPONSES.has(chosen.model.provider)) {
     const to = providerFor("openai-responses", env, chosen.model, "pi");
     // A ChatGPT plan's model: billed to the plan, at no price here (unpriced, never $0), its instructions sent as a
     // developer message (the plan takes no system one).
@@ -207,6 +213,22 @@ export function watchedRoute<R extends { readonly provider: ModelRoute["provider
 
 /** Whether pi-ai sends `target`'s requests to OpenRouter (pi-ai's own test, utils/openrouter-cost.js isOpenRouterModel). */
 const piOnOpenRouter = (target: PiModel): boolean => target.provider === "openrouter" || onOpenRouter(target.baseUrl ?? "");
+
+/** The OpenRouter vendors whose models reason in plain text that OpenRouter takes back in an assistant turn's
+ *  `reasoning` field and puts in the model's prompt. Measured 2026-12-08 on particle-1 (one provider, Particle AI):
+ *  an earlier turn's reasoning sent back that way raised the prompt from 261 to 736 tokens, and a code written only in
+ *  it was recalled in 3 of 3 answers, 0 of 3 without it, with a tools-as-text result turn after it. A vendor whose
+ *  reasoning OpenRouter signs or encrypts (Anthropic's, OpenAI's, Gemini's, xAI's) needs its `reasoning_details`
+ *  unmodified, which the translation no longer holds once the run's redactor has read the text: it is handed none. */
+const OPENROUTER_PLAIN_REASONING: ReadonlySet<string> = new Set(["particle-ai"]);
+
+/** The assistant-message field `target`'s earlier reasoning goes back in on the translation (pi-ai's
+ *  `thinkingSignature` names it), else undefined: the translation drops it. Particle's own API reads
+ *  `reasoning_content`; OpenRouter, for a vendor OPENROUTER_PLAIN_REASONING names, `reasoning`. */
+function reasoningFieldOf(target: PiModel): "reasoning_content" | "reasoning" | undefined {
+  if (target.provider === "particle") return "reasoning_content";
+  return piOnOpenRouter(target) && OPENROUTER_PLAIN_REASONING.has(target.id.split("/")[0] ?? "") ? "reasoning" : undefined;
+}
 
 /** How much of an answer's text the error tap keeps: its end, where a stream's error event is. */
 const TAP_WINDOW = 64 * 1024;
@@ -950,14 +972,16 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
   const named = new Map<string, string>();
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const messages: unknown[] = [];
+  const reasoningField = reasoningFieldOf(target);
   for (const message of body.messages ?? []) {
     const blocks: MessagesBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     if (message.role === "assistant") {
       const content = blocks.flatMap((block): Part[] => {
         if (block.type === "text") return [{ type: "text", text: block.text ?? "" }];
-        // Retain Particle's native reasoning alongside the assistant tool call on continuation. The Messages
-        // hop has already redacted this text; restore only the field name, never a foreign provider's signature.
-        if (target.provider === "particle" && block.type === "thinking") return [{ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: "reasoning_content" }];
+        // Retain the native reasoning alongside the assistant tool call on continuation, where the provider reads it
+        // back (reasoningFieldOf). The Messages hop has already redacted this text; restore only the field name, never
+        // a foreign provider's signature.
+        if (reasoningField && block.type === "thinking") return [{ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: reasoningField }];
         if (block.type === "tool_use") {
           named.set(block.id ?? "", block.name ?? "");
           return [{ type: "toolCall", id: providerId(block.id ?? ""), name: block.name ?? "", arguments: (block.input ?? {}) as object }];
@@ -985,13 +1009,16 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
 /** How many times a text-tools reply is asked for when it opens a call block that holds no call it can read. */
 const TEXT_TOOL_TRIES = 3;
 
-/** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's). */
+/** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's).
+ *  Where the host says its gateway bills uncached input as cache writes (AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached), a
+ *  Responses answer that reports no writes has its uncached input at the cache-write rate (model.ts gatewayBilledCost). */
 function priceOn(target: PiModel, given: RouteUsage | (Omit<RouteUsage, "cacheWrite"> & { cacheWrite?: number })): number {
   // A usage that says no cache write wrote none: Gemini's (agy's proxy, gemini-proxy.ts geminiUsage) never does, its cache
   // being implicit. Never undefined in the sum, which would price every such answer at NaN, booked as no price at all.
   const used = { ...given, cacheWrite: given.cacheWrite ?? 0 };
   const usage = { ...used, totalTokens: used.input + used.output + used.cacheRead + used.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-  return calculateCost(target as never, usage as never).total;
+  const billed = gatewayBilledCost(target, target.cost, used);
+  return calculateCost((billed === target.cost ? target : { ...target, cost: billed }) as never, usage as never).total;
 }
 
 /** A text-tools re-ask's output limit: the most tokens it may answer with when what is left of the request's hold is

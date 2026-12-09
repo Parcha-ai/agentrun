@@ -18,7 +18,7 @@ import { gatewayBase, modelGatewayBase, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
-import { modelWire, WIRES, wireOf } from "./wires.js";
+import { modelWire, routedId, WIRES, wireOf } from "./wires.js";
 import { authContextOf } from "./secrets.js";
 import { EXPIRED, PLAN_DEFAULT_MODEL, PLAN_ORIGIN, PLAN_PROVIDER, planOf, signedIn, SIGNED_OUT } from "./chatgpt-plan.js";
 import { LOGIN_DEFAULT_MODEL, onClaudeLogin } from "./claude-login.js";
@@ -83,6 +83,11 @@ export const MODEL_KEYS: readonly { id: string; label: string; field: string; mo
   { id: "openai", label: "OpenAI", field: "OPENAI_API_KEY", model: "openai/gpt-6.1-terra", harnesses: onVendor("openai") },
   // Particle's direct API is Chat Completions; the adapter harnesses need Messages or HTTP Responses.
   { id: "particle", label: "Particle", field: "PARTICLE_API_KEY", model: "particle/particle-1", harnesses: [DEFAULT_HARNESS] },
+  // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: pi alone runs them on their own keys (no
+  // adapter harness's wire is theirs).
+  { id: "google", label: "Google Gemini", field: "GEMINI_API_KEY", model: "google/gemini-4-neon", harnesses: onVendor("google") },
+  { id: "xai", label: "xAI", field: "XAI_API_KEY", model: "xai/grok-4.7", harnesses: onVendor("xai") },
+  { id: "deepseek", label: "DeepSeek", field: "DEEPSEEK_API_KEY", model: "deepseek/deepseek-flash", harnesses: onVendor("deepseek") },
   // OpenRouter serves both wires: every harness runs on its key, an adapter harness on its wire's vendor's model there.
   { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
 ]);
@@ -157,9 +162,20 @@ export const ollamaWouldRun = (env: NodeJS.ProcessEnv, harness: string): boolean
  *  wire's vendor's model (or that vendor's on OpenRouter), or behind serve's gateway, on the wire it serves, any id. */
 export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => harnessOf(env, harness)?.runs(env, id) ?? true;
 
+/** Whether `harness` runs `id` only as the route's translation of another vendor's OpenRouter model onto Anthropic's
+ *  Messages or OpenAI's Responses (wires.ts routedId): never a default the host shares with pi (AGENT_MODEL, a tier's),
+ *  which would move a harness off its own vendor's default; a run names it, or the harness's own variable. */
+const sharedDefaultOff = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => {
+  // Behind serve's gateway no model is translated (provider.ts): its defaults are the gateway's, as before.
+  if (env.AGENT_MODEL_BASE_URL || !id.startsWith("openrouter/")) return false;
+  const wire = factsOf(env, harness)?.wire;
+  return (wire === "anthropic-messages" || wire === "openai-responses") && routedId(wire, id);
+};
+
 /** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
  *  own (harnessModelOf: AGENT_MODEL_CODEX, AGENT_MODEL_PI), else AGENT_MODEL,
- *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
+ *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error; the tier's and AGENT_MODEL
+ *  never as another vendor's OpenRouter model the route translates: sharedDefaultOff), else that of the first of
  *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
  *  runs it (pi, a harness on a wire the route translates it onto), the first model of the Ollama here that calls tools
@@ -175,7 +191,7 @@ function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, named: string | undef
   // pi runs, but no harness's own variable applies to it, pi's included.
   const harness = named ?? DEFAULT_HARNESS;
   const own = named === undefined ? undefined : harnessModelOf(env, named);
-  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
+  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness) && (id === own || !sharedDefaultOff(env, id, harness))) return id;
   // Signed in to a ChatGPT plan, codex and pi run on it by default: a key's model is then named (`openai/<id>`).
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
@@ -406,10 +422,10 @@ export const PROVIDER_KEYS: Readonly<Record<string, readonly string[]>> = {
   "opencode-go": ["OPENCODE_API_KEY"],
   openrouter: ["OPENROUTER_API_KEY"],
   particle: ["PARTICLE_API_KEY"],
-  "qwen-token-plan": ["QWEN_TOKEN_PLAN_API_KEY"],
-  "qwen-token-plan-cn": ["QWEN_TOKEN_PLAN_CN_API_KEY"],
-  "qwen-token-plan-individual": ["QWEN_TOKEN_PLAN_API_KEY"],
-  "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_CN_API_KEY"],
+  "qwen-token-plan": ["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  "qwen-token-plan-cn": ["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+  "qwen-token-plan-individual": ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
   radius: ["RADIUS_API_KEY"],
   together: ["TOGETHER_API_KEY"],
   typesafe: ["TYPESAFE_API_KEY"],
@@ -567,6 +583,9 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     unpriced.add(id);
     return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   };
+  // Whether the host's gateway bills an answer's uncached input as cache writes (GATEWAY_CACHE_WRITES_ENV): its Responses
+  // models then say so, and each answer on them is priced as it bills it (gatewayBilledCost).
+  const writesUncached = env[GATEWAY_CACHE_WRITES_ENV]?.trim() === "uncached";
   // `models` is priced first, which fills `unpriced`, and `api` is chosen by it. Each model on its wire (gatewayWire), and
   // the provider's client per wire, which pi-ai picks by the model's `api`.
   const gatewayModels = ids.map((id) => {
@@ -578,7 +597,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // a long input almost nothing to answer in. gpt-6.1's and gpt-6.2's from the catalog, under their price tier; 128k else.
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
     const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
-    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false } };
+    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
   models.setProvider(createProvider({
@@ -586,7 +605,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     baseUrl,
     auth: { apiKey: { name: GATEWAY_KEY_ENV, resolve: async () => ({ auth: { apiKey: env[GATEWAY_KEY_ENV] || "none" }, source: GATEWAY_KEY_ENV }) } },
     models: gatewayModels,
-    api: { "openai-responses": each(openAIResponsesApi()), "anthropic-messages": each(anthropicMessagesApi()) },
+    api: { "openai-responses": each(gatewayBilledApi(openAIResponsesApi(), ai)), "anthropic-messages": each(anthropicMessagesApi()) },
   } as never));
   return { models, model, byTier, unpriced };
 }
@@ -832,22 +851,80 @@ function withRequestKeys<M extends object>(models: M, env: NodeJS.ProcessEnv): M
  *  passes through it, a compaction's summary (`completeSimple`) included. */
 function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<string>, ai: typeof import("@earendil-works/pi-ai")): A {
   const strip = (message: { usage?: { cost?: { total?: number } } } | undefined) => void (message?.usage?.cost && delete message.usage.cost.total);
-  const unpricedOf = <F extends ProviderStreams["stream"] | ProviderStreams["streamSimple"]>(stream: F): F => ((model: Parameters<F>[0], context: Parameters<F>[1], options?: Parameters<F>[2]) => {
+  return answersOf(api, ai, (model) => (unpriced.has(model.id) ? strip : undefined));
+}
+
+/** A model as pi-ai prices it (calculateCost's). */
+type PricedModel = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[0];
+/** An answer's usage as pi-ai writes it, with its cost. */
+type PricedUsage = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[1] & { cost: { totalFromProvider?: boolean } };
+
+/** The host's word that its model gateway bills an answer's uncached input as cache writes: `uncached`. Any other value,
+ *  or none, and an answer is priced as its usage reports it. A LiteLLM proxy whose deployments set
+ *  `cache_creation_input_token_cost` bills so on OpenAI's Responses API while the usage it streams back says no token was
+ *  written; another gateway (OpenRouter, a plain pass-through) may not, so it is the host's to say. */
+export const GATEWAY_CACHE_WRITES_ENV = "AGENT_MODEL_GATEWAY_CACHE_WRITES";
+/** The mark a gateway Responses model carries when GATEWAY_CACHE_WRITES_ENV is `uncached` (runModels). */
+const WRITES_UNCACHED = "gatewayWritesUncached";
+
+/** The rates the model gateway bills an answer at. On a gateway Responses model whose host says the gateway bills an
+ *  answer's uncached input as cache writes (GATEWAY_CACHE_WRITES_ENV), an answer whose usage reports no cache writes has
+ *  its uncached input at the cache-write rate where that rate is dearer than input (each tier alike). Everywhere else, and
+ *  wherever no cache-write rate is dearer, `cost` itself. Why: such a gateway (LiteLLM) bills those tokens at its
+ *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
+ *  about 18% under its bill on a cold request (azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
+ *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
+ *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
+export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
+  if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (model as { [WRITES_UNCACHED]?: unknown })[WRITES_UNCACHED] !== true) return cost;
+  if ((usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
+  const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
+  const own = written(cost);
+  const tiers = cost.tiers?.map(written);
+  if (own === cost && (tiers ?? []).every((tier, i) => tier === cost.tiers![i])) return cost;
+  return { ...own, ...(tiers ? { tiers } : {}) };
+}
+type Rates = { readonly input: number; readonly cacheWrite?: number };
+
+/** `api` (the gateway's Responses client), with each answer's cost as the gateway bills it (gatewayBilledCost). pi-ai
+ *  prices the uncached input at the input rate; where the gateway bills it as written, that part of the cost is scaled to
+ *  the cache-write rate of the same tier. The cost's other parts, any service-tier multiplier pi-ai applied to it, and a
+ *  cost the provider stated itself stay as they are. */
+function gatewayBilledApi<A extends ProviderStreams>(api: A, ai: typeof import("@earendil-works/pi-ai")): A {
+  const bill = (model: PricedModel) => (message: { usage?: PricedUsage } | undefined) => {
+    const usage = message?.usage;
+    if (!usage?.cost || usage.cost.totalFromProvider === true || !(usage.cost.input > 0)) return;
+    const billed = gatewayBilledCost(model, model.cost, usage);
+    if (billed === model.cost) return;
+    const blank = () => ({ ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+    const listed = ai.calculateCost(model, blank()).input;
+    if (!(listed > 0)) return;
+    usage.cost.input *= ai.calculateCost({ ...model, cost: billed }, blank()).input / listed;
+    usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+  };
+  return answersOf(api, ai, (model) => (gatewayBilledCost(model, model.cost, { input: 1 }) === model.cost ? undefined : bill(model)));
+}
+
+/** `api`, with `touch(model)` (none: the answer as it streams) given each final answer of a request on `model`: its
+ *  `done` message, its `error` one, or the stream's result. A stream that fails ends in an error answer of no usage. */
+function answersOf<A extends ProviderStreams>(api: A, ai: typeof import("@earendil-works/pi-ai"), touch: (model: PricedModel) => ((message: never) => void) | undefined): A {
+  const touchedOf = <F extends ProviderStreams["stream"] | ProviderStreams["streamSimple"]>(stream: F): F => ((model: Parameters<F>[0], context: Parameters<F>[1], options?: Parameters<F>[2]) => {
     const inner = stream(model, context, options as never);
-    if (!unpriced.has(model.id)) return inner;
+    const touched = touch(model as PricedModel) as ((message: unknown) => void) | undefined;
+    if (!touched) return inner;
     const outer = ai.createAssistantMessageEventStream();
     void (async () => {
       let last: Parameters<typeof outer.end>[0] | undefined;
       for await (const event of inner) {
         const message = event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
         if (message) {
-          strip(message);
+          touched(message);
           last = message;
         }
         outer.push(event);
       }
       const result = last ?? (await inner.result());
-      strip(result);
+      if (result !== last) touched(result);
       outer.end(result);
     })().catch((error: unknown) => {
       const message = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "error", timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, errorMessage: `the model request failed: ${String((error as Error)?.message ?? error).slice(0, 200)}` } as unknown as Parameters<typeof outer.end>[0];
@@ -856,7 +933,7 @@ function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<st
     });
     return outer;
   }) as F;
-  return { ...api, stream: unpricedOf(api.stream.bind(api)), streamSimple: unpricedOf(api.streamSimple.bind(api)) };
+  return { ...api, stream: touchedOf(api.stream.bind(api)), streamSimple: touchedOf(api.streamSimple.bind(api)) };
 }
 
 export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number };

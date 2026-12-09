@@ -88,7 +88,7 @@ test("seconds and minutes are the length the input names, only in the field that
   assert.equal(s({ duration: "12" }, "fal-ai/kling-video/v3/pro/image-to-video").units, 12);
   assert.equal(s({ duration: "6" }, "fal-ai/minimax/hailuo-02/standard/text-to-video").units, 6);
   for (const veo of ["fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video"]) assert.equal(s({ duration: "8s" }, veo).units, 8, veo);
-  assert.equal(s({ seconds_total: 30 }, "fal-ai/stable-audio-25/text-to-audio").units, 30);
+  assert.ok("unknown" in s({ seconds_total: 30 }, "fal-ai/stable-audio-25/text-to-audio"), "Stable Audio is billed per audio: no length rule");
   assert.equal(s({ duration: 45 }, "fal-ai/ace-step").units, 45);
   near(unitsBefore("fal-ai/elevenlabs/music", "minutes", { prompt: "x", music_length_ms: 90_000 }).units, 1.5, "90 s in minutes");
   near(unitsBefore("fal-ai/elevenlabs/music", "minutes", { composition_plan: { sections: [{ duration_ms: 20_000 }, { duration_ms: 40_000 }] } }).units, 1, "a plan's sections");
@@ -418,7 +418,7 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
   // 2026-11-23 between 12:25Z and 12:32Z. A variant fal adds later has to be decided here before it can run under a cap.
   // Ideogram v4, the Gemini image previews and Nano Banana 2 from the same catalog search and their pages, read
   // 2026-11-23 13:13Z.
-  const families = ["fal-ai/ideogram/character", "fal-ai/ideogram/v3", "fal-ai/kling-video/v3", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/sync-lipsync/v2", "fal-ai/veo3", "fal-ai/veo3.1", "veed/fabric-1.0"];
+  const families = ["fal-ai/ideogram/character", "fal-ai/ideogram/v3", "fal-ai/kling-video/v3", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/sync-lipsync/v2", "fal-ai/veo3", "fal-ai/veo3.1", "veed/fabric-1.0", "google/nano-banana-3"];
   const bySettings = [
     "fal-ai/ideogram/v3", "fal-ai/ideogram/v3/edit", "fal-ai/ideogram/v3/remix", "fal-ai/ideogram/v3/reframe", "fal-ai/ideogram/v3/replace-background", "fal-ai/ideogram/v3/generate-transparent",
     "fal-ai/ideogram/character", "fal-ai/ideogram/character/edit", "fal-ai/ideogram/character/remix",
@@ -442,6 +442,7 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
   assert.deepEqual(decided.families.toSorted(), families.toSorted(), "the families");
   assert.deepEqual(decided.tiered.toSorted(), bySettings.toSorted(), "priced by their settings");
   assert.deepEqual(decided.oneRate.toSorted(), oneRate.toSorted(), "one rate");
+  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3"], "quoted by their token usage");
   for (const endpoint of [...bySettings, ...oneRate]) {
     assert.ok(families.some((family) => endpoint === family || endpoint.startsWith(`${family}/`)), `${endpoint} is in a family`);
   }
@@ -458,6 +459,8 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["fal-ai/gemini-3-pro-image-preview/fast", "fal-ai/gemini-3-pro-image-preview"], ["fal-ai/nano-banana-2/pro", "fal-ai/nano-banana-2"], ["fal-ai/gemini-3.1-flash-image-preview/fast", "fal-ai/gemini-3.1-flash-image-preview"],
     // Ideogram v4: every endpoint fal's catalog lists, none decided (its pages bill by rendering_speed and megapixels).
     ...["", "/fast", "/image-to-image", "/instant", "/tiling", "/lora", "/tiling/lora", "/image-to-image/lora", "/trainer"].map((variant) => [`ideogram/v4${variant}`, "ideogram/v4"]),
+    // Nano Banana 3's other endpoints (fal's catalog, 2026-12-09): they bill input images and cutouts no input counts.
+    ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/svg-layering", "/dense-perception", "/video-to-image"].map((variant) => [`google/nano-banana-3${variant}`, "google/nano-banana-3"]),
   ]) {
     for (const input of [{ prompt: "x" }, undefined]) {
       assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);

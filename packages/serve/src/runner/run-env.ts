@@ -25,6 +25,8 @@ import { COMPOSIO_KEY_ENV } from "../composio-made.js";
 import { SECRET_NAMES, secret } from "../secrets.js";
 import { SEAL_KEY_ENV } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
+import { EMAIL_HOOK_SECRET_ENV } from "../email-hook.js";
+import { WEBHOOK_SECRET_ENV } from "../webhooks.js";
 import { RELAY_SIGNING_KEY_ENV } from "../live-reach.js";
 import { SECOND_LOGS_ENDPOINT } from "../otel/logs-on.js";
 import { keyShaped } from "../secret-name.js";
@@ -82,8 +84,11 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_WEBHOOK_PRIVATE_TARGETS", "AGENTRUN_WEB_JEV_OFF", "AGENTRUN_WORKSPACE_TOKENS",
   // The run's model: its name, route, gateway and price, never its key.
   "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_CODEX", "AGENT_MODEL_CODEX_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_FAST_PRICE",
-  "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE",
+  "AGENT_MODEL_GATEWAY_CACHE_WRITES", "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE",
   "AGENT_THINKING",
+  // The operator's fal prices on the model gateway (fal-gateway-models.ts falOperatorPrices), which the run's fal tool
+  // holds and books each job at: without them every fal job of the run is refused.
+  "AGENT_FAL_PRICES",
   // The browser's rate, which the run reads before holding and booking session time.
   "AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE", "AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL", "AGENTRUN_BROWSER_USD_PER_HOUR_CDP",
   // The faux browser's switches a test sets for the run it starts.
@@ -135,7 +140,6 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
   OPENAI_BASE_URL: "@earendil-works/pi-coding-agent",
   PI_OFFLINE: "@earendil-works/pi-coding-agent",
   PI_SKIP_VERSION_CHECK: "@earendil-works/pi-coding-agent",
-  PI_TELEMETRY: "@earendil-works/pi-coding-agent",
   // Open: points pi at the runner's own agent folder.
   PI_CODING_AGENT_DIR: "@earendil-works/pi-coding-agent",
 };
@@ -166,7 +170,7 @@ export function forRun(name: string, value: string | undefined, faux = false): b
  *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
  *  operator's project. And the second logs endpoint (otel/logs-on.ts SECOND_LOGS_ENDPOINT), the operator's own collector:
  *  a run neither learns its address nor sends it anything. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name

@@ -54,8 +54,8 @@ const PUSH_DIR = "/tmp/agentrun-push-";
 /** Who a clone written as root belongs to: the tool user a computer's Archil mount runs every tool as. */
 const CLONE_OWNER = `${ARCHIL_TOOL_UID}:${ARCHIL_TOOL_UID}`;
 
-/** The App's token, its Authorization header (what goes on stdin), and every form of it the redactor holds. */
-async function tokenFor(mint: GithubAppMint | undefined, repo: string, permissions: Record<string, "read" | "write">): Promise<{ token?: string; header: string; secrets: string[]; why: string }> {
+/** The App's token (also repo-mirror.ts's), its Authorization header (what goes on stdin), and every form of it the redactor holds. */
+export async function tokenFor(mint: GithubAppMint | undefined, repo: string, permissions: Record<string, "read" | "write">): Promise<{ token?: string; header: string; secrets: string[]; why: string }> {
   if (!mint) return { header: "", secrets: [], why: "this server has no GitHub App" };
   let got: Awaited<ReturnType<GithubAppMint>>;
   try {
@@ -210,7 +210,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   let result: ExecResult;
   try {
     const runIn = box ? box.workspace : local ? localWorkspace((made = await mkdtemp(join(tmpdir(), "agentrun-clone-")))) : workspace;
-    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (made) await rm(made, { recursive: true, force: true });
     if (options.signal?.aborted) throw error;
@@ -420,7 +420,7 @@ export async function pushBranch(options: PushOptions): Promise<PushAnswer> {
       runIn = localWorkspace(made);
       src = "git";
     }
-    result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? ""], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? ""], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (options.signal?.aborted) throw error;
     return { ok: false, text: `Nothing was pushed: the push could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}` };

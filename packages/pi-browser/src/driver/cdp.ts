@@ -2,23 +2,25 @@
 // Chrome on this machine), over its CDP URL: raw CDP, with no Stagehand and nothing loaded into the browser. snapshot is
 // Chrome's accessibility tree with "frame-node" ids, and run takes actions alone (an op, a snapshot id, a value), each
 // carried out with CDP input events and answered with one line of what changed; run code is refused in words, since the
-// model's code would run in the host's process. The snapshot and the actions are Browser Use Pi's (vendor/browser-use-pi,
-// MIT).
+// model's code would run in the host's process. The snapshot and the actions by id are Browser Use Pi's
+// (vendor/browser-use-pi, MIT); scroll, wait and back are cdp-moves.ts's.
 //
-// The commands it sends: Target (to find, open or follow its tab), Page (enable, navigate, frame tree, screenshot, layout,
-// dialogs), Runtime (enable, evaluate and callFunctionOn of this file's and ax.ts's own functions, releaseObject),
-// Accessibility (the trees), DOM (resolveNode, scrollIntoViewIfNeeded, focus, getNodeForLocation, getBoxModel), Input
-// (mouse and key events, insertText) and Network.enable (to wait for a page to settle). A host that fences the DevTools
-// socket allows these.
+// The commands it sends: Target (to find, open or follow its tab), Page (enable, navigate, navigation history,
+// navigateToHistoryEntry, stopLoading, frame tree, screenshot, layout, dialogs), Runtime (enable, evaluate and
+// callFunctionOn of this package's own functions, releaseObject), Accessibility (the trees), DOM (resolveNode,
+// scrollIntoViewIfNeeded, focus, getNodeForLocation, getBoxModel), Input (mouse and key events, insertText) and
+// Network.enable (to wait for a page to settle). A host that fences the DevTools socket allows these.
 import type { DriverFactory } from "../core/custody.js";
 import { refusedError } from "../core/custody.js";
 import { openDial } from "../core/dial.js";
 import type { Located, Target } from "../core/clip.js";
 import type { ScreenshotOptions } from "../core/images.js";
-import type { PageDriver, RunAction } from "../core/tools.js";
+import { RUN_NEEDS_ACTIONS } from "../core/moves.js";
+import type { PageAction, PageDriver } from "../core/tools.js";
 import { AxHelpers, UnknownIdError } from "../vendor/browser-use-pi/ax.js";
 import { CDP, CDPConnectionClosedError } from "../vendor/browser-use-pi/cdp.js";
 import { Page } from "../vendor/browser-use-pi/page.js";
+import { back, movesRefusal, scroll, throwIfStopped, wait } from "./cdp-moves.js";
 import { NAVIGATED_SNAPSHOT_ERROR, NO_HYDRATED_SNAPSHOT_ERROR, STALE_SNAPSHOT_ID_ERROR } from "../core/failures.js";
 
 /** The package's stale-snapshot words, as the Stagehand driver says them: plain errors, so a failure reads them as a stale snapshot. */
@@ -27,7 +29,14 @@ const staleSnapshotIdError = (id: string) => STALE_SNAPSHOT_ID_ERROR.replace("${
 
 /** What `run` with code is told on this browser. */
 export const CDP_CODE_REFUSED =
-  'run code is not available on this browser (the agent\'s browser computer): send actions instead, each an op with a snapshot id and a value, for example {"actions":[{"op":"click","id":"0-42"}]}, and navigate with {"actions":[{"op":"goto","url":"https://example.com"}]}. Read the page with browser_read.';
+  'This browser takes actions, not code. Open a page with {"actions":[{"op":"goto","url":"https://example.com"}]}, act on an element by its snapshot id with {"actions":[{"op":"click","id":"0-42"}]}, and read the page with browser_read.';
+
+/** Every op the driver takes. */
+const OPS = ["goto", "click", "hover", "fill", "type", "press", "select", "scroll", "wait", "back"] as const;
+
+/** The snapshot id an action names, if any: a scroll may name none, and a blank one counts as none. */
+const idOf = (action: PageAction): string | undefined =>
+  action.op === "goto" || action.op === "wait" || action.op === "back" ? undefined : action.op === "scroll" ? action.id || undefined : String(action.id);
 
 /** How long one CDP command may take before the action is said to be unanswered. */
 const COMMAND_MS = 30_000;
@@ -35,16 +44,20 @@ const COMMAND_MS = 30_000;
 /**
  * One element's box once it is scrolled into view, in CSS pixels from the top page's viewport corner, or how many a
  * selector matches. An element in a same-origin iframe (an id from the snapshot) gets each enclosing frame's
- * content-box offset added, and the viewport is the top page's, as the screenshot's clip is.
+ * content-box offset added, and the viewport is the top page's, as the screenshot's clip is. `page` is the top document's
+ * whole size and its device pixels per CSS pixel, by which a full page over the size budget is captured as tiles (this
+ * driver captures a pageClip beyond the viewport: images.ts captureParams).
  */
 const LOCATE_JS = `function(selector){
   let top = (this && this.ownerDocument ? this.ownerDocument : document).defaultView;
   while (top.frameElement) top = top.parent;
   const viewport = { width: top.innerWidth, height: top.innerHeight };
+  const root = top.document.documentElement, body = top.document.body;
+  const page = { width: Math.max(root ? root.scrollWidth : 0, body ? body.scrollWidth : 0), height: Math.max(root ? root.scrollHeight : 0, body ? body.scrollHeight : 0), scale: top.devicePixelRatio || 1 };
   const found = selector === null ? null : selector === undefined ? this : document.querySelectorAll(selector);
-  if (found === null) return { viewport };
+  if (found === null) return { viewport, page };
   const list = found instanceof NodeList ? [...found] : [found.nodeType === 1 ? found : found.parentElement];
-  if (list.length !== 1 || !list[0]) return { viewport, matches: list.filter(Boolean).length };
+  if (list.length !== 1 || !list[0]) return { viewport, page, matches: list.filter(Boolean).length };
   list[0].scrollIntoView({ block: 'center', inline: 'center' });
   const r = list[0].getBoundingClientRect();
   let x = r.x, y = r.y;
@@ -53,7 +66,7 @@ const LOCATE_JS = `function(selector){
     x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
   }
-  return { viewport, matches: 1, box: { x, y, width: r.width, height: r.height } };
+  return { viewport, page, matches: 1, box: { x, y, width: r.width, height: r.height } };
 }`;
 
 type Tab = { targetId: string; url: string; openerId?: string };
@@ -69,16 +82,19 @@ async function blankTab(cdp: CDP): Promise<string> {
   return (await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" })).targetId;
 }
 
-/** The raw-CDP page driver: snapshot ids and actions only. */
-export function cdpDriver(): DriverFactory<PageDriver> {
-  return async (target, signal) => {
+/** The raw-CDP driver's own type: a page driver whose `run` also takes scroll, wait and back. */
+export type CdpPageDriver = PageDriver & { run(input: Omit<Parameters<PageDriver["run"]>[0], "actions"> & { actions?: PageAction[] }): Promise<unknown> };
+
+/** The raw-CDP page driver: snapshot ids and actions only, as its factory says of itself (`actionsOnly`). */
+export function cdpDriver(): DriverFactory<CdpPageDriver> {
+  const open: DriverFactory<CdpPageDriver> = async (target, signal, options) => {
     signal?.throwIfAborted();
     const cdp = await CDP.open(openDial(target), COMMAND_MS);
     let page: Page;
     /** Every tab the driver has seen, so one that appears later is known as new. */
     const seen = new Set<string>();
-    /** The tab that opened each tab the driver followed, to go back to when that one closes. */
-    const openers = new Map<string, string>();
+    /** The tab that opened each tab the driver followed, to go back to when that one closes, and its address then. */
+    const openers = new Map<string, { targetId: string; url: string | undefined }>();
     /** Whether the last run moved to another tab (movedTab). */
     let movedTab = false;
     try {
@@ -105,14 +121,14 @@ export function cdpDriver(): DriverFactory<PageDriver> {
       for (const t of tabs) seen.add(t.targetId);
       let next = opened?.targetId;
       if (!next && !tabs.some((t) => t.targetId === page.targetId)) {
-        const back = openers.get(page.targetId);
-        next = tabs.find((t) => t.targetId === back)?.targetId ?? tabs.at(-1)?.targetId ?? (await blankTab(cdp));
+        const opener = openers.get(page.targetId)?.targetId;
+        next = tabs.find((t) => t.targetId === opener)?.targetId ?? tabs.at(-1)?.targetId ?? (await blankTab(cdp));
         seen.add(next);
       }
       if (!next) return undefined;
       const old = page;
       page = await Page.attach(cdp, next);
-      if (opened) openers.set(next, old.targetId);
+      if (opened) openers.set(next, { targetId: old.targetId, url: tabs.find((t) => t.targetId === old.targetId)?.url });
       ax.forget();
       await cdp.send("Target.detachFromTarget", { sessionId: old.sessionId }).catch(() => undefined);
       await ax.settle({ capMs: 3000 }).catch(() => undefined);
@@ -121,9 +137,22 @@ export function cdpDriver(): DriverFactory<PageDriver> {
       return `[tab] ${now}: ${targetInfo.url}.`;
     };
 
-    /** The latest snapshot's ids hold: there is one, the page still shows its document, and every id is in it. */
-    const check = async (actions: RunAction[], checked = false) => {
-      if (actions.every((a) => a.op === "goto")) return;
+    /** The address of the tab that opened the driven one: as it is now, or as it was when the driver left it. */
+    const openerUrl = async (): Promise<string | undefined> => {
+      const tabs = await tabsOf(cdp);
+      const followed = openers.get(page.targetId);
+      const opener = followed?.targetId ?? tabs.find((t) => t.targetId === page.targetId)?.openerId;
+      return tabs.find((t) => t.targetId === opener)?.url ?? followed?.url;
+    };
+
+    /** The actions are ones the driver takes, and the latest snapshot's ids hold: there is one, the page still shows its
+     *  document, and every id is in it. Actions that name no id need no snapshot. */
+    const check = async (actions: PageAction[], checked = false) => {
+      const unknown = actions.find((a) => !OPS.includes(a.op));
+      if (unknown) throw refusedError(`run takes the ops ${OPS.slice(0, -1).join(", ")} and ${OPS.at(-1)}, not ${JSON.stringify(unknown.op)}`);
+      const refusal = movesRefusal(actions);
+      if (refusal) throw refusedError(refusal);
+      if (actions.every((a) => idOf(a) === undefined)) return;
       if (!ax.hydrated || !ax.taken) throw stale(NO_HYDRATED_SNAPSHOT_ERROR);
       if (!checked) {
         // A probe the page can't answer is a navigated page; a dropped connection is said as one, not as a stale snapshot.
@@ -134,16 +163,30 @@ export function cdpDriver(): DriverFactory<PageDriver> {
         if (!now || now.doc !== ax.taken.doc) throw stale(NAVIGATED_SNAPSHOT_ERROR);
       }
       for (const action of actions) {
-        if (action.op === "goto") break; // what follows a goto is on the next page: its ids are checked when it runs
+        if (action.op === "goto" || action.op === "back") break; // what follows is on another page: its ids are checked when it runs
+        const id = idOf(action);
+        if (id === undefined) continue;
         try {
-          ax.nodeOf(action.id);
+          ax.nodeOf(id);
         } catch {
-          throw stale(staleSnapshotIdError(action.id));
+          throw stale(staleSnapshotIdError(id));
         }
       }
     };
 
-    const runOne = async (action: RunAction): Promise<string> => {
+    /** An action that puts the agent's input into the page, told to the host's send watch (DriverOptions.input) for as long
+     *  as it runs. */
+    const asInput = async (act: () => Promise<string>): Promise<string> => {
+      const end = options?.input?.();
+      try {
+        return await act();
+      } finally {
+        end?.();
+      }
+    };
+
+    const runOne = async (action: PageAction, signal: AbortSignal | undefined): Promise<string> => {
+      const driven = { cdp, page, ax, signal };
       switch (action.op) {
         case "goto": {
           const before = await ax.probe().catch(() => undefined);
@@ -154,19 +197,23 @@ export function cdpDriver(): DriverFactory<PageDriver> {
           return `[ok] goto ${action.url} -> ${await ax.change(before, settled.probe)}`;
         }
         case "click":
-          return ax.click(action.id);
+          return asInput(() => ax.click(action.id));
         case "hover":
           return ax.hover(action.id);
         case "fill":
-          return ax.fill(action.id, action.value);
+          return asInput(() => ax.fill(action.id, action.value));
         case "type":
-          return ax.type(action.id, action.text, action.delay);
+          return asInput(() => ax.type(action.id, action.text, action.delay));
         case "press":
-          return ax.press(action.id, action.key);
+          return asInput(() => ax.press(action.id, action.key));
         case "select":
-          return ax.select(action.id, action.values);
-        default:
-          throw refusedError(`run takes the ops goto, click, hover, fill, type, press and select, not ${JSON.stringify((action as { op?: unknown }).op)}`);
+          return asInput(() => ax.select(action.id, action.values));
+        case "scroll":
+          return scroll(driven, action, action.id ? ax.nodeOf(action.id) : undefined);
+        case "wait":
+          return wait(driven, action.seconds);
+        case "back":
+          return back(driven, openerUrl);
       }
     };
 
@@ -178,15 +225,16 @@ export function cdpDriver(): DriverFactory<PageDriver> {
         return moved ? `${moved}\n${shot}` : shot;
       },
 
-      run: async ({ code, actions, checked, rest: after = 0 }) => {
+      run: async ({ code, actions, checked, rest: after = 0, signal: stop }: Parameters<CdpPageDriver["run"]>[0]) => {
         movedTab = false;
         if (code !== undefined) throw refusedError(CDP_CODE_REFUSED);
-        if (!actions?.length) throw refusedError("run requires exactly one of code or actions");
+        if (!actions?.length) throw refusedError(RUN_NEEDS_ACTIONS);
         await check(actions, checked === true);
         const lines: string[] = [];
         for (const [i, action] of actions.entries()) {
           try {
-            lines.push(await runOne(action));
+            throwIfStopped(stop);
+            lines.push(await runOne(action, stop));
           } catch (error) {
             // An id after a goto in the same run names nothing of the new page: a stale snapshot.
             if (error instanceof UnknownIdError) throw stale(staleSnapshotIdError(error.id));
@@ -262,4 +310,5 @@ export function cdpDriver(): DriverFactory<PageDriver> {
       },
     };
   };
+  return Object.assign(open, { actionsOnly: true as const });
 }

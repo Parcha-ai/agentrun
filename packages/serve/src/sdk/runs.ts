@@ -13,6 +13,8 @@ import { uuidv7 } from "../ids.js";
 import { launchBody, type RunLaunch } from "../run-launch.js";
 import { learningStartFor, type StartDeps } from "../runs-over-store.js";
 import { labelsIssues, labelsOf } from "../run-labels.js";
+import { isTerminalStatus } from "../run-status.js";
+import { isFinalRunState } from "../store/run-states.js";
 import { chooseWorkflows, inLearningQueue, type LearnedWorkflow, seedAt, secretsShown } from "../learning.js";
 import { INSTRUCTION_EVIDENCE_BYTES } from "../native/instructions.js";
 import { CLI_POLICY_BYTES } from "../cli-learning/policy.js";
@@ -632,7 +634,7 @@ export class SdkRuns {
   }
   private async writable(runId: string): Promise<void> {
     const run = await this.store.runs.get(runId);
-    if (!run || ["ended", "stopped", "failed"].includes(run.state))
+    if (!run || isFinalRunState(run.state))
       throw new ApiError("not_continuable", "This SDK run has ended.");
     if ((await sdkInbox(this.store, runId)).expires_at < Date.now())
       throw new ApiError("not_continuable", "This SDK run expired.");
@@ -771,7 +773,7 @@ export class SdkRuns {
       refuse("An observed seed requires pinned owner corrections and the matching revision from this prompt window receipt.");
     if (body.evidence_complete !== undefined && typeof body.evidence_complete !== "boolean")
       refuse("evidence_complete must be a boolean.");
-    if (!["completed", "failed", "cancelled"].includes(String(body.status)))
+    if (!isTerminalStatus(String(body.status)))
       refuse("SDK completion status is completed, failed or cancelled.");
     if (launch.cli_learning && body.session_id !== undefined && body.session_id !== launch.cli_learning.session_id)
       refuse("The completion session_id must match this CLI prompt window.");

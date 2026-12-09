@@ -23,7 +23,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { agent, answerFlow, client, FAUX, flowAgent, follow, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, relaySigningCanary, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
+import { agent, answerFlow, client, FAUX, flowAgent, follow, EMAIL_HOOK_URL, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, relaySigningCanary, printed, responsesEndpoint, runDir, scratch, WEBHOOK_URL } from "./support.mjs";
 import { client as pgClient, PG_URL, postgresOnly } from "./store-target.mjs";
 import { CANARY as JEV_CANARY } from "./fixtures/faux-jev.mjs";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
@@ -162,7 +162,7 @@ function canaries() {
   // canary: the canary is base64url, padded to a key's length. The launch hook's is a whsec_ one holding its canary.
   // The relay signing key's is an Ed25519 PEM led by its canary.
   const sealKey = (value) => (assert.ok(value.length <= 43, value), value.padEnd(43, "k"));
-  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
+  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_EMAIL_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
 }
 
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
@@ -180,7 +180,7 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
   mkdirSync(tmp);
   // The seal key the launcher makes when none is given goes in the test's own config directory, never the user's. The
   // launch hook's secret takes its URL beside it.
-  const hook = env.AGENTRUN_LAUNCH_HOOK_SECRET ? LAUNCH_HOOK_URL : {};
+  const hook = { ...(env.AGENTRUN_LAUNCH_HOOK_SECRET ? LAUNCH_HOOK_URL : {}), ...(env.AGENTRUN_EMAIL_HOOK_SECRET ? EMAIL_HOOK_URL : {}), ...(env.AGENTRUN_WEBHOOK_SECRET ? WEBHOOK_URL : {}) };
   const child = spawn(LAUNCHER, typeof args === "function" ? await args(data) : ["--data", data, "--port", "0", ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, XDG_CONFIG_HOME: join(dir, "config"), ...hook, ...env, TMPDIR: tmp } });
   // Whether the launcher's pid is still its own: once it exits and Node reaps it, that number, and so its group's id, can
   // be given to another process (on this box the PIDs wrap in minutes under test load, so another lane's), and a kill of
@@ -569,7 +569,7 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   // so a run on OpenAI's model gets OpenAI's key, unless the same row is a tool key's that unlocks none of its tools.
   const onOpenaiOf = () => revision("agentic", { instructions: "Answer.", tools: [], model: "openai/gpt-6.1-sol" });
   const { TOOL_KEYS: ROWS } = await import("../dist/tool-keys.js");
-  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["fal", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"], ["onepassword", "vault"]]);
+  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["fal", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["google", "model"], ["xai", "model"], ["deepseek", "model"], ["openrouter", "model"], ["onepassword", "vault"]]);
   // The vault row's field (1Password's token) is the server's alone: no run of any revision is handed it.
   assert.ok(!(await secretsOf(onOpenaiOf(), ROWS)).includes("OP_SERVICE_ACCOUNT_TOKEN"));
   const onOpenai = onOpenaiOf();

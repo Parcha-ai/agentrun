@@ -11,9 +11,9 @@ import { fileURLToPath } from "node:url";
 import { strictOptions } from "./strict-options.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { resolveHarness } = await import("../dist/runner/adapters/index.js");
 const { facts } = await import("../dist/harness-opencode/facts.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
+const { productionCliHarness } = await import("./production-cli-adapter.mjs");
 
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
 const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
@@ -67,9 +67,12 @@ export function hostTools(tools) {
 /** Every session this module's adapters opened and nobody closed yet: a crash case freezes its loop in-process, so that
  *  session's OpenCode and model proxy keep running; a test file closes these at its end. */
 export const openSessions = new Set();
+const harnesses = new Set();
 const dirs = [];
 export async function closeOpenSessions() {
   for (const session of [...openSessions]) await session.close().catch(() => undefined);
+  for (const harness of [...harnesses]) await harness.close().catch(() => undefined);
+  harnesses.clear();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
 
@@ -99,22 +102,28 @@ export function openCodeSpec(setup, options = {}) {
   const { script, tools, hooks, agentId, endOfRun } = setup;
   const sessionsDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-opencode-conformance-"));
   dirs.push(sessionsDir);
-  const harness = resolveHarness("opencode");
-  return async (_claim, run) => ({
-    ...(agentId ? { agentId } : {}),
-    ...(endOfRun ? { endOfRun } : {}),
-    adapter: tracked(await harness.adapter(
-      { run, model: MODEL, provider: { origin: "https://provider.invalid", credential: () => `not-a-secret-${"x"}` }, price: options.price ?? (() => 0), sessionsDir, fetch: options.fetch ?? scriptedResponses(script, options.requests) },
-      { standIn: { command: process.execPath, args: [STAND_IN] } },
-    )),
-    facts,
-    record: harness.record,
-    session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
-    input: "Follow the script.",
-    runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    hooks,
-    gate: (call) => (tools[call.tool]?.ask ? "ask" : "allow"),
-  });
+  return async () => {
+    const harness = await productionCliHarness("opencode", {
+      model: MODEL,
+      sessionsDir,
+      fetch: options.fetch ?? scriptedResponses(script, options.requests),
+      price: options.price ?? (() => 0),
+      standIn: { command: process.execPath, args: [STAND_IN] },
+    });
+    harnesses.add(harness);
+    return {
+      ...(agentId ? { agentId } : {}),
+      ...(endOfRun ? { endOfRun } : {}),
+      adapter: tracked(harness.adapter),
+      facts,
+      record: harness.record,
+      session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
+      input: "Follow the script.",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+      hooks,
+      gate: (call) => (tools[call.tool]?.ask ? "ask" : "allow"),
+    };
+  };
 }
 
 /** The subject the suite runs: OpenCode through the runner. The runner process the process cases start is no test
@@ -122,7 +131,7 @@ export function openCodeSpec(setup, options = {}) {
 export const openCodeSubject = {
   name: "opencode through the runner",
   createLoop: (setup) => createAdapterLoop(openCodeSpec(setup), { restartLimit: MAX_RESTARTS }),
-  // What its adapter declares (steer false, rerunsStarted false, recoversCutAnswers 0): the suite derives the cases those
+  // What its adapter declares (steer false, recoversCutAnswers 0): the suite derives the cases those
   // rule out.
   facts,
   unsupported: {

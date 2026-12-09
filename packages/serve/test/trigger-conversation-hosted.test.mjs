@@ -5,10 +5,13 @@
 // A server with no hook delivers as before.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
-import { asOwner, client, follow, launchFor, serve, withEnv } from "./support.mjs";
+import { openStore } from "../dist/store/index.js";
+import { asOwner, client, follow, launchFor, scratch, serve, withEnv } from "./support.mjs";
+import { REQUESTS_ENV, notedRequests } from "./fixtures/faux-requests.mjs";
 import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
 
 const { BEHIND_EARLIER } = await import("../dist/triggers.js");
@@ -152,7 +155,11 @@ test("a message the host took for a conversation's completed run is delivered to
     }
     return answerJson(res, 202, {});
   });
-  const served = await serve(t, { triggerClock: clock, launchHook: { url: hook.url, secret } });
+  let writeAt;
+  const served = await serve(t, {
+    triggerClock: clock, launchHook: { url: hook.url, secret },
+    openStore: (options) => openStore({ ...options, now: () => writeAt ?? Date.now() }),
+  });
   api = served.api;
   await made(api, "threads");
   const created = await api("POST", "/triggers", conversational("threads"));
@@ -164,20 +171,71 @@ test("a message the host took for a conversation's completed run is delivered to
 
   // The host takes the next event for the completed run; before it delivers, the owner turns conversations off.
   const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
-  await firingOnce(api, id, next.body.key, (f) => f.status === "sent", "the host took the message");
+  const pending = await firingOnce(api, id, next.body.key, (f) => f.status === "sent" && f.start_by, "the host took the message");
   const hand = handOf(hook, next.body.key);
   assert.equal(hand.sent.conversation, THREAD);
   const off = await api("PATCH", `/triggers/${id}`, { source: { kind: "webhook", conversation: false } });
   assert.equal(off.status, 200, JSON.stringify(off.body));
 
   // Its delivery keeps the conversation it was handed with: the completed run opens again with the message.
-  const delivered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  // The host checked in its window, while the store's write now sees a time after that window.
+  writeAt = Date.parse(pending.start_by) + 1;
+  const delivered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } }).finally(() => { writeAt = undefined; });
   assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
   assert.equal(delivered.body.message_id, next.body.key);
   const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
   assert.equal(saying(after.rows, "And the rollback?").length, 1);
   const kept = (await api("GET", `/triggers/${id}/firings/${next.body.key}`)).body;
   assert.deepEqual([kept.status, kept.run_id], ["sent", runId], JSON.stringify(kept));
+});
+
+test("purging a conversation's run leaves its pending host delivery unable to start a run", { timeout: 120_000 }, async (t) => {
+  const requests = join(await scratch(t), "model-requests");
+  withEnv(t, { ...SEAL, [REQUESTS_ENV]: requests });
+  const clock = fakeClock(new Date().toISOString());
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === "message") return answerJson(res, 202, {});
+    const started = await api("POST", `/agents/${sent.agent_id}/runs`, {
+      input: sent.input, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id },
+    });
+    return answerJson(res, started.status < 300 ? 202 : 500, {});
+  });
+  const faux = new URL("./fixtures/faux-gate.mjs", import.meta.url).pathname;
+  const served = await serve(t, { faux, triggerClock: clock, launchHook: { url: hook.url, secret: mintSecret() } });
+  api = served.api;
+  await made(api, "threads");
+  const created = await api("POST", "/triggers", conversational("threads"));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: signing } = created.body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "First event" }, signing);
+  assert.equal(opened.status, 202, JSON.stringify(opened.body));
+  const runId = (await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started")).run_id;
+  await follow(api, runId, ["completed"]);
+  const before = notedRequests(requests).length;
+  assert.ok(before > 0, "the opener reached the fake model");
+
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "Follow-up event" }, signing);
+  assert.equal(next.status, 202, JSON.stringify(next.body));
+  const key = next.body.key;
+  await firingOnce(api, id, key, (f) => f.status === "sent" && f.run_id === runId && f.start_by, "the host accepted a delivery");
+  assert.equal(handOf(hook, key).sent.kind, "message");
+
+  const purged = await api("DELETE", `/runs/${runId}`);
+  assert.equal(purged.status, 204, JSON.stringify(purged.body));
+  const start = await api("POST", "/agents/threads/runs", {
+    input: { content: "This host delivery must never start a run." }, trigger_firing: { trigger_id: id, firing_id: key },
+  });
+  // If a run slipped through, wait for its turn so the model count cannot win a race with the runner.
+  if (start.body?.run_id) await follow(api, start.body.run_id, ["completed"]);
+  const listed = await api("GET", "/agents/threads/runs");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.deepEqual({ status: start.status, runs: listed.body.runs.length, requests: notedRequests(requests).length - before },
+    { status: 422, runs: 0, requests: 0 });
+  assert.deepEqual(start.body.error.fields.map(({ field, reason }) => [field, reason]), [["trigger_firing.firing_id", "not_due"]]);
+  const retired = (await api("GET", `/triggers/${id}/firings/${key}`)).body;
+  assert.deepEqual([retired.status, retired.run_id, retired.start_by, retired.conversation, retired.reason],
+    ["skipped", null, undefined, undefined, "its run was deleted"]);
 });
 
 test("trigger_firing on a message is accepted only for a firing handed for that run: a message_run trigger's event is handed with its target run and no conversation; a wrong run, firing, trigger or field, or an Idempotency-Key beside it, is 422 on trigger_firing", { timeout: 120_000 }, async (t) => {

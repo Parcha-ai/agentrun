@@ -363,6 +363,9 @@ export interface ModelPort {
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
+  /** Whether the host judges this session's requests against a spend cap (ModelProxyHooks.measures): false, its model
+   *  proxy measures none of them. Absent: measured. */
+  measures?(): boolean;
   /** The host's cut of what its session's model requests carry (ModelProxyHooks.cutRequest): each string of every request
    *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
    *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
@@ -595,6 +598,9 @@ export interface AdapterFacts {
    *  input read at an allowance); `live`, the harness's own live search, booked per call. None: it has no search of
    *  its own. */
   readonly webSearch?: "native" | "live";
+  /** Why its own search (`webSearch`) is not offered to `model` (the run's model as the host names it), in a sentence;
+   *  undefined where it is. A host never picks that search for such a model. Absent: offered on every model. */
+  readonly webSearchOff?: (model: string) => string | undefined;
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host offers no

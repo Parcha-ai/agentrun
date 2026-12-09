@@ -3,8 +3,34 @@
 // (memoryWalks), --faux's desktops ranked by a table of the test's own (the
 // mcpRouteTable seam, dated from now so no pass ages out), and the runner's claim-time computer (computerForClaim): a
 // fake computer over a scratch folder, or a capacity refusal for the provider the test names, so nothing is rented.
+import assert from "node:assert/strict";
 import { scratch, serve } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+
+/** One JSON-RPC message at a time to `server`'s MCP endpoint, with its token (mcp-computers.test.mjs, mcp-code.test.mjs). */
+export function mcpClient(server) {
+  let id = 0;
+  const request = async (method, params) => {
+    const sent = ++id;
+    const res = await fetch(`${server.baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${server.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: sent, method, ...(params === undefined ? {} : { params }) }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, `${method}: ${JSON.stringify(body)}`);
+    assert.equal(body.id, sent);
+    return body;
+  };
+  /** A tool's result; `ok` false expects an error result (isError). */
+  const tool = async (name, args, { ok = true } = {}) => {
+    const { result, error } = await request("tools/call", { name, arguments: args });
+    assert.equal(error, undefined, `${name}: ${JSON.stringify(error)}`);
+    assert.equal(Boolean(result.isError), !ok, `${name}: ${JSON.stringify(result)}`);
+    return result;
+  };
+  return { request, tool };
+}
 
 const { capacityEnd } = await import("../dist/computer-capacity.js");
 
@@ -22,8 +48,9 @@ export function tableNow() {
 }
 
 /** The runner's claim-time computer: a capacity refusal for each provider in `full` (nothing made), else a fake desktop
- *  over a scratch folder, counted, its release seen. `opened` counts the computers made, by provider. */
-export function claimSeam(root, { full = [] } = {}) {
+ *  over a scratch folder, counted, its release seen. `opened` counts the computers made, by provider. `port`, when
+ *  given, is the claim's port (ClaimComputer.port: its provider's tunnel), as a provider's computer has it. */
+export function claimSeam(root, { full = [], port } = {}) {
   const seam = { opened: {}, released: [], boxes: [] };
   seam.computerForClaim = async (launch, store) => {
     const revision = await store.agents.revision(launch.revisionId);
@@ -32,7 +59,7 @@ export function claimSeam(root, { full = [] } = {}) {
     const box = fakeComputer(root, { exec: ({ argv }) => ({ exitCode: 0, stdout: Buffer.from(`ran ${argv.join(" ")}\n`), stderr: new Uint8Array(0), timedOut: false, truncated: false }) });
     seam.boxes.push(box);
     seam.opened[setting.provider] = (seam.opened[setting.provider] ?? 0) + 1;
-    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, release: async () => void seam.released.push(launch.runId) };
+    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, ...(port ? { port } : {}), release: async () => void seam.released.push(launch.runId) };
   };
   return seam;
 }

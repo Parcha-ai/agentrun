@@ -166,9 +166,10 @@ func TestListenerGateNamesWhyTheHostCantHold(t *testing.T) {
 	}
 }
 
-// listeningHelper is TestHelper's `listening JAIL MARKER`: on this thread, no_new_privs and a filter with a listener
-// held open, then the jail's pane, this process its caller, running this test binary (static: it reads nothing but
-// itself, which the jail adds to its read set; a pane never reads /) to write MARKER; it exits as the jail does.
+// listeningHelper is TestHelper's `listening JAIL MARKER [network-only]`: on this thread, no_new_privs and a filter with
+// a listener held open, then the jail's pane, this process its caller, running this test binary (static: it reads
+// nothing but itself, which the jail adds to its read set; a pane never reads /) to write MARKER; it exits as the jail
+// does. With network-only, a network-only pane.
 func listeningHelper(args []string) int {
 	runtime.LockOSThread()
 	err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
@@ -185,8 +186,11 @@ func listeningHelper(args []string) int {
 		return 3
 	}
 	// Started from this locked thread, the jail has the filter too.
-	cmd := exec.Command(args[0], "pane", "--parent", strconv.Itoa(os.Getpid()), "--write", filepath.Dir(args[1]),
-		"--", self, "-test.run=^TestHelper$", "--", "touch", args[1])
+	pane := []string{"pane", "--parent", strconv.Itoa(os.Getpid()), "--write", filepath.Dir(args[1])}
+	if len(args) > 2 && args[2] == "network-only" {
+		pane = []string{"pane", "--network-only", "--parent", strconv.Itoa(os.Getpid())}
+	}
+	cmd := exec.Command(args[0], append(pane, "--", self, "-test.run=^TestHelper$", "--", "touch", args[1])...)
 	cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdout, os.Stderr, []string{}
 	err = cmd.Run()
 	var exit *exec.ExitError
@@ -381,7 +385,7 @@ func TestAFailedListenerEndsThePane(t *testing.T) {
 	var said bytes.Buffer
 	var mu sync.Mutex
 	died := make(chan struct{})
-	go servePaneSockets(p[0], lockedWriter{&mu, &said}, died) // a pipe: RECV answers ENOTTY
+	go servePaneSockets(p[0], nil, lockedWriter{&mu, &said}, died) // a pipe: RECV answers ENOTTY
 	select {
 	case <-died:
 	case <-time.After(5 * time.Second):
@@ -459,7 +463,7 @@ func BenchmarkPaneSocket(b *testing.B) {
 		go func() {
 			runtime.LockOSThread()
 			tid <- syscall.Gettid()
-			servePaneSockets(<-listeners, os.Stderr, make(chan struct{}))
+			servePaneSockets(<-listeners, nil, os.Stderr, make(chan struct{}))
 		}()
 		jail := <-tid
 		var before, after uint64
@@ -510,11 +514,11 @@ func schedNs(b *testing.B, tid int) uint64 {
 // jail (the port rule alone), and answers every other call as the held filter does.
 func TestThePortRuleFilterDiffersInTCPSocketsAlone(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
-		held, err := paneFilter(a, self, true)
+		held, err := paneFilter(a, self, netHeld)
 		if err != nil {
 			t.Fatal(err)
 		}
-		portRule, err := paneFilter(a, self, false)
+		portRule, err := paneFilter(a, self, netPortRule)
 		if err != nil {
 			t.Fatal(err)
 		}

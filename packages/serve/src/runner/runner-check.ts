@@ -28,13 +28,15 @@ import { HARNESS_MODULES_SETTING, HARNESS_RECIPES_SETTING } from "../harness-tab
 import { GATEWAY_IDS_ENV } from "../model-gateway.js";
 import { HARNESS_MODEL_ENV } from "../harness.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
-import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
+import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, relayKeyWords, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
 import { durationMs } from "../print.js";
 import { SchemaVersionUnknown, type Settings, type Store, StoreAwaitsServer } from "../store/store.js";
 import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
+import { EMAIL_HOOK_SECRET_ENV } from "../email-hook.js";
+import { WEBHOOK_SECRET_ENV } from "../webhooks.js";
 
 /** The store.settings key a server keeps the names of its run-facing environment under at each start: `{ v: 1, names }`. */
 export const RUN_ENV_KEY = "server.run_env";
@@ -43,7 +45,7 @@ export const STORE_URL_ENV = "AGENTRUN_STORE_URL";
 const POOL_SIZE_ENV = "AGENTRUN_STORE_POOL_SIZE";
 
 /** The server's own secrets: never a runner's (runner/main.ts RUNNER_ONLY keeps them from its runs, too). */
-const SERVER_ONLY: readonly string[] = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV];
+const SERVER_ONLY: readonly string[] = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", LAUNCH_HOOK_SECRET_ENV, EMAIL_HOOK_SECRET_ENV, WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV];
 /** Names that are neither the server's run-facing environment nor the runner's: its own store and key (checked on their
  *  own), the server's secrets, and a client's address of the server. */
 const NOT_RUN_FACING = new Set([...SERVER_ONLY, STORE_URL_ENV, SEAL_KEY_ENV, "AGENTRUN_BASE_URL"]);
@@ -297,13 +299,15 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
   return rows;
 }
 
-/** AGENTRUN_RELAY_PUBLIC_KEY's row, where it is set: ok where it is an Ed25519 public key (this runner then takes the
- *  server's signed proofs alone), bad where it is not, or is a private key (live-reach.ts relayCheckOf). Never the key. */
+/** AGENTRUN_RELAY_PUBLIC_KEY's row, where it is set: ok, with how many keys and their types, where it holds Ed25519 or
+ *  ML-DSA-65 public keys (this runner then takes the server's signed proofs alone), bad where live-reach.ts relayCheckOf
+ *  refuses it (a private key among them, text outside the PEM blocks, a key held twice, too many). Never a key. */
 function relayPublicKeyRow(env: NodeJS.ProcessEnv): CheckRow | undefined {
   if (!env[RELAY_PUBLIC_KEY_ENV]?.trim()) return undefined;
   try {
-    relayCheckOf(env, Buffer.alloc(32));
-    return { state: "ok", name: RELAY_PUBLIC_KEY_ENV, why: "an Ed25519 public key: this runner takes the server's signed proofs alone, and refuses an HMAC proof" };
+    const keys = relayCheckOf(env, Buffer.alloc(32)).publicKeys ?? [];
+    const held = `${keys.length} public key${keys.length === 1 ? "" : "s"} (${keys.map(relayKeyWords).join(", ")})`;
+    return { state: "ok", name: RELAY_PUBLIC_KEY_ENV, why: `${held}: this runner takes the server's signed proofs under ${keys.length === 1 ? "it" : "any of them"} alone, and refuses an HMAC proof` };
   } catch (error) {
     if (error instanceof RelayKeyRefused) return { state: "bad", name: RELAY_PUBLIC_KEY_ENV, why: error.message };
     throw error;

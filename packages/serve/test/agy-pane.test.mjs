@@ -73,6 +73,13 @@ async function until(check, what, ms = 60_000) {
   }
 }
 
+/** A person's terminal ends when its test does, including after a failed assertion. */
+function runTestPtyPane(t, run, options) {
+  const over = Promise.withResolvers();
+  t.after(() => over.resolve("test over"));
+  return run({ ...options, ended: over.promise });
+}
+
 test("an agy pane: its CLI's words, its driver, its agent file and its flags", () => {
   assert.equal(AGY_CLI, "agy");
   assert.deepEqual(paneIssues({ pane: "agy" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
@@ -206,7 +213,7 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
     await new Promise((resolve) => setTimeout(resolve, 300));
     input(Buffer.from("\r", "utf8"));
   };
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-3000))}\nrequests: ${JSON.stringify(model.requests.map((r) => r.responses)).slice(0, 3000)}\nlog: ${lines.slice(-30).join("\n")}`);
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
   await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -291,6 +298,9 @@ test("a fresh claim's agy pane passes the jail's probe where a jail holds: every
   // The probe held (a failed one would have thrown): the stand-in said tier B, and agy runs without the jail, saying so.
   assert.equal(session.isolation.tier, "none");
   assert.match(session.isolation.why ?? "", /the jail here would give tier B/, JSON.stringify(session.isolation));
+  // Its network stays open, in its own words: the network-only jail takes no listening socket either, so it is never
+  // probed for one.
+  assert.deepEqual(session.isolation.network, { held: false, why: "it listens, and the network-only jail takes no listening socket either" });
   assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the sandbox shell is in place before any terminal starts");
 });
 
@@ -341,7 +351,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   };
   const term = person();
   const url = `ws://127.0.0.1:${handed[0].port}`;
-  const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-3000))}\nrequests: ${JSON.stringify(model.requests).slice(0, 3000)}\nlog: ${lines.slice(-30).join("\n")}\nagy's log: ${(() => { try { return readFileSync(join(home, ".gemini", "antigravity-cli", "cli.log"), "utf8").split("\n").slice(-80).join("\n"); } catch { return "none"; } })()}`);
   // agy's prompt: its input box, ready once the agent and its MCP servers are loaded.
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
@@ -395,7 +405,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   process.kill(first.pid, "SIGTERM");
   await until(() => session.host.terminals().length === 0, "the CLI's end", 30_000);
   const view = person();
-  const again = runPtyPane({ url, token: handed[0].token, terminal: view, hello: {}, WebSocketImpl: WebSocket, pingMs: 200 });
+  const again = runTestPtyPane(t, runPtyPane, { url, token: handed[0].token, terminal: view, hello: {}, WebSocketImpl: WebSocket, pingMs: 200 });
   await shownClean(view, "the conversation shown again");
   assert.equal((await again).left, "escape");
   const [second] = session.host.terminals();
@@ -430,7 +440,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   });
   t.after(() => woken.stop());
   const back = person();
-  const wake = runPtyPane({ url: `ws://127.0.0.1:${reHanded[0].port}`, token: reHanded[0].token, terminal: back, WebSocketImpl: WebSocket, pingMs: 200 });
+  const wake = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${reHanded[0].port}`, token: reHanded[0].token, terminal: back, WebSocketImpl: WebSocket, pingMs: 200 });
   await shownClean(back, "the conversation shown after the redeploy");
   assert.equal((await wake).left, "escape");
   assert.deepEqual(argsOf(woken.host.terminals()[0].pid).slice(-2), ["--conversation", id]);
@@ -505,7 +515,7 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
     await new Promise((resolve) => setTimeout(resolve, 500));
     input(Buffer.from("\r", "utf8"));
   };
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-2000))}\nlog: ${lines.slice(-20).join("\n")}`);
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
   await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -531,7 +541,8 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   await until(() => term.written.includes(`BANG-${root}`), "the ! line's answer from the sandbox", 30_000).catch((error) => { throw fail(error); });
   // An @ path to the runner's file, and a turn that says hello.
   await type(`Hello. Read @${marker} and then say hello`);
-  await until(() => term.written.includes("Hello from the pane"), "the answer", 120_000).catch((error) => { throw fail(error); });
+  // As the screen shows it: agy may draw one line in pieces, its cursor moved between them, so the bytes need not hold it.
+  await until(async () => (await rendered(term.written)).includes("Hello from the pane"), "the answer", 120_000).catch((error) => { throw fail(error); });
 
   const sent = model.requests.map((r) => r.body).join("\n");
   assert.ok(model.requests.length > 0);
@@ -606,7 +617,7 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
   t.after(() => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-2000))}\nsent: ${JSON.stringify(sent.map((s) => ({ tools: (s.body.tools ?? []).length, roles: (s.body.messages ?? []).map((m) => m.role), last: JSON.stringify((s.body.messages ?? []).at(-1)).slice(0, 400) })))}\nlog: ${lines.slice(-20).join("\n")}`);
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
   await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -726,7 +737,7 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
   t.after(() => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   // Left at the end, or on a failure, so the attached terminal never holds the test open.
   let left = false;
   const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
@@ -810,7 +821,7 @@ for (const [what, cutParts, before] of [
   t.after(() => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   // Left at the end, or on a failure, so the attached terminal never holds the test open.
   let left = false;
   const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
@@ -880,7 +891,7 @@ test("the pinned agy's title request, sent with the first prompt beside its turn
   t.after(() => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   let left = false;
   const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
   t.after(leave);

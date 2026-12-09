@@ -24,7 +24,7 @@ const PRICE_ENV = priceEnvOf("browserbase");
  *  taking `readS`, on a `provider` browser at `price`, under `cap` (none: no cap), booked on its one ledger `paid`.
  *  `seen(at, spent, held)` runs at every moment the run can spend, with the ledger's figures: inside each call, before
  *  each model turn and after the release (its ledger steps all written). */
-async function run(t, { provider = "browserbase", price = BROWSERBASE, reads, readS = 3, thinkS = 20, cap, idleS = 180, end = "close", setup = () => {}, pump = false, options = {}, lastTurn = () => {}, after = async () => {}, cutRelease = false, seen = () => {}, bind = () => {} }) {
+async function run(t, { provider = "browserbase", price = BROWSERBASE, reads, readS = 3, thinkS = 20, cap, idleS = 180, end = "close", setup = () => {}, pump = false, options = {}, lastTurn = () => {}, after = async () => {}, cutRelease = false, seen = () => {}, bind = () => {}, ledger = {} }) {
   t.mock.timers.enable({ apis: ["Date"], now: T0 });
   const [{ BACKGROUND_CONTEXT: ctx }, { createModels }, faux, durable, { createBrowserExtension }, { FakeBackend, fakeDriver, fixturePage }] = await Promise.all([
     import("@earendil-works/chord/context"), import("@earendil-works/pi-ai/models"), import("@earendil-works/pi-ai/providers/faux"),
@@ -48,7 +48,7 @@ async function run(t, { provider = "browserbase", price = BROWSERBASE, reads, re
   const logged = [];
   const log = (line) => { logged.push(line); process.stderr.write(`agentrun-serve: ${line}\n`); };
   // A refusal's release, waited for here so its charge is billed at the moment of the refusal.
-  const spend = browserSpend(provider, price, idleS, async (conversation, context) => { releases.push(conversation.id); await browser.release(conversation, "close", context); await browser.drain(harness, context); }, log, { paid });
+  const spend = browserSpend(provider, price, idleS, async (conversation, context) => { releases.push(conversation.id); await browser.release(conversation, "close", context); await browser.drain(harness, context); }, log, { paid, ...ledger });
   const browser = createBrowserExtension({ ...options,
     provider: () => (cutRelease ? cutting : backend.provider), driver: fakeDriver(backend), evidence: { file: async () => null },
     prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge,
@@ -158,6 +158,18 @@ test("capped: what the run spent plus what it holds never passes the cap; the ca
   assert.equal(total(booked), 0.002);
   assert.ok(Math.abs(spent - 0.002) < 1e-12 && spent <= cap, `the run's ledger booked ${spent}`);
   assert.equal(paid.heldUsd(), 0, "every hold is let go once the release is booked");
+});
+
+test("capped under raises never: the browser call the cap has no room for answers the agent in words that name no raise, and the run keeps it as a paid call it went on without (Ledger.refused); nothing pauses", async (t) => {
+  const told = [];
+  const paused = [];
+  const ledger = { raises: "never", refused: async (refusal) => void told.push(refusal), pause: async (refusal) => void paused.push(refusal) };
+  const { results } = await run(t, { reads: 4, cap: 0.028, ledger });
+  const refusal = results.find((text) => text.includes("spend_cap_reached"));
+  assert.match(refusal, /this run's budget will not be raised: go on without this browser call\./, refusal);
+  assert.equal(told.length, 1, JSON.stringify(told));
+  assert.deepEqual({ ...told[0], call: typeof told[0].call }, { call: "string", provider: "browserbase", allowance: null });
+  assert.deepEqual(paused, [], "nothing paused");
 });
 
 test("capped, a session pi-browser releases itself once the run stops calling: its release's charge is booked from the reserve held for it", async (t) => {

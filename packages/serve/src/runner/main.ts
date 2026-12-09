@@ -74,7 +74,9 @@ import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
-import { type ContainerMemory, containerMemory, memoryGate, startMemoryEnder } from "./memory-pressure.js";
+import { takeHostPeers } from "./host-peers.js";
+import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, oomGroup, oomKills, oomKillTeller, startMemoryEnder } from "./memory-pressure.js";
+import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -191,7 +193,7 @@ export { runEnv };
  *  provider loader in place of the computer package's. Under --faux (the runs' environment names the faux model, as a
  *  --faux server's and a `runner --faux` give it), --faux's computers are beside them, as the server's start check
  *  reads them (server.ts computerReady): a run on the faux desktop is claimed, and its live view opened, the real way. */
-export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay"> = {}) =>
+export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}) =>
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
   computerDepsFrom({ env, store, sealKey, openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
 
@@ -219,7 +221,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   // view opened with it. A machine that dials goes to this runner's own hub, through the server's relay (`dial`, its
   // relay's: dial-relay.ts); with none, its provider refuses. A paired computer is brought onto that same hub for the run
   // (`paired`, the relay's); with none, it is refused in words.
-  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}) });
+  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), serverFacts: () => runnerFacts(env) });
   const loopback = runnerLoopback(env);
   // The operator's bound on owner-allowed private hosts (mcp-private-hosts.ts), read by every dial this runner and its
   // runs' processes make (they inherit it, runEnv): said at the start when it narrows the owner's list.
@@ -333,7 +335,9 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs.
   const opened = await store.schemaState?.().catch(() => undefined);
   if (opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
-  const memory = options.memory ?? runnerMemory(store, undefined, env, options.processMib ?? 0);
+  // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
+  // run claimed reserves what it has still to grow of its weight while it starts.
+  const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
   let runner: Runner;
   let seal: Awaited<ReturnType<typeof bootSealKey>> | undefined;
   let janitor: ReturnType<typeof startJanitor> | undefined;
@@ -708,6 +712,8 @@ export function troubleLine(name: string, event: RunnerEvent): string | undefine
  *  know, none set up yet, or one its server has yet to upgrade), or one whose runner floor rose above it while it ran
  *  (closed, its runs handed back); 1: anything else; 0: closed on a signal, or --check found a fresh heartbeat. AGENTRUN_RUNNER_NAME names it when --name does not. */
 export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessEnv = process.env, hooks: RunnerMainHooks = {}): Promise<number> {
+  // First, before this process starts anything that could inherit it: the processes the launcher started beside it.
+  await takeHostPeers(given);
   let args: ReturnType<typeof runnerArgs>;
   try {
     args = runnerArgs(argv);
@@ -836,19 +842,36 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
   // At 92% of its container's memory limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts
-  // memoryEnder): one run ended in words, before the OOM kill ends every run on it.
-  const ender = startMemoryEnder({ read: () => containerMemory(), runs: () => started.runner.endable(), write: (line) => outLine(line, null), runner: started.runner.name });
+  // memoryEnder): one run ended in words, before the OOM kill ends every run on it. Read every 5 s, every 250 ms from 75%,
+  // and at once when the kernel tells a charge that reached a limit or an OOM kill (memory.events).
+  // Where the OOM kill comes anyway, it takes a run's process, never the runner's (oom-score.ts): each run's processes
+  // score higher. Said once, with whether the kernel kills the container's every process at once (memory.oom.group),
+  // where no score keeps the runner; and each OOM kill the kernel tells after, as runner_oom_kill.
+  const events = memoryEventFiles();
+  const runnerScore = oomScoreOf();
+  const group = oomGroup();
+  const kills = oomKills();
+  console.log(logLine("runner_oom", { runner: started.runner.name, oom_score_adj: runnerScore ?? "unknown", run_oom_score_adj: runnerScore === undefined ? "unknown" : runOomScore(runnerScore), oom_group: group === undefined ? "unknown" : group ? 1 : 0, oom_kills: kills ?? "unknown", watched: events.length }));
+  const ender = startMemoryEnder({
+    read: () => containerMemory(),
+    runs: () => started.runner.endable(),
+    write: (line) => outLine(line, null),
+    runner: started.runner.name,
+    events,
+    onRead: oomKillTeller({ runner: started.runner.name, write: (line) => outLine(line, "warn") }),
+  });
   const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
   // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
-  // gave it is seen where it runs.
+  // gave it is seen where it runs, and whether its container's OOM kill takes every process in it at once
+  // (memory.oom.group 1, as Kubernetes sets on cgroup v2 since 1.28): then only the 92% end keeps the runner.
   try {
     const outdated = await runUntilSignalled(started, RUNNER_SIGNALS, () => {
       console.log(`Runner ${started.runner.name} ready: store ${started.store.kind} schema v${started.store.schema}, ${holds.loops} loops`);
-      console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness`);
+      console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness; memory.oom.group ${group === undefined ? "unknown" : group ? 1 : 0}`);
     }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`), undefined, sayStop);
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;

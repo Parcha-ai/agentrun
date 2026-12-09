@@ -43,6 +43,14 @@ export interface DaytonaSnapshotGpu {
 	type: string;
 	count: number;
 }
+/** Daytona's default snapshots, by name, each an exact type its pinned image (the snapshot) fixes the size of; a create
+ *  that names none gets the default's, 1 vCPU and 1 GiB. Source:
+ *  www.daytona.io/docs/snapshots/#default-snapshots (size catalog 12-07). */
+export const DAYTONA_SIZED_TYPES = [
+	{ name: "daytona-small", cpus: 1, memoryGb: 1, diskGb: 3 },
+	{ name: "daytona-medium", cpus: 2, memoryGb: 4, diskGb: 8 },
+	{ name: "daytona-large", cpus: 4, memoryGb: 8, diskGb: 10 },
+] as const;
 /** daytona-gpu's GPU, as GET /snapshots/daytona-gpu declares it (gpu 1, gpuType H100; 11-11). */
 export const DAYTONA_GPU_SNAPSHOT_GPU: Readonly<DaytonaSnapshotGpu> = Object.freeze({ type: "H100", count: 1 });
 /** The images a GPU computer made from GPU snapshot `snapshot` may be asked from: that snapshot, or "default", which
@@ -126,8 +134,16 @@ export const DAYTONA = defineProvider({
 	settings: [{ name: "daytonaConnect", option: "connect" }],
 	connect: "either",
 	metered: true,
+	// A sandbox's create takes no size of its own: its snapshot fixes it (daytona.ts create: the image is the snapshot).
+	// With none named, Daytona's default snapshot (1 vCPU, 1 GiB); each of its other default snapshots is an exact type
+	// among the configurations below, with its size (DAYTONA_SIZED_TYPES). An operator's own snapshot (imageEnv) has its
+	// own size, which no catalog knows. Source: www.daytona.io/docs/snapshots/#default-snapshots (size catalog 12-07).
+	sizes: { sandbox: { default: { name: "default", cpus: 1, memoryGb: 1 } } },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
+	// A port through its preview link (daytona.ts port), the sandbox made not public, so Daytona's proxy takes only
+	// requests with the link's token.
+	ports: "provider_token",
 	// No mount by default: on Daytona's hosted cloud, Archil's client (0.10.1) mounts on its container sandboxes, but
 	// nothing reads its /dev/fuse after, so the first statx of the folder hangs, on every kernel and mount shape tried
 	// (live, 11-14). An Archil mount is refused in these words, before any request. A self-hosted Daytona target whose
@@ -147,12 +163,20 @@ export const DAYTONA = defineProvider({
 	// selects dial itself, whatever daytonaConnect says: a provider on connect exec refuses kind desktop when it is made
 	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet). Both are containers, the provider's default sandbox class.
 	capabilities: [
+		// No named volumes: Daytona's mount one over object storage that the computer's user can add a file to but not
+		// delete one from (rm: Operation not permitted), nor chown, and a create naming one failed to start 2 times in 4
+		// (400 "failed to mount S3 volume"; live 12-08). That is no folder to keep a computer's work in.
 		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU },
+		...DAYTONA_SIZED_TYPES.map(({ name, ...size }) => ({ ...SANDBOX, isolation: "container" as const, type: name, image: name, size })),
 		{ ...LINUX_DESKTOP, isolation: "container", options: { kind: "desktop", connect: "dial" } },
 	],
 	defaultImage: { sandbox: DAYTONA_DEFAULT_SNAPSHOT },
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).
 	imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT",
+	// A sandbox starts from a snapshot its caller names, or one Daytona builds from a spec (daytona-bake.ts buildImage: a
+	// snapshot named by the spec's digest, its Dockerfile FROM the ref with the env and each step), found by that name
+	// once built.
+	images: { names: "the name or id of a snapshot in this Daytona account", builds: true },
 	load: () => import("../daytona.js"),
 });

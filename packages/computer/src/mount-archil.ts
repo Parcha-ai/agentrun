@@ -196,9 +196,10 @@ function preflightDrift(output: string, expectedSha: string): string[] {
 const ARCHIL_CLIENT = "/usr/bin/archil";
 /** Where the view's own archil client mounts the disk: in a folder only root enters, since a --read-only client is a
  *  shared one and may write a path no client holds. The tools reach the disk through the read-only bind at /ws alone.
- *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked whole before it listens; and
- *  probe.SocketRoots): a walk there is a walk of the whole disk over the network, which held every pane's hello past
- *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). */
+ *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked before it listens; and
+ *  probe.SocketRoots): a walk there was a walk of the whole disk over the network, which held every pane's hello past
+ *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). The
+ *  /run walk now stops at a mount that is no tmpfs or ramfs, and is bounded; the probe's walk is bounded in time. */
 const VIEW_AT = "/mnt/agentrun-view/disk";
 
 /**
@@ -314,6 +315,8 @@ export interface ArchilMountOptions {
 	/** The computers this provider lists recording a mount of the same folder (its MOUNT_LABEL), for the takeover's
 	 *  `boxGone`: every one but `self` keeps the folder held. */
 	holders?: () => Promise<Result<ComputerRef[]>>;
+	/** Whether the provider lists another server's computer holding this folder, checked before a force. */
+	otherServerHoldsFolder?: () => Promise<Result<boolean>>;
 	signal?: AbortSignal;
 }
 
@@ -333,7 +336,7 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
 	/** What the computer said, with both tokens taken out: the folder's and the view's. */
 	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
@@ -363,6 +366,11 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!again.ok) return failAs(again.error, `the run's computers, listed again right before the force, stop it, so nothing was revoked: ${again.error.message}`);
 		const late = twinsOf(again.value.kept);
 		if (late.length > 0) return fail("refused", `the run has ${late.join(", ")} at this claim's same epoch, listed right before the force: a create never forces off a computer of its own epoch, so nothing was revoked`);
+		if (otherServerHoldsFolder) {
+			const held = await otherServerHoldsFolder();
+			if (!held.ok) return failAs(held.error, `the holders of folder ${mount.folder} could not be listed, so nothing was revoked: ${scrubBoth(held.error.message)}`);
+			if (held.value) return fail("refused", `the folder ${mount.folder} is held by another server, so nothing was revoked`);
+		}
 		return ok(undefined);
 	};
 	// An agent's workspace on a workspace disk (view) is never forced: only the server's takeover (a dead box's orphaned

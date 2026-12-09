@@ -3,6 +3,7 @@
 import { backoff, LATE, MAX_RETRY_AFTER_MS, pause, RESTART_BUDGET_MS, restartWait, restarting, segmentOf, wholeMs, type Exchange } from "./http.js";
 import { AgentRunError, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, AgentRunUsage } from "./errors.js";
 import type { Run, TimelinePage } from "./operations.generated.js";
+import { isPersonWaitStatus, isTerminalStatus } from "./run-status.js";
 
 type Send = (x: Exchange) => Promise<Response>;
 
@@ -23,9 +24,6 @@ export interface FollowOptions {
   signal?: AbortSignal;
 }
 
-const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-// What moves only once a person acts: input_required (a question, the spend cap, a stopped turn) and a workflow's paused.
-const PERSON = new Set(["input_required", "paused"]);
 const MAX_WAIT_MS = 25_000; // the route's wait_ms maximum
 const IDLE_MS = 45_000; // three of the stream's 15 s keepalives missed: the connection is gone
 const LAST_READ_MS = 1_000; // the read of the run once a wait's time is up
@@ -63,7 +61,7 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
     }
     throw new AgentRunTimeout(runId, wholeMs(timeoutMs!), last);
   };
-  const ended = (status: string, final: boolean) => (TERMINAL.has(status) && final) || PERSON.has(status);
+  const ended = (status: string, final: boolean) => (isTerminalStatus(status) && final) || isPersonWaitStatus(status);
   try {
     for (let first = true; ; first = false) {
       const left = deadline - Date.now();
