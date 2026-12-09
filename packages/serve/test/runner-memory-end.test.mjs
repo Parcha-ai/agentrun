@@ -254,7 +254,9 @@ test("memory end moves distinguish measuring, blocked and both cooldowns", async
   assert.equal(moveMemoryEnd(ending, { ...complete, baseline: { ...baseline } }), undefined, "another end cannot settle this choice");
   assert.deepEqual(moveMemoryEnd(walked, { ...high, keepWalk: true }), walked);
   assert.deepEqual(moveMemoryEnd(measured, { ...sample, used: 900 }), measured, "the third sample cannot count");
-  assert.deepEqual(moveMemoryEnd(freed, elapsed), { kind: "measuring", baseline, reads: 2, lowest: 930 }, "half freed opens the pace");
+  const released = moveMemoryEnd(freed, elapsed);
+  assert.deepEqual(released, { kind: "measuring", baseline, reads: 2, lowest: 930 }, "half freed opens the pace");
+  assert.equal(moveMemoryEnd(released, elapsed), undefined, "the same end releases its pace once");
 });
 
 test("a second end is paced from the first's end, not its start: an end that took two minutes leaves a minute before the next", async () => {
@@ -275,6 +277,30 @@ test("a second end is paced from the first's end, not its start: an end that too
   clock.now = 120_000 + 60_000;
   await it.check();
   assert.equal(ended.length, 2);
+});
+
+test("a clock rollback can put an untaken end back within its pace", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  let pct = 99;
+  let reads = 0;
+  const { it } = ender({
+    memory: () => { reads += 1; return at(pct); },
+    runs: [run("run-a", 10, ended, undefined, false)], rows: procs([11, 10, 120]), clock,
+  });
+  await it.check();
+  clock.now = MEMORY_END_PACE_MS;
+  pct = 91.9;
+  await it.check();
+  assert.equal(reads, 2);
+  clock.now -= 1;
+  pct = 99;
+  await it.check();
+  assert.equal(reads, 2, "a clock rollback below the deadline holds the next read");
+  assert.equal(ended.length, 1);
+  clock.now += 1;
+  await it.check();
+  assert.equal(ended.length, 2, "the next end can be selected at the deadline");
 });
 
 test("an end that throws still lets the next come, paced from it", async () => {
