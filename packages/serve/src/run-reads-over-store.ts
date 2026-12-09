@@ -246,12 +246,10 @@ export async function runBrowserState(store: RunReadsStore, runId: string, deps:
   const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   const plane = launch?.plane as Plane | undefined;
   // The run's kept browser plane, or Browserbase where its revision grants the tool and the launch named no plane (a run
-  // from before the plane). None means the run has no browser: where it would have had one by default, its start kept why
-  // (default-tools.ts), and that is the reason.
+  // from before the plane). None means the run has no browser.
   const kept = plane?.browser ?? ((await grantsBrowser(store, run.revisionId)) ? "browserbase" : undefined);
   const browser = kept === undefined ? undefined : recheckPlane({ browser: kept }, deps.env).browser;
-  const leftOut = launch?.toolsLeftOut?.find((one) => one.tool === "browser")?.why;
-  if (browser === undefined || isUnavailable(browser)) return { state: "off", reason: browser === undefined ? (leftOut ?? "this run's agent has no browser tool") : whyUnavailable(browser) };
+  if (browser === undefined || isUnavailable(browser)) return { state: "off", reason: browser === undefined ? "this run's agent has no browser tool" : whyUnavailable(browser) };
   return { state: "none" };
 }
 

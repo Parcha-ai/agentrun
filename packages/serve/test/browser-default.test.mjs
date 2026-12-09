@@ -15,9 +15,9 @@ import { agent, answerFlow, follow, linkHarnesses, scratch, serve, withEnv } fro
 
 const { BY_DEFAULT, defaultTools, runRevision, runTools } = await import("../dist/default-tools.js");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
-const { runBrowserState } = await import("../dist/run-reads-over-store.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { TOOLS } = await import("../dist/tools.js");
+const { auditWriterOf } = await import("../dist/learn/audit.js");
 const { blockersOf } = await import("../dist/runnable.js");
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
@@ -93,8 +93,10 @@ test("a run's tools are its definition's and its start's defaults, each once; it
   assert.deepEqual(runTools(undefined, { defaultTools: ["browser"] }), ["browser"]);
   assert.deepEqual(runTools(["read", "browser"], { defaultTools: ["browser"] }), ["read", "browser"]);
   assert.deepEqual(runTools(["read"], undefined), ["read"]);
+  assert.deepEqual(runTools(["read"], { defaultTools: ["bash", "browser"] }), ["read", "browser"], "a launch's default is only a tool the catalog marks byDefault");
   const row = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"] } };
   assert.equal(runRevision(row, {}), row, "no default: the same revision");
+  assert.equal(runRevision(row, { defaultTools: ["bash"] }), row, "a name the catalog does not mark byDefault grants nothing");
   const once = runRevision(row, { defaultTools: ["browser"] });
   assert.deepEqual(once.body.tools, ["read", "browser"]);
   assert.deepEqual(runRevision(once, { defaultTools: ["browser"] }).body.tools, ["read", "browser"], "applied twice, the same");
@@ -102,6 +104,13 @@ test("a run's tools are its definition's and its start's defaults, each once; it
   const launch = { input: {}, title: "t", place: RUNNER, defaultTools: ["browser"], toolsLeftOut: [{ tool: "web_search", why: "words" }] };
   const read = readLaunchBody(JSON.parse(JSON.stringify(launchBody(launch))));
   assert.deepEqual([read.defaultTools, read.toolsLeftOut], [["browser"], [{ tool: "web_search", why: "words" }]]);
+});
+
+test("a run given the browser by default is never audited: the audit's writer check reads the run's tools, and the browser writes", () => {
+  const revision = { body: { instructions: "Answer.", tools: ["read", "web_fetch"] }, mcpPin: null };
+  assert.equal(auditWriterOf(revision), undefined, "its definition alone only reads");
+  assert.equal(auditWriterOf(revision, {}), undefined, "a run given no default only reads");
+  assert.equal(auditWriterOf(revision, { defaultTools: ["browser"] }), "browser", "a run given the browser can act on a live page");
 });
 
 // ---- the run's start, through the API -------------------------------------------------------------------------------
@@ -148,8 +157,10 @@ test("through the API: with no browser key the run starts all the same, without 
   assert.equal(body.plane?.browser, undefined, "no browser in its plane");
   assert.deepEqual(body.tools_left_out.map((one) => one.tool), ["browser"]);
   assert.match(body.tools_left_out[0].why, NO_KEY);
-  const state = await runBrowserState(store, started.body.run_id, { env: process.env });
-  assert.deepEqual(state, { state: "off", reason: body.tools_left_out[0].why }, "the run's browser says why it has none");
+  // The served route, GET /runs/{id}/browser, says why in its start's words.
+  const browser = await api("GET", `/runs/${started.body.run_id}/browser`);
+  assert.equal(browser.status, 200, JSON.stringify(browser.body));
+  assert.deepEqual(browser.body, { state: "off", reason: body.tools_left_out[0].why }, "the run's browser says why it has none");
 });
 
 // ---- the run spec on each harness -----------------------------------------------------------------------------------

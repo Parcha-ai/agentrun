@@ -65,14 +65,14 @@ export function defaultTools(env: NodeJS.ProcessEnv, revision: DefaultOf, place:
 }
 
 /** The tools a run is granted: its definition's `tools`, then those its start gave it by default (`launch.defaultTools`),
- *  each once. */
+ *  each once. A launch's default is only ever a tool the catalog marks byDefault: any other name it holds grants nothing. */
 export const runTools = (tools: readonly string[] | undefined, launch: { readonly defaultTools?: readonly string[] } | undefined): string[] =>
-  [...new Set([...(tools ?? []), ...(launch?.defaultTools ?? [])])];
+  [...new Set([...(tools ?? []), ...(launch?.defaultTools ?? []).filter((tool) => BY_DEFAULT.includes(tool))])];
 
 /** `revision` as its run runs it: its body's `tools` the run's (runTools). The same revision where its start gave it no
  *  default; applied twice, the same as once. */
 export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[] } | undefined): R {
-  if (!launch?.defaultTools?.length) return revision;
+  if (!launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool))) return revision;
   const body = (revision.body ?? {}) as { tools?: readonly string[] };
   return { ...revision, body: { ...body, tools: runTools(body.tools, launch) } };
 }
