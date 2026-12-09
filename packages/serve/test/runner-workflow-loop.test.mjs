@@ -91,7 +91,7 @@ async function runToTerminal(store, claim, { workflow, input }) {
 /** A loop whose first model node signals when it has started (so a test waits on an event, not a poll) and then holds until
  *  its signal aborts (a cancel), after which — if run again on a resume — it runs for real. `control.started` resolves on
  *  the node's start; `control.held` is shared across claims so a resumed run completes. */
-function heldNodeLoop(store, workflow, input, control, signal = new AbortController().signal) {
+function heldNodeLoop(store, workflow, input, control, signal = new AbortController().signal, options = {}) {
   const specOf = async () => {
     const { models, byTier } = await runModels({ [FAUX_ENV]: FAUX }, undefined, ["default"]);
     return {
@@ -119,7 +119,46 @@ function heldNodeLoop(store, workflow, input, control, signal = new AbortControl
       },
     };
   };
-  return createWorkflowLoop(specOf)({ redact: heldRedactor((text) => text), journal: (claim) => store.journal(claim), flush: () => store.flush(), signal });
+  const { redact = (text) => text, ...loopOptions } = options;
+  return createWorkflowLoop(specOf, loopOptions)({ redact: heldRedactor(redact), journal: (claim) => store.journal(claim), flush: () => store.flush(), signal });
+}
+
+const coded = (code) => Object.assign(new Error("provider secret-value"), { code });
+
+function pauseBoundaryLoop(store, workflow, control, options) {
+  const specOf = async () => {
+    const { models, byTier } = await runModels({ [FAUX_ENV]: FAUX }, undefined, ["default"]);
+    return {
+      models, workflow, input: { question: "What is six times seven?" }, tools: [], agentId: "agent-1", revisionId: "rev-1",
+      build: (hooks) => {
+        const nodes = nodeRunner({ agent: (node) => ({ model: byTier.get(node.tier ?? "default"), extensions: [], tools: [] }) });
+        return {
+          extensions: [nodes.extension],
+          host: { run: ({ runtime, context }) => {
+            const runNode = nodes.on(taskScope(runtime), context).runNode;
+            return { durableNodes: true, adapters: { runNode: async (params) => {
+              control.started.resolve();
+              await control.first.promise;
+              const paused = hooks.paused();
+              control.checked.resolve(paused);
+              if (paused) { void hooks.pause(); throw new Error("Paused."); }
+              return runNode(params);
+            } } };
+          } },
+        };
+      },
+    };
+  };
+  const { redact = (text) => text, ...loopOptions } = options;
+  return createWorkflowLoop(specOf, loopOptions)({ redact: heldRedactor(redact), journal: (claim) => store.journal(claim), flush: () => store.flush(), signal: new AbortController().signal });
+}
+
+function warningsOf(t) {
+  const lines = [];
+  const warn = console.warn;
+  console.warn = (...args) => lines.push(args.join(" "));
+  t.after(() => (console.warn = warn));
+  return lines;
 }
 
 test("the runner picks the workflow loop for a workflow revision, not an agentic one", () => {
@@ -168,6 +207,96 @@ test("a plain stop ends the run stopped, in the person's words", async (t) => {
   assert.equal((await store.runs.get("run-1")).summary, "stopped by a person");
   const rows = await store.commands("run-1", 0);
   assert.equal(rows.find((row) => row.id === stop.id).takenAt !== null, true, "the stop row is taken");
+});
+
+test("a rejected cancel handover is a failed task attempt, not an absent task, while the claim fallback stays unchanged", async (t) => {
+  const lines = warningsOf(t);
+  const { store, claim, workflow } = await claimedWorkflow(t);
+  const nodeStarted = Promise.withResolvers();
+  const asked = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const workflowsOf = (host) => {
+    const real = createWorkflowExtension(host);
+    return { ...real, stop: async (...args) => {
+      if (args[2] !== "cancel") return real.stop(...args);
+      asked.resolve();
+      await answer.promise;
+      throw coded("WORKFLOW_STOP_FAILED");
+    } };
+  };
+  const loop = heldNodeLoop(store, workflow, { question: "What is six times seven?" }, { started: nodeStarted.resolve }, undefined,
+    { workflowsOf, stopHandOverMs: 0, redact: (text) => text.replaceAll("secret-value", "[redacted]") });
+  const started = loop.start(claim);
+  await nodeStarted.promise;
+  const stop = await store.command("run-1", { kind: "stop", body: {} });
+  const stopping = loop.stop({ kind: "command", commandId: stop.id });
+  await asked.promise;
+  answer.resolve();
+  assert.deepEqual(await started, { state: "interrupted" }, "the established failed-handover fallback lets the claim go");
+  await stopping;
+  const row = (await store.commands("run-1", 0)).find((one) => one.id === stop.id);
+  assert.equal(row.takenAt, null, "the next claim still receives the stop");
+  assert.ok(lines.some((line) => line.includes("stage=stop_handover") && line.includes("code=WORKFLOW_STOP_FAILED")), JSON.stringify(lines));
+  assert.doesNotMatch(lines.join("\n"), /secret-value/);
+});
+
+test("a rejected pause handover is a failed task attempt while the run still parks on the same pause row", async (t) => {
+  const lines = warningsOf(t);
+  const workflow = answerFlow();
+  const { store, claim } = await claimedWorkflow(t, workflow);
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const checked = Promise.withResolvers();
+  const asked = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const workflowsOf = (host) => {
+    const real = createWorkflowExtension(host);
+    return { ...real, stop: async (...args) => {
+      if (args[2] !== "pause") return real.stop(...args);
+      asked.resolve();
+      await answer.promise;
+      throw coded("WORKFLOW_PAUSE_FAILED");
+    } };
+  };
+  const loop = pauseBoundaryLoop(store, workflow, { first, started, checked },
+    { workflowsOf, stopHandOverMs: 0, redact: (text) => text.replaceAll("secret-value", "[redacted]") });
+  const running = loop.start(claim);
+  await started.promise;
+  const pause = await store.command("run-1", { kind: "pause", body: {} });
+  assert.deepEqual(await loop.command(pause), { taken: true });
+  first.resolve();
+  assert.equal(await checked.promise, true, "the host reached the pause boundary with the row in force");
+  await asked.promise;
+  answer.resolve();
+  assert.deepEqual(await running, { state: "parked" });
+  const row = (await store.commands("run-1", 0)).find((one) => one.id === pause.id);
+  assert.notEqual(row.takenAt, null, "the existing park still takes the pause row");
+  assert.ok(lines.some((line) => line.includes("stage=pause_handover") && line.includes("code=WORKFLOW_PAUSE_FAILED")), JSON.stringify(lines));
+  assert.doesNotMatch(lines.join("\n"), /secret-value/);
+});
+
+test("settle, Harness close and spec release failures are stage-tagged without changing a completed run", async (t) => {
+  const lines = warningsOf(t);
+  const { store, claim, workflow } = await claimedWorkflow(t);
+  const specOf = async () => ({
+    ...(await workflowSpec(workflow, { question: "What is six times seven?" })),
+    settle: async () => { throw coded("WORKFLOW_SETTLE_FAILED"); },
+    harnessReady: (harness) => {
+      const close = harness.close.bind(harness);
+      harness.close = async (...args) => { await close(...args); throw coded("WORKFLOW_CLOSE_FAILED"); };
+    },
+    release: async () => { throw coded("WORKFLOW_RELEASE_FAILED"); },
+  });
+  const loop = createWorkflowLoop(specOf)({
+    redact: heldRedactor((text) => text.replaceAll("secret-value", "[redacted]")),
+    journal: (c) => store.journal(c), flush: () => store.flush(), signal: new AbortController().signal,
+  });
+  assert.deepEqual(await loop.start(claim), { state: "ended" });
+  assert.equal((await store.runs.get("run-1")).state, "ended", "cleanup evidence does not change the run's outcome");
+  for (const [stage, code] of [["settle", "WORKFLOW_SETTLE_FAILED"], ["harness_close", "WORKFLOW_CLOSE_FAILED"], ["release", "WORKFLOW_RELEASE_FAILED"]]) {
+    assert.ok(lines.some((line) => line.includes(`stage=${stage}`) && line.includes(`code=${code}`)), `${stage}: ${JSON.stringify(lines)}`);
+  }
+  assert.doesNotMatch(lines.join("\n"), /secret-value/);
 });
 
 // The end's patch waits (up to END_PATCH_MS) on its reads after the workflow completed: a person's stop that comes then is
