@@ -1008,6 +1008,7 @@ class CliProcessTests(unittest.TestCase):
     def test_device_auth_rejects_untrusted_metadata_before_sending_any_device_code(self):
         # Extend the same auth boundary with metadata that could redirect an enrollment grant to another peer.
         peer, target = self.device_peer(), self.peer()
+        target.strict_no_follow()
         target.register("GET", "/steal")
         target.register("POST", "/steal")
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
@@ -1044,6 +1045,7 @@ class CliProcessTests(unittest.TestCase):
 
     def test_device_auth_rejects_malformed_grants_and_never_follows_provider_redirects(self):
         peer, target = self.device_peer(), self.peer()
+        target.strict_no_follow()
         target.register("GET", "/steal")
         target.register("POST", "/steal")
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
@@ -1828,6 +1830,7 @@ class CliProcessTests(unittest.TestCase):
         for failure in ["wrong_origin", "world_readable", "symlink", "redirect", "implicit_selection"]:
             with self.subTest(failure=failure):
                 peer, target = self.peer(), self.peer()
+                target.strict_no_follow()
                 target.register("GET", "/steal")
                 file = Path(self.credential(target.origin if failure == "wrong_origin" else peer.origin))
                 if failure == "world_readable":
