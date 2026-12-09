@@ -55,7 +55,7 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
     ["computers_release", { id: "run-1" }, { method: "DELETE", path: "/computers/held/run-1" }],
     // Named volumes: needs.volumes on a start, volumes=true on a ranking, and their own list and delete.
     ["computers_start", { kind: "sandbox", volumes: { "/data": "cache-1" }, idempotency_key: "job-4" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } }, headers: { "idempotency-key": "job-4" } }],
-    ["computers_providers", { kind: "sandbox", volumes: true }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", volumes: "true" } }],
+    ["computers_providers", { kind: "sandbox", volumes: true }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", volumes: "true" } }, VIEW],
     ["computers_volumes", {}, { method: "GET", path: "/computers/volumes" }],
     ["computers_volume_delete", { name: "cache-1" }, { method: "DELETE", path: "/computers/volumes/cache-1" }],
     // A push: the archive's bytes as the body, its folder, patterns (comma-joined) and force as the query.
