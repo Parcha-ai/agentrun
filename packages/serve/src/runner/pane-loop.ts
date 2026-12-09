@@ -43,6 +43,8 @@ import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { archilWorkspace } from "../workspace/archil.js";
+import { keepRepoMirror, mirrorKey } from "./repo-mirror.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
@@ -426,6 +428,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
               ...(host.githubWeb ? { web: host.githubWeb } : {}),
             };
+            // The run's repository kept as a full bare mirror at repos/<owner>/<name>.git on the workspace's disk
+            // (repo-mirror.ts): made or fetched beside the clone, never awaited by the pane, told in the runner's log. Only
+            // where Archil runs the exec: in a region with none, no mirror is kept (no computer is started for it).
+            const mirrorAt = launch.repo === undefined ? undefined : mirrorKey(launch.repo);
+            if (paneDisk !== undefined && archil !== undefined && !noExec && mirrorAt !== undefined && launch.repo !== undefined) {
+              const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
+              const mirror = archilWorkspace(archil.disk, mirrorAt, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say } });
+              void keepRepoMirror({ ...repoAccess, workspace: mirror, repo: launch.repo, signal: held.signal }).then(
+                (kept) => say(kept.ok ? `${kept.made ? "made" : "fetched"} the mirror ${mirrorAt} (${kept.branch}, ${kept.kib} KiB in ${kept.packs} packs)` : `no mirror kept at ${mirrorAt}: ${kept.why}`),
+                (error: unknown) => say(`no mirror kept at ${mirrorAt}: ${(error as Error)?.message ?? error}`),
+              );
+            }
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
               signal: held.signal,

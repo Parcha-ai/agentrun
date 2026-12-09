@@ -49,9 +49,9 @@ test("a small stdin is in the line alone: hex, decoded into the container's priv
 
 test("every exec the server hands a GitHub token header marks its stdin secret, so no Workspace ever stages it on a disk", () => {
   const src = (name) => readFileSync(new URL(`../src/runner/${name}`, import.meta.url), "utf8");
-  for (const name of ["agent-repo.ts", "pr-checkout.ts"]) {
+  for (const [name, execs] of [["agent-repo.ts", 2], ["pr-checkout.ts", 2], ["repo-mirror.ts", 1]]) {
     const calls = src(name).split("\n").filter((line) => /stdin: Buffer\.from\(`\$\{(got\.)?header\}/.test(line));
-    assert.ok(calls.length >= 2, `${name}: its token execs found (${calls.length})`);
+    assert.equal(calls.length, execs, `${name}: its token execs found`);
     for (const line of calls) assert.match(line, /secretStdin: true/, `${name}: ${line.trim().slice(0, 80)}`);
   }
 });
