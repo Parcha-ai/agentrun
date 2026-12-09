@@ -2929,6 +2929,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       return minted;
     },
     admitProcess: (pid: number | Promise<number | undefined>) => {
+      // No check (`off`, no peers, or a /proc it can't read): nothing to pin. A pid still to come may fail: dropped.
+      if (!peerCheck) return void Promise.resolve(pid).catch(() => undefined);
       pins.push(Promise.resolve(pid).then((known) => (known === undefined ? undefined : pinOf(known))).catch(() => undefined));
     },
     openTurn: () => {

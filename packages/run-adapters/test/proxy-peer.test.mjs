@@ -7,6 +7,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createConnection, createServer } from 'node:net';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -815,6 +817,23 @@ test("log-only admits every connection enforce refuses, and logs exactly those a
   assert.deepEqual(seen.off.statuses, ['200', '200', '200'], 'off never refuses');
   assert.equal(seen.off.sent, 3);
   assert.deepEqual(seen.off.lines, [], 'off checks nothing, so it logs nothing');
+});
+
+test("off pins nothing: a process the host admits is not read from /proc, and a pid that never comes is dropped", { skip }, async (t) => {
+  const { p } = await proxyFor(t, { mode: 'off' });
+  const read = [];
+  const original = fsp.readFile;
+  t.mock.method(fsp, 'readFile', async (path, ...rest) => {
+    if (typeof path === 'string' && /^\/proc\/\d+\//.test(path)) read.push(path);
+    return original(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  p.admitProcess(process.pid);
+  p.admitProcess(Promise.reject(new Error('never started')));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(read, [], 'no process read');
+  assert.equal(await caller(p.url, KEY).go(), '200');
 });
 
 test('without peers the key alone admits, as before', { skip }, async (t) => {
