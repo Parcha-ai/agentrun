@@ -1,0 +1,16 @@
+{
+  "name": "agentrun-create",
+  "version": "1.2.0",
+  "sha256": "f8f9e1adeaba8a2a20f90e0853763dea8e07eed2b758af9a92e20ed4db42f4a2",
+  "files": {
+    "SKILL.md": "98a10e6677d72d03b8e07eb2a54e3e14e4be0640bc60729cf77a35d18b0f23f8",
+    "references/build-host.md": "61528a092cd69366370e01ea777c17c8f9bb0bbbc19c3aaf6d66f6e3ba28171a",
+    "references/coding-agent.md": "546b5d28fa0d55189ef8932f5880dde688793370bf89e849addb21109007f3c4",
+    "references/local-server.md": "c0582950d84c4a138af8fce5b1f5268fa7f5bd2d1848c4db89d48fce5bf85d9d",
+    "use-cases/agentrun-create-coding/SKILL.md": "25f87636f890f1f4a34e2e7c5dfaa038e671796a382f94352abd864a95dbe8f2",
+    "use-cases/agentrun-create-generative-ai/SKILL.md": "27c558b5d62c1f16947550195eb35549e0e80b7852fb34d9eacbedc86e811a17",
+    "use-cases/agentrun-create-gtm/SKILL.md": "6c764878afc007bd5aee529f45b25e2a6c0dc392433e66039358b4c4d8b12a1e",
+    "use-cases/agentrun-create-personal-automation/SKILL.md": "c3db4aa6064e947e570b86f5de7c7e38460119acadd548749543fb53afd4c5ad",
+    "use-cases/agentrun-create-research/SKILL.md": "2cd73bbcf9481df93ae9a89a38affbab3053cb2c155df6a5a804a85c135b2738"
+  }
+}
