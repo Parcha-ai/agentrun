@@ -410,11 +410,13 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     });
     t.after(() => seeding?.stop());
     assert.equal(made.heldCalls.codexStateSeed, 1, "the production claim asks its runner for the seed once");
+    let startedPid;
     await captureStart(t, made, {
       row: "codex/state-seed-path",
-      pidOf: () => descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => ""))),
+      pidOf: async () => (startedPid ??= await descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => "")))),
       secrets: [key], replacements: [[gateway.origin, "<provider>"]],
     });
+    await until(async () => startedPid && !(await readFile(`/proc/${startedPid}/stat`).then(() => true, () => false)), "the captured state-seed CLI to exit before fixture teardown", 2_000);
   });
 });
 
