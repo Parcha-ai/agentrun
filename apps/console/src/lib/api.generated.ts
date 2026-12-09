@@ -174,6 +174,24 @@ export interface components {
       model: string | null;
       needs: "key" | "model" | null;
       reason: string | null;
+      kinds?: {
+        managed: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+        connected: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+      };
     };
     store_schema?: {
       version: number | null;
@@ -301,10 +319,10 @@ export interface components {
       writes: boolean;
     };
     secrets?: {
-      names: string[];
+      names?: string[];
       handoff: "pipe";
-      condition: string;
-      limit: string;
+      condition?: string;
+      limit?: string;
     };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;
@@ -5642,6 +5660,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        ports: "provider_token" | null;
       }[];
       skipped: {
         provider: string;
@@ -5713,6 +5732,7 @@ export interface operations {
             memory_gb?: number;
             disk_gb?: number;
           } | null;
+          ports: "provider_token" | null;
         }[];
         skipped: {
           provider: string;
@@ -6989,6 +7009,21 @@ export interface operations {
             auth: string;
           }[];
         }[];
+      };
+    };
+  };
+  openHeldComputerPort: {
+    body: {
+      port: number;
+    };
+    answer: {
+      id: components["Id"];
+      port: number;
+      url: string;
+      auth: {
+        type: "provider_token";
+        header: string;
+        value: string;
       };
     };
   };
@@ -8642,6 +8677,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        ports: "provider_token" | null;
       } | "named" | "replayed";
       tried: {
         provider: string;

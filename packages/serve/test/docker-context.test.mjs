@@ -335,7 +335,8 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   assert.ok(content.length >= 2 && content.every((path) => (path.startsWith("./") && !path.includes("..")) || copiedFolder(path)), `Tailwind's content stays inside apps/console or a folder the stage copies: ${content.join(", ")}`);
   const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
-  assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");
+  const scriptImports = [...new Set((await withImports("scripts/build-console.mjs")).concat(imported.filter((path) => path.startsWith("scripts/"))))].sort();
+  assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), scriptImports, "so the stage copies the scripts the build and console import, and no other");
 });
 
 test("the build stage builds the workspace from the checkout without the console, then takes the console its stage built into the server's dist", async () => {

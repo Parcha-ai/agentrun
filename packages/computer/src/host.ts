@@ -10,7 +10,7 @@
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
 import type { ImageSpec } from "./image-spec.js";
-import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
+import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -150,6 +150,13 @@ export interface MachineHost {
 	 * it has no extend.
 	 */
 	extend?(id: string, endsAt: Date, ctx: HostCall): Promise<void>;
+	/**
+	 * The vendor's tunnel to `port` of the running machine, in the machine's own network (where the adapter's relay
+	 * listens: ./hosted/provider.ts port): its HTTPS URL and the vendor's guard on it (PortAuth), a token the vendor checks
+	 * at its edge. Asked again, it answers the port again. It closes with the machine. Optional, exactly where the host's
+	 * descriptor declares ports: a vendor that answers no token for a port never has it.
+	 */
+	port?(id: string, port: number, ctx: HostCall): Promise<PortOpen>;
 	/**
 	 * The vendor's own rules of a spec, over the adapter's shared ones: an image name it takes, a GPU's image. No call. The
 	 * spec is an object, as the caller gave it: its fields are not checked yet (an image may be a number).
@@ -360,7 +367,7 @@ export interface MachineProcess {
  * What the host reads of its provider's descriptor: its id and label, its network forms and mounts, and its
  * configurations, each kind's groups and GPUs.
  */
-export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities">;
+export type HostDescriptor = Pick<ProviderDescriptor, "id" | "label" | "network" | "mounts" | "unmounted" | "capabilities" | "ports">;
 
 /**
  * What a vendor's machines are, static: with its descriptor (network, mounts, each kind's groups and GPUs) and the

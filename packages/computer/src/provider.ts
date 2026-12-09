@@ -452,6 +452,16 @@ export interface CallContext {
 	signal?: AbortSignal;
 }
 
+/**
+ * How the vendor guards a port's URL (ComputerProvider.port): "provider_token", the vendor's own token, sent with every
+ * request as the header `header` whose value is `value`. A request without it is refused at the vendor's edge (401)
+ * and never reaches the computer. No provider opens a port with no guard.
+ */
+export type PortAuth = { readonly type: "provider_token"; readonly header: string; readonly value: string };
+
+/** A port of a computer's programs, open through the vendor's tunnel: its HTTPS URL and how it is guarded. */
+export type PortOpen = { readonly url: string; readonly auth: PortAuth };
+
 /** A bulk recovery list can ignore foreign names and nonterminal run hashes before reading any guest. */
 export type BulkRecoveryFilter = { serverId: string; runHashes: ReadonlySet<string> };
 
@@ -590,6 +600,14 @@ export interface ComputerProvider {
 	extend?(ref: ComputerRef, ttlMs: number, context?: CallContext): Promise<Result<{ deadline: Date }>>;
 	/** A URL that shows the screen live, the vendor's own. Optional. */
 	stream?(ref: ComputerRef, options?: { viewOnly?: boolean }, context?: CallContext): Promise<Result<{ url: string; expiresAt?: Date }>>;
+	/**
+	 * Opens `port` of the computer's programs to the internet through the vendor's own tunnel (PortOpen): its URL and how
+	 * the vendor guards it. Nothing passes through the caller: a request goes from the client to the vendor's edge to the
+	 * computer. Opening a port already open answers it again. The port closes with the computer; there is no other close.
+	 * A security boundary: whoever holds the URL and its auth reaches the program on the port. Optional: a provider
+	 * declares it in its descriptor (ProviderDescriptor.ports), and one without it opens none.
+	 */
+	port?(ref: ComputerRef, port: number, context?: CallContext): Promise<Result<PortOpen>>;
 	/**
 	 * The computer's live view, for the runner's viewer (src/screen-watch.ts): frames to handlers.frame, each acked
 	 * before the next; input() and close() on what it answers. Every computerd provider and the phone answer it through
