@@ -73,6 +73,13 @@ test("the source gate rejects URL passwords beyond HTTP", () => {
   }
 });
 
+test("the source URL gate leaves templates and bracketed hosts", () => {
+  for (const fixture of [
+    ["postgresql", "://${user}:${password}@${host}/example"].join(""),
+    ["wss", "://[::1]:8443;x@host"].join(""),
+  ]) assert.equal(gates.source(fixture), false, fixture);
+});
+
 const pairs = (rows) => Object.fromEntries(rows);
 const mainPatterns = {
   source: pairs([["aws-access-key", "8e05eed96711085aed2ec343d90f38baf1a65036f639a57c171c3843d947d627"], ["private-key-block", "4419c51291898dbed19dd2199d8f9534676426e86d85fd1ea816d5d6489dde32"], ["github-token", "1346727e53f5a261df702df1f78b1cdb04a2b696e6728919276712696cf981eb"], ["sk-key", "797fb01be4350d88a0192d78294708508a290d7790513daf6ddc04e3ca259548"], ["url-password", "7df050b63a641d44a8ad1b0d47220162ea688b4b3c5d3e60f8f56462d62ac2eb"], ["bearer-token", "a457d4c610b177eede51dec8566b078c5aa359cba822b52ef8ab0ea4ea29e3a9"], ["quoted-credential-assignment", "9591d6c379c6b152ab26a0594abf1cdd2030a56b8fd21308194e0ca5aab8e2d6"]]),
