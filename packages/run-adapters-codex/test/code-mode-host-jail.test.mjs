@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -19,7 +19,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, hostWrapperOf, installHostWrapper, replaceableBy } from '../dist/host-jail.js';
+import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, hostJailFor, hostWrapperOf, installHostWrapper, replaceableBy } from '../dist/host-jail.js';
 import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary, verifyCodexBinaryAsync } from '../dist/verify.js';
 import { CODE_MODE_HOST_WRAPPER_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
@@ -319,6 +319,59 @@ test('replaceableBy: a file of the run user\'s, or in a folder of its, can be ch
 
 // CI's runas job lays out, as root, a folder anyone may write (0777) and a sticky one (1777), each with a file of
 // root's, and a file of root's anyone may write (0666).
+// CI's runas job lays out link chains to the jail (/agentrun-chain): root's links through a link of the run user's, to
+// the jail (jail-via-relay) or to its folder (jail-via-relay-folder); root's all the way, a relative target
+// (jail-root-relative) and a folder link mid-path (codex-folder); and a root's link (jail-swap) the row retargets, as an
+// operator would, after the check, to a stand-in jail that leaves a mark.
+const CHAIN = '/agentrun-chain';
+const skipChain = skip || (!existsSync(CHAIN) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${CHAIN}: CI lays it out as root` : false);
+const JAIL_REAL = '/agentrun-codex/agentrun-jail';
+
+test('replaceableBy walks every link: one of the run user\'s on the way to the jail, or to a folder on its way, is refused in words naming it', { skip: skipChain }, () => {
+  const uid = process.getuid();
+  assert.match(replaceableBy(`${CHAIN}/jail-via-relay`, uid) ?? '', new RegExp(`/relay-jail is the run user's \\(uid ${uid}\\)`));
+  assert.match(replaceableBy(`${CHAIN}/jail-via-relay-folder`, uid) ?? '', new RegExp(`/relay-folder is the run user's \\(uid ${uid}\\)`));
+  assert.equal(trusted.why, undefined);
+  const verdict = hostJailFor(trusted.codex, { mode: 'required', binary: `${CHAIN}/jail-via-relay` }, true, uid);
+  assert.ok(verdict.refused?.includes('the run user could change the jail after its check: ') && verdict.refused.includes('/relay-jail is the run user\'s'), JSON.stringify(verdict));
+});
+
+test('a chain of root\'s links, a relative target and a folder link on the way, passes, and Codex is told the resolved jail and host, not the names', { skip: skipChain }, () => {
+  const uid = process.getuid();
+  for (const named of [`${CHAIN}/jail-root`, `${CHAIN}/jail-root-relative`, `${CHAIN}/codex-folder/agentrun-jail`]) assert.equal(replaceableBy(named, uid), undefined, named);
+  assert.equal(trusted.why, undefined);
+  const verdict = hostJailFor(trusted.codex, { mode: 'required', binary: `${CHAIN}/jail-root-relative` }, true, uid);
+  assert.deepEqual(verdict.env, { [HOST_JAIL_ENV]: JAIL_REAL, AGENTRUN_CODE_MODE_HOST_PATH: trusted.real }, JSON.stringify(verdict));
+});
+
+test('the wrapper execs the jail and the host as they were checked: a link retargeted after the check is never followed', { skip: skipChain || (spawnSync('sudo', ['-n', 'true']).status !== 0 && 'retargets a root\'s link: CI only, with sudo'), timeout: 60_000 }, async () => {
+  const uid = process.getuid();
+  const swap = `${CHAIN}/jail-swap`;
+  const mark = '/tmp/agentrun-chain-stand-in-ran';
+  rmSync(mark, { force: true });
+  assert.equal(trusted.why, undefined);
+  const verdict = hostJailFor(trusted.codex, { mode: 'required', binary: swap }, true, uid);
+  assert.equal(verdict.refused, undefined, verdict.refused);
+  const retarget = (to) => assert.equal(spawnSync('sudo', ['-n', 'ln', '-sfn', to, swap]).status, 0, `retarget ${swap} to ${to}`);
+  retarget(`${CHAIN}/stand-in-jail`);
+  let child;
+  try {
+    // Codex starts its host as the wrapper, by its absolute path, with the environment the adapter gave Codex.
+    child = childProcess.spawn(trusted.wrapper, ['--listen', 'grpc+stdio://'], { env: { PATH: process.env.PATH, ...verdict.env }, stdio: ['pipe', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+    const settled = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve('running'), 2_000))]);
+    assert.equal(existsSync(mark), false, 'the stand-in the name now points to never ran');
+    assert.equal(settled, 'running', `the host runs under the checked jail (exit ${settled}): ${stderr}`);
+    assert.equal(realpathSync(`/proc/${child.pid}/exe`), trusted.real, 'the checked real host, exec\'d by the checked jail');
+  } finally {
+    child?.kill('SIGKILL');
+    retarget(JAIL_REAL);
+    rmSync(mark, { force: true });
+  }
+});
+
 const ROWS = '/agentrun-trust-rows';
 test('replaceableBy: root\'s file in a folder the run user may write can be changed; in a sticky one, not; root\'s file it may write, can', { skip: !existsSync(ROWS) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${ROWS}: CI lays it out as root` : false }, () => {
   const uid = process.getuid();

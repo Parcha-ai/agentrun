@@ -737,6 +737,21 @@ jobs:
           sudo env "PATH=$PATH" node --input-type=module -e "import { installHostWrapper } from './packages/run-adapters-codex/dist/host-jail.js'; console.log('wrapper:', installHostWrapper('/agentrun-codex/pkg/bin/codex'))"
           sudo chown -R root:root /agentrun-codex && sudo chmod -R go-w /agentrun-codex
           sudo cp -al /agentrun-codex/pkg /agentrun-codex/pkg-unwrapped && sudo rm /agentrun-codex/pkg-unwrapped/codex-resources/codex-code-mode-host
+          # Link chains to the jail, for replaceableBy's walk: root's links through a link of the run user's (to the jail,
+          # or to its folder) are refused; root's all the way (a relative target, a folder link mid-path) pass; and a
+          # root's link an operator retargets after the check (to a stand-in jail that leaves a mark) is never followed.
+          ln -s /agentrun-codex/agentrun-jail "$RUNNER_TEMP/relay-jail"
+          ln -s /agentrun-codex "$RUNNER_TEMP/relay-folder"
+          sudo mkdir -p /agentrun-chain
+          sudo ln -s "$RUNNER_TEMP/relay-jail" /agentrun-chain/jail-via-relay
+          sudo ln -s "$RUNNER_TEMP/relay-folder/agentrun-jail" /agentrun-chain/jail-via-relay-folder
+          sudo ln -s /agentrun-codex/agentrun-jail /agentrun-chain/jail-root
+          sudo ln -s jail-root /agentrun-chain/jail-root-relative
+          sudo ln -s ../agentrun-codex /agentrun-chain/codex-folder
+          sudo ln -s /agentrun-codex/agentrun-jail /agentrun-chain/jail-swap
+          printf '#!/bin/sh\ntouch /tmp/agentrun-chain-stand-in-ran\nexit 99\n' | sudo tee /agentrun-chain/stand-in-jail >/dev/null
+          sudo chmod 0755 /agentrun-chain/stand-in-jail
+          ls -la /agentrun-chain
           sudo touch /agentrun-trust-rows/open/file /agentrun-trust-rows/sticky/file /agentrun-trust-rows/world-writable
           sudo chmod 0777 /agentrun-trust-rows/open && sudo chmod 1777 /agentrun-trust-rows/sticky && sudo chmod 0666 /agentrun-trust-rows/world-writable
           ls -la /agentrun-codex /agentrun-codex/pkg/bin /agentrun-codex/pkg/codex-resources
