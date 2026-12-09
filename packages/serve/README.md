@@ -3603,6 +3603,13 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
+On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), every grant is workspace-wide. Each pane
+mounts the whole disk read-only at `/ws` and reads every other agent's workspace, so a value one agent's command saves
+there (a `.env`, a tool's config) is readable by every agent of the workspace, whichever agent the grant names. Grant
+to one agent only what every agent there may hold. The grants list says so when the workspace has a disk, and marks each
+grant to one agent as readable by every agent. Such a pane cuts every granted value, whichever agent's, from what it
+shows; its commands are still given only its own agent's names.
+
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
 ```sh
