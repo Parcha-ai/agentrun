@@ -18,7 +18,7 @@ import { MAX_READ_BYTES } from "../dist/surface/index.js";
 import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, tarOfPath, VERSION } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
+const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote, volumesCommand } = await import("../dist/hosted/scripts.js");
 const VALUES = await import("../dist/hosted/values.js");
 
 const COMPUTER = "agentrun.computer";
@@ -321,6 +321,61 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	assert.deepEqual(failing.fake.uploads, [], "no daemon went in");
 	assert.ok(!failing.fake.events.some(({ what }) => what === "run install" || what === "run start" || what === "run boot"), "nothing installed or started");
 	await nothingLeft(failing.fake, "a computer whose system paths would not close");
+});
+
+test("a spec's named volumes are made the computer user's, as root, before the daemon goes in; one that can't be is refused and the machine deleted", async () => {
+	const descriptor = { ...FAKE_DESCRIPTOR, capabilities: FAKE_DESCRIPTOR.capabilities.map((one) => (one.kind === "linux" ? { ...one, volumes: { via: "fake volumes" } } : one)) };
+	const deleteVolume = async () => true;
+	const volumes = { "/mnt/models": "weights", "/data": "cache" };
+	const { provider, fake } = setup({ descriptor }, { deleteVolume });
+	assert.deepEqual(provider.capabilities().volumes, { via: "fake volumes" });
+	made(await create(provider, { ...SPEC, volumes }));
+	const machine = only(fake);
+	assert.deepEqual(runsOf(fake, machine.id).slice(0, 2), ["run volumes", "run boot"], "before the daemon's install and init");
+	assert.deepEqual(machine.volumes, ["2510:2510", "/mnt/models", "/data"], "the daemon's user, then each mount");
+	const none = setup({ descriptor }, { deleteVolume });
+	made(await create(none.provider));
+	assert.ok(!runsOf(none.fake, only(none.fake).id).includes("run volumes"), "no volumes, no script");
+	const failing = setup({ descriptor }, { deleteVolume, volumesFail: "the volume at /data was not made the computer user's" });
+	const refused = await create(failing.provider, { ...SPEC, volumes });
+	assert.equal(refused.error?.code, "refused");
+	assert.match(refused.error.message, /making the volumes the computer user's failed \(exit 5\): the volume at \/data/);
+	await nothingLeft(failing.fake, "a computer whose volumes were not made its user's");
+});
+
+test("the volumes script, run by sh: each mount chowned to the user as root (sudo -n here), a link to a folder too (Modal's gVisor mounts one so); a path that is no folder refuses", { skip: process.getuid?.() === 0 ? "run as root" : false }, () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-volumes-"));
+	try {
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		const log = join(root, "chowns");
+		// sudo -n runs its command as it is; chown records its arguments.
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		writeFileSync(join(bin, "chown"), `#!/bin/sh\necho "$@" >> ${log}\n`, { mode: 0o755 });
+		mkdirSync(join(root, "a"));
+		mkdirSync(join(root, "b"));
+		symlinkSync(join(root, "a"), join(root, "link"));
+		const run = (...paths) => spawnSync(volumesCommand("2510:2510", paths)[0], volumesCommand("2510:2510", paths).slice(1), { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+		assert.equal(run(join(root, "a"), join(root, "b")).status, 0);
+		assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [`2510:2510 ${join(root, "a")}`, `2510:2510 ${join(root, "b")}`]);
+		assert.equal(run(join(root, "link")).status, 0, "a link to a folder is a folder");
+		assert.equal(readFileSync(log, "utf8").trim().split("\n").at(-1), `2510:2510 ${join(root, "link")}`, "chown follows it");
+		writeFileSync(join(root, "file"), "");
+		symlinkSync(join(root, "gone"), join(root, "dangling"));
+		for (const path of ["missing", "file", "dangling"]) {
+			const refused = run(join(root, path));
+			assert.equal(refused.status, 6, path);
+			assert.match(refused.stdout, /is not a folder/, path);
+		}
+		// A chown that fails refuses, saying who owns the folder.
+		mkdirSync(join(root, "shut"), { mode: 0o555 });
+		writeFileSync(join(bin, "chown"), "#!/bin/sh\necho \"chown: changing ownership of '$2': Operation not permitted\" >&2\nexit 1\n", { mode: 0o755 });
+		const shut = run(join(root, "shut"));
+		assert.equal(shut.status, 5);
+		assert.match(shut.stdout, /the volume at .*shut was not made the computer user's \(dr-x.* \d+ \d+ .*shut\)/, "with its owner by number");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("the root-only script, run by sh: group and other write go from each path and everything under it, an owner not root is made root or refused, a link inside is never followed, a missing path is skipped, a path that is a link refuses", { skip: process.getuid?.() === 0 ? "run as root, every file here is already root's" : false }, () => {
@@ -1214,6 +1269,23 @@ test("a retry is held to the GPUs its computer's label records, on a host that r
 	const after = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	assert.equal((await after.create({ ...SPEC, gpu: H100 }, { requestId: "cpu-first" })).error?.code, "exists");
 	assert.equal(made(await after.create({ ...SPEC, gpu: H100 }, { requestId: "gpu-first" })).id, withGpu.id);
+});
+
+test("a retry is held to the named volumes its computer's label records: a fresh provider instance retrying the request with other volumes, or none, is refused as exists, never handed the computer that mounts the first", async () => {
+	const descriptor = { ...FAKE_DESCRIPTOR, capabilities: FAKE_DESCRIPTOR.capabilities.map((one) => (one.kind === "linux" ? { ...one, volumes: { via: "fake volumes" } } : one)) };
+	const { provider, fake } = setup({ descriptor }, { deleteVolume: async () => true });
+	const first = made(await provider.create({ ...SPEC, volumes: { "/data": "vol-a" } }, { requestId: "vols" }));
+	assert.equal(made(await provider.create({ ...SPEC, volumes: { "/data": "vol-a" } }, { requestId: "vols" })).id, first.id, "a retry with the same volumes gets it");
+	const fresh = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	for (const volumes of [{ "/data": "vol-b" }, { "/other": "vol-a" }, { "/data": "vol-a", "/more": "vol-c" }, undefined]) {
+		const again = await fresh.create({ ...SPEC, ...(volumes ? { volumes } : {}) }, { requestId: "vols" });
+		assert.equal(again.error?.code, "exists", `volumes ${JSON.stringify(volumes)} never get the computer that mounts /data: vol-a`);
+		assert.match(again.error.message, new RegExp(`${first.name} was made for this request with another spec, so it is not returned: .*volumes`));
+	}
+	const two = made(await fresh.create({ ...SPEC, volumes: { "/b": "vol-b", "/a": "vol-a" } }, { requestId: "two" }));
+	assert.equal(made(await new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }).create({ ...SPEC, volumes: { "/a": "vol-a", "/b": "vol-b" } }, { requestId: "two" })).id, two.id, "the same map in another order is the same computer");
+	assert.equal(made(await fresh.create({ ...SPEC, volumes: { "/data": "vol-a" } }, { requestId: "vols" })).id, first.id, "the same volumes still get it");
+	assert.equal(fake.creates(), 2, "never a second machine under one name");
 });
 
 test("a retry from a restarted provider, of a sized request, finds the computer the first made: the request carries the spec's sizes, and none is read back", async () => {

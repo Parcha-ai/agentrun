@@ -31,6 +31,7 @@ import {
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
+import { retireDeliveriesTo } from "../trigger-firings.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
 const madeOf = (body: unknown): string | undefined => {
@@ -2249,6 +2250,7 @@ class SqliteStore implements Store {
           // fires again; the event it was given, its payload and attributes, gone), a firing's wait behind it (the
           // trigger's room is read again, as for a run that ended), the run a machine's token was minted for.
           await tx.run("UPDATE triggers SET last_run_id = NULL WHERE last_run_id = ?", runId);
+          await retireDeliveriesTo(tx, runId);
           await tx.run("UPDATE trigger_firings SET run_id = NULL, payload = NULL, attrs = NULL WHERE run_id = ?", runId);
           await tx.run("UPDATE trigger_firings SET waits_on = NULL WHERE waits_on = ?", runId);
           await tx.run("UPDATE minted_tokens SET run = NULL WHERE run = ?", runId);
@@ -2283,6 +2285,7 @@ class SqliteStore implements Store {
           await dropLedger(tx, runId);
           // Its computers' usage, which a purge keeps (figures, no words).
           await tx.run("DELETE FROM computer_intervals WHERE run_id = ?", runId);
+          await retireDeliveriesTo(tx, runId);
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
@@ -2800,13 +2803,20 @@ class SqliteStore implements Store {
         const encoded=json(value);
         await db.write([{ sql: PUT_SETTING, params: [key, encoded, nativeCommandOwner(key, encoded), now()] }]);
       },
-      moveAgentComputerRecord: async (agentId, expectedHold, value) => db.transaction(async (tx) => {
+      agentComputerRecordText: async (agentId) =>
+        (await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", agentComputerRecordKey(agentId)))?.value,
+      moveAgentComputerRecord: async (agentId, expectedHold, change) => db.transaction(async (tx) => {
         // The locked read and the record write share a transaction. The hold can change as soon as this commits.
         const held = await tx.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?${d.claimOneLock}`, agentComputerHoldKey(agentId));
         if (held?.value !== expectedHold) return false;
         const key = agentComputerRecordKey(agentId);
-        const encoded = json(value);
-        await tx.run(PUT_SETTING, key, encoded, nativeCommandOwner(key, encoded), now());
+        if (change.kind === "remove") return await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, change.expected) === 1;
+        const encoded = json(change.value);
+        const owner = nativeCommandOwner(key, encoded);
+        if (change.kind === "replace") return await tx.runCounted(
+          "UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?", encoded, owner, now(), key, change.expected,
+        ) === 1;
+        await tx.run(PUT_SETTING, key, encoded, owner, now());
         return true;
       }),
       putIfAbsent: async (key, value, capacity, claim) => {

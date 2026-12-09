@@ -153,6 +153,9 @@ export const LAUNCH_HOOK_URL = { AGENTRUN_LAUNCH_HOOK_URL: `${NO_SLACK}/firings`
 /** For a test that sets every launcher secret: the outbound webhook's URL a start needs beside its secret (the same port
  *  nothing answers), its secret made as the launch hook's is (launchHookCanary). */
 export const WEBHOOK_URL = { AGENTRUN_WEBHOOK_URL: `${NO_SLACK}/messages` };
+/** For a test that sets every launcher secret: the email hook's URL a start needs beside its secret (the same port nothing
+ *  answers), its secret made as the launch hook's is (launchHookCanary). */
+export const EMAIL_HOOK_URL = { AGENTRUN_EMAIL_HOOK_URL: `${NO_SLACK}/mail` };
 
 // No test reaches a box provider: the boxes the environment running the suite lists are not the tests'. A server here,
 // or one a test starts in a process of its own, probes none, Docker included (on by default when AGENTRUN_BOXES is not

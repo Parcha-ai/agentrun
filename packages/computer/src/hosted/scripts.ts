@@ -291,6 +291,26 @@ const ROOT_ONLY_SCRIPT = [
 	"done",
 ].join("\n");
 
+/**
+ * volumes: [u, paths...]. Each named volume's mount made the computer user's (u, uid:gid), as root: a provider mounts a
+ * volume root's, and every program on the computer runs as u. Only the mount's own folder: what is in it keeps its
+ * owners (what u wrote is u's already). A path that is not a folder refuses. A link is followed: Modal's gVisor
+ * sandboxes (its GPU ones) mount a volume as a link to /__modal/volumes/<id>. That link is the vendor's, read before
+ * anything of the create's has run in the machine, so it is never one a program of the computer's user made.
+ */
+const VOLUMES_SCRIPT = [
+	"# agentrun-computer: volumes",
+	ROOT,
+	"u=$1; shift",
+	'for v in "$@"; do',
+	'\t[ -d "$v" ] || { echo "the volume at $v is not a folder"; exit 6; }',
+	'\t$p chown "$u" "$v" || { echo "the volume at $v was not made the computer user\'s ($(ls -ldn "$v" 2>&1))"; exit 5; }',
+	"done",
+].join("\n");
+
+/** The command that makes each of `paths` (named volumes' mounts) user `user`'s (uid:gid), as root. */
+export const volumesCommand = (user: string, paths: readonly string[]): string[] => argvOf(VOLUMES_SCRIPT, [user, ...paths]);
+
 /** The sockets the sockets script closed, from its `closed <path>` lines. */
 export function closedSocketsOf(output: string): string[] {
 	return output.split("\n").flatMap((line) => (line.startsWith("closed ") ? [line.slice("closed ".length).trim()] : []));
