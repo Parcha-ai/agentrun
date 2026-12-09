@@ -84,6 +84,7 @@ class Peer:
         self.request_headers = []
         self.stray = []
         self.stray_headers = []
+        self.strict_no_follow_target = False
         self.routes = {
             ("GET", "/api/v2/control/connectors/capabilities"),
             ("GET", "/api/v2/control/identity"),
@@ -150,7 +151,9 @@ class Peer:
                         if raw and self.headers.get("Content-Type") == "application/x-www-form-urlencoded" else
                         json.loads(raw) if raw else None)
                 row = (self.command, self.path, self.headers.get("Authorization"), body)
-                if peer.registered(self.command, self.path):
+                bare_probe = (self.command == "GET" and self.path == "/" and
+                              self.headers.get("Authorization") is None)
+                if peer.registered(self.command, self.path) or (peer.strict_no_follow_target and not bare_probe):
                     peer.requests.append(row)
                     peer.request_headers.append(dict(self.headers))
                 else:
@@ -199,6 +202,10 @@ class Peer:
 
     def registered(self, method, path):
         return (method, urlsplit(path).path) in self.routes
+
+    def strict_no_follow(self):
+        """Count every target request except the host's credential-less root probe."""
+        self.strict_no_follow_target = True
 
     def respond(self, method, path, body, headers=None):
         if self.truncated_response and path.endswith(self.truncated_response[0]) and self.truncated_response[1] != 200:
@@ -427,6 +434,22 @@ class CliProcessTests(unittest.TestCase):
         peer = Peer()
         self.addCleanup(peer.close)
         return peer
+
+    def test_strict_no_follow_target_counts_every_request_except_the_bare_root_probe(self):
+        target = self.peer()
+        target.strict_no_follow()
+        root_probe(target)
+        for path, headers in [("/other", {}), ("/", {"Authorization": "Bearer test"})]:
+            connection = HTTPConnection("127.0.0.1", target.server.server_port, timeout=5)
+            try:
+                connection.request("GET", path, headers=headers)
+                response = connection.getresponse()
+                response.read()
+                self.assertEqual(response.status, 404)
+            finally:
+                connection.close()
+        self.assertEqual([(request[0], request[1]) for request in target.requests], [("GET", "/other"), ("GET", "/")])
+        self.assertEqual([(request[0], request[1]) for request in target.stray], [("GET", "/"), ("GET", "/")])
 
     def device_peer(self):
         peer = DevicePeer()
@@ -1064,13 +1087,15 @@ class CliProcessTests(unittest.TestCase):
                  ("/oauth/token", 200, {**token, "token_type": "Basic"}, "device_invalid_response"),
                  ("/oauth/token", 200, {**token, "expires_in": None}, "device_invalid_response"),
                  ("/oauth/token", 200, {**token, "expires_in": 0}, "device_invalid_response")]
-        cases.extend((path, 302, {"error": "SECRET provider failure"}, "redirect_refused")
+        cases = [(path, status, payload, expected, "/steal") for path, status, payload, expected in cases]
+        cases.extend((path, 302, {"error": "SECRET provider failure"}, "redirect_refused", destination)
+                     for destination in ["/steal", "/other"]
                      for path in ["/api/v2/control/auth/device", "/oauth/device", "/oauth/token"])
-        peer.redirect_to = target.origin + "/steal"
-        for path, status, payload, expected in cases:
-            with self.subTest(path=path, payload=payload):
+        for path, status, payload, expected, destination in cases:
+            with self.subTest(path=path, payload=payload, destination=destination):
                 peer.requests.clear()
                 peer.auth_responses = {path: (status, payload)}
+                peer.redirect_to = target.origin + destination
                 result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1827,7 +1852,7 @@ class CliProcessTests(unittest.TestCase):
     def test_credentials_require_private_origin_binding_and_never_follow_redirects(self):
         # Extend the enrollment boundary with adversarial credential and transport inputs.
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
-        for failure in ["wrong_origin", "world_readable", "symlink", "redirect", "implicit_selection"]:
+        for failure in ["wrong_origin", "world_readable", "symlink", "redirect", "redirect_other", "implicit_selection"]:
             with self.subTest(failure=failure):
                 peer, target = self.peer(), self.peer()
                 target.strict_no_follow()
@@ -1839,8 +1864,8 @@ class CliProcessTests(unittest.TestCase):
                     link = self.home / "linked-secret"
                     link.symlink_to(file)
                     file = link
-                if failure == "redirect":
-                    peer.redirect_to = target.origin + "/steal"
+                if failure.startswith("redirect"):
+                    peer.redirect_to = target.origin + ("/other" if failure == "redirect_other" else "/steal")
                 args = [] if failure == "implicit_selection" else ["--select", selected["id"]]
                 result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
                                   "--credential-file", str(file), "--yes", "--no-start", *args)
