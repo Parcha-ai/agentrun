@@ -1731,13 +1731,23 @@ Route: `DELETE <host>/r/v2/shares/{id}, on the share host the URL is on`.
 
 ### `agentrun skill install`
 
-Install this CLI's skill (agentrun-cli) for Claude Code and Codex, or into a skills directory.
+Install agentrun-cli or the shared agentrun-create workflow for a coding agent.
 
 Route: none, it runs on this machine.
 
-- `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/agentrun-cli
-- `--codex` (boolean, this CLI's own): into ~/.agents/skills/agentrun-cli, the shared skills folder Codex reads (Cursor too)
-- `--dir DIR` (string, this CLI's own): into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)
+- `--name NAME` (string, this CLI's own): agentrun-cli (default) or agentrun-create, including its five use-case skills
+- `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/NAME
+- `--codex` (boolean, this CLI's own): into ~/.agents/skills/NAME, the shared skills folder Codex reads (Cursor too)
+- `--dir DIR` (string, this CLI's own): into DIR/NAME (a project's .claude/skills or .agents/skills, say)
+
+### `agentrun skill read`
+
+Read a pinned shared creation skill from the installed package, without a server request.
+
+Route: none, it runs on this machine.
+
+- `--name NAME` (string, this CLI's own): agentrun-create or agentrun-create-<coding|media|gtm|productivity|more>
+- `--revision SHA` (string, this CLI's own): reuse this retained common workflow revision for the task; never update it implicitly
 
 ## slack
 

@@ -418,6 +418,13 @@ computers list` and `agentrun computers release <id>`.
 
 ## 4. Create an agent
 
+Read this build's shared creation workflow at `/skills/agentrun-create/SKILL.md` and its
+`references/coding-agent.md`, or resolve the installed CLI's pinned copy with
+`agentrun skill read --name agentrun-create`. Keep the returned common revision for the task, including the chosen
+use-case skill. It guides templates and custom agents on this server; the local/self-hosted adapter uses the native
+API below, with no partner-claim step. A remote address alone never selects the hosted adapter. Use the shared flow
+for the guided choices and explicit review before writing, and these native operations to carry out that choice.
+
 Look for one first with `agents_list` and inspect the server's templates through `GET /v2/templates` or the
 matching Node CLI's `template list`. A template's entry there lists everything an apply needs: its parameters, secrets,
 MCP servers, tool grants, harness, model, triggers and budget. You don't need its instructions or skill files: they are
