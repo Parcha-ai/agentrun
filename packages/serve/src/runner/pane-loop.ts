@@ -49,6 +49,7 @@ import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
+import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
@@ -551,17 +552,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The turn, told to the run's view (PANE_TURN): busy as its work starts, idle once nothing has worked for the
             // settle time. A pane let go mid-turn (parked, its runner lost) said busy last: it starts between turns.
             const settleMs = host.paneTimes?.turnSettleMs ?? PANE_TURN_SETTLE_MS;
-            let turnBusy = (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true;
-            const tellTurn = (busy: boolean) => {
-              if (busy === turnBusy) return;
-              turnBusy = busy;
-              void append(PANE_TURN, { busy }).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`));
-            };
-            tellTurn(false);
+            const turnActivity = paneActivity(
+              (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true,
+              (busy) => append(PANE_TURN, { busy }),
+              (busy, error) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`),
+            );
+            turnActivity.want(false);
             stopTelling = clock.onWork((working) => {
               clearTimeout(settling);
-              if (working) return tellTurn(true);
-              settling = setTimeout(() => tellTurn(false), settleMs);
+              if (working) return turnActivity.want(true);
+              settling = setTimeout(() => turnActivity.want(false), settleMs);
               settling.unref?.();
             });
 
