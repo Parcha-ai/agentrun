@@ -49,8 +49,10 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [] };
+  // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
+  const held = [];
   let status = "queued";
   const server = createServer(async (req, res) => {
     let body = "";
@@ -62,6 +64,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
     // A server still opening its store answers 503 (a restart's first seconds).
+    // A server that answers nothing more once the session closed for the run's end (one restarting, say).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterEnd && seen.endFrames) return void held.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
     seen.other.push(`${req.method} ${req.url}`);
@@ -98,7 +102,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => server.close());
+  t.after(() => (held.forEach((res) => res.destroy()), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, end: () => void (status = "cancelled") };
 }
 
@@ -249,9 +253,9 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   assert.deepEqual(seen.other, []);
 });
 
-test("a person's stop of the run closes the TUI as soon as the server closes its session for it, before the run reads ended (its runner still letting go)", { timeout: 60_000 }, async (t) => {
+for (const readsHangAfterEnd of [false, true]) test(`a person's stop of the run closes the TUI as soon as the server closes its session for it, before the run reads ended (its runner still letting go)${readsHangAfterEnd ? ", and a read of the run that never answers holds nothing" : ""}`, { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-run-ended");
-  const { seen, base } = await standIn(t, { readyAfter: 0, runEndedAfterMs: 1_000 });
+  const { seen, base } = await standIn(t, { readyAfter: 0, runEndedAfterMs: 1_000, readsHangAfterEnd });
   // A codex that stays attached, as Codex does (it tries to reconnect), until it is told to go.
   const codex = join(dir, "codex");
   writeFileSync(codex, `#!/usr/bin/env node

@@ -162,6 +162,9 @@ export function keptTerminal(out, stdin = process.stdin, run = spawnSync) {
   };
 }
 
+/** How long the CLI reads a run the server closed the session of for its end, for its status's words alone. */
+const END_READ_MS = 2_000;
+
 /** The server's close of a session for its run's end, a person's stop or cancel (serve's codex-front.ts RUN_ENDED): the
  *  TUI has nothing to attach to again, though the run may read ended only once its runner has let its sandbox go. */
 const RUN_ENDED = { code: 1000, reason: "the run ended" };
@@ -444,7 +447,7 @@ export const CODEX = {
       ended = { status };
       codex.kill("SIGTERM");
     };
-    const readRun = () => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
+    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     const watch = setInterval(async () => {
       const read = await readRun();
       if (read?.answer && ENDED.has(read.answer.status)) end(read.answer.status);
@@ -459,8 +462,9 @@ export const CODEX = {
     rmSync(dir, { recursive: true, force: true });
     if (signal) terminal?.restore();
     if (ended) {
-      // Ended at the server's close: its status once the run reads ended, else the end alone.
-      const status = ended.status ?? (await readRun())?.answer?.status;
+      // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
+      // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
+      const status = ended.status ?? (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.status;
       if (capLine) io.stderr.write(`${capLine}\n`);
       io.stderr.write(`agentrun codex: run ${runId} ended${ENDED.has(status) ? ` (${status})` : ""}: its Codex session with it\n`);
       return 0;
