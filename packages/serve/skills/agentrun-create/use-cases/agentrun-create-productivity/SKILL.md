@@ -1,23 +1,25 @@
 ---
-name: agentrun-create-personal-automation
-description: Guide the creation of an AgentRun agent for personal briefings, repeated reports or another recurring personal workflow. Use for the personal automation onboarding option.
+name: agentrun-create-productivity
+description: Guide the creation of an AgentRun agent for briefings, meeting preparation, team catch-ups or another recurring personal workflow. Use for the Productivity onboarding category.
 metadata:
-  version: "1.1.0"
+  version: "2.1.0"
 ---
 
-# Create a personal automation agent
+# Create a productivity agent
 
 Use this skill with `agentrun-create` from the same verified release. Runner and coding agents follow these same questions through their host's structured question tool. The shared skill owns configuration review, confirmation, creation and hosted-only claims; load it first if it is not already present. Keep both skills pinned for the task. Read the actual server's templates and capabilities; the examples below are candidates only when supported there. On local and self-hosted servers, skip offers and claims entirely. If no listed template fits, guide a supported custom agent without requiring hosted services.
 
 ## Choose the routine
 
-Personal automation is already selected. Read the person's routine and the available template catalog. If its purpose is open, offer two relevant supported examples and a custom answer:
+Productivity is already selected. Read the person's routine and the category's `starter_ids` from the hosted catalog, or from the available templates on a local or self-hosted server. If its purpose is open, offer two relevant examples and a custom answer:
 
-- **Personal briefing:** assemble updates around chosen interests; use `narrated-snippet` for audio or `news-show` for a short news video when those examples fit the requested output.
-- **Repeated report:** summarize a public CSV with `csv-analyst` when the person has a direct public HTTPS CSV URL. Private files need a separately supported custom input workflow; do not ask the person to publish private information to use this example.
-- **My own agent:** describe another routine, such as preparing inbox summaries, organizing information or drafting a recurring update.
+- **Morning brief:** each weekday, one plan for the day in Slack from the person's calendar, mail and chosen channels, with `morning-brief`.
+- **Calendar brief:** the next few days of meetings posted to Slack, with overlaps and what to prepare, with `calendar-brief`.
+- **Meeting prep:** a one-page brief on a person and their organization before a meeting, from public sources, with `meeting-prep`.
+- **Team catch-up:** a short Slack post of decisions, unanswered requests and blockers from the team's channels, with `team-catch-up`.
+- **My own agent:** describe another routine.
 
-Describe custom workflows as custom. An inbox or calendar routine requires its own supported connection and tools; it is not a capability of the news or CSV template merely because both belong to this category.
+Offer the two closest to their brief, not all of them. Most of these read the person's calendar, mail or Slack through the platform's connection setup; name the connections the chosen one needs. `meeting-prep` uses public sources only. Describe custom workflows as custom.
 
 ## Shape the agent
 
@@ -32,4 +34,4 @@ Reuse existing answers instead of repeating a schedule or permissions questionna
 
 ## Return to the shared flow
 
-Summarize the input, routine, result, destination, timing/timezone, action boundary and missing-input behavior. Retain a suitable template identity or the custom brief. Return to `agentrun-create` for the exact configuration, with offers only on a supported hosted server. Agent creation, activating recurrence and the first run remain distinct choices.
+Summarize the input, routine, result, destination, timing/timezone, action boundary and missing-input behavior. Retain a suitable template identity or the custom brief. Return to `agentrun-create` for the exact configuration and, only on a supported hosted server, relevant offers. Agent creation, activating recurrence and the first run remain distinct choices.

@@ -54,7 +54,7 @@ node <pinned-release>/scripts/cli.mjs onboarding --api-origin <api-origin> --act
 
 The result names `principal`, `user_id`, funding `workspace_id`, `can_confirm`, categories, examples, live offers and browser continuation. A workspace-only credential cannot confirm personally; use its browser continuation. If REST access is missing, offer supported API setup or the supplied console's `/build?view=onboarding`.
 
-Use the OSS module already pinned for this task when a category is selected; do not reload a different workflow from the hosted helper. Its `starter_ids` narrow the actual hosted examples. The helper's release hash pins the transport independently of the OSS workflow hash.
+Categories are Coding, Media, GTM, Productivity and More. Each carries `skill_name`, `use_cases` (the use cases offered now, in order) and `starter_ids`. Use the OSS module already pinned for this task when a category is selected; do not reload a different workflow from the hosted helper. Its `starter_ids` narrow the actual hosted examples. The helper's release hash pins the transport independently of the OSS workflow hash.
 
 Write the plan to a local JSON file using `title`, optional `description`, and `configuration`: `name`, `instructions`, optional `model` and `harness`, optional `computer` (`kind`, ordered `providers`), `tools`, optional `template_id`, and `parameters`. For a revision, add `plan_id` and `expected_revision`.
 
@@ -62,7 +62,7 @@ Write the plan to a local JSON file using `title`, optional `description`, and `
 node <pinned-release>/scripts/cli.mjs onboarding --api-origin <api-origin> --action prepare --body-file plan.json
 ```
 
-After the person explicitly confirms the exact canonical revision, write `{"expected_revision": <revision>}` to a local file and record that answer:
+After the person explicitly answers **Confirm and build** (or **Confirm this plan** for a credit-only handoff) for the exact canonical revision, write `{"expected_revision": <revision>}` to a local file and record that answer:
 
 ```sh
 node <pinned-release>/scripts/cli.mjs onboarding --api-origin <api-origin> --action confirm --plan-id <plan-id> --body-file confirmation.json --user-confirmed yes
@@ -74,6 +74,6 @@ The flag attests to the person's answer; it never replaces asking. Read after un
 node <pinned-release>/scripts/cli.mjs onboarding --api-origin <api-origin> --action read --plan-id <plan-id>
 ```
 
-Open the returned `confirm_url` for the person's normal browser claim controls. Re-read the catalog to verify `claimed`; do not automate verification or redemption. For a credit-only handoff, use the caller's reviewed configuration without asking for a new agent or changing its harness, model or compute. Stop at the browser claim controls and return its confirmed plan/status to the original deployment workflow; do not call the builder or choose **Continue in Build**. If an existing saved agent is the target, retain its current `target_agent_id` and `base_revision` when preparing the plan.
+Give the returned `confirm_url` for the person's normal browser claim controls; claiming is optional. Re-read the catalog to verify `claimed`; do not automate verification or redemption. For a credit-only handoff, use the caller's reviewed configuration without asking for a new agent or changing its harness, model or compute. Stop at the browser claim controls and return its confirmed plan/status to the original deployment workflow; do not call the builder or choose **Continue building**. If an existing saved agent is the target, retain its current `target_agent_id` and `base_revision` when preparing the plan.
 
-For a new-agent creation handoff, once the person continues, use the authenticated hosted build route `POST /api/v2/agents/build`, with `domain`, the complete brief in `context`, `depth: "standard"` unless they requested deeper work, and `confirmed_plan_id` plus `confirmed_plan_revision`. Preserve all canonical settings and earlier answers. Poll the returned job ID and report the actual agent link and state. Do not create an empty agent or run it as a substitute for the builder.
+For a new agent, start the build right after the confirmation succeeds, as **Confirm and build** does in Build; do not wait for the claim or ask the person to continue. A plan confirmed earlier is built only when the person chooses **Continue building**. Use the authenticated hosted build route `POST /api/v2/agents/build`, with `domain`, the complete brief in `context`, `depth: "standard"` unless they requested deeper work, and `confirmed_plan_id` plus `confirmed_plan_revision`. Preserve all canonical settings and earlier answers. Poll the returned job ID and report the actual agent link and state. Do not create an empty agent or run it as a substitute for the builder.

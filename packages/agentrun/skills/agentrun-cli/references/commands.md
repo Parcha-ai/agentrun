@@ -1727,7 +1727,7 @@ Read a pinned shared creation skill from the installed package, without a server
 
 Route: none, it runs on this machine.
 
-- `--name NAME` (string, this CLI's own): agentrun-create or agentrun-create-<generative-ai|gtm|coding|research|personal-automation>
+- `--name NAME` (string, this CLI's own): agentrun-create or agentrun-create-<coding|media|gtm|productivity|more>
 - `--revision SHA` (string, this CLI's own): reuse this retained common workflow revision for the task; never update it implicitly
 
 ## slack

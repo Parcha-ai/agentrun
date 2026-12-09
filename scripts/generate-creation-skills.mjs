@@ -11,7 +11,7 @@ import { isMain } from './is-main.mjs';
 const canonical = fileURLToPath(new URL('../packages/serve/skills/agentrun-create/', import.meta.url));
 const paths = [
   'SKILL.md', 'references/build-host.md', 'references/coding-agent.md', 'references/local-server.md',
-  ...['generative-ai', 'gtm', 'coding', 'research', 'personal-automation'].map(name => `use-cases/agentrun-create-${name}/SKILL.md`),
+  ...['coding', 'media', 'gtm', 'productivity', 'more'].map(name => `use-cases/agentrun-create-${name}/SKILL.md`),
 ].sort();
 const sha = value => createHash('sha256').update(value).digest('hex');
 

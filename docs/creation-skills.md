@@ -1,6 +1,6 @@
 # Shared agent creation skills
 
-`packages/serve/skills/agentrun-create/` is the source for guided agent creation in coding agents and hosted Build. It contains one shared workflow, five use-case modules and adapters for the actual host. The modules guide generative AI, GTM, coding, research and personal automation; each supports a custom goal and reuses answers already supplied.
+`packages/serve/skills/agentrun-create/` is the source for guided agent creation in coding agents and hosted Build. It contains one shared workflow, five use-case modules and adapters for the actual host. The modules guide Coding, Media, GTM, Productivity and More (everything else); each supports a custom goal and reuses answers already supplied.
 
 The creation workflow loads when setup reaches agent creation. `agentrun skill read --name agentrun-create` verifies the packaged content and keeps an immutable copy under the AgentRun data directory. The returned `bundle_sha256` identifies that copy; use `--revision` with the same hash for the selected use-case module and when resuming. The CLI's own skill and the setup skill load this workflow rather than maintaining another questionnaire. Reading skills is offline and needs no API credential.
 

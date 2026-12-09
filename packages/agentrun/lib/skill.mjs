@@ -97,7 +97,7 @@ export const SKILL_INSTALL = {
 
 const CREATION = "agentrun-create";
 const SHA = /^[a-f0-9]{64}$/;
-const USE_CASES = ["generative-ai", "gtm", "coding", "research", "personal-automation"];
+const USE_CASES = ["coding", "media", "gtm", "productivity", "more"];
 const CREATION_FILES = ["SKILL.md", "references/build-host.md", "references/coding-agent.md", "references/local-server.md", ...USE_CASES.map(name => `use-cases/${CREATION}-${name}/SKILL.md`)].sort();
 const digest = value => createHash("sha256").update(value).digest("hex");
 const creationSource = () => join(dirname(createRequire(import.meta.url).resolve("@parcha/agentrun-serve/package.json")), "skills", CREATION);
@@ -168,7 +168,7 @@ export const SKILL_READ = {
   pathParams: [],
   summary: "Read a pinned shared creation skill from the installed package, without a server request",
   help: [
-    ["--name NAME", "agentrun-create or agentrun-create-<generative-ai|gtm|coding|research|personal-automation>"],
+    ["--name NAME", "agentrun-create or agentrun-create-<coding|media|gtm|productivity|more>"],
     ["--revision SHA", "reuse this retained common workflow revision for the task; never update it implicitly"],
     ["", "prints the common bundle version, file/bundle hashes and immutable path; keep its release for the task"],
   ],

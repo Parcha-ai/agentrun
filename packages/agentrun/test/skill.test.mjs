@@ -512,7 +512,7 @@ test("shared creation read pins exact installed bytes without credentials, survi
   assert.equal(read("agentrun-create", "--revision", "../outside").status, 2);
   assert.equal(read("../../private").status, 2);
   assert.equal(read("agentrun-create", "--revision", "0".repeat(64)).status, 1);
-  for (const name of ["generative-ai", "gtm", "coding", "research", "personal-automation"]) {
+  for (const name of ["coding", "media", "gtm", "productivity", "more"]) {
     const found = read(`agentrun-create-${name}`, "--revision", pinned.bundle_sha256);
     assert.equal(found.status, 0, found.stderr);
     const module = JSON.parse(found.stdout);

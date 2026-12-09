@@ -44,11 +44,11 @@ For a custom agent, write `agent.json` using this server's native create schema.
 }
 ```
 
-The example inherits the server's model for `pi`; disclose that resolved model, or name a supported explicit model before review. Do not copy this example as a substitute for the user's agent. Do not invent a spending cap; disclose any cap the selected template already carries. Ask **Confirm this plan** or **Change the plan** for the reviewed definition or template, access and any explicitly requested activation.
+The example inherits the server's model for `pi`; disclose that resolved model, or name a supported explicit model before review. Do not copy this example as a substitute for the user's agent. Do not invent a spending cap; disclose any cap the selected template already carries. Ask **Confirm and build** or **Change the plan** for the reviewed definition or template, access and any explicitly requested activation.
 
 ## Save once, then verify
 
-After confirmation, apply the same template body and hash (with only the explicit bundled/null exception above) without `--dry-run`, using a stable idempotency key for this creation:
+After **Confirm and build**, apply the same template body and hash (with only the explicit bundled/null exception above) without `--dry-run`, using a stable idempotency key for this creation:
 
 ```sh
 agentrun template apply <template-id> --sha <template-sha> --body @apply.json --idempotency-key <creation-key> --base-url "$BASE"
