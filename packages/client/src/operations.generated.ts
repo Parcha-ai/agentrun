@@ -1562,6 +1562,7 @@ export type Capabilities = {
     blurb?: string;
     nodes: boolean;
     calls: boolean;
+    effect: "read" | "write";
     output_schema?: Record<string, unknown>;
     input_schema?: Record<string, unknown>;
     call_only?: boolean;

@@ -624,6 +624,21 @@ test("the decision providers' widening is its own addition, decisions/5 (paralle
   assert.ok(doc.info["x-agentrun-serve"].fields.includes("Capabilities.workflows.decisions"), "info names it among the marked properties");
 });
 
+test("a capabilities tool row's effect is its own addition, tool-effect/1: read or write, the words an MCP tool's effect uses", async (t) => {
+  const { doc } = await served(t);
+  const row = doc.components.schemas.Capabilities.properties.tools.items;
+  const effect = row.properties.effect;
+  assert.deepEqual(effect?.enum, ["read", "write"]);
+  assert.equal(effect["x-agentrun-serve"], "tool-effect/1", "a client that validates the row strictly refuses a field it does not know, so the field is a new mark");
+  assert.match(effect.description, /running it again with the same input changes nothing outside the run/);
+  assert.ok(row.required.includes("effect"), "every row says it");
+  const caps = await capabilities({});
+  const shape = { $ref: "#/components/schemas/Capabilities" };
+  assert.deepEqual(schemaProblems(doc, shape, caps), []);
+  assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, tools: caps.tools.map((tool) => ({ ...tool, effect: "destructive" })) }), [], "no built-in is destructive");
+  assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, tools: caps.tools.map(({ effect: _, ...tool }) => tool) }), [], "a row without it is refused");
+});
+
 test("a timeline row's usage says where it shows here: a browser call's row carries the charges booked under it, updated in place; the shape stays the contract's", async (t) => {
   const { doc } = await served(t);
   const usage = doc.components.schemas.TimelineRow.properties.usage;

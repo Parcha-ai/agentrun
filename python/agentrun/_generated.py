@@ -11152,6 +11152,7 @@ class _CapabilitiesToolsItemRequired(TypedDict):
     summary: str
     nodes: bool
     calls: bool
+    effect: Literal["read", "write"]
     available: bool
     harnesses: list[str]
     permission: Literal["allow", "ask", "deny"]
