@@ -2,12 +2,14 @@
 name: agentrun-create-personal-automation
 description: Guide the creation of an AgentRun agent for personal briefings, repeated reports or another recurring personal workflow. Use for the personal automation onboarding option.
 metadata:
-  version: "1.1.0"
+  version: "1.1.1"
 ---
 
 # Create a personal automation agent
 
 Use this skill with `agentrun-create` from the same verified release. Runner and coding agents follow these same questions through their host's structured question tool. The shared skill owns configuration review, confirmation, creation and hosted-only claims; load it first if it is not already present. Keep both skills pinned for the task. Read the actual server's templates and capabilities; the examples below are candidates only when supported there. On local and self-hosted servers, skip offers and claims entirely. If no listed template fits, guide a supported custom agent without requiring hosted services.
+
+On a supported hosted server, use the shared workflow's live-credit presentation before asking for a choice: include relevant current partner amounts in each supported option's description. Lead with the agent's result. Apply the same rule to a custom idea once its actual configuration is known; never attach every category offer to it. Reuse a known choice and show its relevant offers before the next unanswered question. This promotion does not confirm a plan or claim credits.
 
 ## Choose the routine
 

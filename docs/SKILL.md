@@ -149,16 +149,18 @@ a service on a provider the person did not name. For an existing server, check i
 ### AgentRun Cloud
 
 Complete sign-in and device connection before the agent-creation choices. Reuse a working connection for the
-chosen account and server. Credits belong inside the creation workflow after the exact agent plan is confirmed;
-claiming an offer or adding funds is not a prerequisite for connecting the CLI.
+chosen account and server. Show relevant live free-credit offers alongside the creation choices after connection;
+claiming waits until the exact agent plan is explicitly confirmed. Claiming an offer or adding funds is not a
+prerequisite for connecting the CLI.
 
 1. **Sign in to the Console.** Open [AgentRun](https://console.agentrun.ai/) and have the person sign in. Reuse the
    selected workspace unless they named another. For another hosted server, use its supplied Console throughout.
 2. **Connect the CLI.** Check the command and complete device sign-in as described below. The person approves the
    device code for the intended workspace; the CLI saves the credential privately.
 3. **Create or deploy an agent.** After verifying the connected workspace, continue with the appropriate path below.
-   Offer relevant partner credits only as part of that agent's reviewed and confirmed plan. Account connection,
-   plan confirmation, claiming an offer and starting paid work are distinct actions.
+   The shared workflow presents relevant live partner free-credit offers with the agent options before asking
+   the person to choose. Claim controls follow explicit confirmation of that agent's exact plan. Account
+   connection, plan confirmation, claiming an offer and starting paid work are distinct actions.
 
 Check the installed CLI before reusing it. Read `~/.agentrun/bin/agentrun help` and confirm it lists `api`, `login`
 and `template` with `import` and `apply`. Read `~/.agentrun/bin/agentrun login --help` only after `login` is listed,
@@ -206,9 +208,10 @@ explicit request.
 
 Go to the shared creation flow in step 7, keeping this verified account, workspace, Cloud destination and the
 person's brief. The hosted helper reuses the native CLI's saved credential for this same server; no token needs to
-be copied into chat or a second key created. Follow the shared questions, review the exact configuration, obtain
-explicit plan confirmation, and then show relevant partner claims within that creation workflow. An unfunded
-workspace can connect and plan; paid work retains its normal funding checks. Do not scan or copy local setup for a
+be copied into chat or a second key created. Follow the shared questions with relevant live free-credit offers
+visible beside the agent choices, review the exact configuration, obtain explicit plan confirmation, and only
+then offer the relevant browser claim controls within that creation workflow. An unfunded workspace can connect
+and plan; paid work retains its normal funding checks. Do not scan or copy local setup for a
 new agent. After creation and the optional first-run choice, hand over in step 8; skip the deployment and local
 setup recipes.
 
@@ -570,12 +573,15 @@ API credential and makes no server request.
 Use the target's capabilities to select the adapter. `backend: "local"` means the local/self-hosted flow even when
 its address is remote. `backend: "hosted"` or `hosted: true` identifies hosted support; conflicting signals need
 clarification, not a guess. A hostname, saved key or model gateway does not identify the product. Confirm hosted
-onboarding is actually available through its authenticated discovery before offering partner claims. Missing
-credentials are not evidence of a local server. Keep the selected API base throughout.
+onboarding is actually available through its authenticated discovery before promoting free credits or offering
+claims. Missing credentials are not evidence of a local server. Keep the selected API base throughout.
 
 Use the host's question tool for unresolved choices: suggested agents or a custom goal, input, output and required
-access. Review the actual model, harness, compute and exact tools from this destination's catalog. Follow the
-matching shared adapter for the concrete configuration and explicit confirmation. Local and self-hosted creation
+access. On the supported hosted path, first show the relevant live free-credit amounts and partner names with
+each category or example option, following the shared workflow's availability and configuration checks. Do not
+wait until plan confirmation to mention the offers, or advertise claimed or unavailable offers as new. Keep
+known choices and show their relevant offers before the next missing question. Review the actual model, harness,
+compute and exact tools from this destination's catalog. Follow the matching shared adapter for the concrete configuration and explicit confirmation. Local and self-hosted creation
 uses its native API without hosted plan, credit, verification or billing steps. Hosted creation separates plan
 confirmation, claims and creation; never claim credits for the person. If hosted personal access is unavailable,
 use the chosen Console's browser continuation while retaining their brief and choices.

@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "1.2.2"
+  version: "1.2.3"
 ---
 
 # Guided agent creation
@@ -13,7 +13,7 @@ Keep the loaded skill version and SHA for this task. Do not change instructions 
 
 Read the adapter for the actual host: [AgentRun Build](references/build-host.md) when it supplies the named Build tools, or [coding agent](references/coding-agent.md). The coding adapter checks the selected server's capabilities and routes local and self-hosted creation to [the native server adapter](references/local-server.md). Use only tools the host actually exposes.
 
-Partner claims are an optional hosted extension. Local and self-hosted servers use the same questions and configuration review without offers, funding, hosted plans or claim endpoints. A public address, a remote computer or a model gateway does not make a server hosted. Require the selected server's positive hosted capability and a successful authenticated onboarding catalog before offering claims; use the adapter's checks. A failed discovery is not evidence of eligibility or a reason to change servers.
+Partner claims are an optional hosted extension. Local and self-hosted servers use the same questions and configuration review without offers, funding, hosted plans or claim endpoints. A public address, a remote computer or a model gateway does not make a server hosted. Require the selected server's positive hosted capability and a successful authenticated onboarding catalog before promoting credit offers or offering claims; use the adapter's checks. A failed discovery is not evidence of eligibility or a reason to change servers.
 
 Preserve the caller's continuation intent. A request to create a new agent follows the whole workflow. A **credit-only handoff** is supported only by a hosted server with claims. Use the already chosen agent's reviewed definition, harness, model, computer and tools, explicitly confirm that plan and handle the relevant browser claims. Do not propose a replacement agent or start another build. Return to the caller's deployment flow after the claim step; do not choose **Continue in Build** for a credit-only handoff. On local or self-hosted servers, explain that partner claims are unavailable there and return to the caller without creating anything.
 
@@ -23,8 +23,20 @@ Use `AskUserQuestion` throughout the guided flow whenever that tool is available
 
 Read the conversation and supplied brief first. Reuse every answer already given. Skip a question whose answer is explicit; a complete brief can go directly to preparation. Ask about the result the person wants, not implementation jargon. Ask additional focused questions when their answers change the agent's output, access, schedule or authority. Do not turn this into a fixed questionnaire.
 
-1. **Agent use case.** Read the selected server's capabilities and available templates; read offer status only when hosted claims are supported. If the person has not chosen a direction, ask what they want an agent to accomplish: generative AI, GTM, coding, research, or personal automation. Offer the most relevant choices for their brief plus a custom answer. A supplied use case is already an answer. Partner offers can support an example; they do not determine its goal or unlock credits.
-2. **Suggested or custom agent.** If the intended result is still open, offer two relevant, currently supported examples and “Describe my own agent,” with one sentence about each result. A custom goal has the same eligibility rules as a suggestion. Preserve the chosen template identity when using one.
+### Show live hosted credits with the options
+
+On a supported hosted server, read the authenticated live catalog **before presenting agent-use-case or example choices**. Make relevant free credits visible to the person in each option's description or offer footer, not just in a tool response or a later plan review. Lead with the agent's result, followed by a concise line such as “<amount and currency> in free <partner> credits after confirming an eligible plan.” If the question tool has little room, show the offer lines immediately before the question and identify the corresponding options. Mention once that availability and account verification apply; this is an offer, not a grant or a claim action.
+
+Use only live offer amounts, currency, partner identities and account status. Follow the catalog's category/example associations and the example's actual proposed model, computer and paid tools. A category can show several relevant partners, but explain that they apply to its matching examples or configurations, not every agent in the category. Never treat an API protocol prefix, fallback model or category label as provider usage. List partner amounts separately; do not add them into an interchangeable balance or promise that they cover another provider's charges.
+
+Promote only offers the catalog reports as currently available to this account within its limits and not already claimed. Disclose limited availability when reported. Do not advertise claimed, sold-out, coming-soon, unavailable or unknown-status offers as new free credits. An already-claimed offer can be identified as claimed without promising an unverified remaining balance. If amount, association or status is missing, omit that reward and explain the missing information only when useful; never invent an amount or turn failed discovery into an offer.
+
+Apply the same presentation to custom ideas once their actual proposed providers and tools are known. A generic “Describe my own agent” option can say that matching credits will be checked after configuration, without attaching speculative amounts or partner promises. Keep a known choice: if the person already selected their agent or supplied a brief, surface its verified relevant offers before the next unanswered question or plan review instead of restarting the menu. Local and self-hosted flows omit this offer presentation entirely.
+
+### Ask only for missing decisions
+
+1. **Agent use case.** Read the selected server's capabilities and available templates; read offer status only when hosted claims are supported. If the person has not chosen a direction, ask what they want an agent to accomplish: generative AI, GTM, coding, research, or personal automation. Offer the most relevant choices for their brief plus a custom answer. A supplied use case is already an answer. On the hosted path, include the live relevant offer lines with these choices. Partner offers support examples; they do not determine the goal or unlock credits.
+2. **Suggested or custom agent.** If the intended result is still open, offer two relevant, currently supported examples and “Describe my own agent,” with one sentence about each result and its verified relevant hosted offer lines. A custom goal has the same eligibility rules as a suggestion. Preserve the chosen template identity when using one.
 3. **Useful specifics.** Ask focused follow-ups about the input, desired result, audience and limits that are still missing. For example: “A daily digest, a weekly report, or on demand?”; “Summarize findings, suggest changes, or make approved changes?”; “Which repository, document, or topic should it use?” Accept free text. Stop after sufficient detail; do not ask about choices already provided.
 4. **Access and boundaries.** Explain the relevant connection or tool access. Use the platform's connection flow; never ask for API keys or passwords in chat. Keep read-only versus action-taking scope explicit. A plan does not grant tool access, authorize a paid run, or replace endpoint consent.
 

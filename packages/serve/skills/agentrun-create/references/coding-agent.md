@@ -34,7 +34,7 @@ Read the actual JSON response. Conflicting explicit fields (for example `backend
 - `backend: "hosted"` or `hosted: true` selects the hosted path below only when the fields agree. An explicit `backend: "local"` never enables claims. Contradictory fields need clarification from the server before any hosted mutation.
 - An unavailable, unauthorized or unrecognized capability response means classification is unresolved. Report the specific failure and finish connection setup; do not infer hosted support from the hostname, loopback or a failed request.
 
-The hosted capability alone is insufficient to offer claims: the authenticated catalog below must also succeed and return actual eligible offer/continuation data. A hosted server lacking this extension can still support ordinary native creation through its advertised API, with claims omitted; do not invent hosted plan endpoints. Local and self-hosted users never need a hosted account or credits to reach configuration review.
+The hosted capability alone is insufficient to promote credit offers or offer claims: the authenticated catalog below must also succeed and return actual eligible offer/continuation data. A hosted server lacking this extension can still support ordinary native creation through its advertised API, with claims omitted; do not invent hosted plan endpoints. Local and self-hosted users never need a hosted account or credits to reach configuration review.
 
 ## Hosted transport and claims
 
@@ -53,6 +53,8 @@ node <pinned-release>/scripts/cli.mjs onboarding --api-origin <api-origin> --act
 ```
 
 The result names `principal`, `user_id`, funding `workspace_id`, `can_confirm`, categories, examples, live offers and browser continuation. A workspace-only credential cannot confirm personally; use its browser continuation. If REST access is missing, offer supported API setup or the supplied console's `/build?view=onboarding`.
+
+Before asking for a category or example choice, present its relevant live free-credit offers using the shared workflow's presentation rules. Join category `offer_ids` and example offer/configuration associations to the response's `offers`; use each offer's `amount_usd`, `provider` or `display_name`, `display_state`, `claimed` and `within_my_cap`. Promote only unclaimed offers with `within_my_cap: true` and `display_state: available` or `few_left`; mark the latter's limited availability. Format the returned amount as USD without substituting a remembered amount. Missing or empty offers do not authorize a credit promise. Show these lines in the question's option descriptions or immediately before it, not only in catalog output. Preserve known answers and show any applicable offers before the next unanswered question; claiming still waits for explicit exact-plan confirmation.
 
 Use the OSS module already pinned for this task when a category is selected; do not reload a different workflow from the hosted helper. Its `starter_ids` narrow the actual hosted examples. The helper's release hash pins the transport independently of the OSS workflow hash.
 
