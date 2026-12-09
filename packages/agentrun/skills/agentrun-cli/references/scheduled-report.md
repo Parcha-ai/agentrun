@@ -24,8 +24,13 @@ agentrun api GET '/tools/catalog?source=composio&q=slack'
 
 `source` takes a comma list of `builtin`, `monid`, `fal` and `composio`, and `q` searches; `limit` (1 to 100) and
 `cursor` page through it. A Composio entry says whether the person's own account is `connected`, and points at the
-connect route of step 3 when it is not. `sources.monid.available` says whether Monid tools can run (null when unknown).
-A Monid entry may carry its price; the others carry none, and say why. An MCP client gets the same list from the
+connect route of step 3 when it is not. A Monid entry may carry its price; the others carry none, and say why.
+
+Each source has its own state under `sources`. A source still loading, or one that could not be read, carries
+`retry_after_s`: read the catalogue again after that many seconds, not sooner, before you conclude a tool is missing.
+`sources.monid.available` is `true` when Monid tools can run here, `false` when they can't, and `null` when the server
+hasn't confirmed either way. `null` blocks nothing: its endpoints are listed as usable, and an agent save that grants
+one the server can't run is refused, naming it. An MCP client gets the same list from the
 `tools_catalog` tool. The catalogue is Cloud's alone; `agentrun server capabilities` does not include it.
 
 `agentrun mcp-servers list` lists the MCP servers already saved, with their tools. Slack, Gmail and many other apps
@@ -101,14 +106,25 @@ On AgentRun Cloud, ask for a connect link with the toolkit's lowercase slug:
 
 ```sh
 agentrun api POST /connections/slack/link
-agentrun api GET '/connections?toolkit=slack'
+agentrun api GET '/connections?toolkit=slack&wait=25'
 ```
 
 The link's answer is `{toolkit, state, console_url?, attempt_id?, expires_at?}`. `state` `connected` means there is
-nothing to do. Otherwise give the person `console_url`: they sign in once if they need to, then accept the provider's
-consent screen, and that is all. Read the connections again until the toolkit's `state` is `connected`; the read may
-take a bounded wait. A run that fails for want of a connection (`needs_connection`) carries a `next_action` of
-`{type: person, url}`: give the person that URL in the same way.
+nothing to do. Otherwise it is `pending`: give the person `console_url`. They sign in once if they need to, then
+accept the provider's consent screen, and that is all. The link works for 30 minutes (`expires_at`).
+
+Then read the connections with the second command. `wait` (0 to 25 seconds) holds the answer while the app is still
+`pending`; read again until the toolkit's `state` is no longer `pending`:
+
+- `connected`: done.
+- `pending`: the person hasn't finished; read again.
+- `needs_access`: they signed in, but the account reaches nothing yet (a GitHub App installed on no repository). Send
+  them back to the same `console_url` to grant it.
+- `account_gone`: the account that sign-in made was disconnected or deleted. Ask for a new link.
+- `expired`: the link ran out before they finished. Ask for a new link.
+
+A run that fails for want of a connection (`needs_connection`) carries a `next_action` of `{type: person, url}`:
+give the person that URL in the same way.
 
 On a server of your own, the person adds the toolkit under Settings, MCP servers, Add from Composio, in the console;
 when the account is not connected yet the save gives them Composio's connect link, and they sign in there. Then
@@ -212,8 +228,13 @@ Tell the person the next time in their own zone.
 
 - A firing whose run cannot start is `failed`, with its `error`. Each one sends `trigger.failed` to the server's
   webhook (`PUT /settings/webhook`; the person reads its signing secret in the console) and to the console's Slack
-  notices where they are set. Five failed firings in a row turn the trigger off: `enabled` false, `disabled.reason`
-  `auto_paused`, `failures_in_a_row` at 5, and `auto_paused` true in the message.
+  notices where they are set. On AgentRun Cloud it goes to the workspace's webhook instead, with the agent's console
+  `url`, and the owner gets an email on the first failure of a streak (at most one a day per trigger) and on the
+  failure that turns the trigger off. Five failed firings in a row turn the trigger off: `enabled` false,
+  `disabled.reason` `auto_paused`, `failures_in_a_row` at 5, and `auto_paused` true in the message.
+- On AgentRun Cloud, a firing whose run Cloud can't check before it starts (its content check is briefly unavailable)
+  stays queued and is checked again for about five minutes. It fails, and counts toward the streak, only if that runs
+  out.
 - To turn it on again, read why with `agentrun triggers firings "$TRIGGER"`, fix that, fire once by hand (step 5), then
   `agentrun triggers update "$TRIGGER" --enabled`, which starts a new streak. A firing that starts its run resets the
   streak too.
