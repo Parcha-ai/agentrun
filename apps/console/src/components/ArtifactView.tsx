@@ -20,7 +20,9 @@ async function dataUrlOf(blob: Blob, type: string): Promise<string> {
   return `data:${type};base64,${btoa(text)}`;
 }
 
-const IMAGE_TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", woff2: "font/woff2", woff: "font/woff" };
+/** What a page's frame reads in as data, by extension: images (an SVG among them: as an image, its scripts never run),
+ *  media and fonts. */
+const IMAGE_TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", woff2: "font/woff2", woff: "font/woff", ttf: "font/ttf", otf: "font/otf", svg: "image/svg+xml", avif: "image/avif" };
 
 /** What the frame reads of the run's files: a file's text (the run's cut read) and a medium's bytes from its route. */
 export type FrameReads = { files: readonly RunFile[]; readFile?: (file: RunFile) => Promise<string>; fileUrl?: (path: string) => string | undefined };
