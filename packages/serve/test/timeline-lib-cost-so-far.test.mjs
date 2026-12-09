@@ -82,7 +82,7 @@ test("a paid tool charge no one knows, or a call a crash cut, is a charge with n
   const charged = (usd, call = "c1") => custom(TOOL_COST, { tool: "monid.run", charged_by: "monid", call, usd });
   const unknownCharge = [user("go"), started(), priced("one", 0.01), marked(), charged(null)];
   assert.deepEqual(usageOf(unknownCharge), { usd: null, requests: 1, so_far_usd: 0.01, unpriced: 1 });
-  assert.equal(rowOf(unknownCharge).summary, "Cost so far: $0.0100 known, 1 not priced, over 1 model request and 1 paid tool call");
+  assert.equal(rowOf(unknownCharge).summary, "Cost so far: $0.0100 known, 1 not priced, over 1 model request and 1 metered tool call");
   assert.deepEqual(usageOf([user("go"), started(), priced("one", 0.01), marked()]), { usd: null, requests: 1, so_far_usd: 0.01, unpriced: 1 }, "a call the crash cut");
   assert.deepEqual(usageOf([user("go"), started(), priced("one", 0.01), marked(), charged(0.2)]), { usd: 0.21, requests: 1 }, "a known charge is in the cost");
 });
