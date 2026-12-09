@@ -624,7 +624,9 @@ test("a socket no process holds (in flight on a unix socket) is refused: there m
   assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [false, 'no-holder', []]);
 });
 
-test("enforced, a process that hides its open files and calls with the session's key while the session's pin hides its own is unattributed: admitted, and the line names it", { skip: skipHidden }, async (t) => {
+test("enforced, a process that hides its open files and calls with the session's key while the session's pin hides its own is unattributed: admitted, and the line names it", { skip: skipPy }, async (t) => {
+  // Other processes of the user may hide their files on this host too: they leave it unattributed, and the line is read
+  // for the outsider's entry.
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
@@ -638,7 +640,8 @@ test("enforced, a process that hides its open files and calls with the session's
   const [message, detail] = peerLines()[0];
   assert.deepEqual([detail.verdict, detail.reason], ['unattributed', 'unreadable-unknown-pid']);
   assert.match(message, /admitted the session's key from a process the check can't name/);
-  assert.deepEqual(detail.unknown.map((u) => u.pid), [outsider.pid]);
+  assert.ok(detail.unknown.some((u) => u.pid === outsider.pid), 'the outsider is named');
+  assert.ok(!detail.unknown.some((u) => u.pid === harness.pid), 'the pin is never unknown');
   noKeyIn(logs);
 });
 
@@ -668,7 +671,7 @@ test("the line places each process that hides its files by its parent and its na
   noKeyIn(logs);
 });
 
-test("two sessions whose pins both hide their open files: one session's pin, with the other's key, is unattributed: admitted, and the line names it", { skip: skipHidden }, async (t) => {
+test("two sessions whose pins both hide their open files: one session's pin, with the other's key, is unattributed: admitted, and the line names it", { skip: skipPy }, async (t) => {
   const a = await proxyFor(t, { session: 'session-a' });
   const b = await proxyFor(t, { key: OTHER_KEY, session: 'session-b' });
   const harnessA = proc(t);
@@ -682,7 +685,8 @@ test("two sessions whose pins both hide their open files: one session's pin, wit
   assert.equal(a.sent.length, 1);
   const [, detail] = a.peerLines()[0];
   assert.deepEqual([detail.session, detail.verdict, detail.reason], ['session-a', 'unattributed', 'unreadable-unknown-pid']);
-  assert.deepEqual(detail.unknown.map((u) => u.pid), [harnessB.pid]);
+  assert.ok(detail.unknown.some((u) => u.pid === harnessB.pid), "session b's pin is named");
+  assert.ok(!detail.unknown.some((u) => u.pid === harnessA.pid), "session a's own pin is never unknown");
   noKeyIn([...a.logs, ...b.logs]);
 });
 
