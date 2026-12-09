@@ -1426,10 +1426,11 @@ export const toolCostWords = (options: Pick<TimelineOptions, "costWords">, by: s
   options.costWords === false ? `${tool} via ${by}` : `Tool cost: ${by} charged ${amount} for ${tool}`;
 /** What a failed model request's row adds when no price came back for it. */
 const UNPRICED_FAILURE = " (its cost is unknown: the provider sent no price and may still bill it)";
-/** The usage row's words after its model requests: its paid tool calls (`charges`) and its tool calls with no price
- *  (`notMetered`), each said only when there is one, the same on every harness (store-reads/journal.ts bookedUsage). */
+/** The usage row's words after its model requests: its metered tool calls (`charges`: each books a charge, which
+ *  says nothing of its price: a host may price it at nothing) and its tool calls with no meter (`notMetered`), each
+ *  said only when there is one, the same on every harness (store-reads/journal.ts bookedUsage). */
 export const toolCallWords = (charges: number, notMetered = 0): string =>
-  `${charges ? ` and ${charges} paid tool call${charges === 1 ? "" : "s"}` : ""}${notMetered ? `; ${notMetered} tool call${notMetered === 1 ? "" : "s"} not metered` : ""}`;
+  `${charges ? ` and ${charges} metered tool call${charges === 1 ? "" : "s"}` : ""}${notMetered ? `; ${notMetered} tool call${notMetered === 1 ? "" : "s"} not metered` : ""}`;
 /** `row` as an ended run's: a usage row made while it ran ("Cost so far: …") says its cost ("Cost: …"); any other row as
  *  it is. For a host that keeps rows read before the run ended. */
 export function endedUsage<T extends { kind: string; summary?: string | null }>(row: T): T {
