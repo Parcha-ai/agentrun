@@ -232,7 +232,8 @@ function notTaken(deps: FalJobDeps, key: string, model: string, submitted: { sta
       : typeof operatorPrice(deps.prices, model) === "number"
         ? ` The model gateway does not serve ${model} to this run's key, though this server's operator prices it (${FAL_PRICES_ENV}): its operator's price list names a model the gateway does not route.`
         : ` The model gateway does not serve ${model} to this run's key.`;
-  const charged = status === 408 || status >= 500 ? " The job may have been made, so it is booked at its price; its answer named no request id to collect it by." : " No job was made and nothing was charged.";
+  const mayHaveRun = (status === 408 || status >= 500) && !(deps.route !== "direct" && refusedUnsent(submitted.text));
+  const charged = mayHaveRun ? " The job may have been made, so it is booked at its price; its answer named no request id to collect it by." : " No job was made and nothing was charged.";
   const call = deps.route !== "direct" && submitted.callId ? ` The gateway's call id: ${submitted.callId}.` : "";
   return `${peer(deps)} answered ${status}: ${said}.${served}${charged}${call}${unserved ? ` ${othersWords(deps, model) ?? "This agent lists no other fal model this server sends."}` : ""}`;
 }
@@ -274,6 +275,23 @@ function budgetSpent(status: number, text: string): boolean {
     return body.error?.type === "budget_exceeded" || /budget has been exceeded/i.test(String(body.error?.message ?? ""));
   } catch {
     return /budget has been exceeded/i.test(text);
+  }
+}
+
+/** The error types a model gateway's fal pricer refuses a job with before it sends the job to fal: it could not price
+ *  the job now (`fal_pricer_unavailable`, a 503) or at all (`fal_unpriceable`, a 422). Such a refusal made no job, so
+ *  it charges nothing, though a 503 would otherwise be read as a job that may have been made. */
+const GATEWAY_REFUSED_UNSENT: ReadonlySet<string> = new Set(["fal_pricer_unavailable", "fal_unpriceable"]);
+
+/** Whether a gateway's answer `text` is its fal pricer's refusal of the job before sending it (GATEWAY_REFUSED_UNSENT):
+ *  its error's type, read from LiteLLM's error shape or a `detail` object. */
+function refusedUnsent(text: string): boolean {
+  try {
+    const body = JSON.parse(text) as { error?: { type?: unknown }; detail?: { type?: unknown } };
+    const kind = body.error?.type ?? body.detail?.type;
+    return typeof kind === "string" && GATEWAY_REFUSED_UNSENT.has(kind);
+  } catch {
+    return false;
   }
 }
 
@@ -516,10 +534,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
         return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, input, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
-      // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input): nothing, as a refused submit
-      // makes no job. A 408 or a 5xx, or an answer lost after it was sent: its hold, since the job may have been made.
+      // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input; or the gateway's pricer
+      // refusing it before sending, GATEWAY_REFUSED_UNSENT, a 503 included): nothing, as a refused submit makes no job. Any
+      // other 408 or 5xx, or an answer lost after it was sent: its hold, since the job may have been made.
       // An answer cut mid-body after its head said the gateway took and charged the job: that charge (FAL_COST_HEADER).
-      (outcome) => ("thrown" in outcome ? (outcome.thrown instanceof AnswerCut && outcome.thrown.status >= 200 && outcome.thrown.status < 300 && deps.route !== "direct" && outcome.thrown.cost !== undefined ? outcome.thrown.cost : null) : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
+      (outcome) => ("thrown" in outcome ? (outcome.thrown instanceof AnswerCut && outcome.thrown.status >= 200 && outcome.thrown.status < 300 && deps.route !== "direct" && outcome.thrown.cost !== undefined ? outcome.thrown.cost : null) : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : (outcome.result.status === 408 || outcome.result.status >= 500) && !(deps.route !== "direct" && refusedUnsent(outcome.result.text)) ? null : 0),
       ledger.pause,
       ledger.raises,
       ledger.refused,
