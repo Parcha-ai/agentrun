@@ -171,6 +171,25 @@ test("a Claude pane of an agent with its own MCP server: the driver hands it on,
   assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", dir: "/srv/data/pane/1/private", mcp }).connect, [4100], "its port, once");
 });
 
+// The pinned CLI reads OpenRouter's "anthropic/claude-opus-5.5" as its Opus 5 entry (the dot ends its match): its
+// header says "Opus 5" and it asks at Opus 5's default effort. Its own id mapped to the route's, it reads Opus 5.5 and
+// still sends the route's id.
+for (const [model, overrides] of [
+  ["anthropic/claude-opus-5.5", { "claude-opus-5-5": "anthropic/claude-opus-5.5" }],
+  ["anthropic/claude-sonnet-5.5", { "claude-sonnet-5-5": "anthropic/claude-sonnet-5.5" }],
+  ["claude-opus-5.5", { "claude-opus-5-5": "claude-opus-5.5" }],
+  ["claude-opus-5-5", undefined],
+  ["anthropic/claude-opus-5", { "claude-opus-5": "anthropic/claude-opus-5" }],
+  ["z-ai/glm-5", undefined],
+  [undefined, undefined],
+]) {
+  test(`Claude Code's settings name the model it is given by its own id: ${model}`, async (t) => {
+    const home = scratch(t, "claude-model-home");
+    await claudeHomeFiles(home, "/srv/data/pane-workspace", ["sandbox"], model);
+    assert.deepEqual(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).modelOverrides, overrides);
+  });
+}
+
 test("the conversation a new terminal goes on with: the newest that grew on this claim, else the journal's last", async (t) => {
   const dir = scratch(t, "claude-latest");
   const since = Date.now() - 60_000;
