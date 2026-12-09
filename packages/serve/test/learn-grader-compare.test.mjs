@@ -311,6 +311,50 @@ test("(6) the grader's requests are its check's cost: each replay books its node
   assert.ok(Math.abs(revision.check_usd - 3 * 2 * each) < 1e-9, JSON.stringify(revision));
 });
 
+/** Run `runId`'s trace as GET /runs/{id}/trace serves it (run-trace.ts servedRunTrace). */
+const traceOf = async (w, runId) => {
+  const { servedRunTrace } = await import("../dist/run-trace.js");
+  return servedRunTrace({ serverSecrets: () => [], sealKey: SEAL_KEY, keyEnv: () => ({}) }, w.server, runId, ctx);
+};
+const NODE_TOKENS = { input: 10, cache_read: 0, cache_write: 0, output: 2 };
+const EACH_USD = (10 * 3 + 2 * 15) / 1e6;
+
+test("(5b) the traces list every request booked: the served run's workflow node under its call, with its node and tier; the shadow's grader beside its own answer", { timeout: 300_000 }, async (t) => {
+  const w = await world(t, { learning: { audit_every: 1 } });
+  const served = await w.start("served-1", "What is six times seven");
+  assert.equal(served.metrics?.path, "workflow");
+  const trace = await traceOf(w, "served-1");
+  assert.equal(trace.model_requests, "priced", JSON.stringify(trace));
+  const call = trace.spans.find((s) => s.kind === "tool" && s.name === "learned_workflow");
+  assert.ok(call, JSON.stringify(trace.spans));
+  assert.deepEqual(trace.spans.filter((s) => s.kind === "model").map((s) => [s.name, s.agent_label, s.tier, s.parent_id, s.status, s.tokens, s.usd]), [
+    [MODEL, "answer", "fast", call.id, "ok", NODE_TOKENS, EACH_USD],
+  ]);
+  const shadow = (await w.shadowOf("served-1")).row;
+  const audited = await traceOf(w, shadow.id);
+  assert.equal(audited.model_requests, "priced");
+  assert.deepEqual(audited.spans.map((s) => [s.kind, s.name, s.agent_label, s.status, s.tokens, s.usd]), [
+    ["model", MODEL, null, "ok", NODE_TOKENS, EACH_USD],
+    ["model", MODEL, "grader", "ok", NODE_TOKENS, EACH_USD],
+  ]);
+  // Its spans are the requests its cost counts: what they cost is the run's cost.
+  assert.ok(Math.abs(audited.spans.reduce((sum, s) => sum + s.usd, 0) - shadow.costUsd) < 1e-12, `${shadow.costUsd}`);
+});
+
+test("(6b) a replay's trace lists its workflow's node request and its grader request", { timeout: 300_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 3 }, prior: 3 });
+  const { replays } = await checked(w, undrawn("trace"));
+  for (const row of replays) {
+    const trace = await traceOf(w, row.id);
+    assert.equal(trace.model_requests, "priced", `${row.id}: ${JSON.stringify(trace)}`);
+    const call = trace.spans.find((s) => s.kind === "tool" && s.name === "learned_workflow");
+    assert.deepEqual(trace.spans.filter((s) => s.kind === "model").map((s) => [s.name, s.agent_label, s.tier, s.parent_id, s.tokens, s.usd]), [
+      [MODEL, "answer", "fast", call?.id, NODE_TOKENS, EACH_USD],
+      [MODEL, "grader", undefined, null, NODE_TOKENS, EACH_USD],
+    ], row.id);
+  }
+});
+
 // The replay's job ended before its grader is asked (its look-back), and that end is kept: a stop cuts the look-back
 // only, so the replay ends with its job's end, never stopped.
 test("(7) a person's stop while each replay's grader request hangs: every replay ends at once with its job's end, keeps no verdict, and its pair counts as differing", { timeout: 300_000 }, async (t) => {

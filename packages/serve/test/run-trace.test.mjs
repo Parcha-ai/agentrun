@@ -313,6 +313,64 @@ test("a trace serves the run's first spans and counts the rest; a model's name g
   assert.equal(trace.spans[0].name, "claude-[redacted]-5-5");
 });
 
+// The requests the host sends beside the harness's own on the session's proxy, each under a side key of its label
+// (runner.request `host`): a learned workflow's model nodes (`learned_workflow`) and a replay's or an audit shadow's
+// grader (`grader`). They are booked as the run's spend, so they are the run's requests too.
+test("a learned workflow's model nodes are requests: each one its session's proxy booked is a model span under the workflow's call, with its node and its tier where the call's record names them", () => {
+  const booking = (id, kind, data) => ({ id, conversationId: 8, kind, data });
+  const node = (label, kind, model, tier) => ({ label, kind, status: "ok", duration_ms: 300, ...(model ? { model } : {}), ...(tier ? { tier } : {}) });
+  const entries = [
+    { id: 1, conversationId: 1, kind: "agentrun.message", data: { role: "person", text: "Classify the merchant.", at: T0 } },
+    { id: 2, conversationId: 1, kind: "agentrun.call.start", data: { callId: "workflow-first", tool: "learned_workflow", input: { name: "classify", input: {} }, replaySafe: false, at: T0 + 1000 } },
+    // The fast tier's node, then the agent's own model's node, then two nodes of two labels on one model.
+    booking(3, "runner.request", { turn: 1, model: "fast-model", at: at(1100), side: true, host: "learned_workflow" }),
+    booking(4, "runner.turn", { turn: 1, usd: 0.0001, usage: { input: 400, output: 20, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0001, rule: "answered", at: at(1300) }),
+    booking(5, "runner.request", { turn: 2, model: "agent-model", at: at(1400), side: true, host: "learned_workflow" }),
+    booking(6, "runner.turn", { turn: 2, usd: 0.003, usage: { input: 900, output: 60, cacheRead: 100, cacheWrite: 0 }, bookedUsd: 0.003, rule: "answered", at: at(1700) }),
+    booking(7, "runner.request", { turn: 3, model: "both-model", at: at(1750), side: true, host: "learned_workflow" }),
+    booking(8, "runner.turn", { turn: 3, usd: 0.0002, usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0002, rule: "answered", at: at(1760) }),
+    booking(9, "runner.request", { turn: 4, model: "both-model", at: at(1770), side: true, host: "learned_workflow" }),
+    booking(10, "runner.turn", { turn: 4, usd: 0.0002, usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0002, rule: "answered", at: at(1780) }),
+    { id: 11, conversationId: 1, kind: "agentrun.learned_nodes", data: { call: "workflow-first", workflow: "classify", digest: "d1", caller: "platform", ended: "complete", nodes: [
+      node("extract_fields", "extract", "fast-model", "fast"), node("pick_code", "agent", "agent-model"), node("one", "extract", "both-model", "fast"), node("two", "extract", "both-model", "fast"), node("lookup", "call"),
+    ] } },
+    { id: 12, conversationId: 1, kind: "agentrun.call.end", data: { callId: "workflow-first", status: "done", output: "{\"code\":\"5734\"}", at: T0 + 1800 } },
+    { id: 13, conversationId: 1, kind: "agentrun.message", data: { role: "model", text: "{\"code\":\"5734\"}", at: T0 + 1810 } },
+  ];
+  const trace = traceSpans(rowsOf(entries), entries);
+  assert.equal(trace.model_requests, "priced", "its requests are its booking's, each with its tokens and its cost");
+  const call = trace.spans.find((s) => s.kind === "tool");
+  assert.equal(call.name, "learned_workflow");
+  assert.deepEqual(trace.spans.filter((s) => s.kind === "model").map((s) => [s.name, s.agent_label, s.tier, s.parent_id, s.status, s.started_at, s.ended_at, s.tokens, s.usd]), [
+    ["fast-model", "extract_fields", "fast", call.id, "ok", at(1100), at(1300), { input: 400, cache_read: 0, cache_write: 0, output: 20 }, 0.0001],
+    // A node on the run's own model names no tier.
+    ["agent-model", "pick_code", undefined, call.id, "ok", at(1400), at(1700), { input: 900, cache_read: 100, cache_write: 0, output: 60 }, 0.003],
+    // Two nodes of two labels on one model: which request is whose the record does not say, so each is the workflow's,
+    // with the tier they share.
+    ["both-model", "learned_workflow", "fast", call.id, "ok", at(1750), at(1760), { input: 50, cache_read: 0, cache_write: 0, output: 5 }, 0.0002],
+    ["both-model", "learned_workflow", "fast", call.id, "ok", at(1770), at(1780), { input: 50, cache_read: 0, cache_write: 0, output: 5 }, 0.0002],
+  ]);
+});
+
+test("a replay's or an audit shadow's grader is a request: the one its session's proxy booked at the run's end is a model span labelled grader, beside the harness's own, never twice", () => {
+  const booking = (id, kind, data) => ({ id, conversationId: 8, kind, data });
+  const entries = [
+    { id: 1, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: "What is six times seven?", timestamp: T0 }] },
+    // pi's own request: its answer is its span, and its booking's record of it is no second one.
+    booking(2, "runner.request", { turn: 1, model: "claude-sonnet-5-5", at: at(100) }),
+    booking(3, "runner.turn", { turn: 1, usd: 0.0123, usage: { input: 1200, output: 40, cacheRead: 0, cacheWrite: 800 }, bookedUsd: 0.0123, rule: "answered", at: at(1000) }),
+    { ...answer(4, 100, 900, [{ type: "text", text: "42" }], usage(1200, 40, 0, 800, 0.0123)), conversationId: 1 },
+    booking(5, "runner.request", { turn: 2, model: "claude-haiku-5-5", at: at(1200), side: true, host: "grader" }),
+    booking(6, "runner.turn", { turn: 2, usd: 0.00006, usage: { input: 448, output: 12, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.00006, rule: "answered", at: at(1500) }),
+  ];
+  const trace = traceSpans(rowsOf(entries), entries);
+  assert.equal(trace.model_requests, "priced");
+  assert.deepEqual(trace.spans.map((s) => [s.kind, s.name, s.agent_label, s.parent_id, s.status, s.started_at, s.ended_at, s.tokens, s.usd]), [
+    ["model", "claude-sonnet-5-5", null, null, "ok", at(100), at(1000), { input: 1200, cache_read: 0, cache_write: 800, output: 40 }, 0.0123],
+    ["model", "claude-haiku-5-5", "grader", null, "ok", at(1200), at(1500), { input: 448, cache_read: 0, cache_write: 0, output: 12 }, 0.00006],
+  ]);
+});
+
 /** A file reserved and sent with the server's token: its id. */
 async function uploaded(server, path, text) {
   const bytes = Buffer.from(text);
