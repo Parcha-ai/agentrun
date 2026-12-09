@@ -727,10 +727,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env }),
                   carry: (values) => deps.redact.carry(claim.runId, values),
                   audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
+                  // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command
+                  // saved there is cut from this pane's views too.
+                  ...(paneDisk !== undefined ? { seesOtherAgents: true } : {}),
                 })
               : undefined;
-            // Every value granted to the agent, cut from the start (pane-secrets.ts prime): one an earlier claim's command
-            // saved in the agent's workspace is shown to no one. Bounded, so a slow 1Password never holds the pane back.
+            // Every value granted to the agent (on a workspace's disk, to any agent), cut from the start (pane-secrets.ts
+            // prime): one an earlier claim's command saved in a workspace this pane reads is shown to no one. Bounded, so a
+            // slow 1Password never holds the pane back.
             if (secrets) {
               let timer: ReturnType<typeof setTimeout> | undefined;
               const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
