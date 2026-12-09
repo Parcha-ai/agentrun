@@ -10,6 +10,7 @@ import { forModel } from "./durable/result.js";
 import type { Decisions } from "./core/decisions.js";
 import type { EvidenceSink } from "./core/evidence.js";
 import { EffectObserver, effectDecider, observerFailure } from "./core/effects.js";
+import { SendWatch, type SendMeter } from "./core/sends.js";
 import { browserFailure, classifyBrowserError, isRefusal } from "./core/failures.js";
 import type { DownloadsWorkspace } from "./core/downloads.js";
 import type { RepeatGuard } from "./core/guard.js";
@@ -90,6 +91,12 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
   beforeCreate?: BeforeCreate;
   /** How the request observer attaches (default `EffectObserver.open`); a seam for tests that have no Chrome. */
   openObserver?: typeof EffectObserver.open;
+  /** The host's meter of the agent's sends (core/sends.ts): each session's send watch asks it once per agent action that
+   *  sends, and a refusal fails the send before it leaves and is told to the model. Absent: nothing is counted. A session
+   *  whose watch cannot attach is not used: what it sends could not be counted. */
+  sends?: SendMeter;
+  /** How the send watch attaches (default `SendWatch.open`); a seam for tests that have no Chrome. */
+  openSendWatch?: typeof SendWatch.open;
   /** Called synchronously at two moments of a page action, for a host that kills the process there to test a resume:
    *  `browser.between-actions` once a page action's answer is committed, before the next page action dispatches, and
    *  `browser.action-returned` once the driver call returned (or threw) and the action's entry is marked finished,
@@ -211,6 +218,7 @@ type Custody<D extends PageDriver> = Readers<D> & {
 class Attachments<D extends PageDriver> {
   private readonly drivers = new Map<string, D>();
   private readonly observers = new Map<string, EffectObserver | null>();
+  private readonly watches = new Map<string, SendWatch>();
 
   driver(tag: string): D | undefined {
     return this.drivers.get(tag);
@@ -220,10 +228,16 @@ class Attachments<D extends PageDriver> {
     return this.observers.get(tag);
   }
 
+  watch(tag: string): SendWatch | undefined {
+    return this.watches.get(tag);
+  }
+
   private readonly captures = new Map<string, () => Promise<void>>();
 
-  attach(tag: string, driver: D, observer: EffectObserver | null, capture: (() => Promise<void>) | null = null): void {
+  attach(tag: string, driver: D, observer: EffectObserver | null, capture: (() => Promise<void>) | null = null, watch: SendWatch | null = null): void {
     this.observers.set(tag, observer);
+    if (watch) this.watches.set(tag, watch);
+    else this.watches.delete(tag);
     this.drivers.set(tag, driver);
     if (capture && !this.captures.has(tag)) this.captures.set(tag, capture);
   }
@@ -238,13 +252,15 @@ class Attachments<D extends PageDriver> {
     this.drivers.delete(tag);
     this.observers.get(tag)?.close();
     this.observers.delete(tag);
+    this.watches.get(tag)?.close();
+    this.watches.delete(tag);
     if (driver) await closeDriver(driver);
   }
 
   /** Let go of a dead driver connection and nothing else: a healthy observer stays attached, so a page that sends
    *  something before the next call is still held. When the observer is dead too, both go. */
   async detachDriver(tag: string): Promise<void> {
-    if (this.observers.get(tag)?.closed) return this.detach(tag);
+    if (this.observers.get(tag)?.closed || this.watches.get(tag)?.closed) return this.detach(tag);
     const driver = this.drivers.get(tag);
     this.drivers.delete(tag);
     if (driver) await closeDriver(driver);
@@ -314,7 +330,7 @@ async function attachLive<D extends PageDriver>(c: Custody<D>, scope: Scope, rec
   }
   const held = c.held.driver(record.tag);
   // An observer whose socket closed holds nothing: driver and observer are attached again together.
-  if (held && !c.held.observer(record.tag)?.closed) return held;
+  if (held && !c.held.observer(record.tag)?.closed && !c.held.watch(record.tag)?.closed) return held;
   if (held) await c.held.detach(record.tag);
   const provider = await scopeProvider(c, scope);
   const ref: LeaseRef = { id: record.resourceId!, tag: record.tag };
@@ -333,7 +349,14 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   const target = await provider.attach(ref, scope.signal);
   // A kept sign-in is put back before the driver, and so before any page, attaches.
   if (afterAttach) await afterAttach(target);
-  const driver = await c.options.driver(target, scope.signal, { batchTimeoutMs });
+  // The send watch attaches before the driver, so the driver's first action is watched; a healthy one is kept. One that
+  // cannot attach leaves the session unused: what it sends could not be counted.
+  const keptWatch = c.held.watch(ref.tag);
+  const meter = c.options.sends;
+  const openWatch = c.options.openSendWatch ?? SendWatch.open.bind(SendWatch);
+  const watch = !meter ? null : keptWatch && !keptWatch.closed ? keptWatch : await openWatch(target, meter).catch(() => null);
+  if (meter && !watch) throw new BrowserFailureError(browserFailure("browser_unavailable", "The browser's send watch could not attach, and this run counts what its browser sends; the browser is not used without it.", { retryable: true }));
+  const driver = await c.options.driver(target, scope.signal, { batchTimeoutMs, ...(watch ? { input: () => watch.input() } : {}) });
   let unattached: unknown = null;
   // A healthy observer that outlived its driver's connection is kept, not opened a second time.
   const kept = c.held.observer(ref.tag);
@@ -350,7 +373,7 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
     if (!c.opened) return config.vault;
     try { return (await c.opened.harness.snapshot(c.Config, scope.cid, c.opened.context))?.vault; } catch { return config.vault; }
   };
-  c.held.attach(ref.tag, driver, observer, c.vault ? captureFor(c.vault, currentVault, provider, ref, { vaulted, ...(holdBack ? { holdBack } : {}), gate: () => personOn(c.options.gates ?? drivingGates, ref.tag) }) : null);
+  c.held.attach(ref.tag, driver, observer, c.vault ? captureFor(c.vault, currentVault, provider, ref, { vaulted, ...(holdBack ? { holdBack } : {}), gate: () => personOn(c.options.gates ?? drivingGates, ref.tag) }) : null, watch);
   if (policy === "allow" && !observer) await emitObserver(c, { conversationId: scope.cid, label: config.label, tag: ref.tag, session_id: ref.id, policy, code: observerFailure(unattached) });
   return driver;
 }
@@ -459,7 +482,7 @@ async function attached<D extends PageDriver>(c: Custody<D>, scope: Scope, recor
   const interrupted = cutOf(cuts);
   const provider = await scopeProvider(c, scope);
   const fence = fresh.fence ?? 0;
-  return { driver: fenced(driver, fence, () => c.fences.get(record.tag)), tag: record.tag, sessionId: fresh.resourceId!, record: fresh, notice: notice || null, interrupted, cuts, recorded: Boolean(provider.recordings), effects: c.held.observer(record.tag) ?? null, fence, downloads: provider.downloads ?? null, replaced: replacedOf(state, scope.plane, fresh) };
+  return { driver: fenced(driver, fence, () => c.fences.get(record.tag)), tag: record.tag, sessionId: fresh.resourceId!, record: fresh, notice: notice || null, interrupted, cuts, recorded: Boolean(provider.recordings), effects: c.held.observer(record.tag) ?? null, sends: c.held.watch(record.tag) ?? null, fence, downloads: provider.downloads ?? null, replaced: replacedOf(state, scope.plane, fresh) };
 }
 
 /** The session the current one replaced after a release the model did not ask for, while the current one has loaded no

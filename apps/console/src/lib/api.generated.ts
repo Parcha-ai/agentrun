@@ -768,6 +768,10 @@ export interface components {
       header: "AgentRun-Fetch-Group";
       groups: true;
     };
+    browser_sends?: {
+      header: "AgentRun-Browser-Sends";
+      note_header: "AgentRun-Browser-Sends-Note";
+    };
     api_keys?: {
       routes: boolean;
       limit: number;
@@ -4376,6 +4380,10 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
       }[] | null;
+      browser_sends: {
+        count: number;
+        refused: number;
+      } | null;
       computer_intervals: {
         provider: string;
         provider_id: string;

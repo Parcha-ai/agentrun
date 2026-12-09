@@ -1677,7 +1677,7 @@ export function buildToolHost(opts: {
   readonly redact: HeldRedact;
   /** The run's launch (its trigger and origin, as the email tools read them, and whether a raise will come to it, as the
    *  browser reads it: RunLaunch.raises) and its agent's own tool settings. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises">;
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises" | "browserSends">;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -1699,6 +1699,8 @@ export function buildToolHost(opts: {
     ...(opts.loopback ? { calendarLoopback: true } : {}),
     ...(opts.own ? { serverOwn: opts.own } : {}),
     ...(opts.saveSlots ? { saveSlots: opts.saveSlots } : {}),
+    // The operator's limits on the run's browser sends (browser-sends.ts), as its launch keeps them.
+    ...(opts.launch?.browserSends ? { browserSends: opts.launch.browserSends } : {}),
     // The run's directory and its per-claim environment: the hands come from runTools, so the non-hand tools get the run's
     // environment only.
     where: { root, work: root, ref: { id: claim.runId } },

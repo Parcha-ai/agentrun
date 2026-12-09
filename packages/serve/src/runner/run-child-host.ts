@@ -114,6 +114,7 @@ import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { runnerAdmit } from "../fetch-budget.js";
+import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, Store } from "../store/store.js";
@@ -2282,6 +2283,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void noteHold(args[0]);
               case "fetchBudget":
                 return (await admitFetch(args[0])) ?? null;
+              case "browserSendDay": {
+                // A browser send's day count (browser-sends.ts): under the run's account and its launch's day limit, as
+                // this runner reads them, never as the process names them.
+                const perDay = read?.browserSends?.per_day;
+                return perDay === undefined ? "skipped" : runnerSendDay(deps.store, claim.runId, perDay, log);
+              }
               case "keyHeard": {
                 // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
                 // the claim's own run, a known key's and in those fields alone (heardOf), never a row the process names.

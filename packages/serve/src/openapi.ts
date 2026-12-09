@@ -170,6 +170,21 @@ const FETCH_GROUP_PARAMETER: Json = {
   "x-agentrun-serve": "fetchgroup/1",
 };
 
+/** browsersends/1: a run start's operator limits on its browser sends (browser-sends.ts), and the operator's words after a
+ *  refusal. */
+const BROWSER_SENDS_PARAMETER: Json = {
+  name: "AgentRun-Browser-Sends", in: "header", required: false,
+  description: "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header.",
+  schema: { type: "string", pattern: "^(run|day)=[1-9][0-9]{0,5}( *; *(run|day)=[1-9][0-9]{0,5})?$" },
+  "x-agentrun-serve": "browsersends/1",
+};
+const BROWSER_SENDS_NOTE_PARAMETER: Json = {
+  name: "AgentRun-Browser-Sends-Note", in: "header", required: false,
+  description: "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`.",
+  schema: { type: "string", pattern: "^[ -~]{1,300}$" },
+  "x-agentrun-serve": "browsersends/1",
+};
+
 /** replayonly/1: a run create sent as a read of the answer its Idempotency-Key holds. */
 const REPLAY_ONLY_PARAMETER: Json = {
   name: "AgentRun-Replay-Only", in: "header", required: false,
@@ -587,7 +602,7 @@ const CREDIT_FIELDS = {
   credits_held: { type: "integer", minimum: 0, description: "Set only beside `credits_charged`: the part of it still held, which may settle lower. 0 once nothing is held. Absent on this server.", "x-agentrun-serve": "credits/1" },
 };
 const RUN_USAGE = {
-  type: "object", additionalProperties: false, required: ["run_id", "ended_at", "currency", "total", "lines", "browser_sessions", "computer_intervals", "infra_usd", "reason"],
+  type: "object", additionalProperties: false, required: ["run_id", "ended_at", "currency", "total", "lines", "browser_sessions", "browser_sends", "computer_intervals", "infra_usd", "reason"],
   properties: {
     run_id: ref("schemas/Id"),
     ended_at: { type: ["string", "null"], format: "date-time", description: "When the run ended: the moment the lines cover. Null while it is at work. The lines change only while the run works, and a follow-up can open an ended run again (a trigger's often does); its next end is a later one. Keep `ended_at` beside the lines: a later read with another `ended_at`, or null, means the run moved since. `run.ended` fires at each end." },
@@ -598,6 +613,15 @@ const RUN_USAGE = {
     },
     lines: { type: ["array", "null"], items: RUN_USAGE_LINE, description: "`tokens` lines first, then `tools`, then `browser_time`, then `compute_time`, each by its model, charger or provider (`compute_time` then by resource). A meter the run used nothing of has no line. Null when the server can't split the run (`reason`)." },
     browser_sessions: { type: ["array", "null"], items: BROWSER_SESSION, description: "One record per browser session the run opened, in the order it opened them, for matching `browser_time` to the provider's own records and invoice by its session id. Empty for a run that opened none. Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/2" },
+    browser_sends: {
+      type: ["object", "null"], additionalProperties: false, required: ["count", "refused"],
+      properties: {
+        count: { type: "integer", minimum: 0, description: "The browser sends the run made: each an agent's browser action followed by a request that is not a GET (`AgentRun-Browser-Sends`), one per action." },
+        refused: { type: "integer", minimum: 0, description: "The sends refused past the operator's limits (`AgentRun-Browser-Sends`): failed before they left, never made." },
+      },
+      description: "The run's browser sends, as its record counts them. Null exactly when `lines` is.",
+      "x-agentrun-serve": "browsersends/1",
+    },
     computer_intervals: { type: ["array", "null"], items: COMPUTER_INTERVAL, description: "One record per computer the run made through its provider (a sandbox, a desktop, a phone), by when each was made: how long each lived for the run, one left running after it (`ended_at` null), and the provider's own id to match its invoice by. Not the agent's own persistent computer, a paired computer, or a browser's sessions (those are `browser_sessions`). Their time is on the `compute_time` lines. Empty for a run that made none (or one made before this server kept them). Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/3" },
     infra_usd: { type: ["number", "null"], minimum: 0, description: "What the infrastructure's own redo and absorbed time cost: the sum of the lines that are not `billable` (requests a cut attempt never finished and a later attempt sent again, after a deploy's drain, a crash, a lost lease or a retry; and `absorbed` lines). 0 for a run with none. A request cut in flight has no known cost, so a run that has one reads null here: never a guess. Inside `total` and `cost.usd`, never beside them: the run's cost record is whole, and a bill for its task leaves this out. Null exactly when `lines` is, and when one such line's cost is unknown.", "x-agentrun-serve": "runusage/5" },
     reason: { enum: ["running", "not_booked", "credits", null], description: "Why `lines` is null: `running`, the run is at work and its booking still moves; `not_booked`, its figure is not its booking's (an imported run's, a native or SDK run's harness figure, a CLI run whose model requests went past its model proxy); `credits` (`credits/1`), a host that bills in credits billed the run in credits, so it has no dollar figure, and `credits_charged`, `credits_held` and `charge_state` say what its charges hold. This server never answers `credits`. Null with lines. A learning run a follow-up opened again has lines since `runusage/6`: its job's and every follow-up turn's up to its latest end, each round's end-of-run turn left out; before, it read `reopened` with no lines.", "x-agentrun-serve": "runusage/6" },
@@ -3020,7 +3044,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "createInlineRun", tags: ["runs"], summary: "Start a run of an agent another system owns, given inline",
       description: "Starts a run as POST /agents/{agent_id}/runs does, with that route's run fields, checks and answer, of an agent given inline: `definition` (with `skills` and `note`) as POST /agents takes one and checked as it checks one, in its words, and `external`, the agent's reference in the system that owns it. The agent here is one per `external` source, kind and id, made by its first run; its revision is one per `external.version`, made by that version's first run and made current then, which also brings the agent's name and description up to it. A later run of a version reuses its revision and changes nothing. A version's definition never changes here: another definition under a version already run is `409 external_body_conflict`, nothing written, and the source publishes a new version. Two first runs at once make one agent and one revision. The agent is read-only here (its edits, current revision and archive are `403 forbidden`); it is read, run, learns and is triggered as any agent. `revision` is not taken: the run runs its version's. The run reads, on every read route, as a run of an agent made with POST /agents.",
-      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER],
+      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER, BROWSER_SENDS_PARAMETER, BROWSER_SENDS_NOTE_PARAMETER],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/RunCreateInline") } } },
       responses: {
         "202": { description: "The run, accepted, as POST /agents/{agent_id}/runs answers it. Follow it on its timeline. With `AgentRun-Replay-Only: true`, the run the key holds.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
@@ -5961,6 +5985,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "web_fetch's budget of new pages from one host, a run's and a workspace's (or fetch group's) runs' together: how a backend that starts its tenants' runs on agents of no workspace has each tenant's runs share one.",
       "x-agentrun-serve": "fetchgroup/1",
     },
+    browser_sends: {
+      type: "object", additionalProperties: false, required: ["header", "note_header"],
+      properties: {
+        header: { const: "AgentRun-Browser-Sends", description: "The request header a run's start names its browser send limits in, from a server token." },
+        note_header: { const: "AgentRun-Browser-Sends-Note", description: "The request header that gives the operator's words said after a refusal." },
+      },
+      description: "A run's browser sends: counted on every run (`GET /runs/{run_id}/usage` `browser_sends`), and held to the operator's limits where a run's start names them. A server of an earlier build leaves this feature out and ignores the headers.",
+      "x-agentrun-serve": "browsersends/1",
+    },
     api_keys: {
       type: "object", additionalProperties: false, required: ["routes", "limit", "at_rest"],
       properties: { routes: { type: "boolean", description: "Whether this server serves the keys' routes: false on an API-only server, which has no owner to make one and takes no key." }, limit: { type: "integer", minimum: 1, description: "The most keys the server keeps at once." }, at_rest: { const: "hashed" } },
@@ -6410,7 +6443,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
   // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own);
   // fetchgroup/1: the run's fetch group, a header after it.
-  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER];
+  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER, BROWSER_SENDS_PARAMETER, BROWSER_SENDS_NOTE_PARAMETER];
   // pane/2 (EXPERIMENTAL, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): one live pane per agent. A pane start while the agent has a
   // pane that has not ended answers that pane: 200, the run as the 202 sends it, with `existing: true` (Run.existing).
   (createRun.responses as Record<string, Json>)["200"] = {
@@ -6418,7 +6451,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     headers: { Location: ref("headers/Location") },
     content: { "application/json": { schema: ref("schemas/Run") } },
   };
-  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2", "AgentRun-Fetch-Group": "fetchgroup/1" };
+  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2", "AgentRun-Fetch-Group": "fetchgroup/1", "AgentRun-Browser-Sends": "browsersends/1", "AgentRun-Browser-Sends-Note": "browsersends/1" };
   changed.push("POST /agents/{agent_id}/runs");
   // models/2: capabilities' `models.source` takes on the values this server answers with that the contract's enum (managed,
   // chatgpt, env, faux) lacks, `gateway` and `providers`. A client that validates against the contract's enum refuses them,

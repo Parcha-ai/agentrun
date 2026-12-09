@@ -22,7 +22,7 @@ const START = "https://example.test/start";
 const ARTICLE = { url: START, title: "Filing", text: "Menu Home Acme Corp file number 7741234 Footer", html: "<html><body><nav>Menu Home</nav><article><h1>Acme Corp</h1><p>File number <b>7741234</b></p></article><footer>Footer</footer></body></html>" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff } = {}) {
+async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch } = {}) {
   const filed = [];
   const browser = createBrowserExtension({
     provider: () => (typeof provider === "function" ? provider() : provider ?? backend.provider), driver: driver ?? fakeDriver(backend),
@@ -36,6 +36,8 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
     ...(gates ? { gates } : {}),
     ...(workspace ? { workspace: () => folderWorkspace(workspace), files: workspaceFiles(workspace) } : {}),
     ...(handoff ? { handoff } : {}),
+    ...(sends ? { sends } : {}),
+    ...(openSendWatch ? { openSendWatch } : {}),
   });
   const model = fauxProvider({ models: [{ id: "faux-1" }] });
   model.setResponses(Array.from({ length: calls.length + 1 }, (_, turn) => async () => {
@@ -105,6 +107,26 @@ test("screenshot: a full page too long to shrink readably is retaken as the view
   assert.match(texts[0], /^url: https:\/\/example\.test\/start\nevidence: evidence\/node-a\/1-screenshot\.md\nadjusted: the first capture \(2576x16638\) was over the 2,000 px long edge budget; this is the viewport at 2000x1104, scaled down$/);
   assert.deepEqual([filed[0].record.tool, filed[0].record.ext, filed[0].record.facts.final_url], ["screenshot", "jpg", START]);
   assert.equal(filed[0].record.facts.sha256, sha(Buffer.from(seen[0].content[1].data, "base64")));
+});
+
+test("run: a send the host's meter refused (sends.ts) is told in the run's answer, and one refused after the answer leads the next call; a send watch that cannot attach leaves the browser unused", async (t) => {
+  // The watch stands in for a real browser's: the run's action has one send refused, weighed as the run settles it; a
+  // later one is refused after the run answered.
+  const told = [];
+  let watchedTarget;
+  let runs = 0;
+  const words = "This account's browser send limit is reached (2 per run). The send was not made. Continue without sending, or tell the user.";
+  const watch = { closed: false, input: () => () => undefined, settled: async () => { if ((runs += 1) === 1) told.push(words); }, told: () => told.splice(0), close() {} };
+  const openSendWatch = async (target) => { watchedTarget = target; return watch; };
+  const meter = { holds: true, admit: async () => words };
+  const { texts } = await session(t, [["browser_read"], ["run", { code: "await page.click('a')" }], ["snapshot"]], { sends: meter, openSendWatch, between: { 2: () => void told.push(`${words} Late.`) } });
+  assert.ok(watchedTarget, "the session's watch attached to its browser");
+  assert.ok(texts[0] && !texts[0].includes(words), "nothing refused before the run");
+  assert.ok(texts[1].endsWith(words), `the run's answer ends with the refusal:\n${texts[1]}`);
+  assert.ok(texts[2].includes(`${words} Late.`), `a refusal after the run's answer leads the next call:\n${texts[2]}`);
+
+  const unattached = await session(t, [["browser_read"]], { sends: meter, openSendWatch: async () => { throw new Error("no socket"); } });
+  assert.match(unattached.texts[0], /send watch could not attach/, "no send is made unweighed: the browser is not used");
 });
 
 test("run: code runs once and leaves its journal entry finished; exactly one of code or actions is required", async (t) => {

@@ -37,6 +37,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
+import { sendCountsOf } from "./browser-sends.js";
 import { BROWSER_CHARGED, browserChargeRef, unheldBrowserTag } from "./cap.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
@@ -139,6 +140,9 @@ export type RunUsage = {
   /** One record per browser session the run opened (browser-sessions.ts), for matching `browser_time` to the provider's
    *  own records by its session id; null exactly when `lines` is. */
   browser_sessions: RunBrowserSession[] | null;
+  /** The run's browser sends (browser-sends.ts): `count` made, `refused` past the operator's limits and never made, as its
+   *  journal records them. Null exactly when `lines` is. */
+  browser_sends: { count: number; refused: number } | null;
   /** One record per computer the run made (computerIntervalsOf), by when each was made; null exactly when `lines` is.
    *  Computer time is not priced: its cost is in no line and not in `total`. */
   computer_intervals: ComputerIntervalLine[] | null;
@@ -719,7 +723,7 @@ async function usageIn(snapshot: Store, runId: string): Promise<RunUsage | undef
   const run = await snapshot.runs.get(runId);
   if (!run) return undefined;
   const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
-  const none = (reason: UsageReason): RunUsage => ({ run_id: runId, ended_at: reason === "running" ? null : ended, currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason });
+  const none = (reason: UsageReason): RunUsage => ({ run_id: runId, ended_at: reason === "running" ? null : ended, currency: "USD", total: null, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason });
   if (!FINAL_STATES.includes(run.state)) return none("running");
   const launch = await launchOf(snapshot, runId);
   if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
@@ -737,7 +741,8 @@ async function usageIn(snapshot: Store, runId: string): Promise<RunUsage | undef
   buildsOutside.seen?.("usage");
   const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
   const computers = computerIntervalsOf(rows, attempts);
-  return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
+  const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
+  return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), browser_sends: lines === null ? null : { count: sends.count, refused: sends.refused }, computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
 }
 
 /** A purged run's usage as GET /runs/{run_id}/usage answers it (runusage/8): the answer its purge kept (keptRunUsage),

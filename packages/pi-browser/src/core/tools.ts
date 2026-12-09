@@ -372,7 +372,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     };
     try {
       const s = await port.session();
-      news = s.notice ?? "";
+      // A send the page made after an earlier call had answered, refused since (sends.ts), is told first.
+      news = [s.notice ?? "", ...(s.sends?.told() ?? [])].filter(Boolean).join(" ");
       if (s.notice && s.replaced) previous = { released: true, reason: s.replaced.reason, at: s.replaced.at };
       cut = s.interrupted;
       cuts = s.cuts ?? (cut ? [cut] : []);
@@ -466,12 +467,15 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           await s.effects?.flush(call.signal).catch(() => undefined);
           stop?.();
         }
+        // What the actions sent and the host refused (sends.ts): weighed before the answer, and told in it.
+        await s.sends?.settled();
+        const refusedSends = s.sends?.told() ?? [];
         const url = await s.driver.url().catch(() => null);
         // Compared as custody keeps it, so a page with a query value never looks new on every run.
         if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call).moved(); await port.navigated(url); }
         const reported = args.actions !== undefined && value && typeof value === "object" && typeof (value as { url?: unknown }).url === "string" ? { ...(value as object), url: pageUrl(call, (value as { url: string }).url) } : value;
         const shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
-        const told = lost.length ? `${shown}\n\n${lostRequests(lost)}` : shown;
+        const told = [shown, ...(lost.length ? [lostRequests(lost)] : []), ...refusedSends].join("\n\n");
         return { ...text(withNews(news, told)), ...(sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {}) };
       });
     },

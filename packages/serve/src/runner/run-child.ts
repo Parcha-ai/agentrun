@@ -24,6 +24,7 @@ import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
+import { askBrowserSendDayVia } from "../browser-sends.js";
 import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
 import { startSecretlint } from "../secret-cut.js";
@@ -60,6 +61,8 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // web_fetch's budget of new pages from one host is the runner's to keep (fetch-budget.ts): it counts this run and its
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
+// A browser send's day count is the runner's to keep (browser-sends.ts): it reads the run's account and day limit itself.
+askBrowserSendDayVia(() => channel.call("runner", "browserSendDay", []));
 
 /** The first of the claim's journal calls refused, a commit past the channel's frame (commitWithin) or a read with no
  *  room for its answer (heldReads): the claim's start answers for it (startAnswer). */
