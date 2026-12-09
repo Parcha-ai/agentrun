@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, withLengths } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -297,4 +297,22 @@ test('per-second models with a length rule from fal\'s OpenAPI are counted, and 
   const quiet = withLengths({ ...diff, fresh: ['kling/v4/flash/text-to-video'] }, [], readings);
   const current = report({ table: TABLE, diff: { ...quiet.diff, retired: [], offer: [] }, readAt: 'x', shape: [], lengths: quiet.lengths });
   assert.equal(current.behind, false);
+});
+
+
+test('a token-billed endpoint whose model page no longer states its decided rates is listed, and the issue opens', async () => {
+  const table = { endpoints: [{ endpoint: 'google/nano-banana-3', units: ['units'], base: 1, named: ['TOKEN_BILLED'], tokenRates: { input: 1.764, output: 8.823, image: 35.294 } }], families: ['google/nano-banana-3'], countedBefore: [] };
+  const page = 'Input text and image tokens cost $1.764 per million tokens; output text and reasoning tokens cost $8.823 per million tokens; output image tokens cost $35.294 per million tokens.';
+  assert.deepEqual(await tokenRatesShape(table, async () => page), []);
+  const changed = await tokenRatesShape(table, async () => page.replace('$35.294', '$40.000'));
+  assert.deepEqual(changed, [{ endpoint: 'google/nano-banana-3', missing: ['image $35.294'] }]);
+  const quiet = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
+  const listed = report({ table, diff: quiet, readAt: 'x', shape: [], tokens: changed });
+  assert.equal(listed.behind, true);
+  assert.match(listed.text, /`google\/nano-banana-3`: its page no longer states image \$35\.294 per million tokens/);
+  const current = report({ table, diff: quiet, readAt: 'x', shape: [], tokens: [] });
+  assert.equal(current.behind, false);
+  assert.match(current.text, /Each of the table's 1 token-billed endpoints still states the rates the table decided/);
+  const failed = report({ table, diff: quiet, readAt: 'x', shape: [], tokens: { failed: 'fal\'s model page answered 503' } });
+  assert.equal(failed.failed, true);
 });

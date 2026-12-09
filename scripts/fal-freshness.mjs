@@ -8,7 +8,9 @@
 //   family's endpoints and not this one, so a job on it is refused under a cap until its rate is decided;
 // - new on fal: the image, video and audio models fal's catalog dates in the last NEW_DAYS days;
 // - price shape, with FAL_KEY in the environment: each named endpoint whose unit or base rate on fal's pricing API is not
-//   the one the table decided, or that has no price there.
+//   the one the table decided, or that has no price there;
+// - token rates: each token-billed endpoint whose public model page no longer states the per-token rates the table
+//   decided (fal's pricing API states such a model in "units" at $1).
 // It also counts the image, video and audio models fal lists that the table does not name, which serve could offer, and
 // with FAL_KEY how many of those fal prices in a unit serve counts from a job's input alone, and of those it prices per
 // second, how many have a length rule from fal's public OpenAPI (fal-length-rule.ts), which serve prices them by with
@@ -221,6 +223,27 @@ export function priceShape(table, prices, unpriced = new Set()) {
   });
 }
 
+/** Each token-billed endpoint (an entry with `tokenRates`) whose model page, as `readPage` returns its text, no longer
+ *  states one of the rates the table decided, in USD per million tokens: `{ endpoint, missing: ['input $1.764', ...] }`.
+ *  fal's pricing API states such a model in "units" at $1 (a dollar of its token usage), so its rates are read from the
+ *  page fal publishes them on. */
+export async function tokenRatesShape(table, readPage) {
+  const changes = [];
+  for (const entry of table.endpoints.filter((one) => one.tokenRates)) {
+    const text = await readPage(entry.endpoint);
+    const missing = Object.entries(entry.tokenRates).filter(([, rate]) => !text.includes(`$${rate}`)).map(([name, rate]) => `${name} $${rate}`);
+    if (missing.length) changes.push({ endpoint: entry.endpoint, missing });
+  }
+  return changes;
+}
+
+/** A model page's text on fal.ai, read with no key. */
+export const readModelPage = (get = fetch) => async (endpoint) => {
+  const answer = await get(`https://fal.ai/models/${endpoint}`, { signal: AbortSignal.timeout(30_000) });
+  if (!answer.ok) throw new Error(`fal's model page for ${endpoint} answered ${answer.status}`);
+  return answer.text();
+};
+
 /** How many of `offer` fal prices (`prices`) in a unit serve counts from a job's input alone (`countedBefore`). */
 export const pricedOffers = (offer, prices, countedBefore) => offer.filter((model) => countedBefore.includes(prices.get(model.id)?.unit)).length;
 
@@ -258,7 +281,7 @@ export function withLengths(diff, perSecond, readings) {
 
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
-export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths }) {
+export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, tokens = [] }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## fal\'s catalog');
@@ -296,6 +319,16 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
   else {
     behind = true;
     for (const one of shape) lines.push(one.unpriced ? `- \`${one.endpoint}\`: unpriced: fal's pricing API does not know it (404 for it alone).` : one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no price serve can hold a job at (none in USD, or $0).` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
+  }
+  const tokenBilled = table.endpoints.filter((entry) => entry.tokenRates);
+  if (tokenBilled.length) {
+    lines.push('', '## Token rates (fal\'s model pages)');
+    if (tokens.failed) { failed = true; lines.push(`The check failed (${tokens.failed}).`); }
+    else if (!tokens.length) lines.push(`Each of the table's ${tokenBilled.length} token-billed endpoints still states the rates the table decided.`);
+    else {
+      behind = true;
+      for (const one of tokens) lines.push(`- \`${one.endpoint}\`: its page no longer states ${one.missing.join(', ')} per million tokens.`);
+    }
   }
   const offerable = catalogFailed ? undefined : diff.offer.length;
   if (offerable !== undefined) {
@@ -363,7 +396,9 @@ if (isMain(import.meta)) {
       }
     } catch (error) { shape = { failed: error.message }; }
   }
-  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers, lengths });
+  let tokens;
+  try { tokens = await tokenRatesShape(table, readModelPage()); } catch (error) { tokens = { failed: error.message }; }
+  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers, lengths, tokens });
   console.log(text);
   if (args.includes('--issue')) {
     const runUrl = argOf(args, '--run-url') ?? '';
