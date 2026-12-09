@@ -462,6 +462,31 @@ test("what one call is held at: a per-call price and its flat fee; nothing for e
   }
 });
 
+test("monid's own anyapi searches (inspect answers read from monid, cut short): each a per-unit matrix, pinned priced by usage with a warning, whatever its dearest variant; its input the body monid gives", async () => {
+  const inspected = JSON.parse(await readFile(new URL("./fixtures/monid-anyapi-inspect.json", import.meta.url), "utf8"));
+  const answer = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const asked = JSON.parse(init.body);
+    return path === "/v1/inspect" && inspected[asked.endpoint] ? new Response(JSON.stringify(inspected[asked.endpoint]), { status: 200 }) : new Response("{}", { status: 404 });
+  };
+  for (const endpoint of ["/twitter.search", "/reddit.search"]) {
+    const { price } = inspected[endpoint];
+    assert.equal(price.type, "PER_UNIT_MATRIX");
+    // The route picks the variant, and with no route monid's source charges what it charges: its dearest variant
+    // (reddit's $0.0012) bounds nothing.
+    assert.ok(price.variants.some((variant) => variant.when.route === false), endpoint);
+    assert.equal(fixedUsd(price), undefined, endpoint);
+  }
+  const grants = ["monid:anyapi/twitter.search", "monid:anyapi/reddit.search"];
+  const pinned = await pinMonid(grants, { key: KEY, fetch: answer });
+  assert.deepEqual(Object.values(pinned.pin).map((one) => one.usd), [null, null]);
+  assert.deepEqual(pinned.warnings.map((warning) => [warning.tool, warning.reason]), [["monid:anyapi/reddit.search", "priced_by_usage"], ["monid:anyapi/twitter.search", "priced_by_usage"]]);
+  // The tool's input is the body monid gives, its required field kept; `bodyType` is no part of it.
+  const twitter = pinned.pin["monid:anyapi/twitter.search"].input;
+  assert.deepEqual([Object.keys(twitter.properties), twitter.required, twitter.properties.body.required], [["body"], ["body"], ["query"]]);
+  assert.ok(twitter.properties.body.properties.route.enum.includes("axolotl"));
+});
+
 test("a provider's error reaches the model in its own words, whatever its shape: a string, a detail beside an error, a nested object; cut of secret-shaped text and the key, and at its length", async () => {
   const words = async (shape) => (await monid().run({ provider: "picky", endpoint: "/search", input: { body: { shape } } })).error;
   assert.equal(await words("string"), "the provider answered 400: queryType must be one of Latest, Top (monid charges nothing for a provider's error)");
