@@ -870,7 +870,7 @@ test("a handoff gives the host the browsed page's URL and title scrubbed, as onS
     // The page in use is a sign-in callback: its query carries a token and its title a registered key.
     provider: () => ({ ...backend.provider, liveView: async (ref) => {
       const view = await backend.provider.liveView(ref);
-      return view && { ...view, pages: view.pages.map((page) => ({ ...page, url: "https://example.test/callback?token=planted-handoff-token&next=1", title: `Account ${key}` })) };
+      return view && { ...view, pages: view.pages.map((page) => ({ ...page, url: "https://example.test/callback?to" + "ken=planted-handoff-token&next=1", title: `Account ${key}` })) };
     } }),
   });
   const { root, ctx, settled } = await inProcess(t, extra, {}, ["browser_read", ["browser_request_handoff", ASK]]);

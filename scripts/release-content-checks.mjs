@@ -23,6 +23,13 @@ const vendorCitations = [
     .map(file => ({ path: `packages/computer/${file}`, url: northflankPublic })),
 ];
 
+// These files exist to prove variable references stay visible. The exact path, family and line digest make any
+// change to the reviewed fixture a new finding instead of exempting a directory or kind of test.
+const credentialFixtures = new Map([
+  [['packages/serve/test/fixtures/scrub-negatives/code.txt', 'url-credential', '166d8142c81e0804fe2666ee6a2631a3371970be9c7e29d69b8725d7a79837bc'].join('\0'), 'Variable-reference negative fixture.'],
+  [['packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt', 'url-credential', '11cb880c4fa3d2789683b04d0571c7f579eb9f9a628dd8e9d9a248fcf124e3ef'].join('\0'), 'Variable-reference negative fixture.'],
+]);
+
 export function scanSourceContent(path, content, families = CREDENTIAL_FAMILIES) {
   const findings = [], reviewed = [];
   const lines = content.split('\n');
@@ -50,9 +57,11 @@ export function scanSourceContent(path, content, families = CREDENTIAL_FAMILIES)
         if (seen.has(key)) continue;
         seen.add(key);
         const proof = { path, line: index + 1, rule: match.id, lineSha256: sha256(line) };
+        const reviewedFixture = credentialFixtures.get(`${path}\0${match.id}\0${proof.lineSha256}`);
         // Public examples/tests may use explicit fake credentials, never plausible secrets.
         const fakeCredential = match.id === 'quoted-credential-assignment' && /^(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?\s*[=:]\s*['"](?:fake-test-key|fake|test-key|example|your-key|YOUR_[A-Z_]+|not-a-secret)['"]$/i.test(matched);
-        if (fakeCredential) reviewed.push({ ...proof, reason: 'Explicit fake/example credential literal.' });
+        if (reviewedFixture) reviewed.push({ ...proof, reason: reviewedFixture });
+        else if (fakeCredential) reviewed.push({ ...proof, reason: 'Explicit fake/example credential literal.' });
         else findings.push(proof);
       }
     }
