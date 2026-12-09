@@ -7426,17 +7426,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "listWorkspaceDiskFiles": {
         // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
-        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files.
+        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files. Each root is sorted
+        // on its own and they keep their order, desk/ first: one sort over both put agents/ first, so a disk with
+        // FILE_LIST_CAP agent files listed no desk/ file at all, desk/AGENTS.md included.
         const under = url.searchParams.get("under");
         const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
         const files: { path: string }[] = [];
         let deep = false;
         for (const root of roots) {
           const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
-          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })));
+          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })).sort((a, b) => a.path.localeCompare(b.path)));
           deep ||= walked.deep;
         }
-        files.sort((a, b) => a.path.localeCompare(b.path));
+        // `complete` is the run-files lists' (false while a backend still syncs a run's files); this disk is read as it
+        // is now, so it is true. Where the list stopped is `truncated`'s.
         return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
       }
       case "readWorkspaceDiskFile": {
