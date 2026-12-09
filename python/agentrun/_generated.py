@@ -11200,6 +11200,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     note: str
     route: Literal["parallel", "openrouter"]
     models: list[str]
+    closed: bool
 
 
 class CapabilitiesLinks(TypedDict):

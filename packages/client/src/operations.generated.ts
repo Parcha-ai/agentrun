@@ -1612,6 +1612,7 @@ export type Capabilities = {
         note?: string;
         route?: "parallel" | "openrouter";
         models?: Array<string>;
+        closed?: boolean;
       }>;
     };
   };

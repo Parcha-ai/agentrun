@@ -2883,7 +2883,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  not, and none while no catalog read is kept. */
   const withListedModels = <W extends { decisions: { providers: DecisionOffer[] } }>(workflows: W): W => {
     const listed = workflows.decisions.providers.some((offer) => offer.id === "openrouter" && offer.available) ? listedDecisionModels() : undefined;
-    return listed === undefined ? workflows : { ...workflows, decisions: { ...workflows.decisions, providers: workflows.decisions.providers.map((offer) => (offer.id === "openrouter" ? { ...offer, models: [...listed] } : offer)) } };
+    return listed === undefined ? workflows : { ...workflows, decisions: { ...workflows.decisions, providers: workflows.decisions.providers.map((offer) => (offer.id === "openrouter" ? { ...offer, models: [...listed], closed: false } : offer)) } };
   };
   // The run write half (runs-over-store): the server INSERTs a queued run and its launch (startRun), and writes command
   // rows (message/stop/cancel/raise/approve/archive) a run's runner reads and applies. No per-run process, no HTTP door,

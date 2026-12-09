@@ -38,7 +38,7 @@ test("capabilities answer without a credential and say what this server offers: 
   // And with TYPESAFE_API_KEY set, they do: runJudge is an adapter, and jev is available.
   process.env.TYPESAFE_API_KEY = "fake-test-key";
   const withJev = (await client((await serve(t)).baseUrl)("GET", "/capabilities")).body.workflows;
-  assert.deepEqual([withJev.adapters, withJev.decisions.providers], [["runNode", "runEffect", "runJudge"], [{ id: "jev", available: true, models: ["jev-latest", JEV_MODEL, "jev-preview"] }, { id: "parallel", available: false, reason: withJev.decisions.providers[1]?.reason }, { id: "openrouter", available: false, reason: withJev.decisions.providers[2]?.reason }]]);
+  assert.deepEqual([withJev.adapters, withJev.decisions.providers], [["runNode", "runEffect", "runJudge"], [{ id: "jev", available: true, models: ["jev-latest", JEV_MODEL, "jev-preview"], closed: false }, { id: "parallel", available: false, reason: withJev.decisions.providers[1]?.reason }, { id: "openrouter", available: false, reason: withJev.decisions.providers[2]?.reason }]]);
   assert.deepEqual(body.features.thinking, ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(body.features.files, { upload: true, read: true, range: true, during_run: true, content: true });
   assert.deepEqual(body.regions, [{ id: "local", jurisdiction: null, state: "live" }]);

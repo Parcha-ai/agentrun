@@ -117,7 +117,7 @@ test("capabilities lists the decision providers: jev available where its key is 
   assert.equal(caps.workflows.adapters.includes("runJudge"), false, "no provider runs here: typed questions do not");
   process.env.TYPESAFE_API_KEY = CANARY;
   const on = await serve(t);
-  assert.deepEqual((await on.api("GET", "/capabilities")).body.workflows.decisions?.providers[0], { id: "jev", available: true, models: JEV_MODELS });
+  assert.deepEqual((await on.api("GET", "/capabilities")).body.workflows.decisions?.providers[0], { id: "jev", available: true, models: JEV_MODELS, closed: false });
   assert.ok((await on.api("GET", "/capabilities")).body.workflows.adapters.includes("runJudge"));
   delete process.env.TYPESAFE_API_KEY;
   process.env.OPENROUTER_API_KEY = "fake-test-key";
@@ -141,7 +141,7 @@ test("capabilities lists the decision providers: jev available where its key is 
   process.env.PARALLEL_API_KEY = PARALLEL_CANARY;
   const parallel = (await (await serve(t)).api("GET", "/capabilities")).body.workflows;
   assert.deepEqual(parallel.decisions.providers.map((p) => [p.id, p.available]), [["jev", false], ["parallel", true], ["openrouter", false]]);
-  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS });
+  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS, closed: true });
   assert.ok(parallel.adapters.includes("runJudge"), "Parallel's key alone runs typed questions");
 });
 
@@ -155,6 +155,14 @@ test("capabilities lists the models a decision node may name: parallel's modes o
   // On the OpenRouter key: jev is ~typesafe/... there, so its TypeSafe names would be refused; parallel's modes are mapped
   // to OpenRouter's own; openrouter's models are the catalog's, which this sync read never asks (see the next tests).
   assert.deepEqual(modelsOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: PARALLEL_MODELS, openrouter: undefined });
+});
+
+test("a listed provider says whether its models are the only ones it takes: parallel's are (closed), jev's are suggestions; no closed where no models are listed", () => {
+  const closedOf = (env) => Object.fromEntries(decisionsOf(env).map((offer) => [offer.id, offer.closed]));
+  assert.deepEqual(closedOf({}), { jev: undefined, parallel: undefined, openrouter: undefined });
+  assert.deepEqual(closedOf({ TYPESAFE_API_KEY: "t".repeat(20), PARALLEL_API_KEY: "p".repeat(20) }), { jev: false, parallel: true, openrouter: undefined });
+  assert.deepEqual(closedOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: true, openrouter: undefined }, "parallel's modes on OpenRouter's route are still the only ones");
+  for (const offer of decisionsOf({ TYPESAFE_API_KEY: "t".repeat(20), PARALLEL_API_KEY: "p".repeat(20), OPENROUTER_API_KEY: "o".repeat(20) })) assert.equal(offer.closed === undefined, offer.models === undefined, `${offer.id}: closed goes with models`);
 });
 
 test("capabilities lists openrouter's models as OpenRouter's catalog does, read once for the server, and every offer still meets the contract", async (t) => {
@@ -177,6 +185,7 @@ test("capabilities lists openrouter's models as OpenRouter's catalog does, read 
   const openrouter = caps.workflows.decisions.providers[2];
   assert.deepEqual(openrouter.models, FAUX_CATALOG_IDS, JSON.stringify(openrouter));
   assert.deepEqual([openrouter.id, openrouter.available], ["openrouter", true]);
+  assert.equal(openrouter.closed, false, "the catalog's models are suggestions: a node may name another");
   assert.equal(await reads(), 1, "one read for the server");
   await api("GET", "/capabilities");
   assert.equal(await reads(), 1, "a later answer reads it again never");
@@ -259,7 +268,7 @@ async function jevOn(t, vars) {
 
 test("TYPESAFE_API_KEY wins over OPENROUTER_API_KEY and an OpenRouter gateway's key: the judge sends it to TypeSafe, and capabilities has no note", async (t) => {
   const jev = await jevOn(t, { TYPESAFE_API_KEY: CANARY, OPENROUTER_API_KEY: OTHER_ROUTER_KEY, AGENT_MODEL_BASE_URL: OPENROUTER_GATEWAY, AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY });
-  assert.deepEqual(jev.offer, { id: "jev", available: true, models: JEV_MODELS }, "no note: the decision key stays out of a run's processes");
+  assert.deepEqual(jev.offer, { id: "jev", available: true, models: JEV_MODELS, closed: false }, "no note: the decision key stays out of a run's processes");
   const run = await jev.judged();
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.deepEqual(run.sent, [["/v1/systemone", true]], "one request, to TypeSafe, with the TypeSafe key");
