@@ -30,7 +30,7 @@ async function messages(api) {
 }
 
 /** features.messages with `said`, `learn` and `expect_mode` as given (expect_mode, messagemode/1, from
- *  EXPECT_MODE_FLOOR, 0.1.0-beta.84: false for every runner below it), the rest as always. */
+ *  EXPECT_MODE_FLOOR, 0.1.0-beta.519: false for every runner below it), the rest as always. */
 const want = (said, learn, expectMode = false) => ({ ...OTHERS, said, learn, expect_mode: expectMode });
 
 test("a server with runners of their own (--no-runner): said and learn are true with no runner there; false while any live runner's build is below the field's floor (a refusing one too); true once every live runner's build knows it", { timeout: 120_000 }, async (t) => {
@@ -64,9 +64,12 @@ test("a server with runners of their own (--no-runner): said and learn are true 
   // It went (its close removed its row): the rolled runner alone.
   await store.runners.remove(OLD.runner, OLD.incarnation);
   assert.deepEqual(await messages(api), want(true, true), "the runner of 0.1.0-beta.71 alone: below expect_mode's floor");
+  // The last release before expect_mode: its end reopens a run for any untaken steer, so expect_mode is not offered.
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.518" });
+  assert.deepEqual(await messages(api), want(true, true, false), "0.1.0-beta.518 knows said and learn, not expect_mode");
   // The first release with expect_mode: its end refuses a steer its host held no turn for.
-  await store.runners.put({ ...NEW, version: "0.1.0-beta.84" });
-  assert.deepEqual(await messages(api), want(true, true, true), "0.1.0-beta.84 knows all three");
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.519" });
+  assert.deepEqual(await messages(api), want(true, true, true), "0.1.0-beta.519 knows all three");
 });
 
 test("a server with its runner beside it (no --no-runner): said and learn are true, that runner's row saying this build", { timeout: 120_000 }, async (t) => {

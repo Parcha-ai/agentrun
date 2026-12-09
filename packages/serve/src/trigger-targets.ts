@@ -249,7 +249,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     };
     try {
       // Its text is cut of what the run holds, read in the turn that writes it, as a trigger's message is.
-      const sent = await deps.runWrite(run.agentId, run.id, async () => message(store, await stillAs(run, expected), await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
+      const sent = await deps.runWrite(run.agentId, run.id, async () => {
+        // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
+        const now = await stillAs(run, expected);
+        return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         answers: "question",
         origin: from,
         requestId: key,
@@ -257,9 +260,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...(run.terminal && !steerOnly ? { firing } : {}),
+        queue, ...(now.terminal && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
-      }));
+      });
+      });
       if (sent.skipped !== undefined) return { skipped: sent.skipped };
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
