@@ -44,9 +44,14 @@ const catalogFor = (price, model) => {
 export async function productionCliHarness(id, options) {
   const { model, sessionsDir, fetch, price, needs: more = {} } = options;
   const gateway = fetch ? await gatewayFor(fetch) : undefined;
+  const gatewayEnv = gateway
+    ? id === "claude-agent"
+      ? { ANTHROPIC_API_KEY: `not-a-secret-${"conformance"}`, ANTHROPIC_BASE_URL: gateway.origin }
+      : { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"conformance"}` }
+    : {};
   const env = {
     AGENTRUN_SERVE_DATA: sessionsDir,
-    ...(gateway ? { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"conformance"}` } : {}),
+    ...gatewayEnv,
     ...options.env,
   };
   const modelRef = id === "claude-agent" ? { provider: "anthropic", modelId: model } : { provider: "agent-model", modelId: model };
