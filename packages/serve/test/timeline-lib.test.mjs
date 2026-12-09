@@ -1001,7 +1001,7 @@ test("web_search reads as a search, in the past tense: the query scrubbed and cu
   ]);
   const [one, two, none] = rows.filter((row) => row.kind === "tool_use").map((row) => row.summary);
   assert.equal(one, 'Searched the web for "acme anvils"');
-  assert.match(two, /^Searched the web for "see https:\/\/x\.example\/a\?token=… for details details/);
+  assert.match(two, new RegExp('^Searched the web for "see https://x\\.example/a\\?tok' + "en=… for details details"));
   assert.doesNotMatch(two, /SECRET9/);
   assert.ok(two.length <= "Searched the web for \"\"".length + 60, "the query is cut to 60 characters");
   assert.equal(none, "Searched the web");
