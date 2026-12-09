@@ -15,7 +15,7 @@
 // on this machine, an `agentrun pi` that starts the pane opens a new session, and `agentrun pi resume` picks an earlier
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
-import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "pi";
@@ -36,7 +36,7 @@ export async function piPane({ values, args, env, io, cli, target }) {
   const fallback = env.AGENTRUN_PI_AGENT || DEFAULT_AGENT;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
-  const body = { input: { content: values.task ?? "pi session" }, pane: "pi", ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+  const body = { input: { content: values.task ?? paneTitle("pi", env) }, pane: "pi", ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo ? noAgentHint("pi", "AGENTRUN_PI_AGENT") : undefined;
   const { runId, existing } = await startPane({ cli, target, io, say: "agentrun pi", agent, body, missing });
@@ -55,7 +55,7 @@ export const PI = {
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its session as it was left"],
-    ["--task TEXT", "the run's input, as its record names it (default: \"pi session\")"],
+    ["--task TEXT", "the run's input, as its record names it (default: \"pi · \" and the checkout's GitHub repo, else this folder's name)"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high: pi's thinking level at the session's start (default: the agent's)"],
     ["resume", "pick an earlier session of the pane's, as `pi --resume` does (default: a new session for a pane this starts; joining a live pane, or with --run, the session it is in)"],

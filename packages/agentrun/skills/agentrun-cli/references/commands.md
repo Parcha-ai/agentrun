@@ -224,7 +224,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/agy`.
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_AGY_AGENT, else the agent agy)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
 - `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: agy's effort (default: the agent's)
 - `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
@@ -264,7 +264,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/claude`.
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
 - `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: Claude Code's effort (default: the agent's)
 - `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
@@ -357,7 +357,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex`.
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its latest conversation
 - `--new` (boolean, this CLI's own): with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)
 - `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.172.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
@@ -1197,7 +1197,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its session as it was left
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: pi's thinking level at the session's start (default: the agent's)
 
