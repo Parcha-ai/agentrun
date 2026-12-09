@@ -60,10 +60,13 @@ func runPaneSteps(steps []paneStep) ([]layer, error) {
 
 // confineNetworkOnly is confinePane for a network-only pane: every layer but the file rules and the signal tier, and a
 // gate that asks only what holding its network needs. It never runs one without the hold.
-func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, done []layer, warnings []string, err error) {
+func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []int, done []layer, err error) {
 	callerFd, net = -1, netOnly
+	if p.listens > 0 {
+		net = netListening
+	}
 	var abi int
-	done, err = runPaneSteps([]paneStep{
+	steps := []paneStep{
 		{"user", refuseRoot},
 		{"kept", func() (string, error) { return "", keptOpen(p.keepFds) }},
 		{"parent", func() (string, error) { return endWithCaller(p.parent) }},
@@ -75,6 +78,9 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, done []layer, 
 			if err == nil {
 				err = listenerGate()
 			}
+			if err == nil && p.listens > 0 {
+				err = listenGate()
+			}
 			if err != nil {
 				return "", fmt.Errorf("a network-only pane's network can't be held here: %w", err)
 			}
@@ -85,8 +91,16 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, done []layer, 
 				return "", fmt.Errorf("its caller, pid %d, went before the gate", p.parent)
 			}
 			nnp, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 39, 0, 0) // PR_GET_NO_NEW_PRIVS
-			return fmt.Sprintf("network only: no file rule and no signal tier, its caller's uid; Landlock ABI %d; kernel %s; no_new_privs at start %d; network: TCP held to loopback, connect to ports %v alone",
-				abi, kernelRelease(), nnp, p.connect), nil
+			listens := ""
+			if p.listens > 0 {
+				sockets := "sockets"
+				if p.listens == 1 {
+					sockets = "socket"
+				}
+				listens = fmt.Sprintf("; listening: %d %s the jail made, on loopback, which no peer can connect to", p.listens, sockets)
+			}
+			return fmt.Sprintf("network only: no file rule and no signal tier, its caller's uid; Landlock ABI %d; kernel %s; no_new_privs at start %d; network: TCP held to loopback, connect to ports %v alone%s",
+				abi, kernelRelease(), nnp, p.connect, listens), nil
 		}},
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads, false) }},
@@ -100,9 +114,25 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, done []layer, 
 		{"descriptors", func() (string, error) { return keepDescriptors(p.keepFds) }},
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
-		{"landlock", func() (string, error) { return networkLandlock(abi, p.connect) }},
-	})
-	return callerFd, net, done, nil, err
+	}
+	if p.listens > 0 {
+		// Made before Landlock, which grants this thread no bind, and after the descriptors step, which closes the rest.
+		steps = append(steps, paneStep{"listeners", func() (string, error) {
+			var said string
+			var err error
+			listening, said, err = paneListeners(p.listens)
+			return said, err
+		}})
+	}
+	steps = append(steps, paneStep{"landlock", func() (string, error) { return networkLandlock(abi, p.connect) }})
+	done, err = runPaneSteps(steps)
+	if err != nil {
+		for _, fd := range listening {
+			syscall.Close(fd)
+		}
+		listening = nil
+	}
+	return callerFd, net, listening, done, err
 }
 
 // networkLandlock is a network-only pane's Landlock: it handles TCP bind and connect, and grants back TCP connect to

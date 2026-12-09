@@ -83,7 +83,7 @@ const (
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N]" +
 	" [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR] [--cpu SECONDS]" +
 	" [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok]" +
-	" | pane [--network-only] --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
+	" | pane [--network-only [--listen N]] --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
 	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
 
 // Every layer is per thread until the exec: everything runs on the main thread.

@@ -44,6 +44,7 @@ import { sendCommand } from "./runner/commands.js";
 import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
+import type { FiringStart } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
 import { WEB_TOOLS } from "./web-search.js";
@@ -667,7 +668,7 @@ export interface StartOptions {
    *  models may spend there (run-limits.ts modelKeyUsdOf), so the start's check reads that budget beside the cap. */
   readonly ownModelKey?: boolean;
   /** The firing the run starts, in the run's own write (store.runs.create `firing`): a launch hook's host's start. */
-  readonly firing?: { triggerId: string; key: string };
+  readonly firing?: FiringStart;
   /** The fetch group the start's AgentRun-Fetch-Group header named (fetch-group.ts), written with the run
    *  (store.runs.create `fetchGroup`): its web_fetch reads are counted under it with other runs' when it is in no workspace. */
   readonly fetchGroup?: string;

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile, readlink } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { keyShaped } from "../dist/secret-name.js";
+import { isMain } from "../../../scripts/is-main.mjs";
 
 const pair = (entry) => {
   const at = entry.indexOf("=");
@@ -62,10 +64,44 @@ export function assertCliProcessStart(start, secrets = []) {
   }
 }
 
+export const CLI_PROCESS_START_ROWS = Object.freeze([
+  "opencode/resume",
+  "opencode/gateway-forwarded-fetch",
+  "opencode/local-route-limits",
+  "opencode/confinement-skills",
+  "codex/native-search",
+  "claude-agent/login-clock-zone",
+  "codex/state-seed-path",
+]);
+
+/** Compare process-start rows without putting their argv, cwd or environment values in an assertion error. */
+export function assertCliProcessStartParity(expected, actual) {
+  if (expected.length !== actual.length) throw new Error("process-start matrix: row count differs");
+  if (!isDeepStrictEqual(expected.map(({ row }) => row), CLI_PROCESS_START_ROWS) || !isDeepStrictEqual(actual.map(({ row }) => row), CLI_PROCESS_START_ROWS)) throw new Error("process-start matrix: rows differ");
+  for (let index = 0; index < expected.length; index += 1) {
+    const left = expected[index];
+    const right = actual[index];
+    if (left.row !== right.row) throw new Error(`process-start row ${index}: name differs`);
+    for (const field of ["argv", "cwd", "environment"]) {
+      if (!isDeepStrictEqual(left.start[field], right.start[field])) throw new Error(`${left.row}: ${field} differs`);
+    }
+  }
+}
+
+export async function readCliProcessStarts(path) {
+  return (await readFile(path, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
 /** Append a capture for the main-versus-head oracle when its private output file is named. */
 export async function recordCliProcessStart(row, start) {
   const path = process.env.AGENTRUN_CLI_STARTS_FILE;
   if (!path) return;
   const { appendFile } = await import("node:fs/promises");
   await appendFile(path, `${JSON.stringify({ row, start })}\n`, { mode: 0o600 });
+}
+
+if (isMain(import.meta)) {
+  const [expected, actual] = process.argv.slice(2);
+  if (!expected || !actual) throw new Error("usage: node test/cli-process-start.mjs <expected.jsonl> <actual.jsonl>");
+  assertCliProcessStartParity(await readCliProcessStarts(expected), await readCliProcessStarts(actual));
 }

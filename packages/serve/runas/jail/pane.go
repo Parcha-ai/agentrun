@@ -91,6 +91,8 @@ type panePolicy struct {
 	fsize   uint64
 	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
 	networkOnly bool
+	// listens: how many listening sockets the jail makes for a network-only pane's CLI (--listen N, pane_listen.go).
+	listens int
 }
 
 const (
@@ -193,6 +195,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 			p.threads = n
 		case "--fsize":
 			p.fsize = n
+		case "--listen":
+			if n < 1 || n > paneMostListens {
+				return refuse("--listen %d: a pane listens on 1 to %d sockets", n, paneMostListens)
+			}
+			p.listens = int(n)
 		default:
 			return p, nil, usage(stderr)
 		}
@@ -211,6 +218,9 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	}
 	if p.networkOnly && len(p.reads)+len(p.writes) > 0 {
 		return refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give")
+	}
+	if p.listens > 0 && !p.networkOnly {
+		return refuse("--listen needs --network-only: a pane at a tier takes no listening socket")
 	}
 	return p, args, 0
 }
@@ -237,7 +247,16 @@ func cmdPane(args []string, stderr io.Writer) int {
 	sigs := make(chan os.Signal, 16)
 	signal.Notify(sigs, append(append([]os.Signal{}, paneEnd...), paneIgnore...)...)
 	env := keptEnv(p.keepEnv, os.Environ())
-	callerFd, net, layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
+	var callerFd int
+	var net paneNet
+	var listening []int
+	var layers []layer
+	var warnings []string
+	if p.networkOnly {
+		callerFd, net, listening, layers, err = confineNetworkOnly(p)
+	} else {
+		callerFd, net, layers, warnings, err = confinePane(p, append([]string{program[0], self}, p.reads...))
+	}
 	for _, l := range layers {
 		if l.Layer == "gate" && l.OK {
 			say(stderr, "pane: %s", l.Detail)
@@ -251,13 +270,13 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, listening, stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
 	}
 	kill := func() error { return killPane(callerFd) }
-	if net == netOnly {
+	if net.networkOnly() {
 		// No signal tier: kill -1 would reach every process of the runner's uid. Its own descendants alone.
 		kill = killDescendants
 	}
@@ -387,7 +406,7 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 	}
 	s, err := rowsStateNow()
 	if err == nil {
-		err = childRefused(s, net == netOnly)
+		err = childRefused(s, net.networkOnly())
 	}
 	if err != nil {
 		say(stderr, "pane-child runs only under pane: %v", err)
@@ -603,9 +622,6 @@ func kernelRelease() string {
 // owns (its mode and times stay the CLI's to change by descriptor). `net` is how its network is held: its sockets held to
 // loopback (listenerGate), or, where the host can't give the jail its listener, the port rule alone.
 func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done []layer, warnings []string, err error) {
-	if p.networkOnly {
-		return confineNetworkOnly(p)
-	}
 	var abi int
 	var network string
 	callerFd, ownUID := -1, false
@@ -907,15 +923,20 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 }
 
 // paneNet is how a pane's network is held: its TCP sockets the jail's, held to loopback, and Landlock's port rule
-// (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); or held as in netHeld
-// in a network-only pane, whose Landlock handles the network alone (netOnly, pane_network.go).
+// (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); held as in netHeld
+// in a network-only pane, whose Landlock handles the network alone (netOnly, pane_network.go); or that, with listening
+// sockets the jail made for its CLI, which no peer can connect to (netListening, pane_listen.go).
 type paneNet int
 
 const (
 	netHeld paneNet = iota
 	netPortRule
 	netOnly
+	netListening
 )
+
+// networkOnly says whether `n` is a network-only pane's: no file rule and no signal tier.
+func (n paneNet) networkOnly() bool { return n == netOnly || n == netListening }
 
 // paneSeccomp loads the pane's filter on this thread. Held (netHeld, netOnly), it answers the listener the jail serves
 // the pane's calls from; by the port rule, the filter allows TCP sockets and there is none (-1).
@@ -1001,6 +1022,16 @@ func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 	}
 	p.emit(bpfJgt, a.max, "enosys", "")
 	p.emit(bpfJeq, a.nums["clone3"], "enosys", "")
+	listening := net == netListening
+	if listening {
+		// A listening pane (pane_listen.go): its bind() handed to the jail, which answers it with a listener of its own;
+		// listen() answered 0 and never run, so no socket listens but the jail's; accept on them as the kernel answers.
+		p.emit(bpfJeq, a.nums["bind"], "notify", "")
+		p.emit(bpfJeq, a.nums["listen"], "zero", "")
+		p.emit(bpfJeq, a.nums["accept"], "allow", "")
+		p.emit(bpfJeq, a.nums["accept4"], "allow", "")
+		p.emit(bpfJeq, a.nums["setsockopt"], "check setsockopt", "")
+	}
 	for _, name := range paneDenied {
 		if nr, ok := a.nums[name]; ok {
 			p.emit(bpfJeq, nr, "eperm", "")
@@ -1010,6 +1041,23 @@ func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 		p.emit(bpfJeq, a.nums[name], "check "+name, "")
 	}
 	p.emit(bpfRet, retAllow, "", "")
+
+	if listening {
+		// setsockopt: never a TCP-MD5 or TCP-AO key (taking its listener's key off would let any peer connect), nor
+		// SO_REUSEPORT (another socket on its listener's port).
+		p.label("check setsockopt")
+		p.emit(bpfLdAbs, offArg0+8, "", "")
+		p.emit(bpfJeq, ipprotoTCP, "setsockopt tcp", "")
+		p.emit(bpfJeq, solSocket, "", "allow")
+		p.emit(bpfLdAbs, offArg0+16, "", "")
+		p.emit(bpfJeq, soReuseport, "eperm", "allow")
+		p.label("setsockopt tcp")
+		p.emit(bpfLdAbs, offArg0+16, "", "")
+		p.emit(bpfJeq, tcpMD5Sig, "eperm", "")
+		p.emit(bpfJeq, tcpMD5SigExt, "eperm", "")
+		p.emit(bpfJge, tcpAOFirst, "", "allow")
+		p.emit(bpfJgt, tcpAOLast, "allow", "eperm")
+	}
 
 	for _, name := range selfOrCaller {
 		p.label("check " + name)
@@ -1086,6 +1134,10 @@ func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 	p.emit(bpfRet, retAllow, "", "")
 	p.label("notify")
 	p.emit(bpfRet, retUserNotif, "", "")
+	if listening {
+		p.label("zero")
+		p.emit(bpfRet, retErrno, "", "") // errno 0: the call answers 0 and never runs
+	}
 	p.label("eperm")
 	p.emit(bpfRet, retEPERM, "", "")
 	p.label("enosys")

@@ -258,22 +258,24 @@ async function captureStart(t, made, { row, pidOf, secrets = [], replacements = 
     signal: stopped.signal,
     onEvent: () => {},
   });
-  t.after(async () => {
+  let sent;
+  try {
+    sent = opened.send("Capture this process start.");
+    const pid = await until(pidOf, `${row}'s CLI process`, 10_000);
+    const start = canonicalCliProcessStart(await cliProcessStart(pid), [
+      [realpathSync(made.dir), "<data>"],
+      [made.dir, "<data>"],
+      [process.env.TMPDIR ?? "", "<tmp>"],
+      ...replacements,
+    ]);
+    assertCliProcessStart(start, secrets);
+    await recordCliProcessStart(row, start);
+    return start;
+  } finally {
     stopped.abort();
     await opened.close().catch(() => {});
-  });
-  const sent = opened.send("Capture this process start.");
-  t.after(() => sent.catch(() => {}));
-  const pid = await until(pidOf, `${row}'s CLI process`, 10_000);
-  const start = canonicalCliProcessStart(await cliProcessStart(pid), [
-    [realpathSync(made.dir), "<data>"],
-    [made.dir, "<data>"],
-    [process.env.TMPDIR ?? "", "<tmp>"],
-    ...replacements,
-  ]);
-  assertCliProcessStart(start, secrets);
-  await recordCliProcessStart(row, start);
-  return start;
+    await sent?.catch(() => {});
+  }
 }
 
 const tracedPid = async (path) => {
@@ -410,11 +412,13 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     });
     t.after(() => seeding?.stop());
     assert.equal(made.heldCalls.codexStateSeed, 1, "the production claim asks its runner for the seed once");
+    let startedPid;
     await captureStart(t, made, {
       row: "codex/state-seed-path",
-      pidOf: () => descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => ""))),
+      pidOf: async () => (startedPid ??= await descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => "")))),
       secrets: [key], replacements: [[gateway.origin, "<provider>"]],
     });
+    await until(async () => startedPid && !(await readFile(`/proc/${startedPid}/stat`).then(() => true, () => false)), "the captured state-seed CLI to exit before fixture teardown", 2_000);
   });
 });
 

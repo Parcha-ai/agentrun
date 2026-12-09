@@ -5627,9 +5627,10 @@ keeps them on an Archil disk of its own, `agentrun-<server id>-files`, made by i
 `files/<file_id>/` (the same bytes and record). Listing, reading and deleting read that disk; the routes, limits and
 answers are the ones above, but the bytes are held in the server's memory (up to 50 MiB a file) instead of streamed to
 disk. Each file is also named in an index, `files/workspaces/<the workspace's digest, or unscoped>/<file_id>`, so a
-workspace's `GET /v2/files` reads only its own files' records. The first such list a server process serves reads every
-record as before and, in the background, names every file the index doesn't (those of an older server included); later
-lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
+workspace's `GET /v2/files` reads only its own files' records. The first such list a server process serves starts a pass,
+in the background, that names every file the index doesn't (those of an older server included). The pass lists the index
+first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
+restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
 is queued, for at most 45 s. The server copies 2 files at a time across all the runs it is starting, because Archil
 resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
