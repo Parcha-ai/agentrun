@@ -5,7 +5,7 @@
 // which are skipped — is the store's trigger side (store.triggers), not this policy; this says only which runs a
 // trigger may touch and what each refusal answers with.
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
-import { message, type RunMoment, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { message, type MessageMode, modeNotExpected, modeOf, type RunMoment, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
@@ -202,7 +202,7 @@ export type TriggerTargets = {
   targetIssues(target: Target): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode }): Promise<void | { skipped: string }>;
   statusOf(runId: string): Promise<string | null>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
@@ -226,7 +226,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
    *  its row and the firing marked sent in one write, within `bound`); one that completed, or that a person stopped, opens
    *  again with it as a person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen
    *  `firing`), so a firing driven again after a stop between the two never opens it twice. */
-  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string, handed?: MessageHanded): Promise<void | { skipped: string }> {
+  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string, handed?: MessageHanded, steerOnly = false): Promise<void | { skipped: string }> {
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
     // moved to another agent since) writes nothing (ConversationMoved).
@@ -245,13 +245,17 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
-        queue, ...(run.terminal ? { firing } : {}),
+        // A steer alone (steerOnly) never opens one again.
+        queue, ...(run.terminal && !steerOnly ? { firing } : {}),
+        ...(steerOnly ? { steerOnly: true } : {}),
       }));
       if (sent.skipped !== undefined) return { skipped: sent.skipped };
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
-      // It ended between its read and its door: read again, a run that completed opens again with the message.
+      // It ended between its read and its door: read again, a run that completed opens again with the message; a steer
+      // alone is refused instead, nothing written.
+      if (error instanceof RunFinal && !run.terminal && steerOnly) throw modeNotExpected("follow_up");
       if (error instanceof RunFinal && !run.terminal) {
         const again = await deps.momentOf(run.id);
         if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation, handed);
@@ -329,6 +333,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     async message(target, input, key, from, bound, options) {
       const run = await deps.momentOf(target.run_id);
       if (!run) throw new ApiError("not_found", `There is no run ${target.run_id}.`);
+      // A host's delivery that names the mode it is sent as (expect_mode): written only as that, never a reopen of a run
+      // that ended meanwhile when it is a steer (conversationMessage, message's steerOnly).
+      const expected = options?.expectMode;
+      if (expected !== undefined && modeOf(run) !== expected) throw modeNotExpected(modeOf(run));
       if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here.");
       // Never a turn on a harness this server does not offer (harness-allow.ts): refused at each firing, never queued.
       await deps.refuseHarness?.(run.harness ?? DEFAULT_HARNESS);
@@ -346,7 +354,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // is refused for the keys the run owes.
       const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
-      if (conversation !== undefined) return conversationMessage(run, input, key, from, bound, conversation, options?.handed);
+      if (conversation !== undefined) return conversationMessage(run, input, key, from, bound, conversation, options?.handed, expected === "steer");
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run
