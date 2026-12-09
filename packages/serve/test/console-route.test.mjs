@@ -123,7 +123,7 @@ test("/artifact-frame.html, the page a run's own HTML runs inside, is served und
   const frame = await call(server.port, { path: "/artifact-frame.html" });
   assert.deepEqual([frame.status, frame.headers["content-type"], frame.text], [200, "text/html; charset=utf-8", page]);
   const policy = frame.headers["content-security-policy"];
-  for (const part of ["default-src 'none'", "script-src 'unsafe-inline' data:", "connect-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'"]) assert.ok(policy.includes(part), `${part} in ${policy}`);
+  for (const part of ["default-src 'none'", "script-src 'unsafe-inline'", "connect-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'"]) assert.ok(policy.includes(part), `${part} in ${policy}`);
   assert.ok(!policy.includes("'self' data: blob: https://www.google.com"), "never the console's own policy");
   assert.deepEqual([frame.headers["x-content-type-options"], frame.headers["cache-control"]], ["nosniff", "no-store"]);
 });

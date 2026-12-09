@@ -13,6 +13,11 @@ describe("artifact-frame.html", () => {
     expect(meta).toBe(header!.split("; ").filter((d) => !d.startsWith("frame-ancestors")).join("; "));
   });
 
+  it("frames the run's page with nothing allowed: the page runs no script (no policy holds a script's WebRTC)", () => {
+    expect(frame).toContain('frame.setAttribute("sandbox", "");');
+    expect(frame).not.toMatch(/frame\.setAttribute\("sandbox", "[^"]+"\)/);
+  });
+
   it("puts the policy before the script that frames the run's page", () => {
     expect(frame.indexOf("Content-Security-Policy")).toBeGreaterThan(-1);
     expect(frame.indexOf("Content-Security-Policy")).toBeLessThan(frame.indexOf("<script"));

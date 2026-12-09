@@ -30,11 +30,11 @@ const SECURITY = { "content-security-policy": CSP, "x-content-type-options": "no
 export const SHARE_PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const HTML = "text/html; charset=utf-8";
 /** The page a run's own HTML runs inside (apps/console public/artifact-frame.html): the console frames it sandboxed with
- *  scripts alone, an opaque origin, and sends it the run's page, which it frames the same way under this policy: inline
- *  script and style, images, media and fonts as data, and nothing fetched, sent or framed from anywhere but this page's
+ *  scripts alone, an opaque origin, and sends it the run's page, which it frames with nothing allowed (the page's scripts never
+ *  run: WebRTC answers to no policy) under this policy: its own inline script, inline style, images, media and fonts as data, and nothing fetched, sent or framed from anywhere but this page's
  *  own frame. Only this server's own pages may frame it. */
 export const ARTIFACT_FRAME = "/artifact-frame.html";
-export const ARTIFACT_FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; media-src data:; frame-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+export const ARTIFACT_FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; media-src data:; frame-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 /** Strict-Transport-Security for a server whose public address (AGENTRUN_PUBLIC_URL) is https: a browser that saw it
  *  once opens the address over https only, for a year. None over http or with no public address (a browser would pin
  *  the loopback address to https and lose the console). */

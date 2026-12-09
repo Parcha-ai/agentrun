@@ -36,11 +36,11 @@ export function problemWords(problem: ArtifactProblem): string {
   }
 }
 
-/** The policy an agent's page runs under inside its frame: its own inline script and style, images, media and fonts held
- *  as data, and nothing fetched or sent anywhere (connect-src, form-action), no frame of its own and no base. The frame
- *  page (public/artifact-frame.html) is served under the same policy, and its frame is sandboxed with scripts alone, so the
- *  page has an opaque origin: no cookie, no storage, no reach into the console. */
-export const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+/** The policy an agent's page is shown under inside its frame: no script, its own inline style, images, media and fonts
+ *  held as data, and nothing fetched or sent anywhere (connect-src, form-action), no frame of its own and no base. The
+ *  frame page (public/artifact-frame.html) frames it sandboxed with nothing allowed, so it has an opaque origin and runs no
+ *  script: a policy can't hold a script's network (Chrome's WebRTC answers to no CSP directive). */
+export const FRAME_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
 
 /** Assets an agent's page names by a relative path, read in as data: at most this many, each at most this large. */
 export const MAX_ASSETS = 100;
@@ -61,27 +61,18 @@ export function pageAsset(href: string, from: string, paths: readonly string[]):
   }
 }
 
-/** `text` as a data: URL of `type`, its UTF-8 in base64. */
-function dataUrl(text: string, type: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-  return `data:${type};base64,${btoa(binary)}`;
-}
-
 /** A CSS url() or @import, its reference in group 2 (quoted or not). */
 const CSS_URL = /url\(\s*(['"]?)([^'")]*?)\1\s*\)/gi;
 const CSS_IMPORT = /@import\s+[^;]*;?/gi;
 
-/** An agent's page as its frame runs it: no base, frame, object, embed or refresh; its relative stylesheets, scripts and
- *  images read in from the run's files (`asset`: a stylesheet's or script's text, an image's data URL, or undefined),
+/** An agent's page as its frame shows it: no script, base, frame, object, embed or refresh; its relative stylesheets and
+ *  images read in from the run's files (`asset`: a stylesheet's text, an image's data URL, or undefined),
  *  every other external one dropped; a stylesheet's own url()s read from its own folder, its @imports dropped; forms that
  *  send nowhere and links that leave nothing but a fragment; and the frame's policy first in its head. `from` is the
- *  page's folder in the run's files. A script goes in as a data: URL, never as text, so nothing in it can end its
- *  element. */
+ *  page's folder in the run's files. */
 export async function framedPage(html: string, from: string, paths: readonly string[], asset: (path: string, as: "text" | "data") => Promise<string | undefined>): Promise<string> {
   const doc = new DOMParser().parseFromString(html, "text/html");
-  doc.querySelectorAll("base, iframe, frame, object, embed, meta[http-equiv]").forEach((node) => node.remove());
+  doc.querySelectorAll("script, base, iframe, frame, object, embed, meta[http-equiv]").forEach((node) => node.remove());
   let taken = 0;
   const readFrom = async (ref: string | null, folder: string, as: "text" | "data") => {
     const path = ref === null ? null : pageAsset(ref, folder, paths);
@@ -114,13 +105,6 @@ export async function framedPage(html: string, from: string, paths: readonly str
     const style = doc.createElement("style");
     style.textContent = await css(text, folderOf(href!));
     link.replaceWith(style);
-  }
-  for (const script of [...doc.querySelectorAll("script[src]")]) {
-    const text = await read(script.getAttribute("src"), "text");
-    if (text === undefined) { script.remove(); continue; }
-    script.removeAttribute("integrity");
-    script.removeAttribute("crossorigin");
-    script.setAttribute("src", dataUrl(text, "text/javascript"));
   }
   for (const media of [...doc.querySelectorAll("img[src], video[src], audio[src], source[src], video[poster]")]) {
     for (const attr of ["src", "poster"]) {

@@ -27,9 +27,9 @@ const IMAGE_TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg
 /** What the frame reads of the run's files: a file's text (the run's cut read) and a medium's bytes from its route. */
 export type FrameReads = { files: readonly RunFile[]; readFile?: (file: RunFile) => Promise<string>; fileUrl?: (path: string) => string | undefined };
 
-/** A run's own HTML page, run in a sandboxed frame (lib/artifact.ts framedPage, public/artifact-frame.html): its scripts run
- *  with an opaque origin and no network. `html` is the page's text as the run's cut read gave it; `path` is where it is in
- *  the run's files, which its relative stylesheets, scripts and images are read from. */
+/** A run's own HTML page, shown in a sandboxed frame (lib/artifact.ts framedPage, public/artifact-frame.html): an opaque
+ *  origin, no script and no network. `html` is the page's text as the run's cut read gave it; `path` is where it is in the
+ *  run's files, which its relative stylesheets and images are read from. */
 export function ArtifactFrame({ html, path, title, reads, className }: { html: string; path: string; title: string; reads: FrameReads; className?: string }) {
   const [page, setPage] = useState<string | null>(null);
   const frame = useRef<HTMLIFrameElement>(null);

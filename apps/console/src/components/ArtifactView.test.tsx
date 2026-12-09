@@ -9,8 +9,8 @@ import { markdown } from "@/lib/format";
 import type { Run, RunFile } from "@/lib/v2";
 
 // A run's main artifact (serve's result.artifact, artifact/1): the Report tab shows it first, by its kind, and a file
-// the report embeds draws inline. A run's own HTML runs in a frame with scripts alone (an opaque origin) under a policy
-// that fetches and sends nothing.
+// the report embeds draws inline. A run's own HTML is shown in a frame that allows nothing (an opaque origin, no script)
+// under a policy that fetches and sends nothing.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; vi.unstubAllGlobals(); });
@@ -48,26 +48,25 @@ describe("lib/artifact", () => {
     expect(FRAME_CSP).toContain("connect-src 'none'");
     expect(doc.querySelectorAll("base, iframe, meta[http-equiv='refresh'], link").length).toBe(0);
     expect([...doc.querySelectorAll("style")].map((s) => s.textContent)).toEqual(["/* site/style.css */"]);
-    const [external, own] = [...doc.querySelectorAll("script")];
-    expect(atob(external!.getAttribute("src")!.replace("data:text/javascript;base64,", ""))).toBe("/* site/app.js */");
-    expect([own!.getAttribute("src"), own!.textContent]).toEqual([null, "window.ok = 1"]);
+    expect(doc.querySelectorAll("script").length).toBe(0);
+    expect(FRAME_CSP).toContain("script-src 'none'");
     expect([...doc.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual(["data:image/png;base64,AAAA", null]);
     expect(doc.querySelector("form")?.hasAttribute("action")).toBe(false);
     expect(doc.querySelector("button")?.hasAttribute("formaction")).toBe(false);
     expect([...doc.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([null, "#part"]);
-    expect(asset.mock.calls.map(([path]) => path).sort()).toEqual(["site/app.js", "site/logo.png", "site/style.css"]);
+    expect(asset.mock.calls.map(([path]) => path).sort()).toEqual(["site/logo.png", "site/style.css"]);
   });
 });
 
 describe("lib/artifact framedPage, what a page reads in", () => {
   const data = (text: string) => `data:image/png;base64,${btoa(text)}`;
 
-  it("a script that writes </script> runs whole: it goes in as a data: URL, never as text", async () => {
-    const script = 'const closing = "</script>"; window.done = closing.length;';
-    const framed = await framedPage('<script src="app.js"></script><p id="after">after</p>', "", ["app.js"], async () => script);
+  it("a page's scripts are taken out, its own and its files', and none of their files is read; what follows them stays", async () => {
+    const asset = vi.fn(async () => "window.x = 1");
+    const framed = await framedPage('<script src="app.js"></script><script>const c = "</scr" + "ipt>";</script><p id="after">after</p><noscript><p id="fallback">static</p></noscript>', "", ["app.js"], asset);
     const doc = new DOMParser().parseFromString(framed, "text/html");
-    const src = doc.querySelector("script")!.getAttribute("src")!;
-    expect(new TextDecoder().decode(Uint8Array.from(atob(src.split(",")[1]!), (c) => c.charCodeAt(0)))).toBe(script);
+    expect(doc.querySelectorAll("script").length).toBe(0);
+    expect(asset).not.toHaveBeenCalled();
     expect(doc.getElementById("after")?.textContent).toBe("after");
   });
 
@@ -147,7 +146,7 @@ describe("RunResult's main artifact", () => {
     expect(html).toContain("/v2/runs/r1/files/deck.pptx?download=1");
   });
 
-  it("a page runs in the frame page, sandboxed with scripts alone, and is sent its page once the frame is ready", async () => {
+  it("a page is shown through the frame page (which alone runs script), sent its page once the frame is ready", async () => {
     const run = completed({ main: { kind: "html", path: "site/index.html", content_type: "text/html; charset=utf-8", field: "artifact", title: "index.html" }, embeds: [], problem: null });
     const readFile = vi.fn(async () => "<html><body><h1>Hi</h1><script>document.title='x'</script></body></html>");
     const host = document.body.appendChild(document.createElement("div"));

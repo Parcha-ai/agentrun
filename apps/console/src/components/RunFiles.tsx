@@ -121,7 +121,7 @@ export function unshownFile(error: unknown): string {
 const NO_FILES: RunFile[] = [];
 
 export function ArtifactViewer({ file, text, notice, onClose, files = NO_FILES, onOpen, src, reads }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string;
-  /** What a page's frame reads of the run's files (its stylesheets, scripts and images): with it, an HTML file opens
+  /** What a page's frame reads of the run's files (its stylesheets and images): with it, an HTML file opens
    *  Rendered, run in its sandboxed frame (ArtifactFrame); without, as its text. */
   reads?: FrameReads }) {
   const [copied, setCopied] = useState(false);
