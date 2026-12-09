@@ -77,6 +77,9 @@ __all__ = [
     "CapabilitiesHome",
     "CapabilitiesLearning",
     "CapabilitiesLearningModel",
+    "CapabilitiesLearningModelKinds",
+    "CapabilitiesLearningModelKindsConnected",
+    "CapabilitiesLearningModelKindsManaged",
     "CapabilitiesLinks",
     "CapabilitiesModels",
     "CapabilitiesPlaces",
@@ -10927,12 +10930,39 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     tool_providers: list[str]
 
 
-class CapabilitiesLearningModel(TypedDict):
+class _CapabilitiesLearningModelRequired(TypedDict):
     location: Literal["server", "native"]
     ready: bool
     model: str | None
     needs: Literal["key", "model"] | None
     reason: str | None
+
+
+class CapabilitiesLearningModel(_CapabilitiesLearningModelRequired, total=False):
+    kinds: CapabilitiesLearningModelKinds
+
+
+class CapabilitiesLearningModelKinds(TypedDict):
+    managed: CapabilitiesLearningModelKindsManaged
+    connected: CapabilitiesLearningModelKindsConnected
+
+
+class CapabilitiesLearningModelKindsManaged(TypedDict):
+    served: bool
+    ready: bool
+    model: str | None
+    needs: Literal["key", "model"] | None
+    reason: str | None
+    model_key: Literal["run", "server"] | None
+
+
+class CapabilitiesLearningModelKindsConnected(TypedDict):
+    served: bool
+    ready: bool
+    model: str | None
+    needs: Literal["key", "model"] | None
+    reason: str | None
+    model_key: Literal["run", "server"] | None
 
 
 class CapabilitiesStoreSchema(TypedDict):

@@ -1271,6 +1271,15 @@ const LEARNING_MODEL = closed({
   needs: { enum: ["key", "model", null], description: "What must be configured: a credential for the selected model route, or a supported model. A tool or decision-provider key alone is insufficient." },
   reason: { ...NULL_STRING, description: "Setup guidance when unavailable, or how native sign-in supplies the model." },
 });
+/** learningmodel/2: one kind of agent's learning in capabilities.learning_model.kinds (learning-model.ts LearningKind). */
+const LEARNING_KIND = (description: string) => closed({
+  served: { type: "boolean", description: "Whether this server serves this kind's runs and learning." },
+  ready: { type: "boolean", description: "Whether its learning's model route and credential are configured, served or not. This read makes no paid model request." },
+  model: { ...NULL_STRING, description: "The server default model its learning resolves to; null when none is configured." },
+  needs: { enum: ["key", "model", null], description: "What must be configured when not ready: a credential for its model route, or a supported model." },
+  reason: { ...NULL_STRING, description: "Why, in words: setup guidance, whose key it learns on, or that this server does not serve it." },
+  model_key: { enum: ["run", "server", null], description: "Whose model key its learning spends when ready: `run`, each run's own `model_key` (the server holds no key for its model's gateway); `server`, the server's own credential for its route, or a run's own key where that run brings one. Null when not ready." },
+}, description);
 const AGENT_LEARNING = closed({
   learning_model: LEARNING_MODEL,
   agent: { type: "string" },
@@ -5592,7 +5601,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },
-    learning_model: { ...LEARNING_MODEL, "x-agentrun-serve": "learningmodel/1" },
+    // Its properties its own: an AgentLearning's learning_model shares LEARNING_MODEL's, and learningmodel/2's `kinds`
+    // (FIELD_EXTENSIONS) is this one's alone.
+    learning_model: {
+      ...LEARNING_MODEL, properties: { ...LEARNING_MODEL.properties },
+      description: "Learning's model on this server, for an agent that names none of its own. Where the server serves connected learning (an SDK agent's runs, a connected CLI's), its answer, as before `kinds`; on an API-only server (AGENTRUN_API_ONLY=1), which serves neither, its managed agents' answer, the only ones that learn there. `kinds` gives each kind's.",
+      "x-agentrun-serve": "learningmodel/1",
+    },
     store_schema: {
       type: "object", additionalProperties: false, required: ["version", "runner_floor", "known"],
       properties: {
@@ -5718,6 +5733,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     kept: { type: "boolean", description: "Whether this server keeps what its agents learn. False on an API-only server (AGENTRUN_API_ONLY=1) with no launch hook: no host judges what they learn, so none of it is kept (`not_kept`). Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
     judged_by: { enum: ["host", null], description: "Who judges each correction and workflow draft before it is kept: `host`, the launch hook's host, on an API-only server (it answers keep or refuse; anything else keeps nothing); null on any other server, which keeps what passes its own checks. Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
     not_kept: { type: "string", enum: ["no_launch_hook"], description: "Present when `kept` is false: why. `no_launch_hook`: set AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET.", "x-agentrun-serve": "learninghost/1" },
+  },
+  // learningmodel/2: each kind of agent's learning model (learning-model.ts serverLearningModelOf, servedLearningModel).
+  "Capabilities/learning_model": {
+    kinds: {
+      type: "object", additionalProperties: false, required: ["managed", "connected"],
+      properties: {
+        managed: LEARNING_KIND("A managed agent's: one this server runs, whose compile turn, check and audit run in its runs' claims. On a model gateway the server holds no key for, they spend each run's own `model_key` (every run of it brings one), so it is ready there."),
+        connected: LEARNING_KIND("A connected agent's: an SDK agent's (POST /agents/{agent_id}/sdk-runs) or a connected CLI's, whose background compile is tied to no run and goes through the server's own model route, so it needs the server's own credential for it. An API-only server serves neither route (`served` false)."),
+      },
+      description: "Learning's model for each kind of agent. Absent on older servers.",
+      "x-agentrun-serve": "learningmodel/2",
+    },
   },
   // decisions/2: the providers took on parallel (and, here, openrouter). A client that validates against decisions/1 refuses it, so the
   // widening is a mark of its own. decisions/3: a provider takes `route` (parallel's, on Parallel's API or OpenRouter), which a

@@ -174,6 +174,24 @@ export interface components {
       model: string | null;
       needs: "key" | "model" | null;
       reason: string | null;
+      kinds?: {
+        managed: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+        connected: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+      };
     };
     store_schema?: {
       version: number | null;

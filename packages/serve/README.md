@@ -6387,6 +6387,15 @@ The agent's Learning tab and Learning Dojo show missing setup for that agent's a
 `ready` means the route and credentials are configured, not that quota or provider availability has been verified.
 These reads make no paid request, and saving a matching key refreshes the setup guidance.
 
+Capabilities' `learning_model.kinds` answers for each kind of agent: `managed` (an agent this server runs) and
+`connected` (an SDK agent or a connected CLI), each with `served`, `ready`, `needs` and `model_key`, whose key its
+learning spends (`run`, each run's own `model_key`; `server`, the server's credential). On a model gateway the server
+holds no key for, a managed agent learns on its runs' keys and a connected agent's background compile, tied to no run,
+cannot. A server that serves connected learning answers the top-level fields as connected learning's, as before; an
+API-only server (`AGENTRUN_API_ONLY=1`) serves neither the SDK run route nor the CLI learning routes, so its top-level
+answer is its managed agents' and `kinds.connected.served` is false. No server key is needed for managed learning
+there.
+
 Importing Claude Code, Codex, pi or Copilot CLI session history does not replay learning or connect a live learning stream.
 Before/after cost and duration are observations, not an accuracy evaluation.
 
