@@ -3404,7 +3404,12 @@ A refusal comes back as `{error, status?}` in words: the wallet too low (402), a
 (`BLOCKED`), `FAILED`, `TIMED_OUT`, the provider's own error (not charged). A provider's error is said in its own
 words, as monid passes them through: a lone message as it is, any other body (a string, an `error` beside a `detail`,
 a nested object) as compact JSON, so the field it wants reaches the model; cut of the monid key and of anything shaped
-like a secret, and shown to 1,000 characters. The model reads each answer as JSON cut at
+like a secret, and shown to 1,000 characters. A gateway's web page in place of an answer never reaches the model: a
+provider's 504 page reads "the provider's gateway timed out (504); retry later" (not charged), and monid's own reads
+"monid's gateway timed out (504): the run may have gone ahead at monid, and is not sent again" (its charge unknown,
+counted at its hold). An async run whose reads keep failing (no answer, a 429 or a 5xx) for 30 s is asked to stop then,
+not waited on to the two minutes; a stop monid does not take (a 409) reads the run once more, and one that has ended
+answers as it ended, its output and cost. The model reads each answer as JSON cut at
 60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. An answer carries what monid
 charged (`cost`, in dollars), and that charge is the run's spend: booked once in the run's own records as a tool cost
 (`agentrun.tool_cost`: `tool` the endpoint's name, `charged_by` `"monid"`, `usd`), shown in its timeline on a line of its

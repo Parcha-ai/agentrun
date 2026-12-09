@@ -12,7 +12,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
 import { scriptValue } from "../dist/runner/meta-tools.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
-import fakeMonid, { calls, KEY, LISTING } from "./fixtures/faux-monid.mjs";
+import fakeMonid, { calls, GATEWAY_PAGE, KEY, LISTING } from "./fixtures/faux-monid.mjs";
 import { agent, client, follow, paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
@@ -430,6 +430,36 @@ test("a refusal is an error in words: the wallet (402), the workspace's budget (
   assert.deepEqual([missing.status, missing.cost], [404, { value: 0, currency: "USD" }]);
   assert.match(missing.error, /No match found for the given query \(monid charges nothing/);
   assert.match((await run("/person/enrich", "not-a-secret")).error, /refused the key \(401\)/);
+});
+
+test("a gateway's web page in place of an answer never reaches the model: monid's own 504 says the run may have gone ahead and is not sent again; a provider's 504 page says retry later, uncharged", async () => {
+  const from = calls.length;
+  const gateway = await monid().run({ provider: "faux", endpoint: "/gateway", input: { body: { name: "Ada" } } });
+  assert.equal(gateway.error, "monid answered 504: monid's gateway timed out (504): the run may have gone ahead at monid, and is not sent again");
+  assert.equal(gateway.status, 504);
+  assert.equal(chargeOf(gateway), null, "it may have run: its charge is unknown, never $0");
+  assert.deepEqual(sent(from), ["POST /v1/run"], "sent once, never again");
+  const provider = await monid().run({ provider: "picky", endpoint: "/search", input: { body: { shape: "gateway" } } });
+  assert.equal(provider.error, "the provider answered 504: the provider's gateway timed out (504); retry later (monid charges nothing for a provider's error)");
+  assert.equal(chargeOf(provider), 0);
+  for (const answer of [gateway, provider]) assert.doesNotMatch(JSON.stringify(answer), /<|html|center/i);
+  // A page in another status, and one that is not a page, said as words.
+  assert.equal(providerWords(GATEWAY_PAGE, KEY, 500), "the provider answered with a web page, not JSON (500)");
+  assert.equal(providerWords("upstream says 1 < 2", KEY, 400), "upstream says 1 < 2");
+});
+
+test("an async run monid's reads keep failing for (a gateway's 504 pages) is stopped early, not waited on to the deadline; a stop monid won't take (409) reads the run once more and answers as it ended, else says it may still bill", async () => {
+  const reads = (from) => calls.slice(from).filter((call) => /^\/v1\/runs\//.test(call.path)).map((call) => `${call.method} ${call.path.replace(/run\d+/, "<run>")}`);
+  // The reads fail for longer than unreadMs, well before the wait's end: stopped then, the stop refused, the run read.
+  const from = calls.length;
+  const ended = await monid({ pollMs: 1, unreadMs: 30, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck" });
+  assert.deepEqual([ended.status, ended.output, ended.cost], ["COMPLETED", { rows: 1 }, { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  assert.deepEqual(reads(from).slice(-2), ["POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"]);
+  assert.equal(chargeOf(ended), 0.002, "settled at what it cost");
+  const gone = await monid({ pollMs: 1, unreadMs: 30, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck-gone" });
+  assert.match(gone.error, /^the run could not be read for 0 s \(monid's last read: 504\); monid would not stop it \(409: it may not be stoppable\), and it may still run and bill what it uses$/);
+  assert.equal(chargeOf(gone), null, "unknown, never $0");
+  assert.doesNotMatch(JSON.stringify(gone), /<|html/i);
 });
 
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {

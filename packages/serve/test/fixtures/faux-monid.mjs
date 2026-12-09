@@ -6,7 +6,8 @@
 // and inspects only what it lists (404 otherwise). Its endpoints, by path: /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
 // 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
-// is $1 a call. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
+// is $1 a call; /gateway answers a gateway's 504 page; /stuck and /stuck-gone answer 202 and every read of them a 504
+// page, a stop of either 409, and a read of /stuck after its stop the run as it ended. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
 // monid refuses it (400 MAX_COST_EXCEEDED, naming the estimate). With AGENTRUN_TEST_FAUX_MONID_DOWN set, every call is filed and then
 // fails as a fetch to a host that can't be reached does; with AGENTRUN_TEST_FAUX_MONID_STATUS, it answers that status;
 // with AGENTRUN_TEST_FAUX_MONID_STALL, it is held, its signal ignored as a provider answering late, until release(), and
@@ -70,6 +71,8 @@ export const LISTING = [
   // `detail` beside an `error`, a nested object, nothing at all, one holding a secret-shaped token, one past the cut.
   { provider: "picky", endpoint: "/search", price: PRICE },
 ];
+/** A gateway's error page, as a load balancer in front of a service answers a 504. */
+export const GATEWAY_PAGE = "<html>\r\n<head><title>504 Gateway Time-out</title></head>\r\n<body>\r\n<center><h1>504 Gateway Time-out</h1></center>\r\n</body>\r\n</html>\r\n";
 /** picky /search's provider errors, by the call's body `shape` (above). */
 export const PICKY_ERRORS = {
   string: "queryType must be one of Latest, Top",
@@ -78,6 +81,7 @@ export const PICKY_ERRORS = {
   none: undefined,
   secret: { message: `upstream rejected token ${["gh", "p_", "Wc3MhT8qLz5NrB1v", "Xe6KpJ4dYs9GfA2u", "Qm7T"].join("")} for this query` },
   long: "x".repeat(5_000),
+  gateway: GATEWAY_PAGE,
 };
 /** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
 const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
@@ -145,8 +149,13 @@ export default async function fakeMonid(url, init = {}) {
   if (run) {
     const held = runs.get(run[1]);
     if (!held) return json(404, { code: 404, message: "Run not found" });
+    if (run[2] && held.endpoint.startsWith("/stuck")) return (held.stopAsked = true, json(409, { code: 409, errorCode: "CONFLICT", message: "Run is not stoppable" }));
     if (run[2]) return (held.status = "STOPPED", json(202, { runId: run[1], status: "STOPPING", message: "Stop requested" }));
     held.reads++;
+    // /stuck: every read a gateway's 504 page until a stop is asked, then the run read as it ended; /stuck-gone: every
+    // read a 504 page.
+    if (held.endpoint === "/stuck" && held.stopAsked) return json(200, { ...done(run[1], held.endpoint, { rows: 1 }), cost: { value: 0.002, currency: "USD" } });
+    if (held.endpoint.startsWith("/stuck")) return new Response(GATEWAY_PAGE, { status: 504, headers: { "content-type": "text/html" } });
     if (held.endpoint === "/tweets" && held.reads >= 2) return json(200, { ...done(run[1], held.endpoint, [{ text: "a tweet" }]), cost: { value: 0.012, currency: "USD" } });
     if (held.endpoint === "/broken" && held.reads >= 2) held.status = "FAILED";
     return json(200, { runId: run[1], provider: "faux", endpoint: held.endpoint, status: held.status, price: PRICE });
@@ -167,7 +176,8 @@ export default async function fakeMonid(url, init = {}) {
   if (charge) return json(200, { ...done(runId, body.endpoint, { person: body.input?.body?.name ?? null }), provider: body.provider, billing: { reportedCost: { value: Math.round(Number(charge) * 1e6), unit: "MICRO_DOLLAR", currency: "USD" } } });
   switch (body.endpoint) {
     case "/person/enrich": return json(200, { ...done(runId, body.endpoint, { full_name: body.input?.body?.name ?? null }), billing: { reportedCost: { value: 3000, unit: "MICRO_DOLLAR", currency: "USD" } } });
-    case "/tweets": case "/slow": case "/broken": return (runs.set(runId, { endpoint: body.endpoint, status: "RUNNING", reads: 0 }), json(202, { runId, provider: "faux", endpoint: body.endpoint, status: "READY", price: PRICE }));
+    case "/gateway": return new Response(GATEWAY_PAGE, { status: 504, headers: { "content-type": "text/html" } });
+    case "/tweets": case "/slow": case "/broken": case "/stuck": case "/stuck-gone": return (runs.set(runId, { endpoint: body.endpoint, status: "RUNNING", reads: 0 }), json(202, { runId, provider: "faux", endpoint: body.endpoint, status: "READY", price: PRICE }));
     case "/wallet": return json(402, { code: 402, message: "Payment required: insufficient wallet balance" });
     case "/budget": return json(200, { runId, status: "BLOCKED", reason: "The workspace's monthly budget is spent.", controls: [{ type: "BUDGET" }] });
     case "/late": return json(408, { runId, status: "TIMED_OUT" });
@@ -179,7 +189,8 @@ export default async function fakeMonid(url, init = {}) {
     case "/fee": case "/matrix": case "/tiered": case "/metered": case "/rows": return json(200, { ...done(runId, body.endpoint, { rows: [] }), provider: body.provider, billing: { reportedCost: { value: Math.round(estimate * 1e6), unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/search": if (body.provider === "picky") {
       const error = PICKY_ERRORS[body.input?.body?.shape ?? "string"];
-      return json(400, { runId, provider: "picky", endpoint: body.endpoint, status: "COMPLETED", output: null, providerResponse: { httpStatus: 400, ...(error === undefined ? {} : { error }) }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+      const code = body.input?.body?.shape === "gateway" ? 504 : 400;
+      return json(code, { runId, provider: "picky", endpoint: body.endpoint, status: "COMPLETED", output: null, providerResponse: { httpStatus: code, ...(error === undefined ? {} : { error }) }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
     } break;
     case "/organizations/enrich": return json(200, { ...done(runId, body.endpoint, { organization: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 10000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/news_articles/search": return json(200, { ...done(runId, body.endpoint, [{ title: "news" }]), provider: "apollo", billing: { reportedCost: { value: 4000, unit: "MICRO_DOLLAR", currency: "USD" } } });
