@@ -193,12 +193,14 @@ test("through pageTools' run: actions work, and code is refused in words that sa
   assert.equal(failure.message, CDP_CODE_REFUSED);
 });
 
-test("the contract offers goto and says, for both drivers, that a browser computer takes actions only", () => {
+test("the contract of a driver that takes code offers goto, code and no scroll, wait or back, and says a browser computer takes actions only", () => {
   const run = BROWSER_TOOLS.find((tool) => tool.name === "run");
   const goto = run.parameters.properties.actions.items.oneOf.find((one) => one.properties.op.const === "goto");
   assert.deepEqual(goto.required, ["op", "url"]);
   assert.match(run.description, /An agent's browser computer \(Browserbase, Kernel or Local Chrome\) takes actions only: code is refused there/);
-  assert.match(run.description, /Stagehand Playwright facade/, "the vendor browsers keep run code");
+  assert.match(run.description, /Stagehand Playwright facade/, "a driver that takes code keeps it");
+  assert.ok(run.parameters.properties.code);
+  assert.doesNotMatch(JSON.stringify(run), /scroll|"wait"|"back"/);
   const snapshot = BROWSER_TOOLS.find((tool) => tool.name === "snapshot");
   assert.match(snapshot.description, /the snapshot names each frame it left out/);
 });

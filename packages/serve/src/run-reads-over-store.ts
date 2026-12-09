@@ -4,6 +4,7 @@
 // (workspace/, not a run directory the server owns); its browser state and its timeline read the run's launch, revision and
 // journal. The live halves (a run's open browser viewer, the timeline's live stream) read the runner's live state through
 // the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
+import { tookBuild } from "./kept-answers.js";
 import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
@@ -383,12 +384,14 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   // which every request arriving meanwhile shares. A build reads the run's whole journal and renders every row, so a
   // long run's readers (a console following it, a caller that retries a read it gave up on) each building their own
   // held as many copies of it at once; now at most one is built and one waits per run.
-  type Build = { readonly from: number; readonly rows: Promise<TimelineEvent[]> };
-  const builds = new Map<string, { current?: Build; next?: Promise<TimelineEvent[]> }>();
+  // A reader whose answer may be kept (kept-answers.ts) is told which build it took, and over which store (tookBuild).
+  type Build = { readonly from: number; readonly store: Store; readonly rows: Promise<TimelineEvent[]> };
+  const builds = new Map<string, { current?: Build; next?: Promise<Build> }>();
   let ticks = 0;
-  const begin = (key: string, flight: { current?: Build; next?: Promise<TimelineEvent[]> }, store: Store, runId: string, calls: boolean): Promise<TimelineEvent[]> => {
+  const begin = (key: string, flight: { current?: Build; next?: Promise<Build> }, store: Store, runId: string, calls: boolean): Build => {
     const build: Build = {
       from: ++ticks,
+      store,
       rows: deps.timelineRows(store, runId, deps.context, calls).finally(() => {
         if (flight.current !== build) return;
         flight.current = undefined;
@@ -396,17 +399,17 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
       }),
     };
     flight.current = build;
-    return build.rows;
+    return build;
   };
-  /** The run's rows, built after `viewed` (the tick its view was read at). */
-  const rowsOf = (key: string, store: Store, runId: string, calls: boolean, viewed: number): Promise<TimelineEvent[]> => {
+  /** The build of the run's rows, begun after `viewed` (the tick its view was read at). */
+  const rowsOf = (key: string, store: Store, runId: string, calls: boolean, viewed: number): Build | Promise<Build> => {
     let flight = builds.get(key);
     if (!flight) builds.set(key, (flight = {}));
     const under = flight.current;
     // Between one build's end and the start of the one waiting for it, a reader joins that one: it begins after this
     // reader's view was read, and never beside another.
     if (!under) return flight.next ?? begin(key, flight, store, runId, calls);
-    if (under.from > viewed) return under.rows;
+    if (under.from > viewed) return under;
     const waiting = flight;
     return (waiting.next ??= under.rows.then(() => undefined, () => undefined).then(() => {
       waiting.next = undefined;
@@ -423,7 +426,9 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const view = await deps.runView(store, runId);
     if (!view) throw new ApiError("not_found", `There is no run ${runId}.`);
     const key = calls ? `${runId}\0calls` : runId;
-    const rows = await rowsOf(key, store, runId, calls, ++ticks);
+    const build = await rowsOf(key, store, runId, calls, ++ticks);
+    const rows = await build.rows;
+    await tookBuild(store, build.store);
     const status = String(view.status);
     const state = String(view.state);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).

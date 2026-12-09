@@ -22,7 +22,9 @@
 import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT_MS, ISOLATION_NEEDS, KEY_SETTLE_MS, MAX_SETTLE_MS, SET_HOLD_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
-import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
+import { COMPUTER_LABEL, IMAGE_WALK_MS, JOB, MAX_AGE_DAYS, MAX_KEY, MAX_NAME, MAX_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
+import { uuidv7Ms } from "./ids.js";
+import { codeTools } from "./mcp-code.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
 import { isTerminalStatus } from "./run-status.js";
@@ -38,7 +40,7 @@ const KILL_GRACE_S = 2;
 const ended = (status: unknown): boolean => typeof status === "string" && isTerminalStatus(status);
 
 export const COMPUTER_INSTRUCTIONS =
-  "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_exec runs a long command in the background, the computer held while it runs; computers_release lets it go. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
+  "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_exec runs a long command in the background, the computer held while it runs; computers_release lets it go. computers_code runs a script over all of them in one tool call (start, fan commands out with Promise.all, release, return a summary); computers_search shows the typed API it calls, with each tool's full docs. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
 
 const KIND = { type: "string", enum: [...HELD_KINDS], description: "sandbox (a Linux machine with a shell and files), desktop (a screen, a pointer and keys) or phone." };
 const PREFER = { type: "string", enum: [...PREFERS], description: "fast (default): least boot time, then least round trip. cheap: least price an hour, then least boot time." };
@@ -48,11 +50,27 @@ const GPU = {
   properties: { type: { type: "string", description: "A GPU type by the vendor's own name, as computers_providers lists each pick's gpu.types: \"H100\", \"A100-80GB\"." }, count: { type: "integer", minimum: 1, description: "How many, at most the pick's gpu.max." } },
   description: "Optional, a sandbox's alone: the GPUs it needs. Only providers that declare that type and count are picked.",
 };
-const IMAGE = { type: "string", description: "Optional: the image the computer starts from, by the name its provider offers it under for the kind (computers_providers lists each pick's images). Absent: the kind's default. Only providers that offer it are picked." };
+const IMAGE = { type: "string", description: "Optional: the image the computer starts from, by the name its provider offers it under for the kind (computers_providers lists each pick's images), or a sandbox's own image where a pick's own_images takes one (a registry ref, an image id). Absent: the kind's default. Only providers that offer it are picked." };
+/** computers_start's image: a name as IMAGE, or a sandbox's spec to build. */
+const START_IMAGE = {
+  anyOf: [
+    IMAGE,
+    {
+      type: "object", required: ["from"], additionalProperties: false,
+      properties: {
+        from: { type: "string", minLength: 1, description: "The registry image the build starts FROM: \"python:3.12-slim\"." },
+        build: { type: "array", items: { type: "string", minLength: 1 }, description: "Shell steps, one line each, run in order as root: [\"pip install requests\"]." },
+        env: { type: "object", additionalProperties: { type: "string" }, description: "Variables set in the image and its steps, as a Dockerfile ENV sets them ($NAME expands from the base image: PATH=/opt/venv/bin:$PATH): never a secret, as the image holds it." },
+      },
+      description: "A sandbox's image built from a spec, on a provider whose pick says own_images.builds. Built once per provider account and spec, then pinned: the same spec starts from the same image with no build. A first build takes minutes, so the start answers \"starting\" first: call computers_start again with its idempotency_key. The answer's image.id names the built image for later starts.",
+    },
+  ],
+  description: "Optional: the image the computer starts from: a name, or {from, build, env} to build. Absent: the kind's default.",
+};
 const ISOLATION = { type: "string", enum: [...ISOLATION_NEEDS], description: "Optional: the least isolation the computer may have. container < gvisor < microvm = vm < machine: a container shares its host's kernel; gVisor runs a kernel of its own in user space; a microVM and a VM each run a guest kernel behind a hypervisor (one level); a machine is hardware of its own. Only providers isolated at that level or above are picked." };
 const SIZE = { type: "string", minLength: 1, description: "Optional, a sandbox's or a desktop's: one of a provider's sizes by name, as computers_providers lists each pick's sizes.types (\"cpu-4x8\", \"standard-2\"). Only providers that have a size of that name are picked. Not with cpus or memory_gb." };
-const CPUS = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least CPUs it has. A provider that sizes each computer as asked (sizes.range) gives that many, with gpu too; one with named sizes gives the smallest that holds it (and memory_gb); a GPU computer whose provider fixes its size (sizes.gpus per_gpu) has that size; one whose sizes can't hold it is skipped saying why. The answer's size is what was given, and the computer's programs read it in ${SIZE_FILE} (JSON, the answer's size_file) and computers_exec's commands as AGENTRUN_CPUS: inside a Modal sandbox nproc counts physical cores (2 CPUs each), so 8 CPUs reads 4.` };
-const MEMORY_GB = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least memory it has, in GB, picked as cpus is. Its programs read it in ${SIZE_FILE} and computers_exec's commands as AGENTRUN_MEMORY_MB: inside a Modal sandbox free and /proc/meminfo show less than this (gVisor reads out a smaller request); the limit asked is what its programs get.` };
+const CPUS = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least CPUs it has. A provider that sizes each computer as asked (sizes.range) gives that many, with gpu too; one with named sizes gives the smallest that holds it (and memory_gb); a GPU computer whose provider fixes its size (sizes.gpus per_gpu) has that size; one whose sizes can't hold it is skipped saying why. The answer's size is what was given, and the computer's programs read it in ${SIZE_FILE} (JSON, the answer's size_file) and commands as AGENTRUN_CPUS (computers_exec's, and computers_call's exec.run and process.start): inside a Modal sandbox nproc counts physical cores (2 CPUs each), so 8 CPUs reads 4.` };
+const MEMORY_GB = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least memory it has, in GB, picked as cpus is. Its programs read it in ${SIZE_FILE} and its commands as AGENTRUN_MEMORY_MB (computers_exec's, and computers_call's exec.run and process.start): inside a Modal sandbox free and /proc/meminfo show less than this (gVisor reads out a smaller request); the limit asked is what its programs get.` };
 const NEEDS = { gpu: GPU, image: IMAGE, isolation: ISOLATION, size: SIZE, cpus: CPUS, memory_gb: MEMORY_GB };
 /** The size arguments, which the routes take under the same names. */
 const SIZE_ARGS = ["size", "cpus", "memory_gb"];
@@ -66,9 +84,6 @@ function gpuOf(args: Json): Json | undefined {
   return gpu;
 }
 
-/** A tool that is one route whose fields have other names than its arguments (`names`: the route's field, the
- *  argument's): its answer is the tool's, an input_invalid refusal's fields named as the tool's arguments are. */
-const routedAs = (build: (args: Json) => Call, names: Readonly<Record<string, string>>) => async (args: Json, context: Context): Promise<Json> => answeredAs(await context.call(build(args)), names);
 /** A route's answer as a tool's result, an input_invalid refusal's fields named by `names` (the route's field, the
  *  tool's argument). */
 function answeredAs(answer: Answered, names: Readonly<Record<string, string>>): Json {
@@ -79,10 +94,43 @@ function answeredAs(answer: Answered, names: Readonly<Record<string, string>>): 
   const fields = error.fields.map((one) => (isObject(one) && typeof one.field === "string" && names[one.field] !== undefined ? { ...one, field: names[one.field]! } : one));
   return ownResult({ ...body, error: { ...error, fields } }, true);
 }
+
+/** The providers whose required keys this server has not saved (GET /v2/computers: a provider's `required` secrets, each
+ *  one's `set`), by id: a token's holder can't save them, so a skip that says to is one name in `unconfigured` instead. */
+async function unconfiguredOf(context: Context): Promise<Set<string>> {
+  const answer = await context.call({ method: "GET", path: "/computers" });
+  if (answer.status >= 400 || answer.tooBig) return new Set();
+  const kinds = json(answer).kinds;
+  const ids = new Set<string>();
+  for (const kind of Array.isArray(kinds) ? kinds.filter(isObject) : []) {
+    for (const provider of Array.isArray(kind.providers) ? kind.providers.filter(isObject) : []) {
+      const set = new Set((Array.isArray(provider.secrets) ? provider.secrets.filter(isObject) : []).filter((one) => one.set === true).map((one) => one.name));
+      if (Array.isArray(provider.required) && provider.required.some((name) => !set.has(name))) ids.add(String(provider.id));
+    }
+  }
+  return ids;
+}
+
+/** A routed kind's answer ({picks, skipped}) with each skipped provider of `unconfigured` moved to `unconfigured`, by id. */
+function collapsed(routed: Json, unconfigured: ReadonlySet<string>): Json {
+  if (!Array.isArray(routed.skipped)) return routed;
+  const kept = routed.skipped.filter((one) => !(isObject(one) && unconfigured.has(String(one.provider))));
+  const names = routed.skipped.filter((one) => isObject(one) && unconfigured.has(String(one.provider))).map((one) => String((one as Json).provider));
+  return { ...routed, skipped: kept, unconfigured: names };
+}
+
+/** computers_providers: GET /computers/providers, each kind's providers with no keys here as one `unconfigured` list. */
+async function providersRun(args: Json, context: Context): Promise<Json> {
+  const answer = await context.call(providersCall(args));
+  if (answer.status >= 400 || answer.tooBig) return answeredAs(answer, PROVIDERS_NAMES);
+  const unconfigured = await unconfiguredOf(context);
+  const body = json(answer);
+  return ownResult(Array.isArray(body.kinds) ? { ...body, kinds: body.kinds.filter(isObject).map((one) => collapsed(one, unconfigured)) } : collapsed(body, unconfigured));
+}
 /** The query parameters of GET /computers/providers that are a tool argument of another name. */
 const PROVIDERS_NAMES = { gpu_type: "gpu", gpu_count: "gpu" };
 /** The body fields of POST /computers/held that are a tool argument of another name. */
-const START_NAMES = { hold_minutes: "minutes", "needs.gpu": "gpu", "needs.image": "image", "needs.isolation": "isolation", "needs.size": "size", "needs.cpus": "cpus", "needs.memory_gb": "memory_gb" };
+const START_NAMES = { hold_minutes: "minutes", "limits.max_seconds": "max_seconds", "needs.gpu": "gpu", "needs.image": "image", "needs.isolation": "isolation", "needs.size": "size", "needs.cpus": "cpus", "needs.memory_gb": "memory_gb" };
 
 /** GET /computers/providers for a tool's arguments: its needs as the query's parameters. */
 export function providersCall(args: Json): Call {
@@ -90,15 +138,18 @@ export function providersCall(args: Json): Call {
   return { method: "GET", path: "/computers/providers", query: { ...pick(args, ["kind", "prefer", "region", "image", "isolation", ...SIZE_ARGS]), ...(gpu ? { gpu_type: gpu.type ?? "", gpu_count: gpu.count ?? "" } : {}) } };
 }
 
-/** POST /computers/held for a tool's arguments: its needs under `needs`, its minutes as `hold_minutes`, its
- *  idempotency_key as the Idempotency-Key. It waits until the computer is up. */
+/** POST /computers/held for a tool's arguments: its needs under `needs`, its minutes as `hold_minutes`, its max_seconds
+ *  as `limits.max_seconds`, its idempotency_key as the Idempotency-Key. It waits until the computer is up. */
 export function startCall(args: Json): Call {
   const gpu = gpuOf(args);
   const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation", ...SIZE_ARGS]) };
   const headers = keyHeader(args, MAX_KEY);
   return {
     method: "POST", path: "/computers/held",
-    body: { ...pick(args, ["kind", "provider", "prefer", "region", "max_cost_usd"]), ...(Object.keys(needs).length ? { needs } : {}), ...(args.minutes === undefined ? {} : { hold_minutes: args.minutes }) },
+    body: {
+      ...pick(args, ["kind", "provider", "prefer", "region", "name", "max_cost_usd"]), ...(Object.keys(needs).length ? { needs } : {}), ...(args.minutes === undefined ? {} : { hold_minutes: args.minutes }),
+      ...(args.max_seconds === undefined ? {} : { limits: { max_seconds: args.max_seconds } }),
+    },
     ...(Object.keys(headers).length ? { headers } : {}),
   };
 }
@@ -117,10 +168,19 @@ async function startRun(args: Json, context: Context): Promise<Json> {
   const start = startCall(given);
   const asStart = (answer: Answered) => answeredAs(answer, START_NAMES);
   const answered = await within(context.call(start).then((answer) => ({ answer })), Math.max(0, timing.startMs - timing.stepMs), () => undefined);
-  if (answered) return asStart(answered.answer);
+  if (answered) {
+    // No provider could: the ones with no keys here are one `unconfigured` list, as computers_providers says them.
+    const refused = answered.answer.status === 409 && !answered.answer.tooBig ? json(answered.answer) : undefined;
+    const error = isObject(refused?.error) ? refused.error : undefined;
+    if (refused && error && isObject(error.details) && Array.isArray(error.details.skipped)) return ownResult({ ...refused, error: { ...error, details: collapsed(error.details, await unconfiguredOf(context)) } }, true);
+    return asStart(answered.answer);
+  }
   const where = await context.call({ ...start, body: { ...(start.body as Json), wait: false } });
   if (where.status !== 202 || where.tooBig) return asStart(where);
-  return ownResult({ ...json(where), idempotency_key: key, next: startNext(key) });
+  const body = json(where);
+  // A spec's image not built yet on the provider trying now (its id null): the build is what it waits on.
+  const building = isObject(body.image) && body.image.id === null ? `Its image is being built FROM ${String(body.image.ref)} on ${String(body.provider)}: a first build takes minutes, a spec built before none. ` : "";
+  return ownResult({ ...body, idempotency_key: key, next: `${building}${startNext(key)}` });
 }
 
 /** The starts that may still be on their way (computers_start's walks): each one's first run's id and its last attempt's,
@@ -128,8 +188,8 @@ async function startRun(args: Json, context: Context): Promise<Json> {
  *  a provider left to try; from the held computers' runs, by their labels. Past the deadline with no computer up, every
  *  read of the walk ends it (computers-held.ts stepOf), so it is not on its way: so too a walk whose next attempt's create
  *  was refused, its runs a failed attempt with a provider left, which only the deadline tells from one between steps. */
-async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null }[]> {
-  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string }>();
+async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null; name: string | null; maxSeconds: number | null; createdAt: string | undefined }[]> {
+  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string; imaged?: true; name: string | null; maxSeconds: number | null }>();
   // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
   // counted once by its id.
   const seen = new Set<unknown>();
@@ -143,9 +203,11 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
       const first = labels[WALK.first];
       if (typeof first !== "string" || !isObject(run) || seen.has(run.run_id)) continue;
       seen.add(run.run_id);
-      const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0 };
+      const seconds = Number(labels[JOB.maxSeconds]);
+      const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0, name: typeof labels[JOB.name] === "string" ? (labels[JOB.name] as string) : null, maxSeconds: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null };
       walk.attempts += 1;
       if (run.run_id === first) walk.createdAt = String(run.created_at ?? "");
+      if (labels[WALK.image] !== undefined) walk.imaged = true;
       if (String(run.created_at ?? "") > String(walk.last.created_at ?? "")) walk.last = run;
       walks.set(first, walk);
     }
@@ -154,22 +216,37 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
   // The provider it is on: its last attempt's; once that failed with one left, the next one's, which a step makes.
   const now = Date.now();
   return [...walks]
-    .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > WALK_MS))
+    .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > (walk.imaged ? IMAGE_WALK_MS : WALK_MS)))
+    // Past its max_seconds (from its start: its first run id's time) with no computer up, every read of it ends it too.
+    .filter(([first, walk]) => walk.maxSeconds === null || !(now >= uuidv7Ms(first) + walk.maxSeconds * 1000))
     .filter(([, walk]) => !ended(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
-    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ended(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null }));
+    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ended(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null, name: walk.name, maxSeconds: walk.maxSeconds, createdAt: walk.createdAt }));
 }
 
 /** computers_list: the held computers (GET /computers/held), and each start still on its way, listed `starting` under
  *  its id (its first run's: the id computers_start answered) with the provider it is on, as its runs are stored. It only
  *  reads: no step is made, so it starts no provider's attempt; a keyed computers_start retry, or the start's own walk,
  *  moves a start on. A start whose attempt is up is listed as GET /computers/held lists it. */
-async function listRun(context: Context): Promise<Json> {
-  const held = await context.call({ method: "GET", path: "/computers/held" });
+async function listRun(args: Json, context: Context): Promise<Json> {
+  const name = typeof args.name === "string" ? args.name : undefined;
+  const held = await context.call({ method: "GET", path: "/computers/held", ...(name === undefined ? {} : { query: { name } }) });
   if (held.status >= 400 || held.tooBig) return resultOf(held);
   const computers = (json(held).computers as Json[] | undefined) ?? [];
-  const up = new Set(computers.map((one) => one.id));
-  const starting = (await startsOnTheirWay(context)).filter(({ last }) => !up.has(last));
-  return ownResult({ computers: [...computers, ...starting.map(({ first, provider }) => ({ id: first, provider, state: "starting" }))] });
+  const listed = new Set(computers.map((one) => one.id));
+  const starting = (await startsOnTheirWay(context)).filter(({ last, name: named }) => !listed.has(last) && (name === undefined || named === name));
+  // A start on its way says what a computer up says of its job: its name and limits, its age from the start's first
+  // create, and no GPU-seconds yet (no computer of it is held).
+  const now = Date.now();
+  const ageOf = (createdAt: string | undefined): number | null => {
+    const made = Date.parse(createdAt ?? "");
+    return Number.isFinite(made) ? Math.max(0, Math.floor((now - made) / 1000)) : null;
+  };
+  return ownResult({
+    computers: [
+      ...computers,
+      ...starting.map(({ first, provider, name: named, maxSeconds, createdAt }) => ({ id: first, provider, state: "starting", name: named, limits: maxSeconds === null ? null : { max_seconds: maxSeconds }, age_s: ageOf(createdAt), gpu_seconds: 0 })),
+    ],
+  });
 }
 
 /** computers_call's params as sent: an exec.run with no timeoutMs gets EXEC_MS, and one over it is refused; a
@@ -363,11 +440,22 @@ function execParts(rest: string): [string, string, string] {
   return [`exec:${rest}`, rest.slice(0, at), rest.slice(at + 1)];
 }
 
+/** An ended exec's result when its end was never read: its computer's hold let the computer go at its cap or idle
+ *  minutes before the read came back, and the computer's delete killed it. No exit and no output is known: its streams
+ *  are said unknown (`unread`, the note), never as empty output. */
+function unreadValue(processId: string, endedBy: string | null): Json {
+  return {
+    process: processId, exitCode: null, signal: null, ended_by: endedBy, unread: true, stdout: "", stderr: "", stdout_bytes: null, stderr_bytes: null, encoding: "utf8",
+    note: `its output is unknown: its end could not be read before its computer was let go (${endedBy ?? "let go"}), which killed it; stdout and stderr are not what it wrote`,
+  };
+}
+
 /** An ended exec's result: its exit, and each stream's last bytes (EXEC_TAIL at most), as text when both streams' are
  *  UTF-8 from their first whole character, else as base64 of the bytes as they are, each one kept. A tail is cut further
  *  from its start, the longest first, until the answer fits MAX_TEXT whole (base64 and JSON escapes grow it), and the
- *  note names the first byte shown of each stream not shown whole. */
-function endedValue(read: ExecRead, processId: string): Json {
+ *  note names the first byte shown of each stream not shown whole. `endedBy`: how it ended, as its kept end says
+ *  (itself, or its computer's release). */
+function endedValue(read: ExecRead, processId: string, endedBy: string | null): Json {
   const names = ["stdout", "stderr"] as const;
   const asText = names.every((name) => textOf(read[name]) !== undefined);
   // The last `keep` bytes of a stream's tail, as text from its first whole character.
@@ -383,7 +471,7 @@ function endedValue(read: ExecRead, processId: string): Json {
     const field = (name: (typeof names)[number]) => shown[name].bytes.toString(asText ? "utf8" : "base64");
     const left = names.filter((name) => shown[name].from > 0);
     const value = {
-      process: processId, exitCode: read.exitCode, signal: read.signal,
+      process: processId, exitCode: read.exitCode, signal: read.signal, ended_by: endedBy,
       stdout: field("stdout"), stderr: field("stderr"), stdout_bytes: read.stdout.size, stderr_bytes: read.stderr.size, encoding: asText ? "utf8" : "base64",
       ...(left.length ? { note: `${left.map((name) => `${name} shown from byte ${shown[name].from} of ${read[name].size}`).join(" and ")}: read the rest with computers_call process.read {id: "${processId}", stream, offset}` } : {}),
     };
@@ -399,20 +487,29 @@ function endedValue(read: ExecRead, processId: string): Json {
   }
 }
 
-/** Process `processId`'s end as its computer's release kept it (GET /computers/held/{id}/exec/{process_id}), read once
- *  the computer is gone (`gone`): that end as readExec reads an ended process; `gone` again when none was kept. */
-async function keptRead(context: Context, computerId: string, processId: string, gone: ExecError): Promise<ExecRead> {
+/** An ended process's end as GET /computers/held/{id}/exec/{process_id} answers it: kept (by its computer's release, or
+ *  by this read, which keeps the end of one exec started), how it ended (ended_by) and until when it is read
+ *  (kept_until). `missing` when the route has no end of it (its 404); any other answer is the read's failure, failed. */
+type KeptEnd = { read: ExecRead; endedBy: string | null; keptUntil: number | null; unread?: true };
+async function keptRead(context: Context, computerId: string, processId: string, missing: ExecError): Promise<KeptEnd> {
   const answer = await context.call({ method: "GET", path: `/computers/held/${id(computerId)}/exec/${id(processId)}` });
-  const body = answer.status === 200 && !answer.tooBig ? json(answer) : {};
-  if (answer.status !== 200 || body.running !== false) throw gone;
+  if (answer.status === 404) throw missing;
+  const body = answer.status === 200 && !answer.tooBig ? json(answer) : undefined;
+  if (!body || body.running !== false) throw new ExecError("failed", `the end of process ${processId} on ${computerId} was not read: ${body ? "the route reads it running" : routeWords(answer)}`);
   const stream = (one: unknown): StreamTail => {
     const read = isObject(one as Json) ? (one as Json) : {};
     return { size: Number(read.size ?? 0), from: Number(read.from ?? 0), tail: Buffer.from(String(read.data ?? ""), "base64") };
   };
   return {
-    id: processId, argv: Array.isArray(body.argv) ? body.argv.map(String) : [], startedAt: Number(body.started_at), endedAt: typeof body.ended_at === "number" ? body.ended_at : null,
-    running: false, exitCode: typeof body.exit_code === "number" ? body.exit_code : null, signal: typeof body.signal === "string" ? body.signal : null,
-    stdout: stream(body.stdout), stderr: stream(body.stderr),
+    read: {
+      id: processId, argv: Array.isArray(body.argv) ? body.argv.map(String) : [], startedAt: Number(body.started_at), endedAt: typeof body.ended_at === "number" ? body.ended_at : null,
+      running: false, exitCode: typeof body.exit_code === "number" ? body.exit_code : null, signal: typeof body.signal === "string" ? body.signal : null,
+      stdout: stream(body.stdout), stderr: stream(body.stderr),
+    },
+    endedBy: typeof body.ended_by === "string" ? body.ended_by : null,
+    keptUntil: typeof body.kept_until === "number" ? body.kept_until : null,
+    // Its computer's hold could not read its end before it let the computer go (computer-exec.ts unreadEnd).
+    ...(body.unread === true ? { unread: true as const } : {}),
   };
 }
 
@@ -420,16 +517,37 @@ async function keptRead(context: Context, computerId: string, processId: string,
 export const EXEC_TASKS: TaskKind = {
   async get(rest, context) {
     const [taskId, computerId, processId] = execParts(rest);
-    // Its computer let go: the end its release kept, else over.
-    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId).catch((error: unknown) => (error instanceof ExecError && error.kind === "gone" ? keptRead(context, computerId, processId, error) : Promise.reject(error))));
-    // Kept as long as its computer is held: no ttl of its own.
-    const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS };
-    if (read.running) {
+    // Running: read on the computer. Ended: its end as the route keeps it (read there, which keeps it for a day), so it
+    // says how it ended and how long it is kept. Its computer let go, or the process no longer on it (its daemon drops
+    // the oldest ended ones once its table is full): the end kept, else over, or not found.
+    const end = await asTask(taskId, async () => {
+      let live: ExecRead;
+      try {
+        live = await readExec(processCall(context, computerId), processId);
+      } catch (error) {
+        if (error instanceof ExecError && (error.kind === "gone" || error.kind === "not_found")) return keptRead(context, computerId, processId, error);
+        throw error;
+      }
+      if (live.running) return live;
+      // The route has no end of it when the computer dropped it since this read (a full process table, a new start):
+      // the end read here is answered, as the route answers one it read and kept none of.
+      const missing = new ExecError("not_found", `process ${processId} on ${computerId} ended, and no end of it is kept`);
+      return keptRead(context, computerId, processId, missing).catch((error: unknown): KeptEnd => {
+        if (error !== missing) throw error;
+        return { read: live, endedBy: "itself", keptUntil: null };
+      });
+    });
+    const read = "read" in end ? end.read : end;
+    // ttlMs counts from the task's creation (its start), as the extension's Task says: to when its kept end goes. While
+    // it runs it is kept as long as its computer is held, so it has none yet.
+    const ttlMs = "read" in end && end.keptUntil !== null ? end.keptUntil - read.startedAt : null;
+    const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs, pollIntervalMs: TASK_POLL_MS };
+    if (!("read" in end)) {
       // A running stream's end may be a character still being written: shown as near as it reads.
       const said = (name: string, stream: StreamTail) => (stream.size === 0 ? `no ${name}` : `${name} (${stream.size} bytes) ends: ${(textOf(stream) ?? new TextDecoder().decode(stream.tail)).trim()}`);
       return { ...task, status: "working", statusMessage: `Running for ${Math.round((Date.now() - read.startedAt) / 1000)} s: ${read.argv.join(" ")}. ${said("stdout", read.stdout)}. ${said("stderr", read.stderr)}.` };
     }
-    return { ...task, status: "completed", result: ownResult({ ok: true, value: endedValue(read, processId) }) };
+    return { ...task, status: "completed", result: ownResult({ ok: true, value: end.unread ? unreadValue(processId, end.endedBy) : endedValue(read, processId, end.endedBy) }) };
   },
   // A process takes no input here: a response is to no request of its, and is ignored.
   async update(rest, _responses, context) {
@@ -446,27 +564,39 @@ export const EXEC_TASKS: TaskKind = {
 const execPoll = (computerId: string, processId: string): string =>
   `It runs in the background, and the computer stays held while it does. Wait for its end with computers_call {id: "${computerId}", method: "process.wait", params: {id: "${processId}", timeoutMs: ${WAIT_MS}}}, again while it answers running: true; exitCode and signal once it ended. Keep timeoutMs under your client's cut for a tool call that answers nothing meanwhile (Claude Code's is 60 s unless MCP_TOOL_TIMEOUT raises it). Read its output with process.read {id: "${processId}", stream: "stdout" or "stderr", offset} from offset 0, then each answer's nextOffset. Stop it with process.signal {id: "${processId}", signal: "TERM" or "KILL"}.`;
 
-/** The computer tools, each over its held computers' route. */
+/** The computer tools: each over its held computers' route, then computers_search and computers_code over those
+ *  (mcp-code.ts). */
 export function computerTools(): Tool[] {
+  const calls = routeTools();
+  return [...calls, ...codeTools(calls)];
+}
+
+/** The tools that are each a held computers' route: what a computers_code script calls as `computers.<name>`. */
+function routeTools(): Tool[] {
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
-      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers/providers, ranked by measured boot time, round trip and price). A provider can when its keys (and its daemon or program) are here: the computer mounts nothing of this server, so a vendor's sandbox can on any server. With gpu, image, isolation or a size (a sandbox's or a desktop's: size by name, or cpus and memory_gb at least), only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation, its sizes). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone); sizes, its catalog for a sandbox or a desktop ({range, types, gpus, unsized}: range, the CPUs and GB it sizes each computer in as asked; types, its named sizes {name, via, cpus, memory_gb, disk_gb?}; gpus, each GPU type {type, max, per_gpu} with what comes with one GPU where the provider fixes it, null where the range sizes it; unsized, why it takes no size asked; null for another kind) and size, the one this computer gets ({via, name?, cpus?, memory_gb?, disk_gb?}; null where none is known). With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
+      description: "Which providers can give a computer of kind here, best first, each with its measured boot time, round trip and price and what it offers (isolation, GPUs, images, sizes); why each other one can't; and unconfigured, the ones whose keys this server lacks. gpu, image, isolation, size or cpus/memory_gb keep only the providers that give them.",
+      docs: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers/providers, ranked by measured boot time, round trip and price). A provider can when its keys (and its daemon or program) are here: the computer mounts nothing of this server, so a vendor's sandbox can on any server. With gpu, image, isolation or a size (a sandbox's or a desktop's: size by name, or cpus and memory_gb at least), only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation, its sizes). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone); sizes, its catalog for a sandbox or a desktop ({range, types, gpus, unsized}: range, the CPUs and GB it sizes each computer in as asked; types, its named sizes {name, via, cpus, memory_gb, disk_gb?}; gpus, each GPU type {type, max, per_gpu} with what comes with one GPU where the provider fixes it, null where the range sizes it; unsized, why it takes no size asked; null for another kind) and size, the one this computer gets ({via, name?, cpus?, memory_gb?, disk_gb?}; null where none is known). A provider whose keys this server has not saved is not among skipped but named in unconfigured. With kind, the answer is {kind, picks, skipped, unconfigured}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
       inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS } },
-      run: routedAs(providersCall, PROVIDERS_NAMES),
+      run: providersRun,
     },
     {
       name: "computers_start", title: "Start a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      description: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release, and what it got as its run reads it (image, gpu: null for the kind's default image, for no GPU; size, its CPUs and memory where known; size_file, ${SIZE_FILE}, where its programs read that size as JSON, null for none) (POST /v2/computers/held). A start not up within ${MCP_TIMING.startMs / 1000} s (under the 60 s Claude Code cuts a silent tool call at) goes on, and the answer is {id, state: "starting", idempotency_key, next}: call computers_start again with the same arguments and that idempotency_key (one is made when you give none) until it answers the computer, and use the id that answer gives (another provider's when the start fell back); computers_list lists it meanwhile. Say what it needs, not which vendor: gpu, image, isolation and a sandbox's or a desktop's size pick only among the providers that give them. A size is one of a pick's sizes by name (size), or CPUs and memory at least (cpus, memory_gb): a provider that sizes each computer as asked gives exactly that (beside gpu too), one with named sizes the smallest that holds it, and a GPU computer whose provider fixes its size has that size, a bigger ask skipping the provider. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone, and refused in words when it can't give what is needed. idempotency_key: a retry with the same key (and the same arguments) answers the computer the first call got, its why "replayed", and starts none; once that computer is let go, it starts none either: use a new key. The computer is held by a run of this server's with no agent, billed while it is held, and no spend cap ends it (a run's cap stops it at a model request, and this run makes none): release it when you are done. It mounts nothing of this server on any provider, so any provider whose keys are here can give one (a vendor's sandbox, GPUs too, on a laptop's server as well): move files in and out with computers_call (files.write, files.read). It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (the token) is answered at once, with no other provider tried.`,
+      description: `Gets a computer of kind from the best provider here that gives what it needs (gpu, image, isolation, size), waits until it is up and answers its id. A start not up in ${MCP_TIMING.startMs / 1000} s answers {state: "starting", idempotency_key}: call again with that key. It is billed while held: computers_release it when done.`,
+      docs: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release, and what it got as its run reads it (image, gpu: null for the kind's default image, for no GPU; size, its CPUs and memory where known; size_file, ${SIZE_FILE}, where its programs read that size as JSON, null for none) (POST /v2/computers/held). A start not up within ${MCP_TIMING.startMs / 1000} s (under the 60 s Claude Code cuts a silent tool call at) goes on, and the answer is {id, state: "starting", idempotency_key, next}: call computers_start again with the same arguments and that idempotency_key (one is made when you give none) until it answers the computer, and use the id that answer gives (another provider's when the start fell back); computers_list lists it meanwhile. Say what it needs, not which vendor: gpu, image, isolation and a sandbox's or a desktop's size pick only among the providers that give them. A size is one of a pick's sizes by name (size), or CPUs and memory at least (cpus, memory_gb): a provider that sizes each computer as asked gives exactly that (beside gpu too), one with named sizes the smallest that holds it, and a GPU computer whose provider fixes its size has that size, a bigger ask skipping the provider. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone, and refused in words when it can't give what is needed. idempotency_key: a retry with the same key (and the same arguments) answers the computer the first call got, its why "replayed", and starts none; once that computer is let go, it starts none either: use a new key. The computer is held by a run of this server's with no agent, billed while it is held, and no spend cap ends it (a run's cap stops it at a model request, and this run makes none): bound its time with max_seconds, and release it when you are done. Every answer of it says its name, limits, age_s and gpu_seconds (seconds alive times its GPUs: live while it is held, final once it is let go). It mounts nothing of this server on any provider, so any provider whose keys are here can give one (a vendor's sandbox, GPUs too, on a laptop's server as well): move files in and out with computers_call (files.write, files.read). It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (the token) is answered at once, with no other provider tried.`,
       inputSchema: {
         type: "object", required: ["kind"],
         properties: {
           kind: KIND,
           provider: { type: "string", description: "auto (default): the best provider here for what is needed; or a provider's id from computers_providers." },
           ...NEEDS,
+          image: START_IMAGE,
           prefer: PREFER,
           region: REGION,
           minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `Optional: how long the computer waits with no call, and no process you started with process.start running, before it is let go (default ${HOLD_MINUTES}).` },
+          name: { type: "string", minLength: 1, maxLength: MAX_NAME, description: "Optional: a name of your own for the computer (a job's, a task's), shown on every answer of it and computers_list, which finds it by it." },
+          max_seconds: { type: "integer", minimum: 1, maximum: MAX_SECONDS, description: "Optional: the most seconds the computer lives, from its start: it is let go then whatever runs on it, each command computers_exec started killed, its end kept (ended_by \"cap\"). A bound on its time, and so on what a GPU computer costs." },
           idempotency_key: { type: "string", minLength: 1, maxLength: MAX_KEY, description: "Optional: a key of yours for this start, kept a day; one is made (mcp-<uuid>) when you give none. A retry with the same key answers the same computer instead of starting another (POST /v2/computers/held's Idempotency-Key). An Idempotency-Key sent to POST /v2/runs never names one." },
         },
       },
@@ -476,7 +606,8 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends a held computer one protocol call and answers {ok: true, value} or {ok: false, error}: exec.run {argv, timeoutMs} (${EXEC_MS} ms at most; stdout and stderr as text), files.read/write/list, process.start/read/wait/signal, screen.shot, input.actions, ui.act. Longer work: computers_exec.`,
+      docs: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -502,7 +633,8 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      description: "Starts a long command on a held computer in the background (a build, a training job, a server), with its size as env, and answers at once with its process; the computer stays held while it runs. A tasks client gets a task whose end says exitCode, signal, ended_by and encoding, ttlMs to when that end goes. Else follow it with computers_call process.wait and process.read.",
+      docs: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, ended_by ("itself", or "release", "cap" or "idle" when its computer's let-go killed it; unread: true, with a note, when that let-go could not read its end, so its output is unknown), stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte, encoding saying which; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown), its end kept from then for a day (ttlMs: from the task's createdAt to when that end goes); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run, which gets the same size env.`,
       inputSchema: {
         type: "object", required: ["id", "argv"],
         properties: {
@@ -529,13 +661,14 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
-      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls), until, when it is let go if no call comes before, and size, the CPUs and memory it got where known ({via, name?, cpus?, memory_gb?, disk_gb?}, else null). A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored, until the start's deadline; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
-      inputSchema: { type: "object", properties: {} },
-      run: (_args, context) => listRun(context),
+      description: "The computers computers_start started that are still held, and those let go in the last day (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls; ended once let go, with ended_by: release, cancel, cap, idle or lost), until, when it is let go if no call comes before (or at its max_seconds, if sooner), size, the CPUs and memory it got where known ({via, name?, cpus?, memory_gb?, disk_gb?}, else null), name, limits, age_s and gpu_seconds (seconds alive times its GPUs, final once ended). name: only the computers of that name. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, its name, limits, age_s from the start and gpu_seconds 0, as it is stored, until the start's deadline or its max_seconds; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
+      inputSchema: { type: "object", properties: { name: { type: "string", minLength: 1, maxLength: MAX_NAME, description: "Optional: list only the computers computers_start gave this name." } } },
+      run: (args, context) => listRun(args, context),
     },
     {
       name: "computers_release", title: "Release a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      description: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Before it is let go, each command computers_exec started on it is read and its end kept (one still running is killed first): processes says what became of each ({task_id, process_id, exit_code, signal, ended_by: "itself" or "release"}), and its task's tasks/get answers that end for a day after. Answers {id, released: true, run_status, processes}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
+      description: `Lets a held computer go and waits until it is (DELETE /v2/computers/held/{id}): answers {id, released: true, run_status, processes}, processes saying how each computers_exec command on it ended (ended_by "itself", or "release" when the release killed it). It is billed until released.`,
+      docs: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Before it is let go, each command computers_exec started on it is read and its end kept (one still running is killed first): processes says what became of each ({task_id, process_id, exit_code, signal, ended_by: "itself" or "release"}), and its task's tasks/get answers that end for a day after. Answers {id, released: true, run_status, processes}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
       inputSchema: { type: "object", required: ["id"], properties: { id: { ...RUN_ID, description: "The computer's id, from computers_start." } } },
       run: async (args, context) => {
         const computerId = text(args, "id");

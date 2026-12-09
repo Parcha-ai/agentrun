@@ -30,6 +30,26 @@ const READ_ONLY = [
 const COPIES = [
   "packages/run-adapters-codex/src/state-seed.ts",
 ];
+/** The files outside the store that read another program's SQLite database from its bytes, in memory, and write
+ *  nothing: the timeline's reader of an agy pane's conversation stores, as the run's journal holds the copy the runner
+ *  took (agy-conversation.ts). That is no state of agentrun's either, and no file: each opens a connection of no file
+ *  (":memory:"), read-only, takes the image with deserialize, and each SQL string it holds is a SELECT. */
+const IMAGES = [
+  "packages/serve/src/store-reads/agy-conversation.ts",
+];
+/** Why `source` (a file of IMAGES) is no reader of an image in memory alone; undefined when it is one. */
+function imageReaderProblem(source, file) {
+  const drivers = driversIn(source, file);
+  if (drivers.length !== 1 || drivers[0] !== "node:sqlite") return `takes ${JSON.stringify(drivers)}, not node:sqlite alone`;
+  const opens = source.match(/new DatabaseSync\(/g) ?? [];
+  if (opens.length === 0) return "opens no database now: take it off IMAGES";
+  if (opens.length !== (source.match(/new DatabaseSync\(":memory:",\s*\{\s*readOnly:\s*true\s*\}\)/g) ?? []).length) return "opens a database that is no read-only connection of no file";
+  if (!/\.deserialize\(/.test(source)) return "takes no image with deserialize";
+  const sql = sqlStringsIn(source, file);
+  if (sql.length === 0) return "holds no SQL now: take it off IMAGES";
+  const write = sql.find((text) => !/^\s*SELECT\b/i.test(text) || WRITES.test(text));
+  return write === undefined ? undefined : `runs ${write}`;
+}
 /** The statements a copier may run: SQLite's check of a file, the copy into a new one, and three reads of what the copy
  *  holds (its tables, a table's row count by its quoted name, its AUTOINCREMENT counters). */
 const COPY_SQL = /^(?:PRAGMA integrity_check|VACUUM INTO \?|SELECT type, name FROM sqlite_schema ORDER BY name|SELECT count\(\*\) AS n FROM "\$\{…\}"|SELECT seq FROM sqlite_sequence)$/;
@@ -150,7 +170,7 @@ test("the store holds the SQL: its SQLite adapter and its schema", () => {
 
 test("no SQL or PRAGMA outside the store, but for today's files on the list", () => {
   const outside = withSql.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
 });
 
 test("a copier outside the store opens its databases read-only, takes node:sqlite alone, and runs only the check, the count and the copy", () => {
@@ -165,6 +185,17 @@ test("a copier outside the store opens its databases read-only, takes node:sqlit
   }
   // Anything else it might run is a change to a database: refused.
   for (const text of ["PRAGMA journal_mode = WAL", "VACUUM", "VACUUM INTO ?; DELETE FROM threads", "PRAGMA integrity_check; DROP TABLE threads", 'SELECT count(*) AS n FROM "${…}"; DELETE FROM threads', "SELECT seq FROM sqlite_sequence; UPDATE sqlite_sequence SET seq = 0", 'SELECT count(*) AS n FROM ${…}']) assert.equal(COPY_SQL.test(text), false, text);
+});
+
+test("a reader of an image in memory opens no file, read-only, takes node:sqlite alone, and only SELECTs", () => {
+  for (const file of IMAGES) assert.equal(imageReaderProblem(readFileSync(join(ROOT, file), "utf8"), file), undefined, file);
+  const reader = (open, sql = "SELECT idx FROM steps") => `import { DatabaseSync } from "node:sqlite";\nconst db = ${open};\ndb.deserialize(bytes);\ndb.prepare("${sql}").all();`;
+  assert.equal(imageReaderProblem(reader(`new DatabaseSync(":memory:", { readOnly: true })`), "ok.ts"), undefined);
+  // A file opened, a writable connection, or a write: refused.
+  assert.match(imageReaderProblem(reader(`new DatabaseSync(path, { readOnly: true })`), "file.ts"), /no read-only connection of no file/);
+  assert.match(imageReaderProblem(reader(`new DatabaseSync(":memory:")`), "writable.ts"), /no read-only connection of no file/);
+  assert.match(imageReaderProblem(reader(`new DatabaseSync(":memory:", { readOnly: true })`, "DELETE FROM steps"), "write.ts"), /runs DELETE/);
+  assert.match(imageReaderProblem(`import { DatabaseSync } from "node:sqlite";\nconst db = new DatabaseSync(":memory:", { readOnly: true });\ndb.prepare("SELECT 1").all();`, "nobytes.ts"), /no image/);
 });
 
 test("a read-only reader outside the store opens its database read-only and only SELECTs", () => {
@@ -214,7 +245,7 @@ const TODAY_DRIVER = [
 
 test("no SQLite driver taken outside the store, but for today's files on the list and the read-only readers", () => {
   const outside = withDriver.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY_DRIVER.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file)), [], "a SQLite driver taken outside packages/serve/src/store/: go through the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY_DRIVER.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file)), [], "a SQLite driver taken outside packages/serve/src/store/: go through the Store interface");
 });
 
 test("a read-only reader takes the drivers it opens read-only, each seen however it names the module", () => {

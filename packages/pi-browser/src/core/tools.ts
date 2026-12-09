@@ -17,8 +17,8 @@ import { scrubPageUrl, type Redact } from "./redact.js";
 import { UNANSWERED_CALL } from "./unanswered.js";
 import { pageNotice, wallFailure, wallOf } from "./web.js";
 import type { Geo, PendingEffectFacts, ReleaseReason } from "./host.js";
+import { ACTION, RUN_NEEDS_ACTIONS, type MoveAction } from "./moves.js";
 
-/** One action of a run's batch, as the contract's schema admits it. */
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...body: string[]) => unknown;
 
 /** How a function expression begins: `function`, `async function`, an arrow's parameter list or single parameter. */
@@ -42,6 +42,7 @@ export function runnableCode(code: string): string {
   ].join("\n");
 }
 
+/** One action of a run's batch that every driver takes, as the contract's schema admits it. */
 export type RunAction =
   | { op: "goto"; url: string }
   | { op: "click"; id: string }
@@ -50,13 +51,17 @@ export type RunAction =
   | { op: "type"; id: string; text: string; delay?: number }
   | { op: "press"; id: string; key: string }
   | { op: "select"; id: string; values: string | string[] };
+/** One action of a run's batch on an actions-only driver (`DriverFactory.actionsOnly`), as its schema admits it. */
+export type PageAction = RunAction | MoveAction;
 
 export type PageDriver = BrowserDriver & {
   snapshot(options?: { includeIframes?: boolean }): Promise<string>;
   /** `checked`: an action after the first of a run of several, sent alone (driving-guard sends a batch one action at a time)
    *  after the whole batch was checked against the page's snapshot: the page's address, which the batch's own earlier
-   *  actions may have moved (a same-page link), is not checked against the snapshot again. Its ids still are. */
-  run(input: { code?: string; actions?: RunAction[]; checked?: true; rest?: number }): Promise<unknown>;
+   *  actions may have moved (a same-page link), is not checked against the snapshot again. Its ids still are.
+   *  `signal`, given to an actions-only driver alone: the run was stopped or a person took the browser over, so a wait ends
+   *  (with an AbortError) and no further action starts. */
+  run(input: { code?: string; actions?: RunAction[]; checked?: true; rest?: number; signal?: AbortSignal }): Promise<unknown>;
   /** Whether the last `run` moved the driver to another tab (it followed a tab the page opened, or left one that
    *  closed): the batch's actions after it name the old tab's ids, so driving-guard sends none of them. `rest`, given to
    *  `run`, is how many of the batch's actions follow the ones it was sent, for its answer to say they were not run.
@@ -77,12 +82,14 @@ export type PageDriver = BrowserDriver & {
   setInputFiles?(selector: string, file: { name: string; mimeType: string; buffer: Uint8Array }): Promise<void>;
 };
 
-export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles };
+export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
+  /** The browser's driver takes actions only (its factory's own mark): no text the call answers names code, and the driver is given the signal. */
+  actionsOnly?: true };
 export type ToolImpl<D extends BrowserDriver = BrowserDriver, A = unknown> = (args: A, port: CustodyPort<D>, call: ToolCall) => Promise<ToolOutput>;
 /** Each browser tool's arguments, as its contract's schema admits them. */
 export type BrowserToolArgs = {
   snapshot: { includeIframes?: boolean };
-  run: { code?: string; actions?: RunAction[] };
+  run: { code?: string; actions?: PageAction[] };
   screenshot: { fullPage?: boolean; type?: "png" | "jpeg"; quality?: number; ask?: string; clip?: { x: number; y: number; width: number; height: number }; id?: string; selector?: string; save_as?: string };
   browser_read: { what?: (typeof WHATS)[number] };
   browser_release: Record<string, never>;
@@ -223,6 +230,10 @@ const SAME: Record<string, string> = {
   browser_upload: "This is the same upload, and it may already have taken effect, so it is not repeated now: look at the page with snapshot or browser_read before you upload it again.",
 };
 
+/** The same, for a browser that takes actions only. */
+const SAME_ACTIONS = "These are the same actions, and they may already have taken effect, so they are not run again now: look at the page with snapshot or browser_read before you run them again.";
+const sameOf = (tool: string, call: ToolCall) => (tool === "run" && call.actionsOnly ? SAME_ACTIONS : SAME[tool] ?? SAME.run);
+
 /** A cut `run` that was observed and sent nothing that left the browser is safe to run again. */
 const harmlessRun = (p: Cut) => p.observed === true && !(p.sent ?? []).some((r) => r.held !== "denied");
 /** A cut upload is never harmless: it sets a file into an input, which changes the page without any request, so an observer that saw none says nothing about whether the file is set. */
@@ -267,7 +278,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   /** How long browser_read's markdown has before the browser's own text stands in (default READ_DEADLINE_MS), for tests. */
   readDeadlineMs?: number;
 } = {}): Pick<BrowserToolImpls<PageDriver>, "snapshot" | "run" | "screenshot" | "browser_read" | "browser_upload" | "browser_downloads"> {
-  const guardOf = (conversationId: number, redact: Redact) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact)).get(conversationId)!;
+  const guardOf = ({ conversationId, redact, actionsOnly }: ToolCall) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact, actionsOnly)).get(conversationId)!;
 
   async function failureOf(error: unknown, effectful: boolean, port: CustodyPort<PageDriver>, call: ToolCall, action?: string): Promise<BrowserFailure> {
     if (error instanceof BrowserFailureError) return error.failure;
@@ -327,8 +338,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   async function perform(tool: string, args: unknown, port: CustodyPort<PageDriver>, call: ToolCall, kind: Kind, body: (s: Session, news: string) => Promise<ToolOutput>): Promise<ToolOutput> {
     const effect = typeof kind === "object" ? kind.effect : null;
     const effectful = effect !== null;
-    const action = effectful && tool !== "run" ? `Your ${tool} call` : undefined;
-    const guard = guardOf(call.conversationId, call.redact);
+    const action = !effectful ? undefined : tool !== "run" ? `Your ${tool} call` : call.actionsOnly ? ACTION : undefined;
+    const guard = guardOf(call);
     const refused = guard.check(tool, args);
     if (refused) return text(refused, true);
     // A cut is told once, on the call after it, whatever that call ends in. An identical action is refused until a look
@@ -377,7 +388,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           await port.mark("told", repeated.callId, call.callId);
         }
         await port.mark("refused", repeated.callId);
-        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${SAME[tool] ?? SAME.run}`, { retryable: true, effect: "possibly_effected" }), true));
+        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${sameOf(tool, call)}`, { retryable: true, effect: "possibly_effected" }), true));
       }
       const same = repeated !== null;
       // The same action as one the page never answered in this process: refused like a cut, until a look.
@@ -391,7 +402,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       }
       if ((cut && same) || held) {
         if (cut && same) await port.mark("refused", cut.callId);
-        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${SAME[tool] ?? SAME.run}`, { retryable: true, effect: "possibly_effected" }), true));
+        return done(text(browserFailure("effect_unknown", `${news ? `${news} ` : ""}${sameOf(tool, call)}`, { retryable: true, effect: "possibly_effected" }), true));
       }
       return await looked(effect === null ? await body(s, news) : await dispatched(tool, port, call, s, effect, () => body(s, news)));
     } catch (error) {
@@ -436,7 +447,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
 
     run: async (args, port, call) => {
       if ((args?.code === undefined) === (args?.actions === undefined)) {
-        return text(browserFailure("refused", "run requires exactly one of code or actions"), true);
+        return text(browserFailure("refused", call.actionsOnly ? RUN_NEEDS_ACTIONS : "run requires exactly one of code or actions"), true);
       }
       const codeSha = sha256Hex(JSON.stringify(args.code ?? args.actions));
       return perform("run", args, port, call, { effect: codeSha }, async (s, news) => {
@@ -446,7 +457,9 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); });
         let value: unknown;
         try {
-          value = await s.driver.run(args.code !== undefined ? { code: runnableCode(args.code) } : { actions: args.actions });
+          // The schema offers scroll, wait and back for an actions-only driver alone.
+          const input = args.code !== undefined ? { code: runnableCode(args.code) } : { actions: args.actions as RunAction[] | undefined };
+          value = await s.driver.run(call.actionsOnly && call.signal ? { ...input, signal: call.signal } : input);
         } catch (error) {
           throw withLost(error, lost);
         } finally {
@@ -455,7 +468,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         }
         const url = await s.driver.url().catch(() => null);
         // Compared as custody keeps it, so a page with a query value never looks new on every run.
-        if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call.conversationId, call.redact).moved(); await port.navigated(url); }
+        if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call).moved(); await port.navigated(url); }
         const reported = args.actions !== undefined && value && typeof value === "object" && typeof (value as { url?: unknown }).url === "string" ? { ...(value as object), url: pageUrl(call, (value as { url: string }).url) } : value;
         const shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
         const told = lost.length ? `${shown}\n\n${lostRequests(lost)}` : shown;

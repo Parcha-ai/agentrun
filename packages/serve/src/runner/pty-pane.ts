@@ -35,7 +35,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -97,6 +97,9 @@ export type PtyPaneJailed = {
   /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
    *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
   readonly unjailed?: string;
+  /** Its words when even the network-only jail can't hold it (a CLI that listens: that jail takes no listening socket
+   *  either): its network is open then, saying why. */
+  readonly networkOpen?: string;
   readonly path: string;
   readonly read: readonly string[];
   readonly write: readonly string[];
@@ -146,8 +149,9 @@ export type PtyPane = { stop(): Promise<void>; readonly ended: Promise<string>; 
  *  the terminal's names among them), or as it is. */
 export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[] }): PtyProgram {
   const env = { ...TERMINAL_ENV, ...program.env };
-  if (isolation.tier === "none") return { ...program, env };
-  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }), cwd: program.cwd, env };
+  if (!inJail(isolation)) return { ...program, env };
+  // With none, in the network-only jail: its ports alone, no file confined.
+  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }, process.pid, isolation.tier === "none"), cwd: program.cwd, env };
 }
 
 export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
@@ -169,7 +173,8 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
     // Asked first: a jail that fails its probe fails the pane before anything else starts.
     const jail = opts.jail ?? PANE_JAIL;
-    const isolation = ptyIsolation(await paneIsolation(jail, { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] }), opts.jailed);
+    const probe = { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] };
+    const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe, opts.jailed.networkOpen);
     say?.(paneIsolationLine(isolation));
 
     // Let go on the session's one clock, as Codex's and pi's are: never while a tool or a model turn runs. A sandbox its
@@ -219,7 +224,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const host = await startPtyHost({
       program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
       // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
-      spawned: (pid) => proxy.admitProcess(isolation.tier === "none" ? pid : jailedProcessOf(pid)),
+      spawned: (pid) => proxy.admitProcess(inJail(isolation) ? jailedProcessOf(pid) : pid),
       ...(opts.live ? { bind: opts.live.bind } : {}),
       touch: clock.attach,
       ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),

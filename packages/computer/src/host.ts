@@ -9,6 +9,7 @@
 // the words of every refusal. These doc comments are the contract a new vendor reads (PROVIDERS.md, "The eleven
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
+import type { ImageSpec } from "./image-spec.js";
 import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
@@ -168,6 +169,20 @@ export interface MachineHost {
 	 * Optional: a host without it installs the daemon in every machine.
 	 */
 	readonly bake?: MachineBake;
+	/**
+	 * Builds a caller's image from a spec (image-spec.ts) at the vendor, named name (image-spec.ts builtImageName: its
+	 * digest's), and answers the image a create takes as MachineRequest.image: Modal's im- id, the Daytona snapshot's or
+	 * the E2B template's name. One the vendor holds already under that name, or by that definition, is answered with no
+	 * new build. say: the build's progress in words, where the vendor reads it out. Optional: its descriptor's
+	 * images.builds says it has it.
+	 */
+	buildImage?(spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string>;
+	/**
+	 * Whether the vendor still holds `image`, one buildImage answered: false where it is gone (deleted, expired), so a
+	 * create from it fails and a caller that pinned it builds the spec again. Throws where the vendor can't say. A host
+	 * with buildImage has it.
+	 */
+	hasImage?(image: string, ctx: HostCall): Promise<boolean>;
 }
 
 /**

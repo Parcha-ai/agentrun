@@ -50,12 +50,16 @@ counts as a failure.
 |---|---|---|
 | Ended runs (1 in 10 has 4 times the tool calls, 1 in 50 has 15 times) | `--ended` | 1000 |
 | Ended runs with one huge tool result | `--big` | 5 |
+| Ended runs whose view, timeline and usage are polled, and the time between polls | `--polled`, `--polled-every-ms` | 0, 1000 |
 | Working runs | `--working` | 4 |
 | Working runs with one huge tool result | `--big-working` | 1 |
 | Working runs with a long journal that commit often | `--busy` | 1 |
 | Tool calls in an ordinary run, in a busy one | `--calls`, `--busy-calls` | 20, 2000 |
 | Bytes of a tool result, MiB of a huge one | `--result-bytes`, `--big-mib` | 4000, 20 |
 | Time between commits, of a busy run | `--every-ms`, `--busy-every-ms` | 2000, 250 |
+
+To price one polled read, send the polls alone: `--polled 3 --working 0 --big-working 0 --busy 0 --only "run, polled"`, then
+read "server CPU, ms per request". It includes what an idle server spends.
 
 `--only "list, working"` sends one route's requests alone (a name from the report; `--only` can be given more than once).
 

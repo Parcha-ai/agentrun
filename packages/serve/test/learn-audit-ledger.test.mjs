@@ -356,23 +356,106 @@ test("(run learning) the hold takes the numbers of the agent's newest run that a
   assert.deepEqual([held.decided, held.audit.window, held.audit.disagree, held.audit.rows], ["hold", 5, 2, 2], JSON.stringify(held));
 });
 
-test("(r2) three shadows that end between two claims are written oldest first: hold_window 2 holds on the 2 newest", { timeout: 240_000 }, async (t) => {
+test("(r2) three shadows that end between two claims are each written as it ends, oldest first, with no claim: hold_window 2 holds on the 2 newest", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true, submit: answers({ wrong: ["Batch 2", "Batch 3"] }) });
   // Made before the runner starts: a claim takes the oldest run first, so the three served runs are claimed before any of
-  // their shadows is, and none of their claims settles a row. The next claim settles all three at once.
+  // their shadows is, and none of their claims settles a row. Each row is written once its shadow ended (runner/audit.ts),
+  // one run at a time here, so oldest first, before any later claim.
   for (const i of [1, 2, 3]) await w.create(`batch-${i}`, `Batch ${i}`);
   w.resume();
   for (const i of [1, 2, 3]) {
     assert.equal((await w.ended(`batch-${i}`)).metrics?.path, "workflow", `batch-${i} served`);
     await w.ended((await until(() => w.shadowOf(`batch-${i}`), `batch-${i}'s shadow`)).row.id);
   }
-  assert.deepEqual(await w.audits(), [], "no claim settled a row yet");
+  await until(async () => (await w.audits()).length === 3, "each shadow's row written with no claim");
+  assert.deepEqual((await w.audits()).map((row) => row.run), ["batch-1", "batch-2", "batch-3"], "appended oldest first");
   const next = await w.start("batch-next", "Batch next");
-  assert.deepEqual((await w.audits()).map((row) => row.run), ["batch-1", "batch-2", "batch-3"], "the batch is appended oldest first");
   assert.equal(next.metrics?.path, "agent", "held: the 2 newest rows disagree");
   const held = (await promotionsOf(w.server.learning, "agent-1")).at(-1);
   assert.deepEqual([held.decided, held.audit.rows], ["hold", 2], JSON.stringify(held));
   assert.deepEqual(held.audit.disagreements.map((one) => one.served).sort(), ["batch-2", "batch-3"]);
+});
+
+test("(r2) rows go in in served order, never in the order shadows end: an older audit still at work holds back the newer ones' rows until it ends", async (t) => {
+  const { addAuditLines } = await import("../dist/learn/audit.js");
+  const { settleAudits } = await import("../dist/runner/audit.js");
+  // No runner: each run is ended here, in the order the test says.
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true });
+  const finish = async (id) => {
+    const claim = await w.store.claim(id, "runner-x", { leaseMs: 60_000 });
+    await w.store.runs.update(claim, { state: "ended", costUsd: 0.01 });
+  };
+  for (const id of ["older", "middle", "newest"]) {
+    await w.create(id, `Question for ${id}`);
+    await w.server.runs.create({ id: `audit.${id}`, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Question?" }, title: "t", place: { mode: "runner" }, audit: { of: id, workflow: "answer", digest: DIGEST } } });
+    await finish(id);
+    await new Promise((resolve) => setTimeout(resolve, 3));
+  }
+  await addAuditLines(w.server.learning, "agent-1", ["older", "middle", "newest"].map((id) => ({ source: "started", run: id, shadow_run: `audit.${id}`, workflow: "answer", digest: DIGEST, promoted_at: null, at: new Date().toISOString() })));
+  const settle = () => settleAudits({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: () => {} });
+  // The two newer shadows ended first; the older one is still at work: no row yet.
+  await finish("audit.newest");
+  await finish("audit.middle");
+  await settle();
+  assert.deepEqual((await w.audits()).map((row) => row.run), [], "held back behind the older audit");
+  await finish("audit.older");
+  await settle();
+  assert.deepEqual((await w.audits()).map((row) => row.run), ["older", "middle", "newest"], "in served order once it ended");
+});
+
+test("(r2) a served run whose end has not committed holds back the rows until it does; one a follow-up reopened since holds back none: each is of the turn its audit drew", async (t) => {
+  const { addAuditLines } = await import("../dist/learn/audit.js");
+  const { settleAudits } = await import("../dist/runner/audit.js");
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true });
+  // Each served run's audit is drawn at its end, in its claim: its line keeps the claim's epoch.
+  const claims = new Map();
+  const end = (claim, costUsd) => w.store.runs.update(claim, { state: "ended", costUsd });
+  for (const id of ["older", "middle", "newest"]) {
+    await w.create(id, `Question for ${id}`);
+    await w.server.runs.create({ id: `audit.${id}`, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Question?" }, title: "t", place: { mode: "runner" }, audit: { of: id, workflow: "answer", digest: DIGEST } } });
+    claims.set(id, await w.store.claim(id, "runner-x", { leaseMs: 60_000 }));
+    await new Promise((resolve) => setTimeout(resolve, 3));
+  }
+  await addAuditLines(w.server.learning, "agent-1", ["older", "middle", "newest"].map((id) => ({ source: "started", run: id, shadow_run: `audit.${id}`, workflow: "answer", digest: DIGEST, promoted_at: null, epoch: claims.get(id).epoch, at: new Date().toISOString() })));
+  await end(claims.get("middle"), 0.01);
+  await end(claims.get("newest"), 0.01);
+  for (const id of ["older", "middle", "newest"]) await end(await w.store.claim(`audit.${id}`, "runner-x", { leaseMs: 60_000 }), 0.01);
+  const settle = () => settleAudits({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: () => {} });
+  // Every shadow ended, but the oldest served run's end, the one that drew its audit, is not committed: its cost is not
+  // final, and its row waits, holding back the newer ones.
+  await settle();
+  assert.deepEqual((await w.audits()).map((row) => row.run), [], "held back behind the older run's end");
+  await end(claims.get("older"), 0.02);
+  // Then it took a follow-up: it is at work again, at a later epoch.
+  await w.server.runs.reopen("older", { kind: "steer", body: { text: "Go on." } });
+  assert.equal((await w.server.runs.get("older")).state, "running");
+  await settle();
+  const rows = await w.audits();
+  assert.deepEqual(rows.map((row) => row.run), ["older", "middle", "newest"], "every row written, in served order");
+  assert.equal(rows[0].served_cost, 0.02, "the older row has its run's cost at the end that drew it");
+});
+
+test("(r2) a served run whose end repair is pending when its shadow ends: its watcher writes the row once the repair lands, with no claim, at the repaired cost", { timeout: 60_000 }, async (t) => {
+  const { addAuditLines } = await import("../dist/learn/audit.js");
+  const { settleWhenShadowEnded } = await import("../dist/runner/audit.js");
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true });
+  await w.create("served", "Question for served");
+  await w.server.runs.create({ id: "audit.served", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Question?" }, title: "t", place: { mode: "runner" }, audit: { of: "served", workflow: "answer", digest: DIGEST } } });
+  const claim = await w.store.claim("served", "runner-x", { leaseMs: 60_000 });
+  await addAuditLines(w.server.learning, "agent-1", [{ source: "started", run: "served", shadow_run: "audit.served", workflow: "answer", digest: DIGEST, promoted_at: null, epoch: claim.epoch, at: new Date().toISOString() }]);
+  // The served run's end could not read its cost or metrics in time: written unknown, its repair pending.
+  await w.store.runs.update(claim, { state: "ended", costUsd: null, metrics: null, endRepair: { runner: "runner-x", cost: true, metrics: true, forMs: 600_000 } });
+  const ended = await w.server.runs.get("served");
+  await w.store.runs.update(await w.store.claim("audit.served", "runner-x", { leaseMs: 60_000 }), { state: "ended", costUsd: 0.01 });
+  const lines = [];
+  settleWhenShadowEnded({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: (line) => lines.push(line) }, "served", "audit.served", claim.epoch);
+  // Both ended: the watcher's settle meets the pending repair and writes no row.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.deepEqual(await w.audits(), [], "no row while the repair is pending");
+  // The repair lands: the watcher, still there, writes the row, at the repaired cost.
+  assert.deepEqual(await w.server.runs.repairEnd("served", ended.epoch, { cost: { costUsd: 0.02, costUpperBound: false }, metrics: { path: "workflow" } }), { cost: true, metrics: true });
+  await until(async () => (await w.audits()).length === 1, "the watcher wrote the row once the repair landed", 20_000).catch((error) => assert.fail(`${error.message}: ${JSON.stringify(lines)}`));
+  assert.equal((await w.audits())[0].served_cost, 0.02, "at the repaired cost");
 });
 
 test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose hold write failed hold the workflow at the next claim, which adds no row", { timeout: 300_000 }, async (t) => {
@@ -388,10 +471,13 @@ test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose h
     if (failing && kind === "promotion" && JSON.stringify(out).includes('"audit":{"window"')) throw new Error("the promotion write failed");
     return out;
   });
-  for (const id of wrong) assert.equal((await w.start(id, `Question for ${id}`)).metrics?.path, "workflow", `${id} served`);
+  for (const id of wrong.slice(0, 2)) assert.equal((await w.start(id, `Question for ${id}`)).metrics?.path, "workflow", `${id} served`);
+  // The third disagreeing row is committed by its shadow's watcher, which tries again until it is written, or by the next
+  // claim, whichever comes first; the hold it makes is never written either way. (Two disagreements make no hold write.)
   failing = true;
-  // This claim commits the third disagreeing row; the hold it makes is never written.
+  assert.equal((await w.start(wrong[2], `Question for ${wrong[2]}`)).metrics?.path, "workflow", `${wrong[2]} served`);
   const lost = await w.start(quiet[0], `Question for ${quiet[0]}`);
+  await until(async () => (await w.audits()).filter((row) => row.agreed === false).length === 3, "the third disagreeing row committed");
   failing = false;
   assert.equal(lost.metrics?.path, "workflow", "still served: its hold was lost");
   const rows = await w.audits();
@@ -980,8 +1066,11 @@ test("(known answer) the owner's grades correct the agent and the check promotes
   await w.start("served-2", "Question 52");
   await grade("served-2", true, { answer: 43 });
   const third = await w.start("served-3", "Question 53");
+  // Each shadow's row is written once it ended (runner/audit.ts), served-3's with no later claim: the one ungraded
+  // disagreement, under hold_disagree 2.
+  await until(async () => (await w.audits()).some((one) => one.run === "served-3" && one.source === "shadow"), "served-3's audit row");
   const rows = (await w.audits()).filter((one) => one.digest === DIGEST_2);
-  assert.deepEqual(rows.filter((one) => one.source === "shadow" && one.agreed === false).map((one) => one.run).sort(), ["served-1", "served-2"], "the shadows still say the agent's old answer");
+  assert.deepEqual(rows.filter((one) => one.source === "shadow" && one.agreed === false).map((one) => one.run).sort(), ["served-1", "served-2", "served-3"], "the shadows still say the agent's old answer");
   assert.deepEqual(rows.filter((one) => one.source === "grade").map((one) => [one.run, one.agreed]), [["served-1", true], ["served-2", true]]);
   assert.equal((await promotionsOf(w.server.learning, "agent-1")).at(-1).decided, "promote", "not held: a graded run is judged against its grade");
   assert.deepEqual([third.metrics?.path, third.metrics?.workflow_digest], ["workflow", DIGEST_2], JSON.stringify(third.metrics));

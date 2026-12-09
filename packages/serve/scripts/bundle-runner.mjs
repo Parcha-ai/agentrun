@@ -178,6 +178,48 @@ const sharedEntries = (root, shared) => ({
   },
 });
 
+/** Whether `file` is CommonJS as Node reads it: .cjs is, .mjs is not, any other by its nearest package.json's "type". */
+function commonJs(file) {
+  if (file.endsWith(".cjs")) return true;
+  if (file.endsWith(".mjs")) return false;
+  for (let folder = dirname(file); ; folder = dirname(folder)) {
+    try {
+      return JSON.parse(readFileSync(join(folder, "package.json"), "utf8")).type !== "module";
+    } catch {}
+    if (dirname(folder) === folder) return true;
+  }
+}
+
+/** A third-party CommonJS module a file loads by import(), as Node gives it: its module.exports as the default and each of
+ *  its own names beside it. esbuild splits such a module into a chunk of its own that exports only the default, so
+ *  `const { Agent } = await import("undici")` (the Archil SDK's transport, serve's own pinned dials) read undefined from
+ *  the bundle. Each such import gets an entry that requires the module (one instance, the bundle's) and re-exports the
+ *  names it has when loaded here, as carrierShared reads a module's names. A module that does not load here keeps
+ *  esbuild's chunk. */
+const dynamicCommonJs = {
+  name: "dynamic-commonjs",
+  setup(b) {
+    b.onResolve({ filter: /^[^./]/ }, async (args) => {
+      if (args.kind !== "dynamic-import" || args.path.startsWith("node:") || builtinModules.includes(args.path) || args.path.startsWith(WORKSPACE_SCOPE)) return undefined;
+      const found = await b.resolve(args.path, { kind: "import-statement", importer: args.importer, resolveDir: args.resolveDir, namespace: args.namespace });
+      if (found.errors.length || found.external || found.namespace !== "file" || !commonJs(found.path)) return undefined;
+      let names;
+      try {
+        names = Object.keys(createRequire(found.path)(found.path)).filter((name) => name !== "default" && name !== "__esModule" && /^[A-Za-z_$][\w$]*$/.test(name));
+      } catch {
+        return undefined;
+      }
+      return { path: found.path, namespace: "dynamic-commonjs", pluginData: { names } };
+    });
+    b.onLoad({ filter: /.*/, namespace: "dynamic-commonjs" }, (args) => {
+      const { names } = args.pluginData;
+      const local = names.map((name, at) => `const n${at} = m[${JSON.stringify(name)}];`).join(" ");
+      const exported = names.map((name, at) => `n${at} as ${name}`).join(", ");
+      return { contents: `const m = require(${JSON.stringify(args.path)}); export default m;${names.length ? ` ${local} export { ${exported} };` : ""}`, loader: "js", resolveDir: dirname(args.path) };
+    });
+  },
+};
+
 const sharedName = (specifier) => `${SHARED_PREFIX}${specifier.replace(/[^\w.-]+/g, "_")}`;
 
 const entryName = (name, subpath) => `${WORKSPACE_PREFIX}${name.slice(WORKSPACE_SCOPE.length)}${subpath === "." ? "" : `.${subpath.slice(2).replaceAll("/", ".")}`}`;
@@ -355,7 +397,7 @@ export async function bundleRunner(root = PACKAGE, { minify = true, meta, outDir
     ignoreAnnotations: true,
     external: [...EXTERNAL, `./${HOOK}`, ...carriers.flatMap(([name]) => [name, `${name}/*`])],
     banner: { js: BANNER },
-    plugins: [ownUrl, sharedEntries(root, shared), workspaceEntries(root, packages, await withDefaults(root, [...packages.values()].flatMap(({ folder, entries }) => Object.values(entries).map((target) => join(folder, target)))))],
+    plugins: [ownUrl, sharedEntries(root, shared), dynamicCommonJs, workspaceEntries(root, packages, await withDefaults(root, [...packages.values()].flatMap(({ folder, entries }) => Object.values(entries).map((target) => join(folder, target)))))],
     metafile: true,
     logLevel: "warning",
   });

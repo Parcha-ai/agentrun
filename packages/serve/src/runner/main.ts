@@ -74,6 +74,7 @@ import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
+import { takeHostPeers } from "./host-peers.js";
 import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, oomGroup, oomKills, oomKillTeller, startMemoryEnder } from "./memory-pressure.js";
 import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -711,6 +712,8 @@ export function troubleLine(name: string, event: RunnerEvent): string | undefine
  *  know, none set up yet, or one its server has yet to upgrade), or one whose runner floor rose above it while it ran
  *  (closed, its runs handed back); 1: anything else; 0: closed on a signal, or --check found a fresh heartbeat. AGENTRUN_RUNNER_NAME names it when --name does not. */
 export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessEnv = process.env, hooks: RunnerMainHooks = {}): Promise<number> {
+  // First, before this process starts anything that could inherit it: the processes the launcher started beside it.
+  await takeHostPeers(given);
   let args: ReturnType<typeof runnerArgs>;
   try {
     args = runnerArgs(argv);

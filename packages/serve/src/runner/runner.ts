@@ -12,7 +12,7 @@ import { dropLease } from "../onepassword/lease.js";
 import { hostname } from "node:os";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId, EntryId, StorageWrite } from "@earendil-works/pi-durable";
+import { type EntryId, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { COMMAND_KINDS, type CommandSink, endedReason, sendCommand } from "./commands.js";
 import { COMPUTER_CALL } from "../computer-channel.js";
 import { COMPUTER_HAND_BACK, COMPUTER_TAKE_OVER } from "../computer-commands.js";
@@ -44,6 +44,7 @@ import { cutCarriedWrites, headCut, heldRedactor, mustSeed, processSecretRedacto
 import { carriedCutAlready, carriedUse, cutOffLoop } from "./run-cut-pool.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
+import { endRepairs } from "./end-repair.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
 import { type StepFields, stepNow, stepSpan } from "../step-marks.js";
 
@@ -333,6 +334,14 @@ export interface RunnerOptions {
    *  it: what the run's earlier claims left is let go (workspace/run-end-computers.ts, their computers). A throw is said
    *  as an error; the run's end stands. Absent: nothing. */
   runEnded?: (claim: Claim) => Promise<void>;
+  /** The pauses before each read again of what an end wrote unknown for want of an answer (end-repair.ts). Default
+   *  END_REPAIR_DELAYS_MS. */
+  endRepairDelaysMs?: readonly number[];
+  /** For tests: the timer the end repairs' pauses and read bounds are armed on. Default: the real one (REAL_TIMER). */
+  endRepairTimer?: BoundTimer;
+  /** For tests: how often the runner sweeps again for a gone runner's pending end repairs (end-repair.ts). Default
+   *  RUNNER_STALE_MS. */
+  endRepairSweepMs?: number;
   /** The runner's clock (epoch ms) for what it writes itself: a withdrawn answer's time in an end it writes, and every
    *  backoff it releases a run with (the store reads them on its own clock, the same one). Default Date.now. */
   now?: () => number;
@@ -593,6 +602,13 @@ export function startRunner(options: RunnerOptions): Runner {
   // The one instance every run's loop gets (LoopDeps.redact), able to hold what each claim opens from the store
   // (redact.ts holdClaimed): a stored key is cut wherever a key of the runner's environment is.
   const redact = heldRedactor(given);
+  // What an end wrote unknown for want of an answer, read again after it (end-repair.ts); this runner's own left pending
+  // by its last process, and a gone runner's (a restart runs under a new name), are taken up now and at each sweep. A run
+  // this runner holds, or whose end it is still handing to repairs.start() (`handing`), is never swept: its own repair,
+  // with its metrics' reader, is about to begin. (`runs` is read only after the first sweep's store read.)
+  const handing = new Set<string>();
+  const repairs = endRepairs({ store, runner: name, redact, holds: (runId) => runs.has(runId) || handing.has(runId), ...(options.endRepairDelaysMs ? { delaysMs: options.endRepairDelaysMs } : {}), ...(options.endRepairTimer ? { timer: options.endRepairTimer } : {}), ...(options.endRepairSweepMs ? { sweepMs: options.endRepairSweepMs } : {}) });
+  void repairs.resume();
   // The process's tracing, made at its runner's start rather than at its first claim: on, it says so then, and where its
   // spans go (otel/tracer.ts); off (no OTLP endpoint), nothing of OpenTelemetry loads and nothing is said.
   void genAiTracing().catch(() => undefined);
@@ -1219,11 +1235,8 @@ export function startRunner(options: RunnerOptions): Runner {
       if (!root) mayWithdraw = false;
       neverSent = !root;
       const writes: StorageWrite[] = [];
-      let conversationId = root?.id;
-      if (conversationId === undefined) {
-        conversationId = (await journal.mintId()) as unknown as ConversationId;
-        writes.push({ type: "conversation", value: { id: conversationId } } as StorageWrite);
-      }
+      const conversationId = root?.id ?? ROOT_CONVERSATION_ID;
+      if (root === undefined) writes.push({ type: "conversation", value: { id: conversationId } });
       // A stopped end withdraws every call still waiting for its answer (an ask with no answer), in this commit: the
       // approval card of a run whose loop could not start reads answered, never waiting for good.
       if (data.state === "stopped" && root) {
@@ -1820,7 +1833,17 @@ export function startRunner(options: RunnerOptions): Runner {
       if (!threw && end.state === "interrupted" && end.byStop === true && (await closesUnder(held))) end = { state: "interrupted" };
       ({ end, threw } = storeFaulted(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
-      await finish(held, end, threw);
+      // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
+      handing.add(claim.runId);
+      try {
+        await finish(held, end, threw);
+        // An end the loop wrote with its cost or metrics unknown for want of an answer: read again after it, never waited
+        // on. The ended row's epoch is the claim's one on (an ending patch moves it, store/sqlite/run-patch.ts): the repair
+        // writes only while the row is still that end's.
+        if (!threw && !killed && "endRepair" in end && end.endRepair) repairs.start({ runId: claim.runId, epoch: claim.epoch + 1 }, end.endRepair);
+      } finally {
+        handing.delete(claim.runId);
+      }
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row
     // it read. It opens the claim to deliveries (deliver): none reaches the loop before, so the first is the only one
@@ -2458,6 +2481,11 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of live) if (!held.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
       for (const held of runs.values()) held.fence.lost = true;
       stopTimers();
+      // Its end repairs stop at once, each still pending in the store, for this runner's next start to take up (resume):
+      // every wait of theirs (a pause, a read, a write, a mark's write) lets go at the stop, and the close waits for them
+      // no later than the end of its window (stopBy).
+      repairs.stop();
+      await until(stopBy, repairs.idle());
       // The live view's last tick, once every loop has ended or been given up: a draining run kept its live view to the
       // end of its loop.
       await ticker?.close();
@@ -2470,6 +2498,7 @@ export function startRunner(options: RunnerOptions): Runner {
       killed = true;
       closed = true;
       stopTimers();
+      repairs.stop();
       // A crash says nothing more: its word goes stale, as a dead runner's does.
       presence?.stop();
       // A crash writes nothing more: the live view's ticker stops at once, beside a new holder of its runs.

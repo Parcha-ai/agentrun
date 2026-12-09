@@ -59,7 +59,9 @@ export interface AuditRow {
 }
 
 /** A shadow audit begun (runner/audit.ts startAudit), written before its shadow run is created: open until a row of
- *  source `shadow` for the same `run` is written. `turn`: the served run's answer row it audits (AuditRow.turn). */
+ *  source `shadow` for the same `run` is written. `turn`: the served run's answer row it audits (AuditRow.turn).
+ *  `epoch`: the served run's epoch as the claim whose end drew the audit held it. The run at work at that epoch has not
+ *  committed that end yet; at work at a later one, a follow-up reopened it since. None on a line written before. */
 export interface AuditStarted {
   readonly source: "started";
   readonly run: string;
@@ -68,6 +70,7 @@ export interface AuditStarted {
   readonly digest: string;
   readonly promoted_at: string | null;
   readonly turn?: string;
+  readonly epoch?: number;
   readonly at: string;
 }
 
@@ -163,7 +166,7 @@ const isLine = (value: unknown): value is LedgerLine => {
   const cost = (one: unknown) => one === null || (typeof one === "number" && Number.isFinite(one));
   const common = typeof line.run === "string" && typeof line.workflow === "string" && typeof line.digest === "string" && (line.promoted_at === null || typeof line.promoted_at === "string")
     && (line.turn === undefined || typeof line.turn === "string") && typeof line.at === "string";
-  if (line.source === "started") return common && typeof line.shadow_run === "string";
+  if (line.source === "started") return common && typeof line.shadow_run === "string" && (line.epoch === undefined || Number.isSafeInteger(line.epoch));
   return common && (line.shadow_run === null || typeof line.shadow_run === "string") && (line.source === "shadow" || line.source === "grade")
     && (line.agreed === null || typeof line.agreed === "boolean") && cost(line.served_cost) && cost(line.shadow_cost);
 };
@@ -180,7 +183,7 @@ function lineOf(value: unknown): LedgerLine | undefined {
   if (!isLine(value)) return undefined;
   const { run, workflow, digest, promoted_at, at } = value;
   return value.source === "started"
-    ? { source: "started", run, shadow_run: value.shadow_run, workflow, digest, promoted_at, ...turnOf(value), at }
+    ? { source: "started", run, shadow_run: value.shadow_run, workflow, digest, promoted_at, ...turnOf(value), ...(value.epoch === undefined ? {} : { epoch: value.epoch }), at }
     : { run, shadow_run: value.shadow_run, workflow, digest, promoted_at, source: value.source, agreed: value.agreed, served_cost: value.served_cost, shadow_cost: value.shadow_cost, ...turnOf(value), ...noVerdictOf(value), at };
 }
 
