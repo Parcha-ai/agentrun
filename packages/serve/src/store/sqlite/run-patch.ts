@@ -7,6 +7,7 @@ import { CENSUS_UNSCANNED, endedReason, Fenced, RUNNER_STALE_MS, type AlsoRow, t
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
+import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
@@ -107,16 +108,11 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (ending) await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", claim.runId);
   for (const each of also) {
     switch (each.table) {
-      case "channel_posts": {
-        const post = each.row;
-        await tx.run(
-          "INSERT INTO channel_posts (id, channel, conversation, run_id, wait, moment, body, next_at, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-          post.id, post.channel, post.conversation ?? null, claim.runId, post.wait ?? null, post.moment, JSON.stringify(post.body ?? null), post.nextAt ?? now, now,
-        );
+      case "channel_posts":
+        await enqueueChannelPostForRun(tx, claim.runId, each.row, now);
         break;
-      }
       case "channel_told":
-        await tx.run("INSERT INTO channel_told (channel, run_id, marker, at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", each.row.channel, claim.runId, each.row.marker, now);
+        await recordChannelTold(tx, each.row.channel, claim.runId, each.row.marker, now);
         break;
       // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
       // keeps the first).

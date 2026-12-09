@@ -21,7 +21,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const { computerTools, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
 const { HELD_CAP_WORDS, WALK } = await import("../dist/computers-held.js");
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_list", "computers_release", "computers_search", "computers_code"];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 
 async function onServer(t, options) {

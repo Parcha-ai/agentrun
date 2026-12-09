@@ -80,6 +80,7 @@
     "callHeldComputer": ["computers", "call"],
     "execHeldComputer": ["computers", "exec"],
     "pushHeldComputer": ["computers", "push"],
+    "openHeldComputerPort": ["computers", "port"],
     "releaseHeldComputer": ["computers", "release"],
     "listComputerVolumes": ["computers", "volumes"],
     "deleteComputerVolume": ["computers", "delete-volume"],

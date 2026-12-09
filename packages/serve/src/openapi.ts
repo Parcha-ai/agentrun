@@ -1272,6 +1272,15 @@ const LEARNING_MODEL = closed({
   needs: { enum: ["key", "model", null], description: "What must be configured: a credential for the selected model route, or a supported model. A tool or decision-provider key alone is insufficient." },
   reason: { ...NULL_STRING, description: "Setup guidance when unavailable, or how native sign-in supplies the model." },
 });
+/** learningmodel/2: one kind of agent's learning in capabilities.learning_model.kinds (learning-model.ts LearningKind). */
+const LEARNING_KIND = (description: string) => closed({
+  served: { type: "boolean", description: "Whether this server serves this kind's runs and learning." },
+  ready: { type: "boolean", description: "Whether its learning's model route and credential are configured, served or not. This read makes no paid model request." },
+  model: { ...NULL_STRING, description: "The server default model its learning resolves to; null when none is configured." },
+  needs: { enum: ["key", "model", null], description: "What must be configured when not ready: a credential for its model route, or a supported model." },
+  reason: { ...NULL_STRING, description: "Why, in words: setup guidance, whose key it learns on, or that this server does not serve it." },
+  model_key: { enum: ["run", "server", null], description: "Whose model key its learning spends when ready: `run`, each run's own `model_key` (the server holds no key for its model's gateway); `server`, the server's own credential for its route, or a run's own key where that run brings one. Null when not ready." },
+}, description);
 const AGENT_LEARNING = closed({
   learning_model: LEARNING_MODEL,
   agent: { type: "string" },
@@ -1717,8 +1726,9 @@ const HELD_PICK = closed({
   sizes: HELD_SIZES,
   size: HELD_SIZE,
   volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
+  ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
 });
-const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
+const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */
 const HELD_TRIED = {
@@ -2942,7 +2952,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Twenty-one tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_push, computers_volumes, computers_volume_delete, computers_list, computers_release, computers_search and computers_code. computers_code runs a script whose computers.<name>(args) calls are the computer tools of those names, its output alone answered; computers_search answers that API as TypeScript. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Twenty-two tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_push, computers_volumes, computers_volume_delete, computers_port, computers_list, computers_release, computers_search and computers_code. computers_code runs a script whose computers.<name>(args) calls are the computer tools of those names, its output alone answered; computers_search answers that API as TypeScript. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -3426,6 +3436,25 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [HELD_ID],
       requestBody: { required: true, content: { "application/json": { schema: COMPUTER_CALL_BODY } } },
       responses: { "200": json(COMPUTER_CALL_ANSWER, "The computer's answer."), ...errors(401, 404, 409, 422, 429, 500, 503) },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}/ports": {
+    post: {
+      operationId: "openHeldComputerPort", tags: ["computers"], summary: "Open a port of a held computer through its provider's tunnel",
+      description: "Opens `port`, where a program on the computer listens (a model server on 8000, a web app), to the internet through the computer's provider's own tunnel: a Modal connect token, a Daytona preview link, an E2B host. Nothing passes through this server. Answers the provider's `url` and how it guards it (`auth`): `provider_token`, a header every request to `url` must carry (`header`: `value`), which the provider's edge checks before anything reaches the computer; a request without it is refused there (401). No provider here opens a port with no guard. **A security boundary:** whoever holds `url` and `auth.value` reaches the program on the port from anywhere, and its answers leave the computer whatever its network setting says of the connections its programs make; hand them only to what should reach it. The program may listen on any address of the computer, the loopback included. Opening a port already open answers it again. The port closes when the computer is let go; there is no other close. A provider's pick in GET /computers/providers says whether it opens ports (`ports`). A body field not right is 422 input_invalid naming it; a computer made with no network (its network `none`, as AGENTRUN_BOX_ALLOW=none makes every computer) opens no port on any provider: 424 upstream_failed, refused before the provider is asked (its `details.computer_error.code` is `denied`, the words naming the setting), since a port would carry answers out of a computer that reaches nowhere; the provider's refusal (one that opens no port; a port the vendor's own service holds in the machine) is 424 upstream_failed in its words, its error in `details.computer_error`. Each open starts the hold's minutes again. 404 for any run that is not a computer POST /computers/held started; 409 computer_not_live once it is let go, and from its `limits.max_seconds` on, as a call is.",
+      parameters: [HELD_ID],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ port: { type: "integer", minimum: 1, maximum: 65535, description: "The port a program on the computer listens on." } }) } } },
+      responses: {
+        "200": json(closed({
+          id: ref("schemas/Id"),
+          port: { type: "integer", minimum: 1, maximum: 65535 },
+          url: { type: "string", format: "uri", description: "The provider's HTTPS URL of the port." },
+          auth: closed({ type: { const: "provider_token", description: "The provider's own token guards the URL." }, header: { type: "string", description: "The header every request carries: `Authorization` (Modal), `x-daytona-preview-token` (Daytona), `e2b-traffic-access-token` (E2B)." }, value: { type: "string", description: "The header's value: a credential. Keep it as a secret." } }, "How the provider guards `url`."),
+        }), "Open."),
+        ...errors(401, 404, 409, 422, 429, 500, 503),
+        "424": { description: "`upstream_failed`: the provider opened no port, in its words; its error is in `details.computer_error`.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
       ...HELD_MARK,
     },
   },
@@ -5652,7 +5681,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },
-    learning_model: { ...LEARNING_MODEL, "x-agentrun-serve": "learningmodel/1" },
+    // Its properties its own: an AgentLearning's learning_model shares LEARNING_MODEL's, and learningmodel/2's `kinds`
+    // (FIELD_EXTENSIONS) is this one's alone.
+    learning_model: {
+      ...LEARNING_MODEL, properties: { ...LEARNING_MODEL.properties },
+      description: "Learning's model on this server, for an agent that names none of its own. Where the server serves connected learning (an SDK agent's runs, a connected CLI's), its answer, as before `kinds`; on an API-only server (AGENTRUN_API_ONLY=1), which serves neither, its managed agents' answer, the only ones that learn there. `kinds` gives each kind's.",
+      "x-agentrun-serve": "learningmodel/1",
+    },
     store_schema: {
       type: "object", additionalProperties: false, required: ["version", "runner_floor", "known"],
       properties: {
@@ -5778,6 +5813,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     kept: { type: "boolean", description: "Whether this server keeps what its agents learn. False on an API-only server (AGENTRUN_API_ONLY=1) with no launch hook: no host judges what they learn, so none of it is kept (`not_kept`). Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
     judged_by: { enum: ["host", null], description: "Who judges each correction and workflow draft before it is kept: `host`, the launch hook's host, on an API-only server (it answers keep or refuse; anything else keeps nothing); null on any other server, which keeps what passes its own checks. Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
     not_kept: { type: "string", enum: ["no_launch_hook"], description: "Present when `kept` is false: why. `no_launch_hook`: set AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET.", "x-agentrun-serve": "learninghost/1" },
+  },
+  // learningmodel/2: each kind of agent's learning model (learning-model.ts serverLearningModelOf, servedLearningModel).
+  "Capabilities/learning_model": {
+    kinds: {
+      type: "object", additionalProperties: false, required: ["managed", "connected"],
+      properties: {
+        managed: LEARNING_KIND("A managed agent's: one this server runs, whose compile turn, check and audit run in its runs' claims. On a model gateway the server holds no key for, they spend each run's own `model_key` (every run of it brings one), so it is ready there."),
+        connected: LEARNING_KIND("A connected agent's: an SDK agent's (POST /agents/{agent_id}/sdk-runs) or a connected CLI's, whose background compile is tied to no run and goes through the server's own model route, so it needs the server's own credential for it. An API-only server serves neither route (`served` false)."),
+      },
+      description: "Learning's model for each kind of agent. Absent on older servers.",
+      "x-agentrun-serve": "learningmodel/2",
+    },
   },
   // decisions/2: the providers took on parallel (and, here, openrouter). A client that validates against decisions/1 refuses it, so the
   // widening is a mark of its own. decisions/3: a provider takes `route` (parallel's, on Parallel's API or OpenRouter), which a

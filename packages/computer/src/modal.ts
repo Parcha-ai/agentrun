@@ -19,7 +19,7 @@ import { httpsBase } from "./hosted/rest.js";
 import { AGENTRUN_DIAL, PID_WRAPPER, pidKill, pidStderr } from "./hosted/scripts.js";
 import { connectOf, kindRefusal } from "./descriptor.js";
 import { isWhole } from "./hosted/values.js";
-import type { ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
+import type { ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
 
@@ -455,6 +455,17 @@ class ModalHost implements MachineHost {
 			if (codeOf(error) === "not_found") return false;
 			throw error;
 		}
+	}
+
+	/**
+	 * A connect token for the port (Sandbox.createConnectToken): Modal's HTTPS URL to it, which Modal's edge refuses
+	 * (401) without the token as a bearer. A sandbox made with its network blocked takes none (Modal refuses in its words:
+	 * FAILED_PRECONDITION). The token ends with the sandbox (probed live 12-08).
+	 */
+	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
+		void ctx;
+		const { url, token } = await (await this.#sandbox(id)).createConnectToken({ port });
+		return { url, auth: { type: "provider_token", header: "Authorization", value: `Bearer ${token}` } };
 	}
 
 	/**

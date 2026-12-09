@@ -316,8 +316,25 @@ export function closedSocketsOf(output: string): string[] {
 	return output.split("\n").flatMap((line) => (line.startsWith("closed ") ? [line.slice("closed ".length).trim()] : []));
 }
 
+/**
+ * port-out: [d, port, socket, uid]. The machine's side of a port (computerd port-out, daemon/internal/portrelay), as
+ * root or through passwordless sudo, in the machine's own network, where the vendor's tunnel ends: it checks the
+ * computer's side serves the socket as uid, listens on the port and leaves its relay running, and ends.
+ */
+const PORT_OUT_SCRIPT = ["# agentrun-computer: port-out", ROOT, 'exec $p "$1" port-out --port "$2" --socket "$3" --uid "$4"'].join("\n");
+
+/**
+ * A port's two relays (daemon/internal/portrelay), meeting at a socket in the daemon's socket directory, the computer's
+ * user's: `in`, the computer's side, as process.start runs it (the user, in the programs' own network); `out`, the
+ * machine's side, as root runs it (PORT_OUT_SCRIPT).
+ */
+export function portCommands(port: number, uid: string): { readonly in: string[]; readonly out: string[] } {
+	const socket = `${SOCKET_DIR}/port-${port}.sock`;
+	return { in: [DAEMON_IN_COMPUTER, "port-in", "--port", String(port), "--socket", socket], out: argvOf(PORT_OUT_SCRIPT, [DAEMON_IN_COMPUTER, String(port), socket, uid]) };
+}
+
 /** The last words init wrote to its log, as root; nothing when it wrote none. */
-const LOG_SCRIPT = ["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
+const LOG_SCRIPT =["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 
 /**
  * verify: [d, e, n, k, u]. A machine started from a baked image (one with the daemon already at d, put there by install

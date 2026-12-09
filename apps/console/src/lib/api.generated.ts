@@ -174,6 +174,24 @@ export interface components {
       model: string | null;
       needs: "key" | "model" | null;
       reason: string | null;
+      kinds?: {
+        managed: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+        connected: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+      };
     };
     store_schema?: {
       version: number | null;
@@ -5654,6 +5672,7 @@ export interface operations {
           disk_gb?: number;
         } | null;
         volumes: string | null;
+        ports: "provider_token" | null;
       }[];
       skipped: {
         provider: string;
@@ -5726,6 +5745,7 @@ export interface operations {
             disk_gb?: number;
           } | null;
           volumes: string | null;
+          ports: "provider_token" | null;
         }[];
         skipped: {
           provider: string;
@@ -7014,6 +7034,21 @@ export interface operations {
             auth: string;
           }[];
         }[];
+      };
+    };
+  };
+  openHeldComputerPort: {
+    body: {
+      port: number;
+    };
+    answer: {
+      id: components["Id"];
+      port: number;
+      url: string;
+      auth: {
+        type: "provider_token";
+        header: string;
+        value: string;
       };
     };
   };
@@ -8681,6 +8716,7 @@ export interface operations {
           disk_gb?: number;
         } | null;
         volumes: string | null;
+        ports: "provider_token" | null;
       } | "named" | "volumes" | "replayed";
       tried: {
         provider: string;

@@ -368,6 +368,7 @@ levels, default model and console address. The other tools:
 | `computers_push` | Unpacks a tar of your code into a folder on the computer (`tar_base64`, or an https `url`); the same files again answer `unchanged`. |
 | `computers_volumes` | The named volumes a start's `volumes` made, and which computers mount each. |
 | `computers_volume_delete` | Deletes a named volume and its files, once no computer mounts it. |
+| `computers_port` | Opens a `port` a program on the computer listens on (a model server) through the provider's own tunnel: its `url` and `auth`, a header every request sends. The header's value is a credential. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 | `computers_search` | The typed `computers` API a `computers_code` script calls, with each computer tool's full docs. |

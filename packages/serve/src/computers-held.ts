@@ -65,7 +65,7 @@
 // ran, how it ended, and its GPU-seconds.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
+import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { endOf, endsBefore, ExecError, type ExecRead, killExec, type ProcessCall, readExec } from "./computer-exec.js";
 import { PUSH_PREFIX } from "./computers-push.js";
@@ -85,6 +85,7 @@ import { isObject, type Json } from "./validate.js";
 registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run on the provider keys saved here and writes none.");
 registerNotSecretWrite("callHeldComputer", "A protocol call goes to the held computer and writes no key.");
 registerNotSecretWrite("execHeldComputer", "A command started on the held computer writes no key.");
+registerNotSecretWrite("openHeldComputerPort", "A port opened through the held computer's provider writes no key: the provider's token is answered, never kept.");
 registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends its run and writes no key.");
 registerNotSecretWrite("deleteComputerVolume", "A volume's delete goes to its provider and writes no key.");
 registerNotSecretWrite("pushHeldComputer", "A push writes files on the held computer and no key.");
@@ -352,15 +353,20 @@ function startAsk(body: Json): StartAsk {
 
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
  *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
- *  the images a GPU computer starts from where the provider takes no other; null for none) and the images `image` may
+ *  the images a GPU computer starts from where the provider takes no other; null for none), the images `image` may
  *  name (imageChoicesOf: the operator's here first; none, the kind's default alone), less a sized exact type's pinned
- *  image (Daytona's daytona-medium snapshot), which is a size, said under `sizes` alone.
+ *  image (Daytona's daytona-medium snapshot), which is a size, said under `sizes` alone, its sizes, and how its ports are
+ *  guarded (its descriptor's ports, "provider_token"; null for a provider that opens none: computer-ports.ts, and for a
+ *  computer that dials this server, as its descriptor's connect or its configuration's says, Modal's and Daytona's
+ *  desktops: a port opens through the provider's own exec, which such a computer has none of). A held computer's claim
+ *  makes its provider with no connect setting of the server's, so the configuration is all that can make it dial.
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
   const chosen = entry ? imageChoice(entry, serving, needs.image, kind) : undefined;
   const configuration = chosen !== undefined && "configuration" in chosen ? chosen.configuration : undefined;
   const gpu = configuration?.gpu;
+  const dials = entry !== undefined && dialsHere(entry, configuration?.options ?? {});
   // A sandbox's own images, where its provider takes them here: what a name is there, and whether it builds a spec.
   // None where this server refuses them (its machines dial it: descriptor.ts dialImages).
   const own = kind === "sandbox" && entry?.images?.refused === undefined ? entry?.images : undefined;
@@ -374,7 +380,18 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
     // The account's named volumes it mounts (needs.volumes), in words; null for none, and where this server refuses
     // them (its machines dial it: dialVolumes, which the router's skip names).
     volumes: configuration?.volumes?.refused === undefined ? (configuration?.volumes?.via ?? null) : null,
+    ports: dials ? null : (entry?.ports ?? null),
   };
+}
+
+/** Whether a computer of `entry` made with `options` dials this server (the computer package's connectOf). A connect it
+ *  doesn't know reads as exec: the provider refuses it in its own words when it is made. */
+function dialsHere(entry: ProviderEntry, options: Readonly<Record<string, unknown>>): boolean {
+  try {
+    return connectOf(entry, options) === "dial";
+  } catch {
+    return false;
+  }
 }
 
 /** A size as these routes answer it (snake case): how the provider gives it (`range`, sized as asked; `type`, a named

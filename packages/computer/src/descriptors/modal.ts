@@ -75,6 +75,8 @@ export const MODAL = defineProvider({
 	// (a registry ref Modal pulls, or an image Modal holds by its id) or a spec its image builder builds (modal.ts
 	// buildImage: FROM the ref, the env, each step), whose im- id a later create starts from.
 	prepareImage: true,
+	// A port through a Modal connect token (modal.ts port), sent as a bearer; a computer whose network is none has none.
+	ports: "provider_token",
 	images: { names: "a public registry image for linux/amd64 (python:3.12-slim), or an image Modal holds by its id (im-...)", builds: true },
 	load: () => import("../modal.js"),
 });
