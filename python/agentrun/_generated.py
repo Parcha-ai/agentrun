@@ -377,6 +377,7 @@ __all__ = [
     "FeaturesApiKeys",
     "FeaturesArchive",
     "FeaturesBrowserLive",
+    "FeaturesBrowserSends",
     "FeaturesComputers",
     "FeaturesEmail",
     "FeaturesFetchBudget",
@@ -595,6 +596,7 @@ __all__ = [
     "GetRunTraceResponseSpansItem",
     "GetRunTraceResponseSpansItemTokens",
     "GetRunUsageResponse",
+    "GetRunUsageResponseBrowserSends",
     "GetRunUsageResponseBrowserSessionsItem",
     "GetRunUsageResponseBrowserSessionsItemProviderRecord",
     "GetRunUsageResponseComputerIntervalsItem",
@@ -10370,7 +10372,7 @@ class GetRunTraceResponse(TypedDict):
     dropped: int
 
 
-class GetRunTraceResponseSpansItem(TypedDict):
+class _GetRunTraceResponseSpansItemRequired(TypedDict):
     id: str
     kind: Literal["model", "tool"]
     parent_id: str | None
@@ -10389,6 +10391,10 @@ class GetRunTraceResponseSpansItem(TypedDict):
     input_preview: str | None
     result_preview: str | None
     result_size_bytes: int | None
+
+
+class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
+    tier: str
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -10412,6 +10418,7 @@ class _GetRunUsageResponseRequired(TypedDict):
     total: GetRunUsageResponseTotal | None
     lines: list[GetRunUsageResponseLinesItem] | None
     browser_sessions: list[GetRunUsageResponseBrowserSessionsItem] | None
+    browser_sends: GetRunUsageResponseBrowserSends | None
     computer_intervals: list[GetRunUsageResponseComputerIntervalsItem] | None
     infra_usd: float | None
     reason: Literal["running", "not_booked", "credits"] | None
@@ -10493,6 +10500,11 @@ class GetRunUsageResponseBrowserSessionsItemProviderRecord(TypedDict):
     started_at: str | None
     ended_at: str | None
     proxy_bytes: int | None
+
+
+class GetRunUsageResponseBrowserSends(TypedDict):
+    count: int
+    refused: int
 
 
 class GetRunUsageResponseComputerIntervalsItem(TypedDict):
@@ -10778,6 +10790,7 @@ class Features(_FeaturesRequired, total=False):
     webhooks: FeaturesWebhooks
     workspaces: FeaturesWorkspaces
     fetch_budget: FeaturesFetchBudget
+    browser_sends: FeaturesBrowserSends
     api_keys: FeaturesApiKeys
     slack: FeaturesSlack
     triggers: FeaturesTriggers
@@ -10909,6 +10922,11 @@ class FeaturesWorkspaces(TypedDict):
 class FeaturesFetchBudget(TypedDict):
     header: Literal["AgentRun-Fetch-Group"]
     groups: Literal[True]
+
+
+class FeaturesBrowserSends(TypedDict):
+    header: Literal["AgentRun-Browser-Sends"]
+    note_header: Literal["AgentRun-Browser-Sends-Note"]
 
 
 class FeaturesApiKeys(TypedDict):
@@ -11196,6 +11214,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     note: str
     route: Literal["parallel", "openrouter"]
     models: list[str]
+    closed: bool
 
 
 class CapabilitiesLinks(TypedDict):
@@ -14681,7 +14700,7 @@ OPERATIONS: dict[str, Operation] = {
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createRunComputerViewer": Operation(method="POST", path="/runs/{run_id}/computer/viewer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14701,7 +14720,7 @@ OPERATIONS: dict[str, Operation] = {
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -15496,9 +15515,9 @@ class RunsResource(Group):
         """Let a held run's computer go (POST /runs/{run_id}/computer/release)."""
         return self._call("releaseRunComputer", (run_id,), body, None, timeout=timeout)
 
-    def create_inline_run(self, body: CreateInlineRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, timeout: float | None = None) -> CreateInlineRunResponse:
+    def create_inline_run(self, body: CreateInlineRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, agent_run_browser_sends: str | None = None, agent_run_browser_sends_note: str | None = None, timeout: float | None = None) -> CreateInlineRunResponse:
         """Start a run of an agent another system owns, given inline (POST /runs)."""
-        return self._call("createInlineRun", (), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group}, timeout=timeout)
+        return self._call("createInlineRun", (), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group, "AgentRun-Browser-Sends": agent_run_browser_sends, "AgentRun-Browser-Sends-Note": agent_run_browser_sends_note}, timeout=timeout)
 
     def create_run_computer_viewer(self, run_id: str, body: CreateRunComputerViewerBody | None = None, *, timeout: float | None = None) -> CreateRunComputerViewerResponse:
         """Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer)."""
@@ -15568,9 +15587,9 @@ class RunsResource(Group):
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
         return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, timeout: float | None = None) -> CreateRunResponse:
+    def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, agent_run_browser_sends: str | None = None, agent_run_browser_sends_note: str | None = None, timeout: float | None = None) -> CreateRunResponse:
         """Start a run (POST /agents/{agent_id}/runs)."""
-        return self._call("createRun", (agent_id,), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group}, timeout=timeout)
+        return self._call("createRun", (agent_id,), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group, "AgentRun-Browser-Sends": agent_run_browser_sends, "AgentRun-Browser-Sends-Note": agent_run_browser_sends_note}, timeout=timeout)
 
     def start_held(self, run_id: str, body: StartRunBody | None = None, *, timeout: float | None = None) -> StartRunResponse:
         """Start a held run's agent (POST /runs/{run_id}/start)."""

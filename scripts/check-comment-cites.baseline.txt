@@ -280,7 +280,6 @@ packages/serve/src/secret-rules.ts	ruling	XXIII	78acf80fa831d1bffca9743047a3ab4f
 packages/serve/src/secret-rules.ts	ruling	XXIV	98ec4c60c42826fecc9ee27fd1278bec8a47da6b028c54dd36ef2d943d278e20
 packages/serve/src/secret-rules.ts	ruling	XXIV	cf9aeed22ebf354929183898f789a81bbcb73d6511e46ef676bde6bcaa3a5b70
 packages/serve/src/secret-rules.ts	ruling	XXIV	f33ac89e5284db53c6e375d42958a4d305a4c665af2850fa1fc59737393c7bf2
-packages/serve/src/secret-rules.ts	ruling	XXIX	24b4371ebdebf06582c61011378b04ab5f1b24b28fb1cda1758795ca23487257
 packages/serve/src/secret-rules.ts	ruling	XXIX	e00813d3478245a0bdc3a4c63d5d01b5847459f4bda216c2118a08680115f18d
 packages/serve/src/secret-rules.ts	ruling	XXV	c4771dc07670a562e5db67b660dbcc75fd7e50b467b929f88701aa8f66c16db8
 packages/serve/src/secret-rules.ts	ruling	XXV, XXVIII	6b5c04e1dcfa3db4bddc121616399160340820a3e6860679d3838c8b51b19f8f

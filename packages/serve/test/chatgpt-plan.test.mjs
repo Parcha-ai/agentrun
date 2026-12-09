@@ -28,6 +28,7 @@ const SCOPE = "openid profile email offline_access resource.invoke chatgpt.token
 const CALLBACK = "http://127.0.0.1:1455/auth/callback";
 const CLIENT = "fake-client";
 const PLAN_ROW = "chatgpt:plan";
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** A JWT-shaped token made at run time (no token literal in the source): OpenAI's claims for the person, no signature. */
 const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -986,6 +987,98 @@ test("the fallback list is every OpenAI model a person may pick, so a sign-in wh
   const openai = FEATURED.find((pickable) => pickable.vendor === "openai").ids;
   assert.deepEqual([...PLAN_FALLBACK_MODELS].sort(), [...openai].sort());
   assert.ok(PLAN_FALLBACK_MODELS.includes("gpt-6.2-sol") && PLAN_FALLBACK_MODELS.includes("gpt-6.2-astra"));
+});
+
+test("a sign-in an earlier version listed (no time kept) is listed again at the next start, so models OpenAI added since are offered with no sign-out; the server is told only when the list changed, and a start within the day asks OpenAI nothing", { timeout: 30_000 }, async (t) => {
+  const openai = fakeOpenAI(t);
+  const { ChatGPTPlan } = await import("../dist/chatgpt-plan.js");
+  const store = mapStore();
+  const sealKey = randomBytes(32);
+  // As an earlier version left it: listed, with no listedAt, its list older than what OpenAI offers now. Its token
+  // ends in three days, so it is still one OpenAI takes on the clock moved a day on below.
+  await seatRow(store, sealKey, 3 * DAY_MS);
+  let told = 0;
+  const changed = () => void (told += 1);
+  const plan = await startOf(new ChatGPTPlan({ store, sealKey, changed }));
+  await until(() => told === 1, "the new list told to the server");
+  await plan.close();
+  const row = await openRow(store, sealKey);
+  assert.deepEqual(row.models, ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"], "OpenAI's list now");
+  assert.equal(typeof row.listedAt, "number");
+  assert.equal(row.unlisted, undefined);
+  assert.equal(openai.modelLists, 1);
+  assert.equal(openai.refreshes, 0, "listing never renews");
+  // A start the same day: nothing listed, nothing told.
+  const again = await startOf(new ChatGPTPlan({ store, sealKey, changed }));
+  await again.close();
+  assert.equal(openai.modelLists, 1, "a list under a day old is not asked for again");
+  // A day on, the list is read again; the same models change nothing the server offers, so nothing is told.
+  const later = await startOf(new ChatGPTPlan({ store, sealKey, changed, now: () => Date.now() + DAY_MS + 1_000 }));
+  t.after(() => later.close());
+  await until(() => openai.modelLists === 2, "a day-old list read again at the start");
+  await later.close();
+  assert.equal(told, 1, "the same models: no change told");
+  assert.ok((await openRow(store, sealKey)).listedAt > row.listedAt, "its time moved on, so the next start asks nothing");
+});
+
+test("a server that stays up lists the plan's models again on a read once its list is a day old, at most once a minute", { timeout: 30_000 }, async (t) => {
+  const openai = fakeOpenAI(t);
+  const { ChatGPTPlan } = await import("../dist/chatgpt-plan.js");
+  const store = mapStore();
+  const sealKey = randomBytes(32);
+  await seatRow(store, sealKey, 3 * DAY_MS);
+  let skew = 0;
+  const plan = await startOf(new ChatGPTPlan({ store, sealKey, now: () => Date.now() + skew }));
+  t.after(() => plan.close());
+  await until(() => openai.modelLists === 1, "the start listed");
+  // Its write lands after OpenAI answers: the start's settle is out of the start's way.
+  for (const end = Date.now() + 5_000; typeof (await openRow(store, sealKey)).listedAt !== "number"; ) {
+    assert.ok(Date.now() < end, "the start's list written within 5 s");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 150));
+  skew += 61_000;
+  await plan.refresh();
+  await pause();
+  assert.equal(openai.modelLists, 1, "a list under a day old: a read asks nothing");
+  skew += DAY_MS;
+  await plan.refresh();
+  await until(() => openai.modelLists === 2, "a day on, a read lists again");
+  await pause();
+  await plan.refresh();
+  await pause();
+  assert.equal(openai.modelLists, 2, "listed again: the next read asks nothing");
+});
+
+test("a list OpenAI won't give says why in the log (its status, or the failure's name), never the token, and a listed sign-in keeps the models it has", { timeout: 30_000 }, async (t) => {
+  const openai = fakeOpenAI(t);
+  const { ChatGPTPlan } = await import("../dist/chatgpt-plan.js");
+  const store = mapStore();
+  const sealKey = randomBytes(32);
+  const credential = await seatRow(store, sealKey);
+  const lines = [];
+  const log = (fields) => void lines.push(fields);
+  openai.modelsStatus = 403;
+  const plan = await startOf(new ChatGPTPlan({ store, sealKey, log }));
+  await until(() => lines.some((line) => line.chatgpt === "models_unread"), "the refusal said");
+  await plan.close();
+  assert.deepEqual(lines.find((line) => line.chatgpt === "models_unread"), { chatgpt: "models_unread", status: "403", level: "warn" });
+  const row = await openRow(store, sealKey);
+  assert.deepEqual(row.models, ["gpt-6.1-sol"], "the models it had");
+  assert.equal(row.unlisted, undefined, "a listed sign-in is not marked unlisted by a failed list");
+  assert.equal(row.listedAt, undefined, "still due: the next start asks again");
+  assert.ok(!JSON.stringify(lines).includes(credential.access), "no token in the log");
+  // A list that never answers: the timeout's name.
+  openai.modelsStatus = 0;
+  globalThis.fetch = ((inner) => async (input, init) => {
+    if (String(input instanceof Request ? input.url : input) === "https://api.openai.com/v1/models") throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+    return inner(input, init);
+  })(globalThis.fetch);
+  lines.length = 0;
+  const next = await startOf(new ChatGPTPlan({ store, sealKey, log }));
+  await until(() => lines.some((line) => line.chatgpt === "models_unread"), "the timeout said");
+  await next.close();
+  assert.deepEqual(lines.find((line) => line.chatgpt === "models_unread"), { chatgpt: "models_unread", reason: "TimeoutError", level: "warn" });
 });
 
 test("a start's settle leaves a row under a live renewal lease alone: the renewal's write-back lands, and the pair the row carries stays for the next settle", { timeout: 30_000 }, async (t) => {

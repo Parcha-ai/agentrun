@@ -9,7 +9,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
-import { pageTools, workspaceFiles } from "@parcha/pi-browser";
+import { imageSize, pageTools, workspaceFiles } from "@parcha/pi-browser";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
 import { sessionSpec } from "../dist/core/custody.js";
@@ -22,7 +22,7 @@ const START = "https://example.test/start";
 const ARTICLE = { url: START, title: "Filing", text: "Menu Home Acme Corp file number 7741234 Footer", html: "<html><body><nav>Menu Home</nav><article><h1>Acme Corp</h1><p>File number <b>7741234</b></p></article><footer>Footer</footer></body></html>" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff } = {}) {
+async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch } = {}) {
   const filed = [];
   const browser = createBrowserExtension({
     provider: () => (typeof provider === "function" ? provider() : provider ?? backend.provider), driver: driver ?? fakeDriver(backend),
@@ -36,6 +36,8 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
     ...(gates ? { gates } : {}),
     ...(workspace ? { workspace: () => folderWorkspace(workspace), files: workspaceFiles(workspace) } : {}),
     ...(handoff ? { handoff } : {}),
+    ...(sends ? { sends } : {}),
+    ...(openSendWatch ? { openSendWatch } : {}),
   });
   const model = fauxProvider({ models: [{ id: "faux-1" }] });
   model.setResponses(Array.from({ length: calls.length + 1 }, (_, turn) => async () => {
@@ -97,14 +99,52 @@ test("a provider key in the environment is scrubbed from the result and the file
   for (const [name, value] of Object.entries(keys)) assert.equal(shown.includes(value), false, `${name} reached the model`);
 });
 
-test("screenshot: a full page too long to shrink readably is retaken as the viewport, scaled to the 2,000 px edge; the image and its receipt", async (t) => {
+test("screenshot: a full page over the 2,000 px long edge is captured as tiles of the whole page from the top, each within the edge; the model sees tile 1, and every tile is filed", async (t) => {
   const { backend, filed, seen, texts } = await session(t, [["screenshot", { fullPage: true, ask: "Is there a seal?" }]], { backend: new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 2 }) });
   const shots = backend.dispatched.filter((row) => row.op === "screenshot").map((row) => row.options);
-  assert.deepEqual(shots, [{ fullPage: true, type: "jpeg", quality: 40 }, { fullPage: false, type: "jpeg", quality: 40 }, { fullPage: false, type: "jpeg", quality: 40, scale: 2000 / 2576 }]);
+  // 1288 x 8319 CSS px at two device px each is 2576x16638: tiles 1288 CSS px high, scaled to 2,000 px wide.
+  const scale = 2000 / 2576;
+  const ys = [0, 1288, 2576, 3864, 5152, 6440, 7728];
+  assert.deepEqual(shots, ys.map((y) => ({ fullPage: false, type: "jpeg", quality: 40, pageClip: { x: 0, y, width: 1288, height: Math.min(1288, 8319 - y) }, scale })), "one capture per tile, no full-page or viewport capture");
   assert.equal(seen[0].content[1].type, "image");
-  assert.match(texts[0], /^url: https:\/\/example\.test\/start\nevidence: evidence\/node-a\/1-screenshot\.md\nadjusted: the first capture \(2576x16638\) was over the 2,000 px long edge budget; this is the viewport at 2000x1104, scaled down$/);
-  assert.deepEqual([filed[0].record.tool, filed[0].record.ext, filed[0].record.facts.final_url], ["screenshot", "jpg", START]);
-  assert.equal(filed[0].record.facts.sha256, sha(Buffer.from(seen[0].content[1].data, "base64")));
+  assert.deepEqual([seen[0].details.media.width, seen[0].details.media.height, seen[0].details.media.tile, seen[0].details.media.tiles], [2000, 2000, 1, 7]);
+  assert.deepEqual(seen[0].details.tiles.map((row) => [row.y, row.height, row.width, row.image_height]), ys.map((y) => [y, Math.min(1288, 8319 - y), 2000, Math.round(Math.min(1288, 8319 - y) * 2 * scale)]));
+  assert.ok(seen[0].details.tiles.every((row) => Math.max(row.width, row.image_height) <= 2000), "every tile within the long edge");
+  assert.equal(filed.length, 7, "every tile is filed as evidence");
+  assert.deepEqual(filed.map((f) => f.record.args.tile), ys.map((y, i) => ({ n: i + 1, of: 7, y, height: Math.min(1288, 8319 - y) })));
+  assert.equal(texts[0], [
+    "url: https://example.test/start",
+    `evidence: ${ys.map((_, i) => `evidence/node-a/${i + 1}-screenshot.md`).join(", ")}`,
+    "tiles: the full page (2576x16638) is over the 2,000 px long edge budget, so it was captured from the top as 7 tiles, each the page's full width and up to 1288 CSS px of its height (tile 1 is 2000x2000); the image here is tile 1 (y 0 to 1288)",
+    "Not saved to your files: this host gives the browser no workspace to save a screenshot into.",
+  ].join("\n"));
+  assert.equal(filed[0].record.facts.sha256, sha(Buffer.from(seen[0].content[1].data, "base64")), "the image shown is tile 1's filed bytes");
+});
+
+test("run: a send the host's meter refused (sends.ts) is told in the run's answer, and one refused after the answer leads the next call; a send watch that cannot attach leaves the browser unused", async (t) => {
+  // The watch stands in for a real browser's: the run's action has one send refused, weighed as the run settles it; a
+  // later one is refused after the run answered.
+  const told = [];
+  let watchedTarget;
+  let runs = 0;
+  const words = "This account's browser send limit is reached (2 per run). The send was not made. Continue without sending, or tell the user.";
+  const watch = { closed: false, input: () => () => undefined, settled: async () => { if ((runs += 1) === 1) told.push(words); }, told: () => told.splice(0), close() {} };
+  const openSendWatch = async (target) => { watchedTarget = target; return watch; };
+  const meter = { holds: true, admit: async () => words };
+  const { texts } = await session(t, [["browser_read"], ["run", { code: "await page.click('a')" }], ["snapshot"]], { sends: meter, openSendWatch, between: { 2: () => void told.push(`${words} Late.`) } });
+  assert.ok(watchedTarget, "the session's watch attached to its browser");
+  assert.ok(texts[0] && !texts[0].includes(words), "nothing refused before the run");
+  assert.ok(texts[1].endsWith(words), `the run's answer ends with the refusal:\n${texts[1]}`);
+  assert.ok(texts[2].includes(`${words} Late.`), `a refusal after the run's answer leads the next call:\n${texts[2]}`);
+
+  // A run that fails after a send was refused tells the refusal in its failure.
+  told.length = 0;
+  runs = 0;
+  const failed = await session(t, [["browser_read"], ["run", { code: "await page.click('a')" }]], { sends: meter, openSendWatch, between: { 1: (b) => b.fail("driver.run", 1) } });
+  assert.ok(failed.texts[1].includes(words), `the failed run's answer tells the refusal:\n${failed.texts[1]}`);
+
+  const unattached = await session(t, [["browser_read"]], { sends: meter, openSendWatch: async () => { throw new Error("no socket"); } });
+  assert.match(unattached.texts[0], /send watch could not attach/, "no send is made unweighed: the browser is not used");
 });
 
 test("run: code runs once and leaves its journal entry finished; exactly one of code or actions is required", async (t) => {
@@ -1357,7 +1397,7 @@ test("screenshot: the result's details carry the captured image's own facts, and
   assert.deepEqual(first.details.media, { kind: "screenshot", path: "evidence/node-a/1-screenshot.jpg", mime: "image/jpeg", bytes: bytes.length, width: 1288, height: 711, ask: "Is there a seal?" });
   assert.equal(first.details.media.mime, first.content[1].mimeType);
   assert.deepEqual([first.details.evidence, first.details.sha256], ["evidence/node-a/1-screenshot.md", sha(bytes)], "the receipt and its hash are where they were");
-  assert.match(asked.texts[0], /^url: https:\/\/example\.test\/start\nevidence: evidence\/node-a\/1-screenshot\.md$/, "the text is unchanged: no path of the image, no 'saved:'");
+  assert.match(asked.texts[0], /^url: https:\/\/example\.test\/start\nevidence: evidence\/node-a\/1-screenshot\.md\nNot saved to your files: this host gives the browser no workspace to save a screenshot into\.$/, "no path of the image, no 'saved:', and plainly not in the run's files");
   assert.equal("ask" in second.details.media, false, "a blank question is no question");
   assert.equal(second.details.media.path, "evidence/node-a/2-screenshot.jpg");
 
@@ -1373,11 +1413,11 @@ test("screenshot: a sink that filed no capture of its own leaves the media path 
 });
 
 test("screenshot: after a budget retake the media block describes the image that was kept, not the one that was rejected", async (t) => {
-  const run = await session(t, [["screenshot", { type: "png", fullPage: true, ask: "Is there a seal?" }]], { backend: new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 2 }) });
+  const run = await session(t, [["screenshot", { type: "png", ask: "Is there a seal?" }]], { backend: new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 2 }) });
   const kept = Buffer.from(run.seen[0].content[1].data, "base64");
-  assert.equal(run.filed[0].record.ext, "jpg", "a PNG request that was over budget is kept as the viewport JPEG");
-  assert.deepEqual(run.seen[0].details.media, { kind: "screenshot", path: "evidence/node-a/1-screenshot.jpg", mime: "image/jpeg", bytes: kept.length, width: 2000, height: 1104, ask: "Is there a seal?" });
-  assert.match(run.texts[0], /this is the viewport at 2000x1104, scaled down$/, "and the text says the same size");
+  assert.equal(run.filed[0].record.ext, "png");
+  assert.deepEqual(run.seen[0].details.media, { kind: "screenshot", path: "evidence/node-a/1-screenshot.png", mime: "image/png", bytes: kept.length, width: 2000, height: 1104, ask: "Is there a seal?" });
+  assert.match(run.texts[0], /this is the viewport at 2000x1104, scaled down\n/, "and the text says the same size");
 });
 
 test("screenshot: a clip is captured alone, and the media block records it; the text names the clip, not the viewport, after a retake", async (t) => {
@@ -1390,7 +1430,7 @@ test("screenshot: a clip is captured alone, and the media block records it; the 
   const dense = await session(t, [["screenshot", { type: "png", clip: { x: 0, y: 0, width: 600, height: 500 } }]], { backend: new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 4 }) });
   assert.deepEqual([dense.seen[0].details.media.width, dense.seen[0].details.media.height, dense.seen[0].details.media.mime], [2000, 1667, "image/png"], "the clip, scaled to the 2,000 px edge");
   assert.deepEqual(dense.seen[0].details.media.clip, { x: 0, y: 0, width: 600, height: 500 });
-  assert.match(dense.texts[0], /this is the clip at 2000x1667, scaled down$/);
+  assert.match(dense.texts[0], /this is the clip at 2000x1667, scaled down$/m, "the adjusted line names the clip; a save line may follow it");
 });
 
 test("screenshot: an element by snapshot ID or CSS selector is captured as its own box, and the media block names it", async (t) => {
@@ -1425,9 +1465,9 @@ test("screenshot: the shapes the route's model really sends (every optional prop
   const run = await session(t, [["screenshot", filled], ["screenshot", { ...filled, fullPage: true }], ["screenshot", { ...filled, fullPage: true, selector: "#chart" }]], { backend });
   assert.deepEqual(run.seen.map((r) => r.isError), [false, false, false], run.texts.join(" | "));
   assert.equal("clip" in run.seen[0].details.media, false, "an unset region is no region: the viewport");
-  assert.equal(run.seen[1].details.media.height, 8319 > 2000 ? 711 : 8319, "fullPage alone is as it always was (over budget, retaken as the viewport)");
+  assert.deepEqual([run.seen[1].details.media.height, run.seen[1].details.media.tiles], [2000, 5], "fullPage alone is the whole page, as tiles (8319 CSS px, 2,000 each)");
   assert.deepEqual([run.seen[2].details.media.width, run.seen[2].details.media.height, run.seen[2].details.media.selector], [640, 360, "#chart"], "a region beside fullPage is the region");
-  assert.equal(run.filed.length, 3);
+  assert.equal(run.filed.length, 7, "one each for the viewport and the element, five for the full page's tiles");
 });
 
 // A challenge hosted in an iframe leaves the top document with no text, and the judge, shown only that text, called the page empty. It is shown the frames' origins too.
@@ -1732,31 +1772,126 @@ test("screenshot save_as that leaves the workspace, or names no image or the wro
   assert.deepEqual(tree(workspace), [], "nor in it");
 });
 
-test("screenshot save_as on a host that gives the browser no workspace is refused before any browser call", async (t) => {
-  const run = await session(t, [["screenshot", { save_as: "walk.png" }]]);
+test("screenshot save_as on a host that gives the browser no workspace is refused before any browser call, in plain words; without save_as the answer says it is not in your files", async (t) => {
+  const run = await session(t, [["screenshot", { save_as: "walk.png" }], ["screenshot", { fullPage: true }]]);
   assert.equal(run.seen[0].isError, true);
-  assert.match(failure(run.texts[0]).message, /no workspace to save a screenshot into/);
-  assert.equal(run.backend.tally().creates, 0);
+  assert.match(failure(run.texts[0]).message, /no workspace to save a screenshot into, so save_as cannot be used here: the screenshot is not saved to your files/);
+  assert.equal(run.backend.dispatched.filter((row) => row.op === "screenshot").length > 0, true, "the second call captured");
+  assert.equal(run.seen[1].isError, false);
+  assert.match(run.texts[1], /\nNot saved to your files: this host gives the browser no workspace to save a screenshot into\.$/);
+  assert.doesNotMatch(run.texts[1], /pass save_as/, "it never tells the model to pass a save_as this host refuses");
 });
 
-test("screenshot save_as of a PNG the size budget retook as a JPEG saves nothing, is no error, and says why in the text and the details", async (t) => {
+/** A tall landing page: `height` CSS px of a 1288 px wide page at `deviceScale`. */
+const tall = (height, deviceScale = 1) => new FakeBackend({ start: START, pages: { [START]: ARTICLE }, fullPageHeight: height, deviceScale });
+
+test("screenshot save_as of a full page about 15,600 px tall saves every tile as a numbered PNG, each within the long edge, and lists each saved path", async (t) => {
   const { workspace } = saveRig(t);
-  const run = await session(t, [["screenshot", { fullPage: true, save_as: "page.png" }]], { workspace, backend: new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 2 }) });
-  assert.equal(run.seen[0].isError, false);
-  assert.equal(run.filed[0].record.ext, "jpg", "the capture is filed as the JPEG it became");
-  assert.equal(run.seen[0].content[1].mimeType, "image/jpeg");
-  assert.match(run.texts[0], /\nnot saved: the PNG was over the size budget and was taken as a JPEG, so it was not saved as page\.png; save a \.jpg name, or capture a smaller region/);
-  assert.equal(run.seen[0].details.save_as.saved, false);
-  assert.deepEqual([run.seen[0].details.save_as.path, run.seen[0].details.save_as.reason], ["page.png", "format_changed"]);
-  assert.deepEqual(tree(workspace), [], "no file whose bytes are not what its name says");
+  const run = await session(t, [["screenshot", { fullPage: true, save_as: "page.png" }]], { workspace, backend: tall(15_600) });
+  assert.equal(run.seen[0].isError, false, run.texts[0]);
+  const names = Array.from({ length: 8 }, (_, i) => `page-${i + 1}.png`);
+  assert.deepEqual(tree(workspace), [...names].sort(), "one file per tile, numbered from the top, beside the name asked for");
+  for (const [i, name] of names.entries()) {
+    const bytes = fs.readFileSync(path.join(workspace, name));
+    const size = imageSize(bytes);
+    assert.equal(size.type, "png", `${name} is a PNG`);
+    assert.ok(Math.max(size.width, size.height) <= 2000, `${name} is ${size.width}x${size.height}, within the long edge`);
+    assert.deepEqual([size.width, size.height], [1288, Math.min(2000, 15_600 - i * 2000)]);
+    assert.deepEqual(bytes, Buffer.from(run.filed[i].record.body), `${name} holds tile ${i + 1}'s filed bytes`);
+  }
+  const saved = run.texts[0].split("\n").filter((line) => line.startsWith("saved: "));
+  assert.deepEqual(saved, names.map((name) => `saved: ${name}`));
+  assert.doesNotMatch(run.texts[0], /not saved|Not saved/i);
+  assert.match(run.texts[0], /captured from the top as 8 tiles/);
+  assert.deepEqual(run.seen[0].details.tiles.map((row) => row.save_as), names.map((name) => ({ path: name, saved: true })));
+  assert.equal(run.seen[0].content[1].mimeType, "image/png", "the model sees tile 1");
+  assert.equal("save_as" in run.seen[0].details, false, "a tiled capture's saves are on its tiles");
 });
 
-test("screenshot with no save_as writes nothing into the workspace and its answer names no save", async (t) => {
+test("screenshot save_as of a page that comes out as one capture saves exactly the name asked for", async (t) => {
+  for (const [what, backend] of [["a page within the edge", tall(1_500)], ["a wide page shrunk to the edge in one tile", new FakeBackend({ start: START, pages: { [START]: ARTICLE }, viewport: { width: 2_400, height: 800 }, fullPageHeight: 1_500 })]]) {
+    const { workspace } = saveRig(t);
+    const run = await session(t, [["screenshot", { fullPage: true, save_as: "shots/page.png" }]], { workspace, backend });
+    assert.deepEqual(tree(workspace), ["shots", "shots/page.png"], what);
+    const size = imageSize(fs.readFileSync(path.join(workspace, "shots", "page.png")));
+    assert.ok(Math.max(size.width, size.height) <= 2000, `${what}: ${size.width}x${size.height}`);
+    assert.deepEqual(run.texts[0].split("\n").filter((line) => line.startsWith("saved: ")), ["saved: shots/page.png"], what);
+  }
+});
+
+test("screenshot of a page longer than the tile cap captures the first 16 tiles and says where it was cut off", async (t) => {
   const { workspace } = saveRig(t);
-  const run = await session(t, [["screenshot", {}]], { workspace });
-  assert.equal("save_as" in run.seen[0].details, false);
-  assert.doesNotMatch(run.texts[0], /saved/);
+  const run = await session(t, [["screenshot", { fullPage: true, save_as: "long.jpg" }]], { workspace, backend: tall(40_000) });
+  assert.equal(run.backend.dispatched.filter((row) => row.op === "screenshot").length, 16);
+  assert.equal(tree(workspace).length, 16);
+  assert.match(run.texts[0], /\ncut off: the page is 40000 CSS px high, and only its first 16 tiles were captured, down to y 32000\. For the rest, scroll down past y 32000 with run and take another screenshot\.\n/);
+  assert.equal(run.seen[0].details.cut_at, 32_000);
+});
+
+test("screenshot of tiles whose fourth capture fails keeps the three tiles taken and saved, and says where it stopped", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = tall(15_600);
+  let shots = 0;
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => { shots += 1; if (shots === 4) throw new Error("the tab crashed"); return d.screenshot(options); } }; };
+  const run = await session(t, [["screenshot", { fullPage: true, save_as: "page.png" }]], { workspace, backend, driver });
+  assert.equal(run.seen[0].isError, false, run.texts[0]);
+  assert.deepEqual(tree(workspace), ["page-1.png", "page-2.png", "page-3.png"]);
+  assert.match(run.texts[0], /\nstopped: tile 4 of 8 was not taken \(the tab crashed\), so only the 3 tiles above were captured, down to y 6000\.\n/);
+  assert.match(run.texts[0], /\nsaved: page-1\.png\nsaved: page-2\.png\nsaved: page-3\.png$/);
+  assert.deepEqual(run.seen[0].details.stopped, { tile: 4, why: "the tab crashed" });
+  assert.equal(run.seen[0].details.tiles.length, 3);
+});
+
+test("screenshot of tiles whose connection drops partway is the call's drop: the driver is detached and the read taken again", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = tall(15_600);
+  let shots = 0;
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => { shots += 1; if (shots === 4) throw Object.assign(new Error("closed"), { name: "CDPConnectionClosedError" }); return d.screenshot(options); } }; };
+  const run = await session(t, [["screenshot", { fullPage: true, save_as: "page.png" }]], { workspace, backend, driver });
+  assert.doesNotMatch(run.texts[0], /^stopped: /m, "a drop is never reported as a partial screenshot");
+  assert.equal(run.seen[0].isError, false, run.texts[0]);
+  assert.equal(tree(workspace).length, 8, "taken again whole after the reconnect");
+});
+
+test("screenshot save_as whose shown-image retake fails names the file already saved in its failure", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
+  const heavy = (image) => ({ ...image, data: Buffer.concat([Buffer.from(image.data, "base64"), Buffer.alloc(800_000)]).toString("base64") });
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => { if (options?.type === "jpeg") throw new Error("the tab crashed"); return heavy(await d.screenshot(options)); } }; };
+  const run = await session(t, [["screenshot", { save_as: "home.png" }]], { workspace, backend, driver });
+  assert.equal(run.seen[0].isError, true);
+  assert.deepEqual(tree(workspace), ["home.png"]);
+  assert.match(run.texts[0], /The capture was saved before this failure: home\.png\./);
+});
+
+test("screenshot with no save_as writes nothing into the workspace and says plainly it is not in your files", async (t) => {
+  const { workspace } = saveRig(t);
+  const run = await session(t, [["screenshot", {}], ["screenshot", { fullPage: true }]], { workspace, backend: tall(15_600) });
+  for (const [i, out] of run.seen.entries()) {
+    assert.equal("save_as" in out.details, false);
+    assert.doesNotMatch(run.texts[i], /^saved: /m);
+    assert.match(run.texts[i], /\nNot saved to your files: pass save_as to save it\.$/);
+  }
+  assert.equal(run.filed.length, 1 + 8, "the viewport, and every tile of the full page, as evidence");
   assert.deepEqual(tree(workspace), []);
+});
+
+test("screenshot save_as of a PNG over the size budget of a shown image saves the PNG; the model sees the same region as a JPEG within the budget", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
+  // A busy page: its PNG is over the 900,000 base64 bytes a shown image may be; its JPEG is not.
+  const heavy = (image, type) => (type === "png" ? { ...image, data: Buffer.concat([Buffer.from(image.data, "base64"), Buffer.alloc(800_000)]).toString("base64") } : image);
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => heavy(await d.screenshot(options), options?.type) }; };
+  const run = await session(t, [["screenshot", { save_as: "home.png" }]], { workspace, backend, driver });
+  assert.equal(run.seen[0].isError, false, run.texts[0]);
+  const file = fs.readFileSync(path.join(workspace, "home.png"));
+  assert.equal(imageSize(file).type, "png");
+  assert.ok(file.length > 800_000, "the PNG as the browser took it");
+  assert.equal(run.seen[0].content[1].mimeType, "image/jpeg");
+  assert.ok(run.seen[0].content[1].data.length <= 900_000);
+  assert.match(run.texts[0], /\nshown: the saved file is over the size budget of an image you are shown, so the image here is the same capture taken again as a 1288x711 JPEG\nsaved: home\.png$/);
+  assert.deepEqual(run.filed.map((f) => f.record.ext), ["png", "jpg"], "both the saved PNG and the JPEG shown are filed");
+  assert.equal(run.seen[0].details.sha256, sha(Buffer.from(run.seen[0].content[1].data, "base64")), "the details describe the image shown");
 });
 
 test("screenshot save_as with a backslash is refused before any browser call, so a folder the run's gate reads by '/' cannot be reached another way", async (t) => {

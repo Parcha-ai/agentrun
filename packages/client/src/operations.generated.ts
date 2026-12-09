@@ -1612,6 +1612,7 @@ export type Capabilities = {
         note?: string;
         route?: "parallel" | "openrouter";
         models?: Array<string>;
+        closed?: boolean;
       }>;
     };
   };
@@ -1751,6 +1752,10 @@ export type Features = {
   fetch_budget?: {
     header: "AgentRun-Fetch-Group";
     groups: true;
+  };
+  browser_sends?: {
+    header: "AgentRun-Browser-Sends";
+    note_header: "AgentRun-Browser-Sends-Note";
   };
   api_keys?: {
     routes: boolean;
@@ -6220,6 +6225,8 @@ export interface CreateInlineRunParams {
   "Idempotency-Key"?: string;
   "AgentRun-Replay-Only"?: string;
   "AgentRun-Fetch-Group"?: string;
+  "AgentRun-Browser-Sends"?: string;
+  "AgentRun-Browser-Sends-Note"?: string;
 }
 export type CreateInlineRunResponse = Run;
 
@@ -6625,6 +6632,8 @@ export interface CreateRunParams {
   "Idempotency-Key"?: string;
   "AgentRun-Replay-Only"?: string;
   "AgentRun-Fetch-Group"?: string;
+  "AgentRun-Browser-Sends"?: string;
+  "AgentRun-Browser-Sends-Note"?: string;
 }
 export type CreateRunResponse = Run;
 
@@ -6666,6 +6675,7 @@ export type GetRunTraceResponse = {
     parent_id: string | null;
     name: string;
     agent_label: string | null;
+    tier?: string;
     started_at: Timestamp;
     ended_at: string | null;
     status: "ok" | "failed" | "refused" | "interrupted" | "waiting" | "running";
@@ -6754,6 +6764,10 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
   }> | null;
+  browser_sends: {
+    count: number;
+    refused: number;
+  } | null;
   computer_intervals: Array<{
     provider: string;
     provider_id: string;
@@ -9331,7 +9345,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9351,7 +9365,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},

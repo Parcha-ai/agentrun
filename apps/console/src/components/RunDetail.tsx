@@ -84,6 +84,9 @@ export type RunDetailProps = {
   onHandBack?: (outcome?: HandBackOutcome) => Promise<ComputerHoldAnswer>;
   /** Reads the computer kinds and providers (GET /v2/computers): whether the run's provider is metered. */
   readComputers?: () => Promise<Computers>;
+  /** Where a pane run's files are (RunFiles paneFolderOf): its agent's folder on the workspace disk while it holds files,
+   *  else null. */
+  readPaneFolder?: () => Promise<string | null>;
   /** Grades the ended run's answer (PUT /v2/runs/{id}/grade) and reads the run again: the Grade control, on a run that
    *  learns. */
   onGrade?: (body: GradeBody) => Promise<GradeAnswer>;
@@ -160,7 +163,7 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
+export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
   const native = run.native;
   const sdk = backendSdkOf(run);
@@ -249,6 +252,19 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     readComputers().then((c) => { if (alive) setMetered(!!providerOf(c.kinds, machine.kind, machine.provider)?.metered); }).catch(() => {});
     return () => { alive = false; };
   }, [machine?.kind, machine?.provider]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A pane run lists no files of its own (it works in its agent's folder): where they are, read when its Files tab opens.
+  // A folder found is kept for the page; none found (no disk, or nothing written there yet) is read again the next time
+  // Files opens, and never two reads at once. Its answer lands though the tab closed meanwhile; only an unmounted page
+  // drops it.
+  const [paneFolder, setPaneFolder] = useState<string | undefined>(undefined);
+  const paneFolderReading = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    if (!pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolder || paneFolderReading.current) return;
+    paneFolderReading.current = true;
+    readPaneFolder().then((folder) => { if (mounted.current && folder) setPaneFolder(folder); }, () => {}).finally(() => { paneFolderReading.current = false; });
+  }, [pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // The agent's ask at its computer: its card above the tabs' content, and the page moves to the Screen tab once per ask.
   const askKey = ask ? `${ask.kind}:${ask.asked_at}` : null;
   const askShown = useRef<string | null>(null);
@@ -370,7 +386,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
           {(tab === "report" || tab === "timeline") && changes && <RunChanges got={changes.got} retry={changes.retry} />}
           {tab === "learning" && <RunLearningResult key={run.run_id} run={run} read={readLearningResult} onViewChanges={changes ? () => setTab("report") : undefined} />}
-          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} />}
+          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={pane ? { name: pane.name, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
         </div>
           {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={run.status === "input_required" && run.pending?.kind !== "stopped" ? run.pending?.kind : undefined} keptUntil={run.status === "input_required" ? keptUntil : undefined}
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}

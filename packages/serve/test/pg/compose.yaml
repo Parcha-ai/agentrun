@@ -1,6 +1,6 @@
 # A local Postgres for the store's tests on Postgres. Start it with `npm run test:pg:up` in packages/serve, then run
 # `npm run test:pg` (the store's tests, AGENTRUN_TEST_PG_URL set to this database), or any test file with
-#   AGENTRUN_TEST_PG_URL=postgres://agentrun:agentrun@127.0.0.1:55433/agentrun node --test test/<file>
+#   AGENTRUN_TEST_PG_URL=postgres:"//agentrun:agentrun@127.0.0.1:55433/agentrun" node --test test/<file>
 # It listens on loopback only and keeps no volume: every start is an empty database. Each test opens its own schema.
 name: agentrun-store-pg
 services:

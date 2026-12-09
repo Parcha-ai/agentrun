@@ -339,6 +339,8 @@ export type ArchilBody = Body<"putWorkspaceArchil">;
 /** EXPERIMENTAL: the workspace's own disk (GET /v2/workspace/disk), and the answer of making or laying it out (POST). */
 export type WorkspaceDisk = Answer<"getWorkspaceDisk">;
 export type WorkspaceDiskMade = Answer<"ensureWorkspaceDisk">;
+/** GET /v2/workspace/disk/files: the disk's files under a folder. */
+export type WorkspaceDiskFiles = Answer<"listWorkspaceDiskFiles">;
 /** A file written on it, as its list shows it. */
 export type WorkspaceDiskFile = Answer<"writeWorkspaceDiskFile">;
 /** POST /v2/workspace/archil/test's answer. */

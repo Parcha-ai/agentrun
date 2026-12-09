@@ -147,9 +147,10 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
   const launcher = step('Publish the launcher once npm lists its pins').run;
   // One publish command in the release packages step, every package but the launcher under the tag its check picked; one in the
-  // launcher step, the launcher under the holding tag once npm serves what it pins (beta.151: an exact pin of the launcher, listed
-  // under the holding tag before serve, failed with ETARGET). The launcher step alone moves tags: its own tag to the version
-  // uploaded once npm serves it too, then the holding tag off it.
+  // launcher step, the launcher under the holding tag: at once when npm accepted every other upload, so npm lists it while it lists
+  // serve, and after a refused upload only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
+  // launcher step alone moves tags: its own tag to the version uploaded once npm serves it and its pins, then the holding tag off it.
+  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload');
   assert.equal((run.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command');
   assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
   assert.match(run, /^ *tag="\$\(cat "\.release\/check\/\$1\/tag"\)"$/m, 'each under the tag its check picked');
@@ -161,7 +162,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const deps = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins || return');
   const upload = launcher.indexOf('npm publish ".release/packages/$archive"');
   const self = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins --self || return');
-  assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), 'npm serves the pins, then the launcher goes up, then npm serves it, then its tag moves');
+  assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), '(after a refused upload, npm serves the pins), then the launcher goes up, then npm serves it and its pins, then its tag moves');
   assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"']);
   // The holding tag is the run's own, and never a version or a range, which npm would not take as a tag.
   assert.match(launcher, /^ *hold="release-\$\{GITHUB_RUN_ID:-local\}"$/m);

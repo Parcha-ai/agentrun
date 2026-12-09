@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { mintSecret, verify } from "../dist/standard-webhooks.js";
+import { openStore } from "../dist/store/index.js";
 import { asOwner, client, follow, launchFor, scratch, serve, withEnv } from "./support.mjs";
 import { REQUESTS_ENV, notedRequests } from "./fixtures/faux-requests.mjs";
 import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
@@ -154,7 +155,11 @@ test("a message the host took for a conversation's completed run is delivered to
     }
     return answerJson(res, 202, {});
   });
-  const served = await serve(t, { triggerClock: clock, launchHook: { url: hook.url, secret } });
+  let writeAt;
+  const served = await serve(t, {
+    triggerClock: clock, launchHook: { url: hook.url, secret },
+    openStore: (options) => openStore({ ...options, now: () => writeAt ?? Date.now() }),
+  });
   api = served.api;
   await made(api, "threads");
   const created = await api("POST", "/triggers", conversational("threads"));
@@ -166,14 +171,16 @@ test("a message the host took for a conversation's completed run is delivered to
 
   // The host takes the next event for the completed run; before it delivers, the owner turns conversations off.
   const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
-  await firingOnce(api, id, next.body.key, (f) => f.status === "sent", "the host took the message");
+  const pending = await firingOnce(api, id, next.body.key, (f) => f.status === "sent" && f.start_by, "the host took the message");
   const hand = handOf(hook, next.body.key);
   assert.equal(hand.sent.conversation, THREAD);
   const off = await api("PATCH", `/triggers/${id}`, { source: { kind: "webhook", conversation: false } });
   assert.equal(off.status, 200, JSON.stringify(off.body));
 
   // Its delivery keeps the conversation it was handed with: the completed run opens again with the message.
-  const delivered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  // The host checked in its window, while the store's write now sees a time after that window.
+  writeAt = Date.parse(pending.start_by) + 1;
+  const delivered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } }).finally(() => { writeAt = undefined; });
   assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
   assert.equal(delivered.body.message_id, next.body.key);
   const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
