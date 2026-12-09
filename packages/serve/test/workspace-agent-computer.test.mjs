@@ -46,7 +46,8 @@ function memoryStore(setting = PERSISTENT) {
   const runs = new Map();
   return {
     rows,
-    runs: { get: async (id) => runs.get(id), set: (id, state) => runs.set(id, { id, state }) },
+    // Runs.workspace: the run's own, else its agent's; neither is in one here, and an unknown run reads undefined.
+    runs: { get: async (id) => runs.get(id), workspace: async (id) => (runs.has(id) ? null : undefined), set: (id, state) => runs.set(id, { id, state }) },
     agents: {
       get: async (id) => agents.get(id),
       revision: async (id) => revisions.get(id),

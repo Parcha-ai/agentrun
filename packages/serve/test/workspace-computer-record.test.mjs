@@ -31,7 +31,7 @@ function memoryStore() {
   const keys = new Map();
   const rows = new Map();
   return {
-    runs: { get: async (id) => ({ id, state: "parked" }), heldAt: async () => undefined, list: async () => [] },
+    runs: { get: async (id) => ({ id, state: "parked" }), workspace: async () => null, heldAt: async () => undefined, list: async () => [] },
     agents: { revision: async () => undefined },
     settings: {
       get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),

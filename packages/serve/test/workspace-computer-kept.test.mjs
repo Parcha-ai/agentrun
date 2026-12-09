@@ -81,6 +81,8 @@ function memoryStore(now = Date.now) {
     runs: {
       drop: (id) => void runs.delete(id),
       get: async (id) => runs.get(id),
+      // Runs.workspace: the run's own, else its agent's; neither is in one here, and an unknown run reads undefined.
+      workspace: async (id) => (runs.has(id) ? null : undefined),
       launch: async (id) => { throw new StoreLaunchMissing(id); },
       heldAt: async () => undefined,
       list: async () => [...runs.values()],

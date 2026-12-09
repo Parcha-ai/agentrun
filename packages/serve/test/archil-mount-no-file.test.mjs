@@ -81,7 +81,7 @@ async function mountedRun(t, { existing = [] } = {}) {
     release: async () => ({ ok: true, value: undefined }),
   };
   // The run's row as the claim's own (epoch 3, its runner), which fences the claim's writes of the run's folder.
-  const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
+  const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }), workspace: async () => null } };
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
     mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
     spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),

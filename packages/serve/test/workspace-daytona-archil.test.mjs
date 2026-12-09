@@ -116,7 +116,7 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
     },
   });
   // The run's row as the claim's own (epoch 3, its runner), which fences the claim's writes of the run's folder.
-  const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
+  const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }), workspace: async () => null } };
   // The claim makes no sandbox: it starts at the run's first tool call that uses it, made here as that call makes it.
   const run = async () => {
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider } }, claimStore, {

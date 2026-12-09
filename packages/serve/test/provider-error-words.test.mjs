@@ -415,7 +415,7 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
       release: async () => ({ ok: true, value: undefined }),
     };
     const lines = [];
-    const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
+    const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }), workspace: async () => null } };
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
