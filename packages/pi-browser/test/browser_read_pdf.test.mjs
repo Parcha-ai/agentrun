@@ -77,3 +77,18 @@ test("a page with its own text that embeds a PDF is read as the page it is", asy
   assert.equal(read.isError, false, read.text);
   assert.match(read.text, /October schedule/);
 });
+
+for (const [name, hide] of [
+  ["the hidden attribute", (embed) => `<div hidden>${embed}</div>`],
+  ["an inline display:none", (embed) => `<div style="display: none">${embed}</div>`],
+  ["a class the page's own style hides", (embed) => `<style>.preview { display: none }</style><div class="preview">${embed}</div>`],
+]) {
+  test(`a page with no text whose only PDF is hidden by ${name}, beside a visible image, is read as the page it is`, async () => {
+    const html = `<html><body><img src="/chart.png" alt="">${hide(`<embed src="/pub/q3-report.pdf" type="application/pdf">`)}</body></html>`;
+    for (const contentType of [undefined, "text/html"]) {
+      const read = await readOf({ url: "https://example.test/chart", title: "Chart", text: "", html, ...(contentType ? { contentType } : {}) }, "html");
+      assert.equal(read.isError, false, `${contentType ?? "no content type"}: ${read.text.slice(0, 200)}`);
+      assert.match(read.text, /chart\.png/);
+    }
+  });
+}

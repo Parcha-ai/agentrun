@@ -11,7 +11,7 @@ import { regionOf, type Locate } from "./clip.js";
 import { captureWithinBudget, type ScreenshotOptions } from "./images.js";
 import { decodeEntities } from "./entities.js";
 import { FrameScan } from "./page-scan.js";
-import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, thousands } from "./read-page.js";
+import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, shownOnLoop, thousands } from "./read-page.js";
 import { orderFacts, receiptFacts, sha256Hex } from "./receipts.js";
 import { scrubPageUrl, type Redact } from "./redact.js";
 import { UNANSWERED_CALL } from "./unanswered.js";
@@ -218,7 +218,7 @@ async function framesOf(html: string, pageUrl: string, redact: Redact): Promise<
   } catch { return { frames: [], frameText: [] }; }
 }
 /** The PDF a page shows in place of its text, or null. A document typed application/pdf is the PDF itself. A page with no text whose live
- *  markup (FrameScan, after the inert drop: no comment, script or template) holds an `<embed>` or `<object>` typed application/pdf shows
+ *  markup (FrameScan over shownOnLoop: no comment, script or template, and no element the page hides) holds an `<embed>` or `<object>` typed application/pdf shows
  *  that element's http(s) source, resolved against the page's base. An element with no fetchable source (Chrome's own viewer,
  *  `src="about:blank"`) names the page itself, but only for a driver that reports no content type: an HTML page with such an element has
  *  no PDF to send anywhere, and is read as it is. */
@@ -227,7 +227,7 @@ async function pdfShown(page: { url: string; text: string; html: string; content
   if (type === "application/pdf") return page.url;
   if (page.text.trim()) return null;
   try {
-    const scan = new FrameScan(await dropOnLoop(page.html.slice(0, FRAME_SCAN_CHARS)), decodeEntities, 0);
+    const scan = new FrameScan(await shownOnLoop(page.html.slice(0, FRAME_SCAN_CHARS)), decodeEntities, 0);
     while (!scan.step(FRAME_STEP_CHARS)) await yieldToLoop();
     const { pdfs, base: baseHref } = scan.result();
     let base = page.url;
