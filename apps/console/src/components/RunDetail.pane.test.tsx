@@ -101,32 +101,48 @@ describe("RunDetail, a pane run with steps on its timeline", () => {
   });
 });
 
-// The Files tab of a pane run reads where its files are once, when it first opens: never on another tab, and not again when
-// the person comes back to it.
+// The Files tab of a pane run reads where its files are when it opens: never on another tab. A folder found is kept for the
+// page (not read again on coming back); none found yet (the pane had written nothing) is read again the next time.
 describe("a pane run's Files tab", () => {
-  it("reads the pane's folder once, when Files first opens, keeping it across a switch away and back; another tab reads nothing", async () => {
+  const mount = async (answers: (string | null)[]) => {
     const { act } = await import("react");
     const { createRoot } = await import("react-dom/client");
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const run = pane("agy", "idle");
     let reads = 0;
-    const readPaneFolder = async () => (reads++, "agents/pane-agent-2/workspace");
+    const readPaneFolder = async () => answers[Math.min(reads++, answers.length - 1)]!;
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
-    await act(async () => root.render(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
-    const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => root.render(createElement(RunDetail, { run: pane("agy", "idle"), agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
+    const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     await settle();
-    expect(reads).toBe(0);
-    const tabNamed = (name: string) => [...host.querySelectorAll("button, [role=tab]")].find((b) => b.textContent!.trim().toLowerCase().startsWith(name))!;
-    const open = async (name: string) => { await act(async () => (tabNamed(name) as HTMLElement).click()); await settle(); };
-    await open("files");
-    expect(reads).toBe(1);
-    expect(host.textContent!.replace(/\s+/g, " ")).toContain("agentrun fs ls --under agents/pane-agent-2/workspace");
-    await open("timeline");
-    await open("files");
-    expect(reads).toBe(1);
-    expect(host.textContent!.replace(/\s+/g, " ")).toContain("agentrun fs ls --under agents/pane-agent-2/workspace");
-    act(() => root.unmount());
-    host.remove();
+    const tabNamed = (name: string) => [...host.querySelectorAll("button, [role=tab]")].find((b) => b.textContent!.trim().toLowerCase().startsWith(name)) as HTMLElement;
+    const open = async (name: string) => { await act(async () => tabNamed(name).click()); await settle(); };
+    const says = () => host.textContent!.replace(/\s+/g, " ");
+    return { reads: () => reads, open, says, done: () => { act(() => root.unmount()); host.remove(); } };
+  };
+  const COMMAND = "agentrun fs ls --under agents/pane-agent-2/workspace";
+
+  it("reads the pane's folder once Files opens and keeps it across a switch away and back; another tab reads nothing", async () => {
+    const page = await mount(["agents/pane-agent-2/workspace"]);
+    expect(page.reads()).toBe(0);
+    await page.open("files");
+    expect([page.reads(), page.says().includes(COMMAND)]).toEqual([1, true]);
+    await page.open("timeline");
+    await page.open("files");
+    expect([page.reads(), page.says().includes(COMMAND)]).toEqual([1, true]);
+    page.done();
+  });
+
+  it("reads again on the next visit when none was found yet, and names the folder once it holds files", async () => {
+    const page = await mount([null, "agents/pane-agent-2/workspace"]);
+    await page.open("files");
+    expect([page.reads(), page.says().includes(COMMAND), page.says().includes("It works in pane-agent's folder")]).toEqual([1, false, true]);
+    await page.open("timeline");
+    await page.open("files");
+    expect([page.reads(), page.says().includes(COMMAND)]).toEqual([2, true]);
+    await page.open("timeline");
+    await page.open("files");
+    expect(page.reads()).toBe(2);
+    page.done();
   });
 });

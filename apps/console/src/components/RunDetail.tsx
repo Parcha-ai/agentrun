@@ -252,17 +252,18 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     readComputers().then((c) => { if (alive) setMetered(!!providerOf(c.kinds, machine.kind, machine.provider)?.metered); }).catch(() => {});
     return () => { alive = false; };
   }, [machine?.kind, machine?.provider]); // eslint-disable-line react-hooks/exhaustive-deps
-  // A pane run lists no files of its own (it works in its agent's folder): where they are, read once, when its Files tab
-  // first opens.
+  // A pane run lists no files of its own (it works in its agent's folder): where they are, read when its Files tab opens.
+  // A folder found is kept for the page; none found (no disk, or nothing written there yet) is read again the next time
+  // Files opens, and never two reads at once. Its answer lands though the tab closed meanwhile; only an unmounted page
+  // drops it.
   const [paneFolder, setPaneFolder] = useState<string | undefined>(undefined);
-  // Its answer lands though the tab closed meanwhile (a read is never made twice); only an unmounted page drops it.
-  const paneFolderRead = useRef(false);
+  const paneFolderReading = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
-    if (!pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolderRead.current) return;
-    paneFolderRead.current = true;
-    readPaneFolder().then((folder) => { if (mounted.current && folder) setPaneFolder(folder); }).catch(() => {});
+    if (!pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolder || paneFolderReading.current) return;
+    paneFolderReading.current = true;
+    readPaneFolder().then((folder) => { if (mounted.current && folder) setPaneFolder(folder); }, () => {}).finally(() => { paneFolderReading.current = false; });
   }, [pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // The agent's ask at its computer: its card above the tabs' content, and the page moves to the Screen tab once per ask.
   const askKey = ask ? `${ask.kind}:${ask.asked_at}` : null;
