@@ -1,0 +1,205 @@
+// Load shedding (load-shed.ts): a server that falls behind refuses reads before it starts them, 503 `unavailable` with
+// Retry-After, so a run's start, a message, a stop, a cancel and the health checks still answer. A read is refused while
+// the loop is behind (its watch's 99th percentile over 5 s), while the server has its reads in flight, or while the read's
+// caller (a workspace, a person, an API key) has its own; the host's light list of working runs has a lane of its own.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { client, serve } from "./support.mjs";
+
+const { BUSY_RETRY_MS, COOL_MAX_MS, COOL_MS, DEFAULT_SHED, LoadShed, shedSettingsOf } = await import("../dist/load-shed.js");
+const { LoopWatch } = await import("../dist/liveness.js");
+const { openStore } = await import("../dist/store/open.js");
+const { serverGaugeLine } = await import("../dist/server-gauge.js");
+
+const caller = (key) => ({ kind: "caller", key });
+const SETTINGS = { lagMs: 500, reads: 3, callerReads: 2, hostReads: 3, sweepReads: 1 };
+
+test("the settings: on by default with its bounds; AGENTRUN_SHED=0 is off; a bound that is not a number of 1 or more is its default", () => {
+  assert.deepEqual(shedSettingsOf({}), DEFAULT_SHED);
+  assert.deepEqual(DEFAULT_SHED, { lagMs: 500, reads: 64, callerReads: 4, hostReads: 32, sweepReads: 2 });
+  assert.equal(shedSettingsOf({ AGENTRUN_SHED: "0" }), undefined);
+  assert.equal(shedSettingsOf({ AGENTRUN_SHED: " 0 " }), undefined);
+  assert.deepEqual(shedSettingsOf({ AGENTRUN_SHED: "1" }), DEFAULT_SHED);
+  assert.deepEqual(shedSettingsOf({ AGENTRUN_SHED_LAG_MS: "250", AGENTRUN_SHED_READS: "8.7", AGENTRUN_SHED_CALLER_READS: "0", AGENTRUN_SHED_HOST_READS: "lots", AGENTRUN_SHED_SWEEP_READS: "" }), { ...DEFAULT_SHED, lagMs: 250, reads: 8 });
+});
+
+test("a caller's reads past its lane's bound are refused, others' are not, and a read let in frees its place once over", () => {
+  const shed = new LoadShed(SETTINGS, () => 0);
+  const a1 = shed.admit(caller("workspace a"));
+  const a2 = shed.admit(caller("workspace a"));
+  assert.ok("release" in a1 && "release" in a2);
+  assert.deepEqual(shed.admit(caller("workspace a")), { refused: "caller_busy", retryAfterMs: BUSY_RETRY_MS });
+  assert.ok("release" in shed.admit(caller("workspace b")), "another caller's read goes on");
+  a1.release();
+  a1.release();
+  assert.equal(shed.inFlight(), 2, "a second release frees nothing more");
+  assert.ok("release" in shed.admit(caller("workspace a")), "its place freed");
+  assert.deepEqual(shed.refused(), { loop_behind: 0, server_busy: 0, caller_busy: 1 });
+});
+
+test("reads past the server's bound are refused whoever sends them; the host's sweep has its own lane, never counted against the server's", () => {
+  const shed = new LoadShed(SETTINGS, () => 0);
+  for (const key of ["a", "b", "c"]) assert.ok("release" in shed.admit(caller(key)));
+  assert.equal(shed.admit({ kind: "host", key: "default" }).refused, "server_busy");
+  assert.equal(shed.admit(caller("d")).refused, "server_busy");
+  const sweep = shed.admit({ kind: "sweep", key: "default" });
+  assert.ok("release" in sweep, "the sweep's list goes on");
+  assert.equal(shed.admit({ kind: "sweep", key: "default" }).refused, "caller_busy", "its own lane's bound");
+  assert.equal(shed.inFlight(), 3);
+});
+
+test("a stream or a long poll is never in flight: only the loop's lag refuses it", () => {
+  let lag = 0;
+  const shed = new LoadShed(SETTINGS, () => lag);
+  for (let i = 0; i < 10; i++) assert.ok("release" in shed.admit(caller("a"), false));
+  assert.equal(shed.inFlight(), 0);
+  lag = 600;
+  assert.equal(shed.admit(caller("a"), false).refused, "loop_behind");
+});
+
+test("while the loop is behind every read but the sweep's is refused; a lag that comes back soon after reads were let in keeps them out longer each time", () => {
+  let now = 0;
+  let lag = 0;
+  // Bounds no read here reaches: only the lag refuses.
+  const shed = new LoadShed({ ...SETTINGS, reads: 100, callerReads: 100 }, () => lag, { now: () => now });
+  assert.ok("release" in shed.admit(caller("a")));
+  lag = 3_000;
+  assert.deepEqual(shed.admit(caller("b")), { refused: "loop_behind", retryAfterMs: 5_000 }, "the first lag: its window, no cool-off");
+  assert.equal(shed.admit({ kind: "host", key: "default" }).refused, "loop_behind");
+  assert.ok("release" in shed.admit({ kind: "sweep", key: "default" }), "the sweep's list goes on");
+  // The lag leaves the window: reads are let back in at once.
+  now = 5_000;
+  lag = 0;
+  assert.ok("release" in shed.admit(caller("b")));
+  // It comes back 3 s later (a read let in held the loop again): a cool-off of COOL_MS past the lag's last sight.
+  now = 8_000;
+  lag = 3_000;
+  assert.deepEqual(shed.admit(caller("b")), { refused: "loop_behind", retryAfterMs: COOL_MS + 5_000 });
+  // It leaves the window at 13 s: the cool-off runs from the first read that finds it gone.
+  now = 13_000;
+  lag = 0;
+  assert.equal(shed.admit(caller("b")).refused, "loop_behind", "within the cool-off");
+  now = 13_000 + COOL_MS - 1;
+  assert.equal(shed.admit(caller("b")).refused, "loop_behind", "still within it");
+  now = 13_000 + COOL_MS;
+  assert.ok("release" in shed.admit(caller("c")), "past it");
+  // Back again soon: the cool-off doubles, up to COOL_MAX_MS.
+  let cool = COOL_MS;
+  for (let round = 0; round < 4; round++) {
+    now += 3_000;
+    lag = 3_000;
+    cool = Math.min(COOL_MAX_MS, cool * 2);
+    assert.equal(shed.admit(caller("d")).refused, "loop_behind");
+    now += 5_000;
+    lag = 0;
+    assert.equal(shed.admit(caller("d")).refused, "loop_behind", `round ${round}: cooling from here`);
+    now += cool - 1;
+    assert.equal(shed.admit(caller("d")).refused, "loop_behind", `round ${round}: still cooling`);
+    now += 1;
+    assert.ok("release" in shed.admit(caller("e")), `round ${round}: let in after ${cool} ms`);
+  }
+  assert.equal(cool, COOL_MAX_MS);
+  // A lag long after the last: no cool-off again.
+  now += 120_000;
+  lag = 3_000;
+  assert.equal(shed.admit(caller("f")).refused, "loop_behind");
+  lag = 0;
+  assert.ok("release" in shed.admit(caller("f")));
+  assert.equal(shed.refused().loop_behind > 0, true);
+});
+
+test("the loop watch's lag is the 99th percentile of its ticks' lateness over its window, a hold still going among them", () => {
+  let now = 0;
+  const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const advance = (ms) => ((now += ms), watch.tick());
+  assert.equal(watch.lagMs(), 0);
+  for (let i = 0; i < 10; i++) advance(250);
+  assert.equal(watch.lagMs(), 0);
+  advance(250 + 3_000);
+  assert.equal(watch.lagMs(), 3_000);
+  for (let i = 0; i < 19; i++) advance(250);
+  assert.equal(watch.lagMs(), 3_000, "still within the window");
+  advance(250);
+  assert.equal(watch.lagMs(), 0, "out of it");
+  now += 250 + 900;
+  assert.equal(watch.lagMs(), 900, "a hold still going counts");
+});
+
+test("the gauge line says the reads in flight and those refused, by why, as numbers", () => {
+  const line = serverGaugeLine({ p50Ms: 1, p99Ms: 2, maxMs: 3, heapUsedBytes: 0, heapTotalBytes: 0, rssBytes: 0, inFlight: 1, readAhead: { missed: 0, failed: 0 }, shed: { reads: 5, refused: { loop_behind: 7, server_busy: 0, caller_busy: 2 } } });
+  assert.match(line, /reads_in_flight=5 shed_loop_behind=7 shed_server_busy=0 shed_caller_busy=2/);
+  assert.doesNotMatch(serverGaugeLine({ p50Ms: 1, p99Ms: 2, maxMs: 3, heapUsedBytes: 0, heapTotalBytes: 0, rssBytes: 0, inFlight: 1, readAhead: { missed: 0, failed: 0 } }), /shed_/, "off: none");
+});
+
+/** A server whose store holds a read of run `run-held` until `release()`, on a loop watch the test ticks. */
+async function heldServer(t, shed) {
+  let open;
+  let gate = new Promise((resolve) => (open = resolve));
+  const held = async (options) => {
+    const store = await openStore(options);
+    const runs = store.runs;
+    const get = runs.get.bind(runs);
+    runs.get = async (id, ...rest) => {
+      if (id === "run-held") await gate;
+      return get(id, ...rest);
+    };
+    return store;
+  };
+  let now = 0;
+  const loopWatch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const server = await serve(t, { runner: false, openStore: held, loopWatch, shed });
+  return {
+    server,
+    hold: (ms) => ((now += 250 + ms), loopWatch.tick()),
+    calm: () => {
+      for (let i = 0; i < 40; i++) (now += 250), loopWatch.tick();
+    },
+    release: () => (open(), (gate = Promise.resolve())),
+    as: (person) => (method, path, body) => fetch(`${server.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${server.token}`, ...(person ? { "agentrun-caller": person } : {}), ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }),
+  };
+}
+
+const answer = async (response) => ({ status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.json().catch(() => null) });
+
+test("a read past its person's bound is 503 unavailable with Retry-After, nothing read; another person's read and a write go on", { timeout: 60_000 }, async (t) => {
+  const { server, as, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 });
+  const first = as("user:alice")("GET", "/runs/run-held");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const refused = await answer(await as("user:alice")("GET", "/runs/run-other"));
+  assert.equal(refused.status, 503);
+  assert.equal(refused.retryAfter, "1");
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.equal(refused.body.error.retryable, true);
+  assert.equal(refused.body.error.retry_after_ms, 1_000);
+  assert.equal(refused.body.error.details.reason, "caller_busy");
+  assert.equal((await as("user:bob")("GET", "/runs/run-other")).status, 404, "another person's read is served");
+  assert.notEqual((await as("user:alice")("POST", "/runs/run-other/cancel")).status, 503, "a write is never refused");
+  release();
+  assert.equal((await first).status, 404);
+  assert.equal((await as("user:alice")("GET", "/runs/run-other")).status, 404, "its place freed once the first was answered");
+  assert.equal((await client(server.baseUrl, server.token)("GET", "/health")).status, 200);
+});
+
+test("while the loop is behind, reads are 503 before they start; the health checks, a write and the host's light list of working runs are served", { timeout: 60_000 }, async (t) => {
+  const { as, hold, calm } = await heldServer(t, undefined);
+  const host = as(undefined);
+  assert.equal((await host("GET", "/runs")).status, 200);
+  hold(3_000);
+  const refused = await answer(await host("GET", "/runs"));
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.details.reason, "loop_behind");
+  assert.equal(refused.retryAfter, "5");
+  assert.equal((await host("GET", "/runs?status=working&view=light")).status, 200, "the sweep's list");
+  assert.equal((await host("GET", "/health")).status, 200);
+  assert.equal((await host("GET", "/capabilities")).status, 200);
+  const start = await host("POST", "/runs", {});
+  assert.ok(start.status >= 400 && start.status < 500, `a start is answered in its own words, not refused: ${start.status}`);
+  calm();
+  assert.equal((await host("GET", "/runs")).status, 200, "served again once the loop caught up");
+});
+
+test("AGENTRUN_SHED=0's server (shed: false) refuses no read, whatever the loop's lag", { timeout: 60_000 }, async (t) => {
+  const { as, hold } = await heldServer(t, false);
+  hold(3_000);
+  assert.equal((await as(undefined)("GET", "/runs")).status, 200);
+});

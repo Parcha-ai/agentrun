@@ -22,6 +22,7 @@ import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { CORRECTIONS_CAP } from "./learn/index.js";
 import { API_KEY_NAME_MAX, API_KEY_PREFIX } from "./api-keys.js";
 import { ERROR_STATUS } from "./errors.js";
+import { NEVER_SHED } from "./load-shed.js";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
@@ -6738,6 +6739,15 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       if (!changed.includes(`${method.toUpperCase()} ${path}`)) changed.push(`${method.toUpperCase()} ${path}`);
     }
     doc.paths[path] = ops;
+  }
+  // shed/1: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused 503
+  // `unavailable`, retryable, with Retry-After, while the server is behind: nothing of it was read.
+  for (const [path, item] of Object.entries(doc.paths)) {
+    const get = item.get as (Json & { responses?: Record<string, Json> }) | undefined;
+    if (!get?.responses || NEVER_SHED.has(get.operationId as string) || get.responses["503"] !== undefined) continue;
+    const marks = (get["x-agentrun-serve-changed"] ?? {}) as Json;
+    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, "503": ref("responses/Unavailable") }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/1" } } : {}) } };
+    if (get["x-agentrun-serve"] === undefined && !changed.includes(`GET ${path}`)) changed.push(`GET ${path}`);
   }
   // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the
   // console's session makes, each with why: server marks, as x-agentrun-serve-unsupported is, on the contract's
