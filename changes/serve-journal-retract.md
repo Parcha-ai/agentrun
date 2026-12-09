@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A workflow run resumed after its process ended in the middle of a `web_fetch`, `web_search`, `pdf_pages` or `llm` call now runs that call again instead of failing with "Reconcile … before resuming; it will not be repeated" until someone reconciles it. Serve already told the workflow engine these four tools only read, but the run's journal could not take back a read's admission, so the resume still treated the call as an effect of unknown outcome. The journal now can: the resumed run drops the unfinished read, notes it as `effect_retracted`, and sends it again. This changes behavior for a run whose server was killed or whose claim lapsed while one of these calls was out: it now completes, and the lost call is sent a second time. An `llm` request lost that way still counts once at its hold, beside the cost of the one sent again. A call to any other tool (a write) is still refused until reconciled, and a call that completed is never retracted.
