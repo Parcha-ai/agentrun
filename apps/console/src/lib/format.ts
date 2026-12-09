@@ -186,7 +186,10 @@ export function capDollars(usd: number): string {
 export type LinkedFiles = { paths: readonly string[]; from?: string; images?: false;
   /** A run file's URL on its file route (client.ts fileUrl), for the files the Markdown embeds (`![title](path)`): an
    *  image draws from it, a video or a sound plays from it. Absent: an embedded run file opens in the viewer instead. */
-  url?: (path: string) => string | undefined };
+  url?: (path: string) => string | undefined;
+  /** The run's main artifact's file, drawn above the report (ArtifactView): the report's own embed of it is left out,
+   *  so it is never shown twice. */
+  shown?: string };
 
 /** The run file a relative link names, resolved from `from` as a browser would (./, ../, %20; no query or fragment), or
  *  null when it names none (a link no URL parser takes included). A path from the root (/x) is the server's, never a run
@@ -224,6 +227,7 @@ export function markdown(text: string, files?: LinkedFiles): string {
   if (files && files.images !== false) for (const img of [...body.querySelectorAll("img[src]")]) {
     const path = runFile(img.getAttribute("src")!.trim(), files);
     if (!path) continue;
+    if (path === files.shown) { img.remove(); continue; }
     const alt = img.getAttribute("alt") ?? "";
     const kind = embedKind(path);
     const url = files.url?.(path);

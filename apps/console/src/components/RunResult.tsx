@@ -36,8 +36,11 @@ type RunResultProps = { run: Run; rows: TimelineRow[]; files?: RunFile[]; onOpen
 
 /** The run's report: its answer as RunResult says, without its main artifact. */
 function RunReport({ run, rows, files = [], onOpen, schema, shared = false, fileUrl }: RunResultProps) {
+  // The main artifact's file, when it is drawn above the report (RunResult): never drawn again inside it.
+  const main = run.status === "completed" ? run.result?.artifact?.main : undefined;
+  const shownPath = main && main.kind !== "report" && fileUrl && !shared ? main.path : undefined;
   const answer = run.result?.final_answer ?? rows.findLast((r) => r.kind === "final_answer")?.text ?? null;
-  const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}), ...(fileUrl && !shared ? { url: fileUrl } : {}) } : undefined;
+  const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}), ...(fileUrl && !shared ? { url: fileUrl } : {}), ...(shownPath !== undefined ? { shown: shownPath } : {}) } : undefined;
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const output = run.result?.output;
   // The answer as the model wrote it, cut at its output limit: said under it, never written into it.

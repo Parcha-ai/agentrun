@@ -119,6 +119,13 @@ describe("RunResult's main artifact", () => {
     expect(html.indexOf("data-testid=\"main-artifact\"")).toBeLessThan(html.indexOf("The cut is ready."));
   });
 
+  it("a report that embeds the main file shows it once: above the report, never again inside it", () => {
+    const run = completed({ main: { kind: "video", path: "media/launch.mp4", field: "video_path", title: "Launch video" }, embeds: ["media/launch.mp4"], problem: null }, "![Launch video](media/launch.mp4)\n\nThe script.");
+    const html = renderToStaticMarkup(<RunResult run={run} rows={[]} files={files} onOpen={() => {}} fileUrl={fileUrl} />);
+    expect(html.match(/<video/g)).toHaveLength(1);
+    expect(html).toContain("The script.");
+  });
+
   it("a problem says why, and no file is drawn in its place", () => {
     const run = completed({ main: null, embeds: [], problem: { code: "missing", field: "video_path", path: "media/launch.mp4" } });
     const html = renderToStaticMarkup(<RunResult run={run} rows={[]} files={files} fileUrl={fileUrl} />);

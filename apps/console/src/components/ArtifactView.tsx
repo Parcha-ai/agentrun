@@ -76,11 +76,17 @@ export function PdfView({ src, title }: { src: string; title: string }) {
   useEffect(() => {
     let made: string | undefined;
     let live = true;
-    fetch(src, { credentials: "same-origin" })
+    // Closed before its bytes came: the read is stopped, and nothing it would have made is kept.
+    const stop = new AbortController();
+    fetch(src, { credentials: "same-origin", signal: stop.signal })
       .then((answer) => (answer.ok ? answer.arrayBuffer() : Promise.reject(new Error(String(answer.status)))))
-      .then((buffer) => { made = URL.createObjectURL(new Blob([buffer], { type: "application/pdf" })); if (live) setUrl(made); })
+      .then((buffer) => {
+        if (!live) return;
+        made = URL.createObjectURL(new Blob([buffer], { type: "application/pdf" }));
+        setUrl(made);
+      })
       .catch(() => live && setFailed(true));
-    return () => { live = false; if (made) URL.revokeObjectURL(made); };
+    return () => { live = false; stop.abort(); if (made) URL.revokeObjectURL(made); };
   }, [src]);
   if (failed) return <p className="font-mono text-body text-muted-foreground">This PDF could not be read. Download it to open it.</p>;
   if (url === null) return <p className="font-mono text-body text-muted-foreground">Loading the PDF...</p>;
