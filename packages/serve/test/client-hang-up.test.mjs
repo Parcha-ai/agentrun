@@ -116,7 +116,8 @@ test("a client that hangs up mid-body is no fault: no stack, no Sentry issue, no
   });
   assert.equal(one, "", "nothing is written to a client that went");
   await until(() => closedLines("/v2/files").length === 1 || undefined, "the request line of the hung-up upload");
-  assert.deepEqual(await namesIn(uploads), [], "no file and no temp file is left");
+  // The line says the client went; the upload's cleanup ends on its own time.
+  await until(async () => (await namesIn(uploads)).length === 0 || undefined, "no file and no temp file is left");
 
   // PUT /v2/files/{file_id}, a reserved file's bytes (Uploads.receive): the file stays pending, its temp file gone.
   const made = await server.api("POST", "/files", { path: "y.bin", size_bytes: 1_000_000 });
@@ -132,7 +133,7 @@ test("a client that hangs up mid-body is no fault: no stack, no Sentry issue, no
   });
   assert.equal(put, "");
   await until(() => closedLines(`/v2/files/${id}`).length === 1 || undefined, "the request line of the hung-up PUT");
-  assert.deepEqual((await namesIn(join(uploads, id))).filter((name) => name !== "file.json"), [], "no bytes and no temp file is left");
+  await until(async () => (await namesIn(join(uploads, id))).every((name) => name === "file.json") || undefined, "no bytes and no temp file is left");
   const pending = await server.api("GET", `/files/${id}`);
   assert.equal(pending.body.status, "pending", JSON.stringify(pending.body));
 
