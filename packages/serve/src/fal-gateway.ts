@@ -474,7 +474,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     // price (find): it is priced as any model is there, at the operator's price where its list names one, else at fal's
     // price for its input (liveQuote), and a job whose price can't be worked out is refused unsent. Direct, where the
     // server pays fal on its own key, only the agent's models make jobs.
-    const found = deps.route !== "direct" && deps.find ? await deps.find(model, deps.signal) : undefined;
+    // A job made before is collected by its request_id with no lookup: the gateway answers only for this key's own jobs,
+    // and a catalog that fails then must not keep a paid result from its run.
+    const collecting = given.request_id !== undefined && deps.route !== "direct" && deps.find !== undefined;
+    const found = collecting ? ({ found: true } as const) : deps.route !== "direct" && deps.find ? await deps.find(model, deps.signal) : undefined;
     if (found === undefined) {
       return { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
     }

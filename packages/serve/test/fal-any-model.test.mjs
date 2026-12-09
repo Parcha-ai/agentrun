@@ -132,3 +132,16 @@ test("the tool tells the model a found model makes a job on the gateway, and onl
   assert.match(falDescription([], "direct"), /a model found makes a job only once this agent's fal models name it/);
   assert.match(falDescription([], "direct"), /none: this agent lists no fal models, so every call is refused/);
 });
+
+test("gateway: a job made before of a model the agent does not list is collected by its request_id with no catalog lookup", async () => {
+  const base = baseOf();
+  const gw = net(taken(base));
+  let asked = 0;
+  const book = ledger();
+  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models: [], find: async () => ((asked += 1), { why: "fal's catalog could not be read to look it up (busy)" }) };
+  const done = await bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, request_id: REQ }, deps));
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(asked, 0, "the catalog is not asked to collect a paid job");
+  assert.equal(book.admits.length, 0, "collecting books nothing");
+  assert.ok(!gw.calls.some((call) => call.startsWith("POST ")), "nothing submitted");
+});
