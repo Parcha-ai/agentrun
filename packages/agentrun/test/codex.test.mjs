@@ -49,8 +49,10 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [] };
+  // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
+  const held = [];
   let status = "queued";
   const server = createServer(async (req, res) => {
     let body = "";
@@ -62,6 +64,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
     // A server still opening its store answers 503 (a restart's first seconds).
+    // A server that answers nothing more once the session closed for the run's end (one restarting, say).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterEnd && seen.endFrames) return void held.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
     seen.other.push(`${req.method} ${req.url}`);
@@ -82,6 +86,13 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     socket.once("end", () => (session.ended = true));
     socket.once("error", () => (session.reset = true));
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    // `runEndedAfterMs`: the session closed as a person's stop ends the run (the server's close frame, 1000 "the run
+    // ended"), while the run's read still says it goes on (its runner still letting go of its sandbox).
+    if (runEndedAfterMs !== undefined) {
+      const reason = Buffer.from("the run ended");
+      setTimeout(() => (seen.endFrames = (seen.endFrames ?? 0) + 1, socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason]))), runEndedAfterMs);
+      return void socket.on("data", () => {});
+    }
     // `thread`: a session that answers the TUI's first request (id 0) with that thread, as Codex's app server does.
     if (thread === undefined) return socket.pipe(socket);
     socket.once("data", () => {
@@ -91,7 +102,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => server.close());
+  t.after(() => (held.forEach((res) => res.destroy()), server.close()));
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, end: () => void (status = "cancelled") };
 }
 
@@ -240,6 +251,35 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   assert.equal(out.code, 0, out.err);
   assert.match(out.err, /run run-7 ended \(cancelled\)/);
   assert.deepEqual(seen.other, []);
+});
+
+for (const readsHangAfterEnd of [false, true]) test(`a person's stop of the run closes the TUI as soon as the server closes its session for it, before the run reads ended (its runner still letting go)${readsHangAfterEnd ? ", and a read of the run that never answers holds nothing" : ""}`, { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-ended");
+  const { seen, base } = await standIn(t, { readyAfter: 0, runEndedAfterMs: 1_000, readsHangAfterEnd });
+  // A codex that stays attached, as Codex does (it tries to reconnect), until it is told to go.
+  const codex = join(dir, "codex");
+  writeFileSync(codex, `#!/usr/bin/env node
+import { connect } from "node:net";
+const args = process.argv.slice(2);
+const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
+const dial = () => {
+  const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
+  c.on("error", () => {});
+  c.on("close", () => setTimeout(dial, 200));
+};
+dial();
+// Gone by itself later than the CLI should have ended it: a run that is never ended fails, never hangs.
+setTimeout(() => process.exit(9), 12_000);
+process.on("SIGTERM", () => process.exit(143));
+`);
+  chmodSync(codex, 0o755);
+  const started = Date.now();
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 20_000 });
+  assert.equal(out.code, 0, out.err);
+  assert.ok(seen.endFrames >= 1, "the server closed the session for the run's end");
+  assert.ok(Date.now() - started < 8_000, `ended at the server's close, not at a read of the run: ${Date.now() - started} ms`);
+  assert.match(out.err, /agentrun codex: run run-7 ended: its Codex session with it\n/);
+  assert.doesNotMatch(out.err, /session goes on/);
 });
 
 // The agent is the project: in a checkout whose origin is on GitHub, `agentrun codex` runs the agent bound to that repo
@@ -582,12 +622,15 @@ setTimeout(() => {
 `;
 
 /** The CLI run in a tmux pane of `columns` x `rows`, after a line of the shell's own: the pane's whole text (its
- *  scrollback too, wrapped lines joined) once the CLI has exited, and its exit code. */
-async function inTmux(t, dir, env, args, { columns = 100, rows = 30 } = {}) {
+ *  scrollback too, wrapped lines joined) once the CLI has exited, and its exit code. `tty`: the terminal's mode
+ *  (`stty -g`) as the shell had it before the CLI and after it (`before`, `after`), and whether the pane is left on its
+ *  alternate screen (`alt`). */
+async function inTmux(t, dir, env, args, { columns = 100, rows = 30, tty = false } = {}) {
   const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
   const script = join(dir, "run.sh");
   const exports = Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}`);
-  writeFileSync(script, ["unset TMUX", ...exports, "printf 'BEFORE-MARK\\n'", `${quote(process.execPath)} ${quote(new URL("../bin/agentrun.mjs", import.meta.url).pathname)} ${args.map(quote).join(" ")}`, 'echo "CLI-EXIT=$?"', "sleep 60", ""].join("\n"));
+  const modes = (when) => (tty ? [`stty -g > ${quote(join(dir, `stty.${when}`))}`] : []);
+  writeFileSync(script, ["unset TMUX", ...exports, "printf 'BEFORE-MARK\\n'", ...modes("before"), `${quote(process.execPath)} ${quote(new URL("../bin/agentrun.mjs", import.meta.url).pathname)} ${args.map(quote).join(" ")}`, "code=$?", ...modes("after"), 'echo "CLI-EXIT=$code"', "sleep 60", ""].join("\n"));
   const socket = `agentrun-test-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   const tmux = (...rest) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...rest], { encoding: "utf8" });
   tmux("new-session", "-d", "-x", String(columns), "-y", String(rows), "-s", "t", `sh ${quote(script)}`);
@@ -600,7 +643,11 @@ async function inTmux(t, dir, env, args, { columns = 100, rows = 30 } = {}) {
   for (;;) {
     const text = tmux("capture-pane", "-p", "-J", "-S", "-", "-t", "t");
     const exit = /CLI-EXIT=(\d+)/.exec(text);
-    if (exit) return { text, code: Number(exit[1]) };
+    if (exit && !tty) return { text, code: Number(exit[1]) };
+    if (exit) {
+      const read = (when) => readFileSync(join(dir, `stty.${when}`), "utf8").trim();
+      return { text, code: Number(exit[1]), before: read("before"), after: read("after"), alt: tmux("display-message", "-p", "-t", "t", "#{alternate_on}").trim() === "1" };
+    }
     if (Date.now() > end) throw new Error(`the CLI never exited in tmux:\n${text}`);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -653,6 +700,59 @@ test("a summary longer than the room kept for it, a Codex that fails before draw
   const ownHome = await inTmux(t, dir, { ...env, AGENTRUN_CODEX_HOME: own }, args);
   assert.equal(ownHome.code, 0, ownHome.text);
   assert.match(ownHome.text, /INLINE-TRANSCRIPT/, `a TUI drawn inline under the person's own Codex home keeps its transcript:\n${ownHome.text}`);
+});
+
+test("the run's end while the TUI is on a terminal: the Codex closed for it, which puts nothing back (its own screen, a raw tty), leaves the shell as it was", { skip: !TMUX && "no tmux on this machine", timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-end-terminal");
+  const { base, end } = await standIn(t, { readyAfter: 0 });
+  // As Codex 0.172 does when a signal ends it (SIGTERM, SIGHUP or SIGINT alike): its own screen, its keyboard and
+  // bracketed paste modes and its raw tty are left as they were.
+  const codex = join(dir, "codex");
+  writeFileSync(codex, "#!/bin/sh\nprintf '\\033[?1049h\\033[>1u\\033[?2004h\\033[H\\033[2JCODEX-RAW-SCREEN\\r\\n'\nstty raw -echo\nexec sleep 600\n");
+  chmodSync(codex, 0o755);
+  setTimeout(end, 1_500);
+  const { text, code, before, after, alt } = await inTmux(t, dir, { ...base0, AGENTRUN_API_KEY: TOKEN, TERM: "xterm-256color" }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { tty: true });
+  assert.equal(code, 0, text);
+  assert.equal(alt, false, `the pane is back on its own screen:\n${text}`);
+  assert.equal(after, before, "the tty's mode is the shell's again, not Codex's raw one");
+  assert.match(text, /BEFORE-MARK/, `what was on the screen before stays:\n${text}`);
+  assert.match(text, /\nagentrun codex: run run-7 ended \(cancelled\): its Codex session with it\n/, `the CLI's line on a line of its own:\n${text}`);
+});
+
+test("the server's close for the run's end (1000, \"the run ended\") is read however its bytes are cut; a session that stopped while the run goes on (1001), or text, is not the run's end", async () => {
+  const { runEndTap } = await import("../lib/codex.mjs");
+  const close = (code, reason) => Buffer.concat([Buffer.from([0x88, 2 + Buffer.byteLength(reason), code >> 8, code & 0xff]), Buffer.from(reason)]);
+  const text = (words) => Buffer.concat([Buffer.from([0x81, Buffer.byteLength(words)]), Buffer.from(words)]);
+  const head = Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  const ends = (...chunks) => {
+    let n = 0;
+    const read = runEndTap(() => (n += 1));
+    for (const chunk of chunks) read(chunk);
+    return n;
+  };
+  const whole = Buffer.concat([head, text('{"method":"turn/started"}'), close(1000, "the run ended")]);
+  assert.equal(ends(whole), 1);
+  assert.equal(ends(...[...whole].map((byte) => Buffer.from([byte]))), 1, "a byte at a time");
+  assert.equal(ends(Buffer.concat([head, close(1001, "the session stopped")])), 0, "a park or a runner's stop: the TUI attaches again");
+  assert.equal(ends(Buffer.concat([head, close(1000, "")])), 0, "a close for another reason");
+  assert.equal(ends(Buffer.concat([head, text("the run ended")])), 0);
+  assert.equal(ends(Buffer.from("not a handshake at all")), 0);
+});
+
+test("the terminal kept for a Codex a signal ends: its tty mode read before, put back after, and its screen's modes undone; nothing off a terminal", async () => {
+  const { keptTerminal } = await import("../lib/codex.mjs");
+  const calls = [];
+  let written = "";
+  const out = { write: (bytes) => void (written += bytes) };
+  const run = (program, argv) => (calls.push([program, ...argv]), { status: 0, stdout: "500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0\n" });
+  assert.equal(keptTerminal(out, { isTTY: false }, run), undefined);
+  assert.deepEqual(calls, [], "no stty off a terminal");
+  const kept = keptTerminal(out, { isTTY: true }, run);
+  assert.deepEqual(calls, [["stty", "-g"]]);
+  kept.restore();
+  assert.deepEqual(calls.at(-1), ["stty", "500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0"]);
+  assert.ok(written.indexOf("\x1b[<u") < written.indexOf("\x1b[?1049l"), "the keyboard flags on Codex's screen popped before it is left");
+  for (const mode of ["\x1b[?1049l", "\x1b[?25h", "\x1b[?2004l", "\x1b[?1000l", "\x1b[?1006l", "\x1b[0m"]) assert.ok(written.includes(mode), JSON.stringify(mode));
 });
 
 test("the TUI's config puts Codex on its own screen: the person's [tui] table kept, their alternate_screen replaced", async () => {
