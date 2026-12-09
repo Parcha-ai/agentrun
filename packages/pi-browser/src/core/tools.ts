@@ -515,30 +515,50 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const budget = plan ? { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Number.POSITIVE_INFINITY } : undefined;
         let url: string | undefined;
         const taken: Array<{ shot: BudgetedScreenshot; receipt: Receipt; saved?: SaveOutcome }> = [];
+        // A tile after the first that cannot be taken (the call was cancelled, or its capture, filing or save threw) ends
+        // the tiles there: the answer reports the tiles already taken and saved, and says where it stopped. The first
+        // capture's failure is the call's failure, since nothing was taken.
+        let stopped: { n: number; why: string } | undefined;
         for (const [i, part] of parts.entries()) {
-          const shot = await captureWithinBudget(capture, part.options, budget);
-          url ??= pageUrl(call, await s.driver.url());
-          const bytes = Buffer.from(shot.data, "base64");
-          const receipt = await file(s, call, { tool: "screenshot", args: part.args, status: "ok", facts: { final_url: url }, body: bytes, ext: shot.size.type === "png" ? "png" : "jpg" });
-          const saved = plan && write ? await saveCapture({ path: parts.length === 1 ? plan.path : numbered(plan.path, i + 1), format: plan.format }, shot.size.type, bytes, write) : undefined;
-          taken.push({ shot, receipt, ...(saved ? { saved } : {}) });
+          if (i > 0 && call.signal?.aborted) { stopped = { n: i + 1, why: "the call was cancelled" }; break; }
+          try {
+            const shot = await captureWithinBudget(capture, part.options, budget);
+            url ??= pageUrl(call, await s.driver.url());
+            const bytes = Buffer.from(shot.data, "base64");
+            const receipt = await file(s, call, { tool: "screenshot", args: part.args, status: "ok", facts: { final_url: url }, body: bytes, ext: shot.size.type === "png" ? "png" : "jpg" });
+            const saved = plan && write ? await saveCapture({ path: parts.length === 1 ? plan.path : numbered(plan.path, i + 1), format: plan.format }, shot.size.type, bytes, write) : undefined;
+            taken.push({ shot, receipt, ...(saved ? { saved } : {}) });
+          } catch (error) {
+            if (i === 0) throw error;
+            stopped = { n: i + 1, why: call.redact(error instanceof Error ? error.message : String(error)) };
+            break;
+          }
         }
         // The image the model sees: the first capture, or, when it is a saved file over the size budget, the same region
-        // taken again within it (and filed, so the image seen has its receipt too).
+        // taken again within it (and filed, so the image seen has its receipt too). Its failure names the files already
+        // saved, so a failed answer never hides a saved one.
         let shown = taken[0]!;
         if (Buffer.byteLength(shown.shot.data, "utf8") > SCREENSHOT_MAX_BASE64_BYTES) {
-          const shot = await captureWithinBudget(capture, { ...parts[0]!.options, type: "jpeg", quality: 40 });
-          const receipt = await file(s, call, { tool: "screenshot", args: { ...parts[0]!.args, shown: true }, status: "ok", facts: { final_url: url! }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
-          shown = { shot, receipt };
+          try {
+            const shot = await captureWithinBudget(capture, { ...parts[0]!.options, type: "jpeg", quality: 40 });
+            const receipt = await file(s, call, { tool: "screenshot", args: { ...parts[0]!.args, shown: true }, status: "ok", facts: { final_url: url! }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
+            shown = { shot, receipt };
+          } catch (error) {
+            const savedPaths = taken.flatMap((t) => (t.saved?.saved ? [t.saved.path] : []));
+            if (!savedPaths.length || !(error instanceof Error)) throw error;
+            error.message = `${error.message} The capture was saved before this failure: ${savedPaths.join(", ")}.`;
+            throw error;
+          }
         }
         const shot = shown.shot;
         const lines: Array<string | undefined | null | false> = [news, `url: ${url}`, `evidence: ${[...taken, ...(shown === taken[0] ? [] : [shown])].map((t) => t.receipt.path ?? "(not filed)").join(", ")}`];
         if (tiles) {
-          const n = tiles.tiles.length;
+          const n = taken.length;
           const device = (edge: number) => Math.round(edge * tiles.page.scale);
           const first = taken[0]!.shot.size;
           lines.push(`tiles: the full page (${device(tiles.page.width)}x${device(tiles.page.height)}) is over the 2,000 px long edge budget, so it was captured from the top as ${n} tile${n === 1 ? "" : "s"}, each the page's full width and up to ${tiles.step} CSS px of its height (tile 1 is ${first.width}x${first.height}); the image here is tile 1 (y 0 to ${tiles.tiles[0]!.height})`);
-          if (tiles.cutAt !== null) lines.push(`cut off: the page is ${tiles.page.height} CSS px high, and only its first ${n} tiles were captured, down to y ${tiles.cutAt}. For the rest, scroll down past y ${tiles.cutAt} with run and take another screenshot.`);
+          if (stopped) lines.push(`stopped: tile ${stopped.n} of ${tiles.tiles.length} was not taken (${stopped.why}), so only the ${n} tile${n === 1 ? "" : "s"} above ${n === 1 ? "was" : "were"} captured, down to y ${tiles.tiles[n - 1]!.y + tiles.tiles[n - 1]!.height}.`);
+          else if (tiles.cutAt !== null) lines.push(`cut off: the page is ${tiles.page.height} CSS px high, and only its first ${n} tiles were captured, down to y ${tiles.cutAt}. For the rest, scroll down past y ${tiles.cutAt} with run and take another screenshot.`);
         } else {
           const first = shot.adjusted?.first;
           const over = shot.adjusted?.why === "long_edge" ? "was over the 2,000 px long edge budget" : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
@@ -551,7 +571,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         else lines.push(write ? NOT_SAVED_PASS_SAVE_AS : NOT_SAVED_NO_WORKSPACE);
         const media = { kind: "screenshot", path: shown.receipt.bodyPath, mime: shot.mimeType, bytes: Buffer.from(shot.data, "base64").byteLength, width: shot.size.width, height: shot.size.height, ...(region ? { clip: region.clip, ...region.of } : {}), ...(tiles ? { tile: 1, tiles: tiles.tiles.length } : {}), ...(ask ? { ask } : {}) };
         const tileRows = tiles && taken.map((t, i) => ({ y: tiles.tiles[i]!.y, height: tiles.tiles[i]!.height, width: t.shot.size.width, image_height: t.shot.size.height, mime: t.shot.mimeType, evidence: t.receipt.path, path: t.receipt.bodyPath, sha256: t.receipt.sha256, ...(t.saved ? { save_as: t.saved } : {}) }));
-        const details = { evidence: shown.receipt.path, sha256: shown.receipt.sha256, media, ...(tiles && tileRows ? { tiles: tileRows, ...(tiles.cutAt !== null ? { cut_at: tiles.cutAt } : {}) } : taken[0]!.saved ? { save_as: taken[0]!.saved } : {}) };
+        const details = { evidence: shown.receipt.path, sha256: shown.receipt.sha256, media, ...(tiles && tileRows ? { tiles: tileRows, ...(stopped ? { stopped: { tile: stopped.n, why: stopped.why } } : tiles.cutAt !== null ? { cut_at: tiles.cutAt } : {}) } : taken[0]!.saved ? { save_as: taken[0]!.saved } : {}) };
         return { content: [{ type: "text", text: lines.filter(Boolean).join("\n") }, { type: "image", data: shot.data, mimeType: shot.mimeType }], details };
       });
     },

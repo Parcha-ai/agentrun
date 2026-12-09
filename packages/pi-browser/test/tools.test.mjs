@@ -1800,6 +1800,31 @@ test("screenshot of a page longer than the tile cap captures the first 16 tiles 
   assert.equal(run.seen[0].details.cut_at, 32_000);
 });
 
+test("screenshot of tiles whose fourth capture fails keeps the three tiles taken and saved, and says where it stopped", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = tall(15_600);
+  let shots = 0;
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => { shots += 1; if (shots === 4) throw new Error("the tab crashed"); return d.screenshot(options); } }; };
+  const run = await session(t, [["screenshot", { fullPage: true, save_as: "page.png" }]], { workspace, backend, driver });
+  assert.equal(run.seen[0].isError, false, run.texts[0]);
+  assert.deepEqual(tree(workspace), ["page-1.png", "page-2.png", "page-3.png"]);
+  assert.match(run.texts[0], /\nstopped: tile 4 of 8 was not taken \(the tab crashed\), so only the 3 tiles above were captured, down to y 6000\.\n/);
+  assert.match(run.texts[0], /\nsaved: page-1\.png\nsaved: page-2\.png\nsaved: page-3\.png$/);
+  assert.deepEqual(run.seen[0].details.stopped, { tile: 4, why: "the tab crashed" });
+  assert.equal(run.seen[0].details.tiles.length, 3);
+});
+
+test("screenshot save_as whose shown-image retake fails names the file already saved in its failure", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
+  const heavy = (image) => ({ ...image, data: Buffer.concat([Buffer.from(image.data, "base64"), Buffer.alloc(800_000)]).toString("base64") });
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => { if (options?.type === "jpeg") throw new Error("the tab crashed"); return heavy(await d.screenshot(options)); } }; };
+  const run = await session(t, [["screenshot", { save_as: "home.png" }]], { workspace, backend, driver });
+  assert.equal(run.seen[0].isError, true);
+  assert.deepEqual(tree(workspace), ["home.png"]);
+  assert.match(run.texts[0], /The capture was saved before this failure: home\.png\./);
+});
+
 test("screenshot with no save_as writes nothing into the workspace and says plainly it is not in your files", async (t) => {
   const { workspace } = saveRig(t);
   const run = await session(t, [["screenshot", {}], ["screenshot", { fullPage: true }]], { workspace, backend: tall(15_600) });
