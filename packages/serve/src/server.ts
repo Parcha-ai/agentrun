@@ -8621,14 +8621,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const by: Record<string, string> = byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {};
         log(logLine("request", { method, path, status: res.statusCode, ms: Math.round(performance.now() - started), ...by, ...requestLevel(res.statusCode) }));
       });
+      // A client that left before its answer began, while its body came in or while it waited (its own timeout): its line
+      // says so, with how long it waited. A stream's client leaves after its answer began, and a stop closes every
+      // connection itself: neither is one.
+      res.once("close", () => {
+        if (!res.headersSent && !stopping.signal.aborted) log(logLine("request", { method, path, closed: "client", ms: Math.round(performance.now() - started) }));
+      });
     }
     const fail = (error: unknown) => {
       // A client that hung up before its body was read to its end (agents.ts clientGone, GREP-3KW): no fault, so no stack
-      // and no Sentry issue, and no answer, which would go nowhere. One request line says the client closed it.
-      if (clientGone(error, req)) {
-        if (log && !quiet) log(logLine("request", { method: req.method ?? "GET", path: (req.url ?? "/").split("?")[0]!, closed: "client" }));
-        return void res.destroy();
-      }
+      // and no Sentry issue, and no answer, which would go nowhere. Its request line says the client closed it (above).
+      if (clientGone(error, req)) return void res.destroy();
       if (res.headersSent) return void res.end();
       // A request cut before its body was read (push-handler.ts readCapped): its socket goes once the answer is out.
       if (error instanceof HookCut) res.once("finish", () => req.socket.destroy());
