@@ -158,25 +158,45 @@ function invocationStore(runtime: WorkflowInvocation["runtime"], context: Contex
  *  One entry per run key and task, shared by every waiter of that task and by the invocation that fails. It is kept
  *  while a wait holds it, so a run that ended (or whose waits ended) leaves none; a failed one stays, so a later wait
  *  on the task fails too, until a start reaches the task again. */
-type Uncommitted = { promise: Promise<never>; fail(error: unknown): void; failed: boolean; waits: number };
+type Uncommitted = { promise: Promise<never>; reject(error: unknown): void; failed: boolean; waits: number };
 const uncommitted = new Map<string, Uncommitted>();
 const uncommittedId = (key: string, taskId: unknown) => JSON.stringify([key, taskId]);
-const uncommittedOf = (key: string, taskId: unknown) => {
-  const id = uncommittedId(key, taskId);
+const uncommittedOf = (id: string) => {
   let entry = uncommitted.get(id);
   if (!entry) {
     let reject!: (error: unknown) => void;
     const promise = new Promise<never>((_, fail) => { reject = fail; });
     promise.catch(() => undefined);
-    const made: Uncommitted = { promise, failed: false, waits: 0, fail: (error) => { made.failed = true; reject(error); } };
-    entry = made;
+    entry = { promise, reject, failed: false, waits: 0 };
     uncommitted.set(id, entry);
   }
   return entry;
 };
+type FailureEvent = { type: "wait_begin" } | { type: "wait_end"; entry: Uncommitted } | { type: "fail"; error: unknown } | { type: "new_start" };
+const moveFailure = (id: string, event: FailureEvent): Uncommitted | undefined => {
+  const current = uncommitted.get(id);
+  if (event.type === "new_start") { if (current?.failed) uncommitted.delete(id); return; }
+  if (event.type === "wait_end") {
+    event.entry.waits -= 1;
+    if (event.entry.waits === 0 && !event.entry.failed && current === event.entry) uncommitted.delete(id);
+    return event.entry;
+  }
+  const entry = current ?? uncommittedOf(id);
+  if (event.type === "wait_begin") entry.waits += 1;
+  else { entry.failed = true; entry.reject(event.error); }
+  return entry;
+};
 
 /** Runs where this process holds them, by key: the driver a pause is handed to, and when the run ended. */
-const live = new Map<string, { driver: RecoveryDriver; ended: Promise<void> }>();
+type LiveEntry = { driver: RecoveryDriver; ended: Promise<void>; state: "running" | "paused" };
+const live = new Map<string, LiveEntry>();
+type LiveEvent = { type: "opened"; entry: LiveEntry } | { type: "finished"; entry: LiveEntry; paused: boolean } | { type: "invocation_closed"; entry: LiveEntry };
+const moveLive = (key: string, event: LiveEvent): void => {
+  if (event.type === "opened") { live.set(key, event.entry); return; }
+  if (live.get(key) !== event.entry) return;
+  if (event.type === "finished" && event.paused) event.entry.state = "paused";
+  else live.delete(key);
+};
 
 /** The task definition, the extension that carries it, and the host's three operations on a run. */
 export function createWorkflowExtension(host: WorkflowTaskHost): {
@@ -214,7 +234,7 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
          *  own failure, or the refusal. */
         const commitEnd = async (outcome: NextOutcome, cause?: unknown) => {
           try { await runtime.commit(() => ({ status: "terminal", outcome }), context); }
-          catch (error) { if (!runtime.signal.aborted) uncommittedOf(key, task.id).fail(cause ?? error); throw error; }
+          catch (error) { if (!runtime.signal.aborted) moveFailure(uncommittedId(key, task.id), { type: "fail", error: cause ?? error }); throw error; }
         };
         /** The invocation ends when the host closes the Harness, and the task stays pending. */
         const untilClosed = () => new Promise<void>((resolve) => { if (runtime.signal.aborted) resolve(); else runtime.signal.addEventListener("abort", () => resolve(), { once: true }); });
@@ -225,7 +245,7 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
           // A run a later build stored in a schema this build does not know is left for that build: the task stays
           // pending, and this process's waiters get the refusal. Any other failure to open ends the run.
           if (codeOf(error) === "RECOVERY_SCHEMA_NEWER") {
-            uncommittedOf(key, task.id).fail(error);
+            moveFailure(uncommittedId(key, task.id), { type: "fail", error });
             await untilClosed();
             throw runtime.signal.reason;
           }
@@ -251,7 +271,8 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
           return;
         }
         let end!: () => void;
-        live.set(key, { driver, ended: new Promise<void>((resolve) => { end = resolve; }) });
+        const liveHere: LiveEntry = { driver, ended: new Promise<void>((resolve) => { end = resolve; }), state: "running" };
+        moveLive(key, { type: "opened", entry: liveHere });
         let outcome: NextOutcome | undefined;
         let cause: unknown;
         const ladder = host.escalated;
@@ -303,7 +324,7 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
           }
         } finally {
           // A paused run stays live here until its invocation ends, so a pause handed over meanwhile is answered.
-          if (!paused()) live.delete(key);
+          moveLive(key, { type: "finished", entry: liveHere, paused: paused() });
           await driver.close().catch(() => undefined);
           end();
         }
@@ -311,7 +332,7 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
           // The pause is in the journal once the driver's commits have landed; the task stays pending, and its
           // invocation ends when the host closes the Harness.
           await new Promise<void>((resolve) => { if (runtime.signal.aborted) resolve(); else runtime.signal.addEventListener("abort", () => resolve(), { once: true }); });
-          if (live.get(key)?.driver === driver) live.delete(key);
+          moveLive(key, { type: "invocation_closed", entry: liveHere });
           throw runtime.signal.reason;
         }
         await commitEnd(outcome, cause);
@@ -345,8 +366,8 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
   const handle = (harness: WorkflowCaller, key: string, taskId: TaskId<WorkflowResult>, started: WorkflowRun["started"]): WorkflowRun => ({
     key, taskId, started,
     wait: async (context) => {
-      const failure = uncommittedOf(key, taskId);
-      failure.waits += 1;
+      const id = uncommittedId(key, taskId);
+      const failure = moveFailure(id, { type: "wait_begin" })!;
       try {
         // Never on the caller's signal (durableWait): an abort while it registers rejects this wait, never one unhandled.
         const settled = await Promise.race([durableWait((at) => harness.waitForTask(taskId, at), context), failure.promise]);
@@ -357,9 +378,7 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
         throw storageError(error);
       } finally {
         // The last wait to end releases the entry, whether the task ended or the wait did; a failure keeps it.
-        failure.waits -= 1;
-        const id = uncommittedId(key, taskId);
-        if (failure.waits === 0 && !failure.failed && uncommitted.get(id) === failure) uncommitted.delete(id);
+        moveFailure(id, { type: "wait_end", entry: failure });
       }
     },
   });
@@ -405,8 +424,7 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
       }, context);
       // A failure an earlier invocation of this task left in this process is not this one's; one still awaited is kept,
       // so the waiters it has and the invocation that may yet fail share it.
-      const earlier = uncommittedId(request.key, taskId);
-      if (uncommitted.get(earlier)?.failed) uncommitted.delete(earlier);
+      moveFailure(uncommittedId(request.key, taskId), { type: "new_start" });
       if (stop?.action === "cancel" && started !== "settled") await harness.abortTask!(taskId as TaskId, context);
       harness.resume?.();
       return handle(harness, request.key, taskId as TaskId<WorkflowResult>, started);
