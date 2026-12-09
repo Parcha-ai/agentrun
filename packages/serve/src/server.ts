@@ -7057,7 +7057,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             // answers the same id, the firing's. Its launch secrets ride as a message's do.
             const mode = modeOf(run);
             const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
             );
             const { status, state } = await runStatusState(run.id);
             return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
