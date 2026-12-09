@@ -2790,7 +2790,11 @@ is used in its place.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
   run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read or worked out is refused unsent, never sent at a guess. For one more release the operator may still set
+  read or worked out is refused unsent, never sent at a guess. A model fal bills by its token usage (its pricing API
+  states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
+  from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
+  for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on
+  web or image search is refused unsent, as its searches can't be counted first. For one more release the operator may still set
   `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD of one job (`{"fal-ai/flux/schnell": 0.003}`), each above
   0 and at most 100: a model it names is held at that price, and a list that does not read refuses every job.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
