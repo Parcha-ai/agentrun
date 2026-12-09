@@ -242,16 +242,7 @@ async function answerCompactionAtCutRead(t, { rejectBooking = false } = {}) {
   const rejectBookingNow = Promise.withResolvers();
   const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
   return endedRun(t, {
-    answer: () => {
-      hooks.beforeBooking = async () => {
-        bookingStarted.resolve();
-        if (rejectBooking) {
-          await rejectBookingNow.promise;
-          throw new Error("forced booking fault at the cut-read barrier");
-        }
-      };
-      return new Promise((resolve) => (release = resolve));
-    },
+    answer: () => new Promise((resolve) => (release = resolve)),
     cap: 5,
     over: (spec) => ({
       ...shortBound(spec),
@@ -259,6 +250,15 @@ async function answerCompactionAtCutRead(t, { rejectBooking = false } = {}) {
       // The cut has read the bookings, the compaction not among them: it answers now, and its own booking begins (its
       // proxy sees the stream's end at once) before the cut goes on.
       endCutRead: async () => {
+        // The final answer has finished by the time its end reaches the cut. Install the shared hook here, immediately
+        // before releasing the only remaining request, so no earlier booking can satisfy this barrier.
+        hooks.beforeBooking = async () => {
+          bookingStarted.resolve();
+          if (rejectBooking) {
+            await rejectBookingNow.promise;
+            throw new Error("forced booking fault at the cut-read barrier");
+          }
+        };
         release();
         await bookingStarted.promise;
         // The cut's continuation is a microtask. Reject in the next turn, after that continuation has filtered this booking
