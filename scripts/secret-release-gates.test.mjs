@@ -55,7 +55,7 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["jwt", "slack-token", "webhook-secret", "url-password", "slack-app-token"]),
+  source: new Set(["slack-token", "webhook-secret", "url-password", "slack-app-token"]),
   archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
