@@ -1285,6 +1285,9 @@ __all__ = [
     "RunPlace2",
     "RunRecordingsItem",
     "RunResult",
+    "RunResultArtifact",
+    "RunResultArtifactMain",
+    "RunResultArtifactProblem",
     "RunResultCut",
     "RunReview",
     "RunSdk",
@@ -7305,12 +7308,37 @@ class _RunResultRequired(TypedDict):
 class RunResult(_RunResultRequired, total=False):
     output_error: str
     cut: RunResultCut
+    artifact: RunResultArtifact
 
 
 class RunResultCut(TypedDict):
     reason: Literal["output_limit"]
     output_tokens: int | None
     message: str
+
+
+class RunResultArtifact(TypedDict):
+    main: RunResultArtifactMain | None
+    embeds: list[str]
+    problem: RunResultArtifactProblem | None
+
+
+class _RunResultArtifactMainRequired(TypedDict):
+    kind: Literal["report", "html", "video", "audio", "image", "pdf", "slides", "file"]
+    field: str
+
+
+class RunResultArtifactMain(_RunResultArtifactMainRequired, total=False):
+    path: str
+    content_type: str
+    size_bytes: int
+    title: str
+
+
+class RunResultArtifactProblem(TypedDict):
+    code: Literal["unset", "outside_workspace", "input_file", "missing"]
+    field: str
+    path: str | None
 
 
 class RunSdk(TypedDict):
