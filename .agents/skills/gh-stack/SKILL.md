@@ -9,7 +9,7 @@ Use GitHub's native stack membership and actual PR base refs as authority. A sta
 is not native membership. This framework is adapted from a maintained
 gh-stack skill whose upstream metadata names github/gh-stack v0.1.0. Verify the installed CLI's version,
 help and implementation for the operation; the command's side effects vary by version.
-Use [ship](../ship/SKILL.md) for proof, approval and landing policy.
+Use [ship-pr](../ship-pr/SKILL.md) for proof, approval and landing policy.
 
 ## Inspect and own
 
@@ -21,7 +21,7 @@ need an explicit resolution, never silent removal. More than one parent/child or
 membership is a graph problem to resolve before mutation.
 
 The coordinator owns stack-wide changes and native membership. Workers own one PR and one
-isolated worktree, use `ship <PR> --to merge --prepare-only`, and report inherited defects
+isolated worktree, use `ship-pr <PR> --to merge --prepare-only`, and report inherited defects
 at their first owning layer. Do not switch checkouts under running tests or previews, erase
 another stack's tracking, or alter another writer's branch. Preserve unrelated dirty work.
 
@@ -53,7 +53,7 @@ revision returns to its maintainer for a new approval rather than silently disca
 Resolve from trunk upward. Read every file edited by both sides even on a clean textual
 rebase; check moved functions, test patch targets, duplicate helpers, generated files,
 dependency pins and model changes. Run affected tests against the actual combined result
-before any push and then each layer's full ship gate. A green top layer does not validate
+before any push, then gate each layer with ship-pr. A green top layer does not validate
 an invalid intermediate package split. Fix the earliest owning layer once and propagate it.
 
 Publish only authorized branches with explicit expected-SHA leases. A rejected lease means
@@ -64,7 +64,7 @@ when a lower member merges during the restack. Return current vectors to workers
 
 ## Queue submission
 
-Only the coordinator, after ship's complete approval flow, submits the gated ancestor
+Only the coordinator, after ship-pr's [approval mode](../ship-pr/references/approve.md), submits the gated ancestor
 closure. `gh pr merge` is not the native stack queue operation. Do not use `--admin`, a
 bypass, direct merge or a queue-less fallback.
 
@@ -88,7 +88,7 @@ Re-verify this capability for the installed/API version; unsupported or unverifi
 blocks submission. Never probe it with a mutating request before approval.
 
 The request has no caller-supplied expected-head vector: do not invent a CAS guarantee.
-Ship's approval flow binds reviews with `commit_id`, revalidates membership and the full
+Approval mode binds reviews with `commit_id`, revalidates membership and the full
 vector immediately before this request, requires stale-approval dismissal and current-head
 CI in live rules, prohibits author pushes after approval, and reconciles resulting queue
 heads. A changed revision requires fresh gates and consent. A transport timeout is an

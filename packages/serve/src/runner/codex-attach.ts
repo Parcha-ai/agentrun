@@ -37,7 +37,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -620,7 +620,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     await mkdir(tmp, { recursive: true, mode: 0o700 });
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
-    const isolation = await paneIsolation(jail, { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] });
+    const probe = { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const isolation = await holdNetwork(await paneIsolation(jail, probe), jail, probe);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
       program: binary,

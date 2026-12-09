@@ -16,7 +16,7 @@ export const FAL_MODEL_MAX_CHARS = 200;
  *  never `.` or `..`, and never a character that could end the path or turn it (`%`, `?`, `#`, `\`, a space, `:`). */
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-/** Why `id` is no fal model id the tool sends to the gateway on (the route `/fal-queue/<id>`), or undefined when it is one:
+/** Why `id` is no fal model id the tool sends to the gateway on (the route `/fal-submit/<id>`), or undefined when it is one:
  *  <owner>/<app>[/<path>], each segment SEGMENT, and no `requests` segment past the app's (that subtree is fal's request
  *  routes, which the tool builds itself). So no id can reach any route but its own model's, whatever an agent lists. */
 export function falModelIdIssue(id: unknown): string | undefined {

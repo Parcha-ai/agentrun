@@ -246,6 +246,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // Where the jail must hold, it held: tier A jails the CLI; tier B alone runs it unjailed (Claude Code needs /proc,
   // given with a uid of the pane's own alone), and says so. A failed probe would have thrown above.
   if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required") assert.ok(session.isolation.tier !== "none" || /this host gives tier B alone/.test(session.isolation.why ?? ""), `the jail holds here: ${JSON.stringify(session.isolation)}`);
+  // Run without the jail there, its network is held by the network-only jail (Landlock ABI 4 and a listener, which the
+  // tier B host has): its own ports on loopback alone.
+  if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required" && session.isolation.tier === "none") assert.deepEqual(session.isolation.network, { held: true }, JSON.stringify(session.isolation));
   assert.equal(handed.length, 1);
   assert.deepEqual(Object.keys(handed[0]).sort(), ["cli", "port", "token"]);
   assert.equal(handed[0].cli, "claude");
@@ -260,7 +263,10 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   };
   const term = person();
   const url = `ws://127.0.0.1:${handed[0].port}`;
-  const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  // Every terminal this test attaches ends with it, a failed assertion's included: an open one holds the file open.
+  const over = Promise.withResolvers();
+  t.after(() => over.resolve("test over"));
+  const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
   const screen = () => session.host.terminals()[0];
   try {
     await until(() => /accept edits on/.test(term.written), "Claude Code's prompt", 60_000);
@@ -335,7 +341,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.equal(resumed(first.pid), undefined, "the first terminal a new conversation");
   const attach = async (hello, until_) => {
     const view = person();
-    const done = runPtyPane({ url, token: handed[0].token, terminal: view, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const done = runPtyPane({ url, token: handed[0].token, terminal: view, hello, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
     await until(() => until_(view.written), "the terminal's screen", 60_000);
     view.type("\x1d");
     assert.equal((await done).left, "escape");
@@ -389,6 +395,8 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
   // The probe held: the stand-in said tier B, which a Claude pane runs without (it needs /proc, tier A alone), not a
   // failed probe, which would have thrown.
   assert.match(session.isolation.why ?? "", /this host gives tier B alone/, JSON.stringify(session.isolation));
+  // Without the jail, its network held: the stand-in's network-only jail answered its probe.
+  assert.deepEqual(session.isolation.network, { held: true }, JSON.stringify(session.isolation));
   assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the prefix is in place before any terminal starts");
 });
 

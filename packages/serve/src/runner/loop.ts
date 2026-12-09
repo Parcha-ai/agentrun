@@ -50,12 +50,23 @@ export const END_SIBLINGS_MS = PARK_SIBLINGS_MS;
 export const CUT_STEP_MS = 2_000;
 /** The most the end's patch (the run's cost and metrics, read from its journal and the store) may take before the end is
  *  written without them. Those reads queue behind every other run's on a busy store (eight runs ending at once took over
- *  2 s), and an end written without them leaves the run's cost and path unknown for good: so it waits as long as a
- *  stalled store, never a busy one, would hold it. Past it, the end says both are unknown (END_PATCH_UNKNOWN). */
+ *  2 s), and every reader of the stored cost holds a run whose end went on without them: so it waits as long as a stalled
+ *  store, never a busy one, would hold it. Past it, the end says both are unknown (END_PATCH_UNKNOWN), and its runner
+ *  reads them again after the end (END_REPAIR_DELAYS_MS, end-repair.ts). */
 export const END_PATCH_MS = 30_000;
 /** What an end whose patch was late or failed writes: its cost and metrics unknown (null), never left as an earlier end
- *  of the run stored them, never read as a run that cost $0 by the agent's own path. */
+ *  of the run stored them, never read as a run that cost $0 by the agent's own path. Unknown until its runner's repair
+ *  writes them (end-repair.ts), never $0 meanwhile. */
 export const END_PATCH_UNKNOWN = { costUsd: null, metrics: null } as const;
+/** The pauses before each read again of an end's cost and metrics that its end wrote unknown (EndRepair), from the end on:
+ *  a store that stalled past END_PATCH_MS answers again within seconds or minutes. Each read is bounded by END_PATCH_MS.
+ *  After the last, the repair gives up and says so (the run read's `cost.repair` `gave_up`, and a server log line). */
+export const END_REPAIR_DELAYS_MS: readonly number[] = [5_000, 15_000, 45_000, 120_000, 300_000, 600_000];
+/** How long an end's repair runs at most: its pauses, and after each a try of two bounded steps (its reads, made side by
+ *  side under one bound, then its write and its mark). One deadline for the whole repair (end-repair.ts): no read or
+ *  write of it is waited for past this, however its steps went. A repair still `pending` past it (its runner gone without
+ *  a restart) reads `gave_up` (store-view.ts). */
+export const endRepairMs = (delays: readonly number[] = END_REPAIR_DELAYS_MS): number => delays.reduce((sum, ms) => sum + ms + 2 * END_PATCH_MS, 0);
 /** What a loop's bound is armed on: the timer half of the runner's clock (RunnerOptions.clock). Every runner arms the real
  *  one (REAL_TIMER); a test's fires when its case says, so a stalled read is let go on an event, never after a real wait. */
 export interface BoundTimer {

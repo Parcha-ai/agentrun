@@ -2309,7 +2309,6 @@
   "scripts/release-version.test.mjs": 0,
   "scripts/release-website.test.mjs": 0.4,
   "scripts/release-workflow.test.mjs": 0,
-  "scripts/ship-gate.test.mjs": 0,
   "scripts/store-sql-guard.test.mjs": 0,
   "scripts/store-stray-files.test.mjs": 0,
   "scripts/stranger.test.mjs": 0,

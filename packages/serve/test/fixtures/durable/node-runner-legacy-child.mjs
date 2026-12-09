@@ -75,11 +75,6 @@ if (mode === 'legacy') {
   });
   registry.install(nodes.extension);
   harness = await Harness.open(await openNodeSqliteStorage(file), { models, registry }, ctx);
-  // Before pi resumes: each node the older build left unfinished gets its extension back under that build's name.
-  if (process.env.LEGACY !== 'none') {
-    const entry = await harness.snapshot(NodeIndex, SESSION, ctx);
-    registry.install(nodes.legacy({ extension: entry.extension, system: entry.system }));
-  }
   harness.resume();
   await sleep(400);
   say({ event: 'reached' });

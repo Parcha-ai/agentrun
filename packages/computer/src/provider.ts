@@ -1,5 +1,6 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
 import type { ArchilTakeOver } from "./mount-archil.js";
+import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
@@ -628,4 +629,16 @@ export interface ComputerProvider {
 	 * optional for every other.
 	 */
 	prepareImage?(context?: CallContext & { onWait?: (making: "build" | "pull", tag: string) => void }): Promise<Result<string>>;
+	/**
+	 * Builds a caller's image from `image` (image-spec.ts: FROM a registry ref, the env, each step) at the vendor, and
+	 * answers the image a create starts from (spec.image): the same spec answers the same image, built once (the vendor
+	 * keeps it by its digest's name, or dedups it by its definition). `onProgress` is told the build's progress in words,
+	 * where the vendor reads it out. A provider whose descriptor's images.builds is true has it.
+	 */
+	buildImage?(image: ImageSpec, context?: CallContext & { onProgress?: (words: string) => void }): Promise<Result<string>>;
+	/** Why buildImage builds no spec here (no builder, or machines that dial this server), in words; undefined where it
+	 *  does. No vendor call: what a caller holding a pin of an earlier build reads before it starts from that pin. */
+	buildRefusal?(): string | undefined;
+	/** Whether the vendor still holds `image`, one buildImage answered: false where it is gone. Where buildImage is. */
+	hasImage?(image: string, context?: CallContext): Promise<Result<boolean>>;
 }

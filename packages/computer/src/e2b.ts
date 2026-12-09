@@ -5,7 +5,8 @@
 // command as root. With connect "dial", create starts the box template's agentrun-dial once instead, and the machine
 // dials the server: no upload, no bridge. The rest of the computer is the shared machine-host adapter's (./hosted/provider.ts). Every SDK fact
 // used here is cited in the README's E2B section, from e2b@2.63.0 (dist/index.mjs) and e2b-dev/infra@ff3922213 (envd).
-import type { Sandbox, SandboxInfo, SandboxOpts } from "e2b";
+import type { Sandbox, SandboxInfo, SandboxOpts, Template } from "e2b";
+import { type ImageSpec, canonicalSpec, imageEnvStep } from "./image-spec.js";
 import { boxE2bTemplate } from "./box-image.js";
 import { E2B } from "./descriptors/e2b.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
@@ -44,6 +45,9 @@ export interface E2BConnectionOptions {
 /** The SDK's Sandbox class, the host's own `e2b` package's. Held as the SDK's type inside; the published type is `object`. */
 export type E2BSandboxClass = object;
 type SdkSandboxClass = typeof Sandbox;
+/** The SDK's Template, the host's own `e2b` package's, for a spec's build: held as the SDK's type inside, `object` published. */
+export type E2BTemplateClass = object;
+type SdkTemplate = typeof Template;
 
 /**
  * envd's Process.Start stream as exec reads it. A hand-typed slice: the SDK keeps Commands.rpc protected and exports
@@ -70,6 +74,8 @@ export interface E2BProviderOptions extends Omit<HostedOptions, "maxLifetimeMs">
 	apiKey: string;
 	/** The SDK's Sandbox class: the host's `e2b` package's. */
 	Sandbox: E2BSandboxClass;
+	/** The SDK's Template, which builds a caller's image from a spec (buildImage); none, and it builds none. */
+	Template?: E2BTemplateClass;
 	/**
 	 * E2B's domain, or that of a cloud that speaks E2B's API (serve's AGENTRUN_E2B_DOMAIN): each sandbox's envd is under it,
 	 * and the API is https://api.<domain> unless apiUrl names another. Default e2b.app.
@@ -140,9 +146,11 @@ function ambientProblem(): string | undefined {
  * never echoing the key.
  */
 export async function create(options: E2BOptions): Promise<E2BProvider> {
-	const { Sandbox: given, ...rest } = options ?? ({} as E2BOptions);
-	const Sandbox = given ?? (await vendorSdk<{ Sandbox: E2BSandboxClass }>(E2B.label, "e2b")).Sandbox;
-	return new E2BProvider({ ...rest, Sandbox });
+	const { Sandbox: given, Template: givenTemplate, ...rest } = options ?? ({} as E2BOptions);
+	// The package's Template with its Sandbox alone: a caller's own Sandbox (a test's) builds with the Template it gives.
+	const sdk = given === undefined ? await vendorSdk<{ Sandbox: E2BSandboxClass; Template?: E2BTemplateClass }>(E2B.label, "e2b") : undefined;
+	const Template = givenTemplate ?? sdk?.Template;
+	return new E2BProvider({ ...rest, Sandbox: given ?? sdk!.Sandbox, ...(Template === undefined ? {} : { Template }) });
 }
 
 /** The conformance CLI's module for E2B: its live switch, the run's 30-minute cap, its template and the drifted twin. */
@@ -238,6 +246,12 @@ const positive = (value: unknown): number | undefined => (typeof value === "numb
 /** One chunk of the SDK's output into a stream, unless the stream has ended. */
 const push = (stream: PassThrough, data: Uint8Array) => void (stream.writableEnded || stream.write(data));
 
+/** A built template's size, the box template's (box/build-e2b.mjs): its sandboxes have it, as E2B's create takes no other. */
+const E2B_BUILD_CPUS = 2;
+const E2B_BUILD_MEMORY_MB = 4096;
+/** The least time between two of a build's log lines said as its progress. */
+const E2B_BUILD_SAY_MS = 10_000;
+
 /** A snapshot's name as a bake names it: its team (`team/`) and its tag (`:default`) aside. */
 const bareName = (full: string): string => full.replace(/:[^:/]*$/, "").split("/").at(-1) ?? full;
 /** The most pages of E2B's snapshots a sweep's listing reads (MachineBake.images). */
@@ -258,8 +272,16 @@ class E2BHost implements MachineHost {
 	/** Each sandbox create or connect gave, by id, for envd's commands and files: let go of at its delete. */
 	readonly #sandboxes = new Map<string, Sandbox>();
 
-	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch) {
+	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass) {
 		this.#Sandbox = Sandbox as SdkSandboxClass;
+		const templates = TemplateSdk as Partial<Pick<SdkTemplate, "build" | "exists">> | undefined;
+		// A caller's image from a spec, where the SDK's Template builds one: exec alone, as a dial machine's start is the box
+		// template's agentrun-dial.
+		if (connect === "exec" && typeof TemplateSdk === "function" && typeof templates?.build === "function" && typeof templates.exists === "function") {
+			const builder = TemplateSdk as SdkTemplate;
+			this.buildImage = (spec, name, say, ctx) => this.#buildImage(builder, spec, name, say, ctx);
+			this.hasImage = (name, ctx) => builder.exists(name, this.#api(ctx.timeoutMs, ctx.signal));
+		}
 		this.#connection = connection;
 		this.#requestMs = requestMs;
 		this.#rest = rest({ base: connection.apiUrl, headers: () => ({ "X-API-KEY": connection.apiKey, Accept: "application/json" }), vendor: E2B.id, fetch: fetcher, timeoutMs: requestMs });
@@ -381,6 +403,39 @@ class E2BHost implements MachineHost {
 	/** The connection options with a bound and, when given, the caller's signal. */
 	#api(ms: number, signal?: AbortSignal): E2BConnectionOptions {
 		return { ...this.#connection, requestTimeoutMs: ms, ...(signal ? { signal } : {}) };
+	}
+
+	/** connect exec, with the SDK's Template alone: a caller's image E2B builds from a spec (MachineHost.buildImage). */
+	readonly buildImage?: MachineHost["buildImage"];
+	/** With buildImage: whether E2B still holds the template it built (Template.exists; MachineHost.hasImage). */
+	readonly hasImage?: MachineHost["hasImage"];
+
+	/**
+	 * A caller's image built by E2B (MachineHost.buildImage): the template `name` (the spec's digest's) FROM its ref, its
+	 * env set (setEnvs), each step run as root (runCmd), at the box template's size (box/build-e2b.mjs: 2 vCPUs, 4096
+	 * MiB), as Template.build makes it and waits for. A template E2B holds under the name already is the answer, with no
+	 * build. Answers the name, which a create starts from. E2B's build log is many lines: one is said every
+	 * E2B_BUILD_SAY_MS at most, as its progress.
+	 */
+	async #buildImage(Templates: SdkTemplate, spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string> {
+		const { from, build, env } = canonicalSpec(spec);
+		// setEnvs sets each value as it is, where a Dockerfile's ENV (Modal's, Daytona's) expands $NAME from the base image.
+		const expands = env.filter(([, value]) => value.includes("$")).map(([key]) => key);
+		if (expands.length > 0) throw new HostError("unsupported", `E2B sets an image's env as given, so ${expands.join(", ")} would hold a literal $ where the spec means a variable: write each value whole (PATH=/x:/usr/local/bin:/usr/bin:/bin), or start it on Modal or Daytona`);
+		const api = this.#api(ctx.timeoutMs, ctx.signal);
+		if (await Templates.exists(name, api)) return name;
+		let template = Templates().fromImage(from);
+		if (env.length > 0) template = template.setEnvs(Object.fromEntries(env)).runCmd(imageEnvStep(spec)!, { user: "root" });
+		if (build.length > 0) template = template.runCmd(build, { user: "root" });
+		say(`E2B builds ${name} FROM ${from}${build.length === 0 ? "" : ` with ${build.length} step${build.length === 1 ? "" : "s"}`}`);
+		let saidAt = Date.now();
+		const onBuildLogs = (entry: { message?: unknown }) => {
+			if (Date.now() - saidAt < E2B_BUILD_SAY_MS || typeof entry?.message !== "string" || entry.message.trim() === "") return;
+			saidAt = Date.now();
+			say(`E2B's build of ${name}: ${entry.message.trim().slice(0, 200)}`);
+		};
+		await Templates.build(template, name, { ...api, cpuCount: E2B_BUILD_CPUS, memoryMB: E2B_BUILD_MEMORY_MB, onBuildLogs });
+		return name;
 	}
 
 	/** An E2B template is a name or id: letters, digits and ._:/- (no shell word, no path out); its size is the template's. */
@@ -610,7 +665,7 @@ export class E2BProvider extends HostedProvider {
 	constructor(options: E2BProviderOptions) {
 		// A caller who still names the option is told it is gone, whatever its value: it once let public traffic in.
 		if (typeof options === "object" && options !== null && Object.hasOwn(options, "publicStream")) throw new Error(PUBLIC);
-		const { apiKey, Sandbox, domain = DEFAULT_DOMAIN, apiUrl, template, kind = "desktop", maxLifetimeMs = HOBBY_MAX_MS, connect, fetch: fetcher, ...rest } = options;
+		const { apiKey, Sandbox, Template: TemplateSdk, domain = DEFAULT_DOMAIN, apiUrl, template, kind = "desktop", maxLifetimeMs = HOBBY_MAX_MS, connect, fetch: fetcher, ...rest } = options;
 		const via = connectOf(E2B, { connect });
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the E2B API key, is required: the provider reads no environment, so the caller passes it");
 		const lacks = ["create", "connect", "getInfo", "setTimeout", "kill", "list"].filter((name) => typeof (Sandbox as unknown as Record<string, unknown>)?.[name] !== "function");
@@ -625,7 +680,7 @@ export class E2BProvider extends HostedProvider {
 		if (named !== undefined && (typeof named !== "string" || !TEMPLATE.test(named))) {
 			throw new Error(`the E2B template (${settingName("template")}) is the name or id of an E2B template, such as "${boxE2bTemplate()}" (the box template), not ${JSON.stringify(template)}`);
 		}
-		super(new E2BHost(Sandbox, connectionOptions({ apiKey, domain, ...(api === undefined ? {} : { apiUrl: api }) }), timeoutsOf(rest.timeouts).requestMs, via, fetcher ?? fetch), { ...rest, kind, maxLifetimeMs });
+		super(new E2BHost(Sandbox, connectionOptions({ apiKey, domain, ...(api === undefined ? {} : { apiUrl: api }) }), timeoutsOf(rest.timeouts).requestMs, via, fetcher ?? fetch, TemplateSdk), { ...rest, kind, maxLifetimeMs });
 		this.#template = named;
 	}
 }

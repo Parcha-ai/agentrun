@@ -63,3 +63,17 @@ test("a terminal's program in the jail: the jail runs it, every name kept by nam
   assert.deepEqual(bare.args, program.args);
   assert.deepEqual(Object.keys(bare.env).sort(), ["ANTHROPIC_AUTH_TOKEN", "COLORTERM", "PATH", "TERM"], "without the jail, the same names");
 });
+
+test("a terminal's program in the network-only jail: --network-only, its ports, no read or write, every name kept by name alone", () => {
+  const reach = ptyReach(jailed, { tier: "none", why: "gate" }, own);
+  const held = ptyProgramIn(program, { tier: "none", why: "gate", network: { held: true } }, "/usr/local/bin/agentrun-jail", reach);
+  assert.equal(held.file, "/usr/local/bin/agentrun-jail");
+  const args = held.args;
+  assert.deepEqual(args.slice(0, 3), ["pane", "--network-only", "--parent"]);
+  assert.ok(!args.includes("--read") && !args.includes("--write"), "the network-only jail confines no file");
+  assert.deepEqual(args.slice(args.indexOf("--")), ["--", "/opt/claude/claude", "--model", "m"]);
+  for (const port of [41000, 41001, 41002, 41003]) assert.ok(args.includes(String(port)), `connects to ${port}`);
+  assert.ok(!args.join(" ").includes(SECRET_MARK), "no value on the jail's command line");
+  const open = ptyProgramIn(program, { tier: "none", why: "gate", network: { held: false, why: "no listener" } }, "/usr/local/bin/agentrun-jail", reach);
+  assert.equal(open.file, "/opt/claude/claude", "its network open: as given");
+});
