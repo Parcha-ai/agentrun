@@ -227,3 +227,32 @@ describe("RunFiles, hidden folders", () => {
     expect(el.textContent).toContain("Show 1 hidden");
   });
 });
+
+// A pane run works in its agent's folder (shared by every session of the agent, kept after the run), never in one of the
+// run's own, so its Files tab says where its files are instead of "This run wrote no files".
+describe("a pane run's empty Files tab", () => {
+  const text = (pane?: { name: string; agent: string; folder?: string }, files: RunFile[] = []) =>
+    renderToStaticMarkup(createElement(RunFiles, { files, onOpen: () => {}, showHidden: false, onShowHidden: () => {}, pane })).replace(/<[^>]+>/g, "").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
+
+  it("names the agent's folder and the commands that list and read it, with the Workspace page's disk", () => {
+    const shown = text({ name: "agy", agent: "pit-agy", folder: "agents/pit-agy-b811e9bd87ec6c3d/workspace" });
+    expect(shown).toContain("This run is a session in agy. It works in pit-agy's folder, which every session of the agent shares and which stays after the run, so its files are there, not listed here.");
+    expect(shown).toContain("agentrun fs ls --under agents/pit-agy-b811e9bd87ec6c3d/workspace");
+    expect(shown).toContain("agentrun fs cat agents/pit-agy-b811e9bd87ec6c3d/workspace/FILE");
+    expect(shown).not.toContain("This run wrote no files.");
+    expect(renderToStaticMarkup(createElement(RunFiles, { files: [], onOpen: () => {}, showHidden: false, onShowHidden: () => {}, pane: { name: "agy", agent: "pit-agy", folder: "agents/x/workspace" } }))).toContain('href="#/settings/workspace"');
+  });
+
+  it("with no workspace disk, says where they are and gives no command", () => {
+    const shown = text({ name: "Claude Code", agent: "pit-claude" });
+    expect(shown).toContain("This run is a session in Claude Code. It works in pit-claude's folder");
+    expect(shown).not.toContain("agentrun fs");
+  });
+
+  it("a run that is no pane still says it wrote none, and a pane's listed files still list", () => {
+    expect(text()).toContain("This run wrote no files.");
+    const listed = text({ name: "agy", agent: "pit-agy", folder: "agents/x/workspace" }, [file]);
+    expect(listed).toContain("notes/a.md");
+    expect(listed).not.toContain("It works in");
+  });
+});

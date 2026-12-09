@@ -100,3 +100,31 @@ describe("RunDetail, a pane run with steps on its timeline", () => {
     expect(shown).not.toContain("Between turns");
   });
 });
+
+// The Files tab of a pane run reads the workspace's disk once it opens, for the agent's folder there; never on another tab.
+describe("a pane run's Files tab", () => {
+  it("reads the workspace disk when it opens and names the agent's folder; another tab reads nothing", async () => {
+    const { act } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const run = pane("agy", "idle");
+    let reads = 0;
+    const readWorkspaceDisk = async () => (reads++, { on: true, workspace_disk: { disk_id: "dsk-0000000000000001", pending: false, folders: ["wt/", "repos/", "desk/", "agents/"], desk: "desk/AGENTS.md", agents: [{ agent_id: "other", folder: "agents/other-1/", instructions: "agents/other-1/AGENTS.md" }, { agent_id: run.agent_id, folder: "agents/pane-agent-2/", instructions: "agents/pane-agent-2/AGENTS.md" }] } });
+    const props = (tab: "timeline" | "files") => ({ run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab, readWorkspaceDisk });
+    for (const tab of ["timeline", "files"] as const) {
+      const host = document.body.appendChild(document.createElement("div"));
+      const root = createRoot(host);
+      await act(async () => root.render(createElement(RunDetail, props(tab) as never)));
+      await act(async () => { await Promise.resolve(); });
+      const shown = host.textContent!.replace(/\s+/g, " ");
+      if (tab === "timeline") expect(reads).toBe(0);
+      else {
+        expect(reads).toBe(1);
+        expect(shown).toContain("It works in pane-agent's folder");
+        expect(shown).toContain("agentrun fs ls --under agents/pane-agent-2/workspace");
+      }
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
+});

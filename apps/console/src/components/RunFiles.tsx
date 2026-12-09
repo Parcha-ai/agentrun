@@ -30,7 +30,27 @@ export const listedFiles = (files: RunFile[], showHidden: boolean): RunFile[] =>
 
 /** The run's FILES tab: what it wrote, in the server's path order, each opened in the viewer. Files in hidden folders wait
  *  behind "Show hidden"; whether they show is the page's (`showHidden`), so the tab's count and this list agree. */
-export function RunFiles({ files, onOpen, showHidden, onShowHidden }: { files: RunFile[]; onOpen: (file: RunFile) => void; showHidden: boolean; onShowHidden: (show: boolean) => void }) {
+/** Where a pane run's files are (RunDetail): its CLI's name, its agent's, and the agent's folder on the workspace disk when
+ *  there is one (GET /v2/workspace/disk: the agent's `folder` + `workspace`). */
+export type PaneFiles = { name: string; agent: string; folder?: string };
+
+/** A pane run's empty Files tab: a pane works in its agent's folder, shared by every session of the agent and kept after the
+ *  run, never in a folder of the run's own, so its files are there and the run lists none. With the folder known, the
+ *  commands that list and read it, and the Workspace page's disk. */
+function PaneFilesNote({ pane }: { pane: PaneFiles }) {
+  return (
+    <div className="border px-4 py-6 text-body text-muted-foreground">
+      <p>This run is a session in {pane.name}. It works in {pane.agent}'s folder, which every session of the agent shares and which stays after the run, so its files are there, not listed here.</p>
+      {pane.folder && (
+        <p className="mt-3">
+          List them with <code className="font-mono text-foreground">agentrun fs ls --under {pane.folder}</code> and read one with <code className="font-mono text-foreground">agentrun fs cat {pane.folder}/FILE</code>, or open the disk on the <a href="#/settings/workspace" className="underline underline-offset-2 hover:text-foreground">Workspace</a> page.
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function RunFiles({ files, onOpen, showHidden, onShowHidden, pane }: { files: RunFile[]; onOpen: (file: RunFile) => void; showHidden: boolean; onShowHidden: (show: boolean) => void; pane?: PaneFiles }) {
   const hidden = files.filter((f) => hiddenFile(f.path)).length;
   const listed = listedFiles(files, showHidden);
   const total = listed.reduce((n, f) => n + f.size_bytes, 0);
@@ -44,7 +64,9 @@ export function RunFiles({ files, onOpen, showHidden, onShowHidden }: { files: R
           </button>
         )}
       </div>
-      {listed.length === 0 ? (
+      {listed.length === 0 && pane && !hidden ? (
+        <PaneFilesNote pane={pane} />
+      ) : listed.length === 0 ? (
         <p className="border px-4 py-8 text-center font-mono text-body text-muted-foreground">{hidden ? `Only files in hidden folders (${hidden}).` : "This run wrote no files."}</p>
       ) : (
         <ul className="border">
