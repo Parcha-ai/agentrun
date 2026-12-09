@@ -48,9 +48,12 @@ function ledger() {
   return { admits, settles, paid: { admit: async (request) => (admits.push(request), {}), settle: async (id, usd) => void settles.push(usd) } };
 }
 const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-live-")));
+/** fal's OpenAPI as these tests read it: no default image size, so a job naming none is refused, and nothing is fetched
+ *  (fal-default-image-size.test.mjs covers the default). */
+const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
 /** One job of `model` on `base`, the agent listing MODEL and KLING, the operator's prices `prices` (none: unset). */
 function job(book, base, fetch, { model = MODEL, input = SIZED, prices } = {}) {
-  const deps = { base, key: () => KEY, wait: async () => {}, fetch, work: work(), models: [MODEL, KLING], ...(prices === undefined ? {} : { prices }) };
+  const deps = { base, key: () => KEY, wait: async () => {}, fetch, work: work(), models: [MODEL, KLING], lengths: NO_DEFAULT, ...(prices === undefined ? {} : { prices }) };
   return bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model, input }, deps));
 }
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;

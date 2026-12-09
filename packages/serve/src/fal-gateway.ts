@@ -48,6 +48,7 @@ import { clip, URL_MAX } from "@parcha/agentrun-web/server";
 import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import type { InputIssue } from "./errors.js";
+import { FAL_LENGTH_RULES, type FalLengthRules } from "./fal-length-rule.js";
 import { falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
@@ -115,7 +116,7 @@ const TYPE_SHOWN_MAX = 100;
 /** One output in the run's folder. `kept`: an earlier collection of the same job saved it there, and it is kept as is. */
 export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
 export type FalAnswer =
-  | { ok: true; model: string; request_id: string; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown }
+  | { ok: true; model: string; request_id: string; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
   | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string }
   | { ok: false; model: string; request_id?: string; refused: string }
   | { ok: false; model: string; request_id?: string; error: string };
@@ -143,6 +144,8 @@ export type FalJobDeps = {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   deadlineMs?: number;
   now?: () => number;
+  /** (tests) fal's OpenAPI readings an unsized job's default image size is read from; FAL_LENGTH_RULES by default. */
+  lengths?: FalLengthRules;
 };
 
 /** The model gateway's base at AGENT_MODEL_BASE_URL by the one rule a run's model key goes by (provider.ts gatewayBase:
@@ -414,8 +417,9 @@ export const forgetGatewayPrices = (): void => gatewayPrices.clear();
  *  price read from fal's pricing API: direct, on the server's own fal key; on the gateway, through its pricing route
  *  (FAL_PRICING_PATH, fal's API's answer) on the run's own model key, kept PRICE_TTL_MS. Its units are read from the input
  *  (and the length of its input media, read through the job's download guard, where fal bills by that). A job whose price
- *  can't be worked out (an input that leaves its size or length to the model's default, a unit this server can't count,
- *  no price read) is refused: nothing is sent unpriced. Direct, fal's answer states no cost, so the job is booked at it;
+ *  can't be worked out (an input that leaves its length to the model's default, or its size where the model's OpenAPI
+ *  states no default size (falJob names it where it does), a unit this server can't count, no price read) is refused:
+ *  nothing is sent unpriced. Direct, fal's answer states no cost, so the job is booked at it;
  *  on the gateway, the gateway prices the job by the same rules, and its answer states what it charged. */
 async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>): Promise<{ holdUsd: number; basis: string } | { refused: string }> {
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
@@ -488,11 +492,28 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // The operator's price for one job where its list names the model; else fal's list price for this input (liveQuote).
   let hold: number;
   let basis: string;
+  // The input sent: the job's own, or (sizedByDefault) the same with fal's default image_size named.
+  let sent = input as Record<string, unknown>;
+  let sized: string | undefined;
   if (typeof operator === "number") {
     hold = operator;
     basis = `the operator's price for one ${model} job (${FAL_PRICES_ENV}), the model gateway's price for its route`;
   } else {
-    const quoted = await liveQuote(deps, key, model, input as Record<string, unknown>);
+    let quoted = await liveQuote(deps, key, model, sent);
+    // A job refused that names no image_size is quoted once more at the size fal renders it at by default, read from the
+    // model's OpenAPI, and sent with that size named: the size priced is the size made. A model billed per megapixel
+    // can't be priced without one, and a model's default is never assumed (they differ by model).
+    if ("refused" in quoted && sent.image_size === undefined) {
+      const byDefault = await sizedByDefault(deps, model, sent);
+      if (byDefault) {
+        const again = await liveQuote(deps, key, model, byDefault.input);
+        if (!("refused" in again)) {
+          sent = byDefault.input;
+          sized = byDefault.words;
+          quoted = { ...again, basis: `${again.basis}; ${byDefault.words}` };
+        }
+      }
+    }
     if ("refused" in quoted) return { ok: false, model, refused: quoted.refused };
     ({ holdUsd: hold, basis } = quoted);
   }
@@ -509,9 +530,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async () => {
-        const sent = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, input, FAL_SUBMIT_MS);
-        if (deps.route === "direct" || sent.status !== 404) return { ...sent, routes: "current" as const };
-        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, input, FAL_SUBMIT_MS)), routes: "legacy" as const };
+        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, sent, FAL_SUBMIT_MS);
+        if (deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
+        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, sent, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input): nothing, as a refused submit
@@ -542,7 +563,20 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     id = undefined;
   }
   if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
-  return collect(deps, key, model, id, takenAt(submitted), submitted.routes);
+  const done = await collect(deps, key, model, id, takenAt(submitted), submitted.routes);
+  return sized && done.ok ? { ...done, sized } : done;
+}
+
+/** `input` with image_size named at the size fal renders `model` at by default, as its OpenAPI states it (sizeFor), and
+ *  words saying so; undefined where no default is read. */
+async function sizedByDefault(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<{ input: Record<string, unknown>; words: string } | undefined> {
+  const rules = deps.lengths ?? FAL_LENGTH_RULES;
+  if (!rules.sizeFor) return undefined;
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  const reading = await rules.sizeFor(model, signal);
+  if ("why" in reading) return undefined;
+  const named = typeof reading.size === "string" ? reading.size : `${reading.size.width}x${reading.size.height}`;
+  return { input: { ...input, image_size: reading.size }, words: `image_size ${named}, the size fal makes ${model} at by default (its OpenAPI), named in the job since its input named none` };
 }
 
 /** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it

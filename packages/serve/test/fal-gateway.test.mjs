@@ -86,11 +86,14 @@ function work() {
 }
 /** A job's deps: `models` given as {id: USD} is the agent's ids and the operator's prices of them (AGENT_FAL_PRICES), as a
  *  gateway server's config sets them; a list is the agent's ids alone. */
+/** fal's OpenAPI as these tests read it: no default image size, so a job naming none is refused, and nothing is fetched
+ *  (fal-default-image-size.test.mjs covers the default). */
+const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
 const deps = (over = {}) => {
   const models = over.models ?? MODELS;
   const ids = Array.isArray(models) ? models : Object.keys(models);
   const prices = over.prices ?? (Array.isArray(models) ? undefined : { prices: new Map(Object.entries(models)) });
-  return { base: BASE, key: () => KEY, wait: async () => {}, ...over, models: ids, prices };
+  return { base: BASE, key: () => KEY, wait: async () => {}, lengths: NO_DEFAULT, ...over, models: ids, prices };
 };
 const run = (book, args, given) => bookedIn({ call: "call-1", paid: book.paid }, () => falJob(args, given));
 
