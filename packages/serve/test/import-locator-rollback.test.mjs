@@ -61,9 +61,12 @@ test("an unreadable part leaves its copied request for the next part of the impo
 
       const rows = await store.runs.list({});
       assert.equal(rows.length, 1);
-      assert.equal(rows[0].metrics.requests, 2, "the shared and unique requests each count once");
+      const { requests, input, output } = rows[0].metrics;
+      assert.equal(requests, 2, "the shared and unique requests each count once");
+      assert.deepEqual([input, output], [20, 14], "both requests contribute their token counts");
       const entries = await runEntries(store, rows[0].id, BACKGROUND_CONTEXT);
-      assert.equal(runMetricsOf(entries).requests, 2, "the journal keeps both requests");
+      const journal = runMetricsOf(entries);
+      assert.deepEqual([journal.requests, journal.input, journal.output], [requests, input, output], "the journal and stored metrics agree");
     });
   }
 });
