@@ -1519,6 +1519,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The turns the end booked cut: their own booking, should their answer still come, is never written beside it (a
    *  request is booked once). */
   const endCutTurns = new Set<number>();
+  /** Own bookings that took their turn out of openTurns and then failed: returned to the end's cut until that cut or a
+   *  retry books them. */
+  const returnedTurns = new Set<number>();
   /** Books every request in openTurns cut, at its hold, in the session's booking, with its end mark on the root for a pi
    *  run (cutAtEnd's body, bound to the open session's writer): how many it booked. Undefined before a session opens. */
   let cutOpenNow: ((on: Harness) => Promise<number>) | undefined;
@@ -3251,6 +3254,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         bookingsWriting = 0;
         openTurns.clear();
         endCutTurns.clear();
+        returnedTurns.clear();
         cutLate = false;
         // The conversation each request of this claim was asked in, by its turn, where its client named one.
         const askedIn = new Map<number, string>();
@@ -3355,7 +3359,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (!cutByEnd) {
                 await hooks.beforeBooking?.();
                 await port.afterRequest(usage, ticket, ended);
+                if (ticket) returnedTurns.delete(ticket.turn);
               }
+            } catch (error) {
+              // Its own booking did not land. Give the turn back to the end's cut; the cut that raced this write may have
+              // read while it was absent, so cutAtEnd checks returned turns again after every writer settles.
+              if (ticket && !endCutTurns.has(ticket.turn)) {
+                openTurns.add(ticket.turn);
+                returnedTurns.add(ticket.turn);
+              }
+              throw error;
             } finally {
               bookingsWriting = Math.max(0, bookingsWriting - 1);
               if (row) await row();
@@ -3437,6 +3450,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           });
           try {
             await sessionWriter.append(booked.map((one) => ({ kind: RUNNER_RECORDS.turn, data: one.data as unknown as SessionRecord["data"] })));
+            for (const turn of cut) returnedTurns.delete(turn);
           } catch (error) {
             // Not booked: an answer that still comes books itself.
             for (const turn of cut) endCutTurns.delete(turn);
@@ -5277,26 +5291,32 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The run's end, once it can wait no longer (endSiblingsSettled, then bookingsSettled): each model request of the
    *  session still out is booked cut at its hold before the end reads the run's cost (cutOpenNow), so the run's cost is
    *  a bound that says so (`upper_bound`, `cut_at_end`), never an unpriced request left open with no word of why, nor $0.
-   *  A booking that fails (a lost claim's fence) leaves the request open, as before, read cut. Bounded as a booking's write
-   *  is (the spec's bookingWriteMs, BOOKING_WRITE_MS): past it the end goes on, and a cut not yet claimed is never written
-   *  (cutLate); one whose write is under way lands before the end or is fenced with the claim. */
+   *  A booking that fails returns its request to the cut, which checks again after the writers settle. Bounded as a
+   *  booking's write is (the spec's bookingWriteMs, BOOKING_WRITE_MS): past it the end goes on, and a cut not yet claimed
+   *  is never written (cutLate); one whose write is under way lands before the end or is fenced with the claim. */
   async function cutAtEnd(on: Harness): Promise<void> {
     if (openTurns.size === 0 || !cutOpenNow) return;
     const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
-    let timer: NodeJS.Timeout | undefined;
-    const cutting = cutOpenNow(on).then(
-      () => true,
-      (error: unknown) => (console.warn(`[runner] the requests still out at the run's end could not be booked cut: ${said(error)}`), true),
-    );
-    const done = await Promise.race([cutting, new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
-    clearTimeout(timer);
-    if (!done) {
-      cutLate = true;
-      console.warn(`[runner] the requests still out at the run's end not booked cut after ${boundMs / 1000} s; going on without them: the run's cost reads unknown`);
-    }
+    const cutWithinBound = async (): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      const cutting = cutOpenNow!(on).then(
+        () => true,
+        (error: unknown) => (console.warn(`[runner] the requests still out at the run's end could not be booked cut: ${said(error)}`), true),
+      );
+      const done = await Promise.race([cutting, new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
+      clearTimeout(timer);
+      if (!done) {
+        cutLate = true;
+        console.warn(`[runner] the requests still out at the run's end not booked cut after ${boundMs / 1000} s; going on without them: the run's cost reads unknown`);
+      }
+    };
+    await cutWithinBound();
     // A request that answered while the cut read the bookings was left to its own booking (cutOpenNow): its write is
     // waited for as any other.
     await bookingWritesSettled();
+    // A writer that failed after taking its turn out of openTurns returned it. The first cut may already have read past it;
+    // claim that returned turn now, before the end seals the journal.
+    if (!cutLate && returnedTurns.size > 0) await cutWithinBound();
   }
 
   /** The phase row naming a claim's runner and its build (HOST_PHASE, its data's `runner` and `version` kept beside the
