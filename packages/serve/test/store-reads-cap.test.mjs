@@ -86,7 +86,7 @@ test("an unmarked refusal from an older run still uses the legacy words decoder"
   const journal = store.journal(await store.claim("run-legacy", "runner-a", { leaseMs: 60_000 }));
   await commitWrites(journal, [
     { type: "conversation", value: { id: ROOT } },
-    { type: "entry", value: { id: 2, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: this older request was not sent", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: the next model request was not sent. It could cost up to $1.000000, and with $0.001000 spent the run would pass its cap of $1: the run is out of budget.", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
   ], context);
   assert.equal(await spentOverStore(store, "run-legacy", context), 0, "the released unmarked row stays compatible");
 });

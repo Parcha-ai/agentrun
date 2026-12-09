@@ -48,28 +48,24 @@ export const NATIVE_SEARCH_ALLOWANCE_TOKENS = 8 * 25_000;
 export const CAP_REFUSAL_PREFIX = LEGACY_CAP_REFUSAL_PREFIX;
 
 /** The assistant entries that answer requests refused before they were sent.
- * Current runs name that state on REQUEST_STARTED. Only a run with no request
- * marker yet may use the historical words decoder. */
+ * Current runs name that state on REQUEST_STARTED. Older released stores use
+ * the exact historical words decoder, even when an earlier request has a
+ * normal start marker. */
 function refusedEntriesOf(rows: readonly EntryLike[]): Set<number> {
   const refused = new Set<number>();
-  let hasMarker = false;
   let explicit = 0;
   rows.forEach((entry, at) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
     const message = entry.kind === "pi.assistant" ? (entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined) : undefined;
     if (entry.kind === REQUEST_STARTED) {
       if (data[CAP_REFUSED_FIELD] === true) {
-        hasMarker = true;
         explicit += 1;
-      } else if (typeof data.request !== "string") {
-        hasMarker = true;
-        explicit = 0;
       }
     } else if (message?.stopReason === "error") {
       if (explicit > 0) {
         explicit -= 1;
         refused.add(at);
-      } else if (!hasMarker && legacyCapRefusal(message.errorMessage)) refused.add(at);
+      } else if (legacyCapRefusal(message.errorMessage)) refused.add(at);
     }
   });
   return refused;
