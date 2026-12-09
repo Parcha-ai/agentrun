@@ -194,7 +194,7 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
 /** The launch secrets a launch hook's host hands with a message it delivers for a firing (POST /runs/{id}/messages
  *  `trigger_firing`): `sealed` for the run (the turn a reopen starts takes them), and the values they hand, cut from its
  *  text. */
-export type MessageHanded = { readonly sealed?: LaunchSealed; readonly values: readonly string[] };
+export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[] };
 
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
@@ -230,7 +230,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
     // moved to another agent since) writes nothing (ConversationMoved).
-    const firing = { triggerId, key, conversation };
+    const firing = { triggerId, key, conversation, admittedAt: handed?.admittedAt };
     // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
       const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
@@ -362,7 +362,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           requestId: key,
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           queue: async (command) => {
-            const done = await store.triggers.message({ triggerId, key }, run.id, command, bound, options?.handed?.sealed);
+            const done = await store.triggers.message({ triggerId, key, admittedAt: options?.handed?.admittedAt }, run.id, command, bound, options?.handed?.sealed);
             return done && "skipped" in done ? { skipped: done.skipped } : undefined;
           },
         }));
