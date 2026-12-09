@@ -153,6 +153,7 @@ import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers, type Sources } from "./kept-answers.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
+import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { runTools } from "./default-tools.js";
@@ -903,6 +904,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/runs\/([^/]+)\/graph$/, name: "getRunGraph" },
   // A run's trace (run-trace.ts): each model request and tool call as a span, with its time, tokens and cost.
   { method: "GET", pattern: /^\/runs\/([^/]+)\/trace$/, name: "getRunTrace" },
+  { method: "GET", pattern: /^\/runs\/([^/]+)\/rollouts$/, name: "listRunRollouts" },
+  { method: "GET", pattern: /^\/rollouts$/, name: "listRollouts" },
   // A run's usage lines (run-usage.ts): by meter, model, charger and provider, each with its quantity and its cost.
   { method: "GET", pattern: /^\/runs\/([^/]+)\/usage$/, name: "getRunUsage" },
   // A run's share bundle (run-export.ts): an ended run as one agentrun.share/1 document, every string cut by the scrubber.
@@ -7654,6 +7657,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-length": String(Buffer.byteLength(bundle.body)) });
         return void res.end(bundle.body);
       }
+      case "listRollouts":
+        // EXPERIMENTAL (rollouts.ts): the pane runs the caller reads, scoped as GET /runs is.
+        return send(res, 200, await listRollouts(store, url, scopeOf()));
+      case "listRunRollouts":
+        await needRun(id);
+        // One pane run's pieces from its cursor, cut by the run's one cut, as its timeline is (rollouts.ts).
+        return send(res, 200, await runRollouts(servedTimelineDeps, store, id, url, ctx));
       case "getRunTrace":
         await needRun(id);
         // The run's spans over its served Timeline rows and its journal (run-trace.ts): cut by the run's one cut, as its

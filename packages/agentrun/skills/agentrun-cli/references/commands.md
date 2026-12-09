@@ -1281,6 +1281,19 @@ Read all skill files saved with one agent revision.
 
 Route: `GET /agents/{agent_id}/revisions/{revision}/skills`.
 
+## rollouts
+
+### `agentrun rollouts list`
+
+EXPERIMENTAL: the pane runs whose session files can be read.
+
+Route: `GET /rollouts`.
+
+- `--after STRING` (string): The `cursor` of an earlier page: opaque.
+- `--limit INTEGER` (integer): At most this many runs (1 to 500, default 500).
+- `--agent STRING` (string): Only this agent's pane runs.
+- `--since STRING` (string): Only the runs started at or after this time, and the ones still going.
+
 ## runs
 
 ### `agentrun runs archive RUN_ID`
@@ -1494,6 +1507,15 @@ Resume a paused workflow run.
 Route: `POST /runs/{run_id}/resume`.
 
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
+
+### `agentrun runs rollouts RUN_ID`
+
+EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece.
+
+Route: `GET /runs/{run_id}/rollouts`.
+
+- `--after STRING` (string): The `cursor` of an earlier page: pieces after it.
+- `--limit INTEGER` (integer): At most this many pieces (1 to 500, default 500).
 
 ### `agentrun runs start AGENT_ID`
 

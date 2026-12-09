@@ -1918,6 +1918,25 @@ class SqliteStore implements Store {
         }
         return out;
       },
+      paneRuns: async ({ workspace, agentId, since, after, limit }) => {
+        const pane = d.jsonText(readableJson(d, "l.body"), ["pane"]);
+        const where = [`${pane} IS NOT NULL`, "runs.purged_at IS NULL", "COALESCE(runs.archived_at, agents.archived_at) IS NULL"];
+        const params: SqliteValue[] = [];
+        if (agentId !== undefined) (where.push("runs.agent_id = ?"), params.push(agentId));
+        if (workspace !== undefined) (where.push("COALESCE(runs.workspace, agents.workspace) = ?"), params.push(workspace));
+        if (since !== undefined) (where.push("(runs.started_at >= ? OR runs.state IN ('queued', 'running', 'parked'))"), params.push(since));
+        if (after) (where.push("(runs.started_at < ? OR (runs.started_at = ? AND runs.id < ?))"), params.push(after.startedAt, after.startedAt, after.id));
+        const rows = await db.all<{ id: string; agent_id: string; harness: string; state: RunState; started_at: number | string; ended_at: number | string | null }>(
+          `SELECT runs.id, runs.agent_id, ${pane} AS harness, runs.state, runs.started_at, runs.ended_at
+             FROM runs JOIN agents ON agents.id = runs.agent_id JOIN run_launch l ON l.run_id = runs.id
+            WHERE ${where.join(" AND ")} ORDER BY runs.started_at DESC, runs.id DESC LIMIT ?`,
+          ...params, limit + 1,
+        );
+        return {
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, harness: row.harness, state: row.state, startedAt: Number(row.started_at), endedAt: row.ended_at === null ? null : Number(row.ended_at) })),
+          more: rows.length > limit,
+        };
+      },
       usageMetadata: (runId, options) => readUsageMetadata(db, runId, options),
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),

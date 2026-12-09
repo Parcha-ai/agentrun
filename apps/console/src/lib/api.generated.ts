@@ -6490,6 +6490,21 @@ export interface operations {
       next_cursor: string | null;
     };
   };
+  listRollouts: {
+    body: never;
+    answer: {
+      runs: {
+        run_id: string;
+        agent_id: string;
+        harness: string;
+        state: string;
+        started_at: string;
+        ended_at: string | null;
+      }[];
+      cursor: string | null;
+      has_more: boolean;
+    };
+  };
   listRunFiles: {
     body: never;
     answer: components["RunFileList"];
@@ -6498,6 +6513,20 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRollouts: {
+    body: never;
+    answer: {
+      run_id: string;
+      harness: string;
+      rollouts: {
+        entry_id: number;
+        path: string;
+        text: string;
+      }[];
+      cursor: string;
+      has_more: boolean;
     };
   };
   listRuns: {
