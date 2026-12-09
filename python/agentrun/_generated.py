@@ -11098,9 +11098,12 @@ class CapabilitiesHome(TypedDict):
     writes: bool
 
 
-class CapabilitiesSecrets(TypedDict):
-    names: list[str]
+class _CapabilitiesSecretsRequired(TypedDict):
     handoff: Literal["pipe"]
+
+
+class CapabilitiesSecrets(_CapabilitiesSecretsRequired, total=False):
+    names: list[str]
     condition: str
     limit: str
 

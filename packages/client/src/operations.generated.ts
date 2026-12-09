@@ -1599,10 +1599,10 @@ export type Capabilities = {
     writes: boolean;
   };
   secrets?: {
-    names: Array<string>;
+    names?: Array<string>;
     handoff: "pipe";
-    condition: string;
-    limit: string;
+    condition?: string;
+    limit?: string;
   };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
