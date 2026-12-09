@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
+import { basename } from "node:path";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
@@ -70,6 +71,14 @@ export function agentIdOf(repo, taken) {
     const id = n === 1 ? stem : `${stem}-${n}`;
     if (!taken.has(id)) return id;
   }
+}
+
+/** A pane run's title when --task names none: the TUI's name and where it was started, the GitHub repo of the
+ *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "pi · notes"); "<TUI> session" where
+ *  neither is known. Read from this machine alone: the run's record names it, and its session is never told it. */
+export function paneTitle(label, env, cwd = process.cwd()) {
+  const where = githubRepo(originOf(env)) ?? basename(cwd);
+  return where ? `${label} · ${where}` : `${label} session`;
 }
 
 /** The address of the origin of the checkout this command runs in, or undefined (no checkout, no origin, no git). */

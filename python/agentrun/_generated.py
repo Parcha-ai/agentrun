@@ -77,6 +77,9 @@ __all__ = [
     "CapabilitiesHome",
     "CapabilitiesLearning",
     "CapabilitiesLearningModel",
+    "CapabilitiesLearningModelKinds",
+    "CapabilitiesLearningModelKindsConnected",
+    "CapabilitiesLearningModelKindsManaged",
     "CapabilitiesLinks",
     "CapabilitiesModels",
     "CapabilitiesPlaces",
@@ -1048,6 +1051,9 @@ __all__ = [
     "NextAction",
     "OPERATIONS",
     "ObservationsResource",
+    "OpenHeldComputerPortBody",
+    "OpenHeldComputerPortResponse",
+    "OpenHeldComputerPortResponseAuth",
     "PauseRunResponse",
     "PersonAction",
     "PollRemoteConnectorBody",
@@ -4870,6 +4876,23 @@ class ListHeldComputersResponseComputersItemLimits(TypedDict):
     max_seconds: int
 
 
+class OpenHeldComputerPortBody(TypedDict):
+    port: int
+
+
+class OpenHeldComputerPortResponse(TypedDict):
+    id: Id
+    port: int
+    url: str
+    auth: OpenHeldComputerPortResponseAuth
+
+
+class OpenHeldComputerPortResponseAuth(TypedDict):
+    type: Literal["provider_token"]
+    header: str
+    value: str
+
+
 ListComputerProvidersResponse: TypeAlias = "ListComputerProvidersResponseObject1 | ListComputerProvidersResponseObject2"
 
 
@@ -4897,6 +4920,7 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     own_images: ListComputerProvidersResponseObject1PicksItemOwnImages | None
     sizes: ListComputerProvidersResponseObject1PicksItemSizes | None
     size: ListComputerProvidersResponseObject1PicksItemSize | None
+    ports: Literal["provider_token"] | None
 
 
 class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
@@ -5009,6 +5033,7 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     own_images: ListComputerProvidersResponseObject2KindsItemPicksItemOwnImages | None
     sizes: ListComputerProvidersResponseObject2KindsItemPicksItemSizes | None
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
+    ports: Literal["provider_token"] | None
 
 
 class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDict):
@@ -5211,6 +5236,7 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     own_images: StartHeldComputerResponseObject1WhyOwnImages | None
     sizes: StartHeldComputerResponseObject1WhySizes | None
     size: StartHeldComputerResponseObject1WhySize | None
+    ports: Literal["provider_token"] | None
 
 
 class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
@@ -10811,11 +10837,15 @@ class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_max_tools: int
 
 
-class FeaturesWebhooks(TypedDict):
+class _FeaturesWebhooksRequired(TypedDict):
     routes: bool
     events: list[Literal["run.needs_input", "run.ended", "trigger.failed"]]
     signing: Literal["standard-webhooks/v1"]
     at_rest: Literal["sealed"]
+
+
+class FeaturesWebhooks(_FeaturesWebhooksRequired, total=False):
+    env: bool
 
 
 class FeaturesWorkspaces(TypedDict):
@@ -10927,12 +10957,39 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     tool_providers: list[str]
 
 
-class CapabilitiesLearningModel(TypedDict):
+class _CapabilitiesLearningModelRequired(TypedDict):
     location: Literal["server", "native"]
     ready: bool
     model: str | None
     needs: Literal["key", "model"] | None
     reason: str | None
+
+
+class CapabilitiesLearningModel(_CapabilitiesLearningModelRequired, total=False):
+    kinds: CapabilitiesLearningModelKinds
+
+
+class CapabilitiesLearningModelKinds(TypedDict):
+    managed: CapabilitiesLearningModelKindsManaged
+    connected: CapabilitiesLearningModelKindsConnected
+
+
+class CapabilitiesLearningModelKindsManaged(TypedDict):
+    served: bool
+    ready: bool
+    model: str | None
+    needs: Literal["key", "model"] | None
+    reason: str | None
+    model_key: Literal["run", "server"] | None
+
+
+class CapabilitiesLearningModelKindsConnected(TypedDict):
+    served: bool
+    ready: bool
+    model: str | None
+    needs: Literal["key", "model"] | None
+    reason: str | None
+    model_key: Literal["run", "server"] | None
 
 
 class CapabilitiesStoreSchema(TypedDict):
@@ -11098,9 +11155,12 @@ class CapabilitiesHome(TypedDict):
     writes: bool
 
 
-class CapabilitiesSecrets(TypedDict):
-    names: list[str]
+class _CapabilitiesSecretsRequired(TypedDict):
     handoff: Literal["pipe"]
+
+
+class CapabilitiesSecrets(_CapabilitiesSecretsRequired, total=False):
+    names: list[str]
     condition: str
     limit: str
 
@@ -14173,7 +14233,7 @@ class GetWebhookResponseObject2(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: GetWebhookResponseObject2Disabled | None
     updated_at: str
 
@@ -14198,7 +14258,7 @@ class RotateWebhookSecretResponse(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: RotateWebhookSecretResponseDisabled | None
     updated_at: str
     signing_secret: str
@@ -14220,7 +14280,7 @@ class SaveWebhookResponseObject1(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject1Disabled | None
     updated_at: str
 
@@ -14234,7 +14294,7 @@ class SaveWebhookResponseObject21(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject21Disabled | None
     updated_at: str
     signing_secret: str
@@ -14249,7 +14309,7 @@ class SaveWebhookResponseObject22(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject22Disabled | None
     updated_at: str
     note: str
@@ -14434,6 +14494,7 @@ OPERATIONS: dict[str, Operation] = {
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "openHeldComputerPort": Operation(method="POST", path="/computers/held/{id}/ports", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14821,6 +14882,10 @@ class ComputersResource(Group):
     def list(self, *, name: str | None = None, timeout: float | None = None) -> ListHeldComputersResponse:
         """The computers held for you now, and those let go in the last day (GET /computers/held)."""
         return self._call("listHeldComputers", (), None, {"name": name}, timeout=timeout)
+
+    def port(self, id: str, body: OpenHeldComputerPortBody, *, timeout: float | None = None) -> OpenHeldComputerPortResponse:
+        """Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports)."""
+        return self._call("openHeldComputerPort", (id,), body, None, timeout=timeout)
 
     def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
         """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""

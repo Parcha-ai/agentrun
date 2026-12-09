@@ -106,7 +106,7 @@ import type { Workspace } from "../workspace/workspace.js";
 import { type HeldRedact, holdClaimed, mustHold, type Redact, runnerSecrets } from "./redact.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
-import { loopComputerOf } from "./computer-channel.js";
+import { loopComputerOf, type OpenPort } from "./computer-channel.js";
 import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
@@ -147,6 +147,8 @@ export interface ClaimComputer {
   readonly replaced?: Replaced;
   /** The kind of computer a park of the run keeps (computer-for-claim.ts ClaimComputer.keeps). */
   readonly keeps?: KeptKind;
+  /** A port of the computer through its provider's tunnel (computer-for-claim.ts ClaimComputer.port). */
+  port?: OpenPort;
   release(): Promise<void>;
   /** The release at the run's park, which keeps the computer it `keeps` (computer-for-claim.ts ClaimComputer.park). */
   park?(): Promise<boolean>;
@@ -955,7 +957,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   mark("child.computer", at);
   at = stepNow();
   leaves = computer.keeps !== undefined;
-  const loopComputer = loopComputerOf(computer.computer, computer.held);
+  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.port?.bind(computer));
   const heldComputer = heldSpecOf(launch, loopComputer);
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
   const bashPolicy = bashPolicyOf(body.toolSettings);

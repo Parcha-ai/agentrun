@@ -224,7 +224,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/agy`.
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_AGY_AGENT, else the agent agy)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
 - `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: agy's effort (default: the agent's)
 - `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
@@ -264,7 +264,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/claude`.
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
 - `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: Claude Code's effort (default: the agent's)
 - `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
@@ -357,7 +357,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex`.
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its latest conversation
 - `--new` (boolean, this CLI's own): with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)
 - `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.172.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
@@ -404,6 +404,16 @@ The computers held for you now, and those let go in the last day.
 Route: `GET /computers/held`.
 
 - `--name STRING` (string): Only the computers whose start gave this name.
+
+### `agentrun computers port ID`
+
+Open a port of a held computer through its provider's tunnel.
+
+Route: `POST /computers/held/{id}/ports`.
+
+- `--port INTEGER` (integer, required): The port a program on the computer listens on.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
 ### `agentrun computers providers`
 
@@ -1187,7 +1197,7 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its session as it was left
-- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi session")
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi · " and the checkout's GitHub repo, else this folder's name)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high: pi's thinking level at the session's start (default: the agent's)
 
@@ -1721,13 +1731,23 @@ Route: `DELETE <host>/r/v2/shares/{id}, on the share host the URL is on`.
 
 ### `agentrun skill install`
 
-Install this CLI's skill (agentrun-cli) for Claude Code and Codex, or into a skills directory.
+Install agentrun-cli or the shared agentrun-create workflow for a coding agent.
 
 Route: none, it runs on this machine.
 
-- `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/agentrun-cli
-- `--codex` (boolean, this CLI's own): into ~/.agents/skills/agentrun-cli, the shared skills folder Codex reads (Cursor too)
-- `--dir DIR` (string, this CLI's own): into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)
+- `--name NAME` (string, this CLI's own): agentrun-cli (default) or agentrun-create, including its five use-case skills
+- `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/NAME
+- `--codex` (boolean, this CLI's own): into ~/.agents/skills/NAME, the shared skills folder Codex reads (Cursor too)
+- `--dir DIR` (string, this CLI's own): into DIR/NAME (a project's .claude/skills or .agents/skills, say)
+
+### `agentrun skill read`
+
+Read a pinned shared creation skill from the installed package, without a server request.
+
+Route: none, it runs on this machine.
+
+- `--name NAME` (string, this CLI's own): agentrun-create or agentrun-create-<coding|media|gtm|productivity|more>
+- `--revision SHA` (string, this CLI's own): reuse this retained common workflow revision for the task; never update it implicitly
 
 ## slack
 

@@ -24,7 +24,7 @@ import { observationHttp } from './observation/http.js';
 import { preRouteOf } from './pre-routes.js';
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
-import { learningModelOf, type LearningModel } from "./learning-model.js";
+import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
 import { RemoteConnectors, verifyRemote, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
 import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
@@ -41,7 +41,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
-import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTriggerSkipped, apiOnlyTurnsOn, servedApiOnly, servedScoped } from "./api-only.js";
+import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTriggerSkipped, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
@@ -84,7 +84,7 @@ import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
-import { readsRemedies, withoutRemedies } from "./capability-words.js";
+import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
@@ -109,6 +109,7 @@ import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
+import { portRoute } from "./computer-ports.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -237,7 +238,7 @@ import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
-import { type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
+import { type EnvWebhook, type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { appPermissionWarnings } from "./template-github-permissions.js";
 import { scopedShown, templateApplied, templateTriggerGivenSecret, templateTriggerSecret, templateWebhookSecrets, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
@@ -461,6 +462,10 @@ export type ServeOptions = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
+  /** The outbound webhook the operator sets where the server starts (AGENTRUN_WEBHOOK_URL and _SECRET, webhooks.ts
+   *  webhookFromEnv): the webhook while it is set, every message signed with its secret, and a PUT, a rotation or a
+   *  removal of it refused. None, the webhook is the one /v2/settings/webhook keeps. */
+  envWebhook?: EnvWebhook;
   /** The run-keys setting (AGENTRUN_RUN_KEYS=1, run-keys.ts): a template's apply makes its agent though a tool key it
    *  declares is not set here, and a run of it that does not carry that key in `keys` is refused. */
   runKeys?: boolean;
@@ -920,6 +925,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
   { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -1200,13 +1206,14 @@ async function planStep<T>(step: () => Promise<T>): Promise<T> {
 /** What a revision that names no model needs here (capabilities' `models.needs`): null when one runs, else chooseModel's
  *  `needs`, a provider's key or another model; and whether that model has a price here (`models.priced`: unpricedModels,
  *  a gateway id serve has no price for), which a run's spend cap needs: null with no model, as nothing is there to price.
- *  Made from `env` alone, so it is remade only when env is. */
-type ModelState = { needs: ModelNeeds | null; priced: boolean | null; learning_model: LearningModel };
+ *  Made from `env` alone, so it is remade only when env is; with learning's model as a server that serves every kind of
+ *  agent reads it (serverLearningModelOf), which the route narrows to what it serves (servedLearningModel). */
+type ModelState = { needs: ModelNeeds | null; priced: boolean | null; learning_model: ServerLearningModel };
 async function needsOf(env: NodeJS.ProcessEnv): Promise<ModelState> {
   // A reading no run waits on, as the offers are (ollamaReading): a key's save never waits on a stuck Ollama's /api/show.
   return ollamaReading(async () => {
     const chosen = await chooseModel(env, undefined);
-    const learning_model = await learningModelOf(env);
+    const learning_model = await serverLearningModelOf(env);
     if ("why" in chosen) return { needs: chosen.needs, priced: null, learning_model };
     return { needs: null, priced: (await unpricedModels(env, undefined)).length === 0, learning_model };
   });
@@ -1400,7 +1407,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
-      webhooks: { routes: true, events: [...WEBHOOK_EVENTS], signing: "standard-webhooks/v1", at_rest: "sealed" },
+      webhooks: { routes: true, events: [...WEBHOOK_EVENTS], signing: "standard-webhooks/v1", at_rest: "sealed", env: false as boolean },
       /** /settings/api-keys: the keys a person makes in the console for their apps (api-keys.ts), each shown once and
        *  kept as a keyed hash alone; `limit`, the most a server keeps. */
       api_keys: { routes: true, limit: API_KEYS_LIMIT, at_rest: "hashed" },
@@ -2734,6 +2741,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.webhookTimeoutMs !== undefined ? { timeoutMs: options.webhookTimeoutMs } : {}),
     ...(options.webhookLookup ? { lookup: options.webhookLookup } : {}),
     privateTargets: switched.webhookPrivateTargets,
+    ...(options.envWebhook ? { fromEnv: options.envWebhook } : {}),
   });
   // The outbound webhook's secret, as it stands (set by a PUT, gone with a DELETE), and each it held before.
   stops.push(() => webhooks.close());
@@ -6323,11 +6331,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // first (learning-judge.ts learningKeptOf).
       // features.tool_quota_check: whether a tool quota's `check` has a host to ask (the launch hook).
       // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
+      // learning_model: narrowed to the kinds of agent this server serves (servesConnectedLearning): on an API-only server,
+      // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
-      return send(res, 200, readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) }) ? doc : withoutRemedies(doc));
+      if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
+      // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
+      // keeps the switches and Composio key variables its work reads (capability-words.ts).
+      const signed = byOwnerSession(req) || (req.headers.authorization !== undefined && Boolean(bearer(req.headers.authorization, req)));
+      return send(res, 200, signed ? withoutRemedies(doc) : withoutServerNames(withoutRemedies(doc)));
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -6457,6 +6471,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // `byToken`: the gate read this request as the API token's, so an MCP server it saves is recorded as the token's, and
     // it saves over or removes only one the token saved (mcp-secret-writes.ts tokenWriteOverRefused), compared again in
     // the statement that writes or removes the row (mcp-servers-store.ts save, remove).
+    // The webhook the server was started with (AGENTRUN_WEBHOOK_URL): changed where the server starts, so its writes are
+    // refused in those words before the secret-write check, to the token and the owner's session alike.
+    if (found.name === "saveWebhook" || found.name === "rotateWebhookSecret" || found.name === "deleteWebhook") webhooks.refuseIfSetByEnv();
     let secretSeen: unknown;
     let byToken = false;
     if (isSecretWriteOperation(found.name) && req.headers.authorization !== undefined && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
@@ -7278,9 +7295,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "releaseHeldComputer":
       case "callHeldComputer":
       case "execHeldComputer":
-      case "getHeldComputerExec": {
+      case "getHeldComputerExec":
+      case "openHeldComputerPort": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
+        if (found.name === "openHeldComputerPort") {
+          // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
+          // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
+          const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
+          return send(res, 200, await portRoute(store, id, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
+        }
         if (found.name === "callHeldComputer") {
           // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
           // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.

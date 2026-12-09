@@ -1134,12 +1134,12 @@ const API_KEY = closed(API_KEY_FIELDS);
 const API_KEY_VALUE = { type: "string", pattern: `^${API_KEY_PREFIX}[A-Za-z0-9_-]{43}$`, description: `The key, shown this once: \`${API_KEY_PREFIX}\` and 32 random bytes in base64url. An app sends it as \`Authorization: Bearer <key>\`; keep it in the app's secrets.` };
 const WEBHOOK_ID = { name: "webhook_id", in: "path", required: true, description: "The message, as its `webhook-id` names it.", schema: { type: "string" } };
 /** The outbound webhook's secret's metadata (secret-writes.ts SecretMeta): never its value. */
-const WEBHOOK_SECRET_META = { ...ref("schemas/SecretMeta"), description: "Its signing secret's metadata, named `webhook:outbound`: set, made by this server at the first save or a rotation (source console), and when; null for a webhook set before it was kept. Never the value." };
+const WEBHOOK_SECRET_META = { ...ref("schemas/SecretMeta"), description: "Its signing secret's metadata, named `webhook:outbound`: set, made by this server at the first save or a rotation (source console), and when; null for a webhook set before it was kept. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET, the secret it was started with (source env, `changed_at` null). Never the value." };
 const WEBHOOK_SET_FIELDS = {
   configured: { const: true }, url: { type: "string" },
   secret: WEBHOOK_SECRET_META,
-  signing: { enum: ["sealed", "unreadable"], description: "Whether the secret signs here: `sealed`; `unreadable` (sealed under another key, or damaged), when nothing is sent until its secret is rotated (POST /settings/webhook/secret), or the webhook is removed and set again. Never the secret." },
-  disabled: { oneOf: [closed({ at: { type: "string", format: "date-time" }, reason: { type: "string" } }), { type: "null" }], description: "Set when the receiver answered 410 Gone: nothing is sent until a PUT sets the webhook again." },
+  signing: { enum: ["sealed", "unreadable", "env"], description: "Whether the secret signs here: `sealed`; `unreadable` (sealed under another key, or damaged), when nothing is sent until its secret is rotated (POST /settings/webhook/secret), or the webhook is removed and set again; `env`, the webhook the server was started with (AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET), every message signed with that secret, which is changed where the server starts (a PUT, a rotation and a removal are 409 key_set_by_server). Never the secret." },
+  disabled: { oneOf: [closed({ at: { type: "string", format: "date-time" }, reason: { type: "string" } }), { type: "null" }], description: "Set when the receiver answered 410 Gone: nothing is sent until a PUT sets the webhook again (the environment's webhook: until the server starts again)." },
   updated_at: { type: "string", format: "date-time" },
 };
 const WEBHOOK_SET = closed(WEBHOOK_SET_FIELDS);
@@ -1271,6 +1271,15 @@ const LEARNING_MODEL = closed({
   needs: { enum: ["key", "model", null], description: "What must be configured: a credential for the selected model route, or a supported model. A tool or decision-provider key alone is insufficient." },
   reason: { ...NULL_STRING, description: "Setup guidance when unavailable, or how native sign-in supplies the model." },
 });
+/** learningmodel/2: one kind of agent's learning in capabilities.learning_model.kinds (learning-model.ts LearningKind). */
+const LEARNING_KIND = (description: string) => closed({
+  served: { type: "boolean", description: "Whether this server serves this kind's runs and learning." },
+  ready: { type: "boolean", description: "Whether its learning's model route and credential are configured, served or not. This read makes no paid model request." },
+  model: { ...NULL_STRING, description: "The server default model its learning resolves to; null when none is configured." },
+  needs: { enum: ["key", "model", null], description: "What must be configured when not ready: a credential for its model route, or a supported model." },
+  reason: { ...NULL_STRING, description: "Why, in words: setup guidance, whose key it learns on, or that this server does not serve it." },
+  model_key: { enum: ["run", "server", null], description: "Whose model key its learning spends when ready: `run`, each run's own `model_key` (the server holds no key for its model's gateway); `server`, the server's own credential for its route, or a run's own key where that run brings one. Null when not ready." },
+}, description);
 const AGENT_LEARNING = closed({
   learning_model: LEARNING_MODEL,
   agent: { type: "string" },
@@ -1705,8 +1714,9 @@ const HELD_PICK = closed({
   own_images:{ ...NULLABLE(closed({ names: { type: "string", description: "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name." }, builds: { type: "boolean", description: "Whether it builds an image from a spec (`needs.image` as `{from, build, env}`)." } })), description: "A sandbox's own images, beyond `images`, where the provider takes them: what `needs.image` may name there, and whether it builds a spec. Null where it takes its own images alone (a spec is skipped there, saying why)." },
   sizes: HELD_SIZES,
   size: HELD_SIZE,
+  ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
 });
-const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
+const HELD_SKIPPED =closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
 /** What came of one provider a start tried. */
 const HELD_TRIED = {
@@ -2930,7 +2940,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Sixteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Nineteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_port, computers_list, computers_release, computers_search and computers_code. computers_code runs a script whose computers.<name>(args) calls are the computer tools of those names, its output alone answered; computers_search answers that API as TypeScript. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -3413,6 +3423,25 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [HELD_ID],
       requestBody: { required: true, content: { "application/json": { schema: COMPUTER_CALL_BODY } } },
       responses: { "200": json(COMPUTER_CALL_ANSWER, "The computer's answer."), ...errors(401, 404, 409, 422, 429, 500, 503) },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}/ports": {
+    post: {
+      operationId: "openHeldComputerPort", tags: ["computers"], summary: "Open a port of a held computer through its provider's tunnel",
+      description: "Opens `port`, where a program on the computer listens (a model server on 8000, a web app), to the internet through the computer's provider's own tunnel: a Modal connect token, a Daytona preview link, an E2B host. Nothing passes through this server. Answers the provider's `url` and how it guards it (`auth`): `provider_token`, a header every request to `url` must carry (`header`: `value`), which the provider's edge checks before anything reaches the computer; a request without it is refused there (401). No provider here opens a port with no guard. **A security boundary:** whoever holds `url` and `auth.value` reaches the program on the port from anywhere, and its answers leave the computer whatever its network setting says of the connections its programs make; hand them only to what should reach it. The program may listen on any address of the computer, the loopback included. Opening a port already open answers it again. The port closes when the computer is let go; there is no other close. A provider's pick in GET /computers/providers says whether it opens ports (`ports`). A body field not right is 422 input_invalid naming it; a computer made with no network (its network `none`, as AGENTRUN_BOX_ALLOW=none makes every computer) opens no port on any provider: 424 upstream_failed, refused before the provider is asked (its `details.computer_error.code` is `denied`, the words naming the setting), since a port would carry answers out of a computer that reaches nowhere; the provider's refusal (one that opens no port; a port the vendor's own service holds in the machine) is 424 upstream_failed in its words, its error in `details.computer_error`. Each open starts the hold's minutes again. 404 for any run that is not a computer POST /computers/held started; 409 computer_not_live once it is let go, and from its `limits.max_seconds` on, as a call is.",
+      parameters: [HELD_ID],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ port: { type: "integer", minimum: 1, maximum: 65535, description: "The port a program on the computer listens on." } }) } } },
+      responses: {
+        "200": json(closed({
+          id: ref("schemas/Id"),
+          port: { type: "integer", minimum: 1, maximum: 65535 },
+          url: { type: "string", format: "uri", description: "The provider's HTTPS URL of the port." },
+          auth: closed({ type: { const: "provider_token", description: "The provider's own token guards the URL." }, header: { type: "string", description: "The header every request carries: `Authorization` (Modal), `x-daytona-preview-token` (Daytona), `e2b-traffic-access-token` (E2B)." }, value: { type: "string", description: "The header's value: a credential. Keep it as a secret." } }, "How the provider guards `url`."),
+        }), "Open."),
+        ...errors(401, 404, 409, 422, 429, 500, 503),
+        "424": { description: "`upstream_failed`: the provider opened no port, in its words; its error is in `details.computer_error`.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
       ...HELD_MARK,
     },
   },
@@ -4437,7 +4466,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     put: {
       operationId: "saveWebhook", tags: ["local"], summary: "Set the webhook's URL",
-      description: `Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to \`url\` as JSON \`{type, timestamp, data}\`: \`run.needs_input\` when a run comes to need its person (status input_required; \`data.pending.kind\` \`question\` for an ask_person question, \`approval\` for a tool call that waits for a person's approval, \`stopped\` for a turn a person stopped, \`budget\` for a run paused at its spend cap, \`browser\` or \`computer\` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own \`pending.kind\`; no \`pending\` when the run waits on nothing named, as when its harness ended its turn on its own) and \`run.ended\` when it ends (completed, failed or cancelled), with \`data: {run_id, agent_id, agent_name, status, title, url}\`, \`url\` the run on the page; and \`trigger.failed\` when a trigger's firing could not start its run (/triggers), with \`data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}\`, \`agent_id\` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), \`auto_paused\` true when it was the ${FAILURES_TO_PAUSE}th in a row and turned the trigger off, its \`webhook-id\` the same for the same firing, after a restart too. \`agent_name\` in each is the agent's name as the message is built, or its \`agent_id\` when it has none. Never a tool's arguments, an output or an input, which the API reads. Headers: \`webhook-id\` (the same on every try, the receiver's idempotency key), \`webhook-timestamp\` (Unix seconds) and \`webhook-signature: v1,<base64 HMAC-SHA256 of "{id}.{timestamp}.{body}">\` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters.`,
+      description: `Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to \`url\` as JSON \`{type, timestamp, data}\`: \`run.needs_input\` when a run comes to need its person (status input_required; \`data.pending.kind\` \`question\` for an ask_person question, \`approval\` for a tool call that waits for a person's approval, \`stopped\` for a turn a person stopped, \`budget\` for a run paused at its spend cap, \`browser\` or \`computer\` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own \`pending.kind\`; no \`pending\` when the run waits on nothing named, as when its harness ended its turn on its own) and \`run.ended\` when it ends (completed, failed or cancelled), with \`data: {run_id, agent_id, agent_name, status, title, url}\`, \`url\` the run on the page; and \`trigger.failed\` when a trigger's firing could not start its run (/triggers), with \`data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}\`, \`agent_id\` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), \`auto_paused\` true when it was the ${FAILURES_TO_PAUSE}th in a row and turned the trigger off, its \`webhook-id\` the same for the same firing, after a restart too. \`agent_name\` in each is the agent's name as the message is built, or its \`agent_id\` when it has none. Never a tool's arguments, an output or an input, which the API reads. Headers: \`webhook-id\` (the same on every try, the receiver's idempotency key), \`webhook-timestamp\` (Unix seconds) and \`webhook-signature: v1,<base64 HMAC-SHA256 of "{id}.{timestamp}.{body}">\` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with \`details.fields\` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.`,
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["url"], properties: { url: { type: "string", format: "uri", maxLength: 2048 } } } } } },
       responses: {
         "201": json({ oneOf: [closed({ ...WEBHOOK_SET_FIELDS, signing_secret: WEBHOOK_SECRET }), closed({ ...WEBHOOK_SET_FIELDS, note: { type: "string", description: "To the API token, which is never shown the secret: the words that send the person to the console for it." } })] }, "Set, with its secret as `signing_secret`, shown this once to the owner's signed-in session; to the API token, its metadata and the words in its place."),
@@ -4448,17 +4477,17 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     delete: {
       operationId: "deleteWebhook", tags: ["local"], summary: "Remove the webhook; its pending messages are dropped, the log of attempts is kept",
-      description: "A secret write: its signing secret goes with it. The owner's signed-in session alone (ownerSession), never the token, which is 403 forbidden in words and the webhook kept.",
+      description: "A secret write: its signing secret goes with it. The owner's signed-in session alone (ownerSession), never the token, which is 403 forbidden in words and the webhook kept. 409 key_set_by_server on a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET, to every caller: that webhook is changed where the server starts.",
       // The owner's password session alone (secret-writes.ts), never the document's bearer.
       security: [{ ownerSession: [] }],
-      responses: { "204": { description: "Removed." }, ...errors(401, 403, 429, 500) },
+      responses: { "204": { description: "Removed." }, ...errors(401, 403, 409, 429, 500) },
       "x-agentrun-serve": "webhook/1",
     },
   },
   "/settings/webhook/secret": {
     post: {
       operationId: "rotateWebhookSecret", tags: ["local"], summary: "The webhook's new signing secret, shown once; the old one signs nothing from now on",
-      description: "A new secret for the URL set now; the webhook is otherwise as it was (its URL, and off if a 410 turned it off). The old secret is retired at once: every try from now on is signed with the new one, a message queued before the rotation included, so the receiver needs the new secret before its next message. A secret write: the owner's signed-in session alone (ownerSession), never the token, which is 403 forbidden in words and the secret kept. 404 when no webhook is set; 422 for any body, `{}` too, refused before it rotates: the new secret is made here, never given.",
+      description: "A new secret for the URL set now; the webhook is otherwise as it was (its URL, and off if a 410 turned it off). The old secret is retired at once: every try from now on is signed with the new one, a message queued before the rotation included, so the receiver needs the new secret before its next message. A secret write: the owner's signed-in session alone (ownerSession), never the token, which is 403 forbidden in words and the secret kept. 404 when no webhook is set; 422 for any body, `{}` too, refused before it rotates: the new secret is made here, never given. 409 key_set_by_server on a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET, to every caller: that secret is changed where the server starts.",
       // No body to mark a field in: the operation is marked whole, a secret write all the same.
       "x-agentrun-secret": true,
       // The owner's password session alone (secret-writes.ts), never the document's bearer.
@@ -5592,7 +5621,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },
-    learning_model: { ...LEARNING_MODEL, "x-agentrun-serve": "learningmodel/1" },
+    // Its properties its own: an AgentLearning's learning_model shares LEARNING_MODEL's, and learningmodel/2's `kinds`
+    // (FIELD_EXTENSIONS) is this one's alone.
+    learning_model: {
+      ...LEARNING_MODEL, properties: { ...LEARNING_MODEL.properties },
+      description: "Learning's model on this server, for an agent that names none of its own. Where the server serves connected learning (an SDK agent's runs, a connected CLI's), its answer, as before `kinds`; on an API-only server (AGENTRUN_API_ONLY=1), which serves neither, its managed agents' answer, the only ones that learn there. `kinds` gives each kind's.",
+      "x-agentrun-serve": "learningmodel/1",
+    },
     store_schema: {
       type: "object", additionalProperties: false, required: ["version", "runner_floor", "known"],
       properties: {
@@ -5684,9 +5719,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "home/1",
     },
     secrets: {
-      type: "object", additionalProperties: false, required: ["names", "handoff", "condition", "limit"],
+      type: "object", additionalProperties: false, required: ["handoff"],
       properties: { names: { type: "array", items: { type: "string" } }, handoff: { enum: ["pipe"] }, condition: { type: "string" }, limit: { type: "string" } },
-      description: "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover.",
+      description: "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover. On a server that serves others (API-only, or with a public URL), a caller who can't write its secrets reads `handoff` alone: `names`, `condition` and `limit` name its variables and its host's setup, and are left out. Such a caller with no owner session and no bearer the server takes also reads `switches` as an empty object and `features.mcp_client.composio_key_envs` as an empty list; one with a bearer (an API-only server's backend) reads both, which its saves need. Its owner, and anyone on a server that serves no one else, reads them all.",
       "x-agentrun-serve": "serve/1",
     },
     run_isolation: {
@@ -5718,6 +5753,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     kept: { type: "boolean", description: "Whether this server keeps what its agents learn. False on an API-only server (AGENTRUN_API_ONLY=1) with no launch hook: no host judges what they learn, so none of it is kept (`not_kept`). Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
     judged_by: { enum: ["host", null], description: "Who judges each correction and workflow draft before it is kept: `host`, the launch hook's host, on an API-only server (it answers keep or refuse; anything else keeps nothing); null on any other server, which keeps what passes its own checks. Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
     not_kept: { type: "string", enum: ["no_launch_hook"], description: "Present when `kept` is false: why. `no_launch_hook`: set AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET.", "x-agentrun-serve": "learninghost/1" },
+  },
+  // learningmodel/2: each kind of agent's learning model (learning-model.ts serverLearningModelOf, servedLearningModel).
+  "Capabilities/learning_model": {
+    kinds: {
+      type: "object", additionalProperties: false, required: ["managed", "connected"],
+      properties: {
+        managed: LEARNING_KIND("A managed agent's: one this server runs, whose compile turn, check and audit run in its runs' claims. On a model gateway the server holds no key for, they spend each run's own `model_key` (every run of it brings one), so it is ready there."),
+        connected: LEARNING_KIND("A connected agent's: an SDK agent's (POST /agents/{agent_id}/sdk-runs) or a connected CLI's, whose background compile is tied to no run and goes through the server's own model route, so it needs the server's own credential for it. An API-only server serves neither route (`served` false)."),
+      },
+      description: "Learning's model for each kind of agent. Absent on older servers.",
+      "x-agentrun-serve": "learningmodel/2",
+    },
   },
   // decisions/2: the providers took on parallel (and, here, openrouter). A client that validates against decisions/1 refuses it, so the
   // widening is a mark of its own. decisions/3: a provider takes `route` (parallel's, on Parallel's API or OpenRouter), which a
@@ -5814,7 +5861,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_permissions: { type: "boolean", description: "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.", "x-agentrun-serve": "providers/1" },
     webhooks: {
       type: "object", additionalProperties: false, required: ["routes", "events", "signing", "at_rest"],
-      properties: { routes: { type: "boolean" }, events: { type: "array", items: { enum: [...WEBHOOK_EVENTS] } }, signing: { const: "standard-webhooks/v1" }, at_rest: { const: "sealed" } },
+      properties: { routes: { type: "boolean" }, events: { type: "array", items: { enum: [...WEBHOOK_EVENTS] } }, signing: { const: "standard-webhooks/v1" }, at_rest: { const: "sealed" }, env: { type: "boolean", description: "Whether the webhook is the one the server was started with (AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET): its messages are signed with that secret, a read says `signing: \"env\"`, and a PUT, a rotation or a removal is 409 key_set_by_server. Absent on an earlier server, which has no such setting.", "x-agentrun-serve": "webhookenv/1" } },
       description: "/settings/webhook: one URL each of `events` is POSTed to, signed by the Standard Webhooks spec; its secret kept `sealed` under the seal key the server was handed, `unavailable` with none, when no webhook is set.",
       "x-agentrun-serve": "webhook/1",
     },
@@ -6032,6 +6079,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Features.mcp_client.composio_per_run");
   // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
   fields.push("Features.workspaces.echoed");
+  // webhookenv/1: capabilities' webhooks.env says the webhook is the one the server was started with.
+  fields.push("Features.webhooks.env");
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {
     const [name, ...down] = where.split("/");
     let object = schemas[name!] as Json & { properties: Record<string, Json> };

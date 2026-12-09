@@ -18,6 +18,16 @@ test("the skill's agent-creation section reads a template's listing entry, never
 
 test('public handoffs receive only the skill from this build, with GET/HEAD and no credential', async t => {
   const server = await serve(t);
+  const manifest = JSON.parse(await readFile(new URL('../skills/agentrun-create/manifest.json', import.meta.url), 'utf8'));
+  for (const file of ['manifest.json', ...Object.keys(manifest.files)]) {
+    const response = await fetch(`${server.url}/skills/agentrun-create/${file}`);
+    assert.equal(response.status, 200, file);
+    assert.equal(await response.text(), await readFile(new URL(`../skills/agentrun-create/${file}`, import.meta.url), 'utf8'), file);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  }
+  for (const file of ['private.md', 'references/private.md', '%2e%2e%2fpackage.json', 'use-cases/unknown/SKILL.md']) {
+    assert.equal((await fetch(`${server.url}/skills/agentrun-create/${file}`)).status, 404, file);
+  }
   const path = '/skills/agentrun-serve/SKILL.md';
   const response = await fetch(server.url + path);
   assert.equal(response.status, 200);
@@ -29,4 +39,8 @@ test('public handoffs receive only the skill from this build, with GET/HEAD and 
   assert.equal(await head.text(), '');
   assert.equal((await fetch(server.url + path, { method: 'POST' })).status, 405);
   assert.equal((await fetch(server.url + '/skills/private/SKILL.md')).status, 404);
+  const creationHead = await fetch(server.url + '/skills/agentrun-create/SKILL.md', { method: 'HEAD' });
+  assert.equal(creationHead.status, 200);
+  assert.equal(await creationHead.text(), '');
+  assert.equal((await fetch(server.url + '/skills/agentrun-create/manifest.json', { method: 'POST' })).status, 405);
 });

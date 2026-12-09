@@ -13,40 +13,15 @@ import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
-import { claimSeam, heldServer, letGoSeen, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
+import { claimSeam, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const { computerTools, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
 const { HELD_CAP_WORDS, WALK } = await import("../dist/computers-held.js");
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_list", "computers_release"];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
-
-/** One JSON-RPC message at a time to the endpoint, with the token. */
-function mcpClient(server) {
-  let id = 0;
-  const request = async (method, params) => {
-    const sent = ++id;
-    const res = await fetch(`${server.baseUrl}/mcp`, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${server.token}` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: sent, method, ...(params === undefined ? {} : { params }) }),
-    });
-    const body = await res.json();
-    assert.equal(res.status, 200, `${method}: ${JSON.stringify(body)}`);
-    assert.equal(body.id, sent);
-    return body;
-  };
-  /** A tool's result; `ok` false expects an error result (isError). */
-  const tool = async (name, args, { ok = true } = {}) => {
-    const { result, error } = await request("tools/call", { name, arguments: args });
-    assert.equal(error, undefined, `${name}: ${JSON.stringify(error)}`);
-    assert.equal(Boolean(result.isError), !ok, `${name}: ${JSON.stringify(result)}`);
-    return result;
-  };
-  return { request, tool };
-}
 
 async function onServer(t, options) {
   const { server, seam } = await heldServer(t, options);
@@ -63,13 +38,15 @@ const recording = (answer = () => answered({})) => {
 
 test("each tool sends exactly its route: its arguments as the route's query, body and Idempotency-Key", async () => {
   const gpu = { type: "H100", count: 2 };
+  // computers_providers reads Settings → Computers after the ranking, for the providers with no keys here (unconfigured).
+  const VIEW = { method: "GET", path: "/computers" };
   const cases = [
-    ["computers_providers", { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu_type: "H100", gpu_count: 2 } }],
-    ["computers_providers", {}, { method: "GET", path: "/computers/providers", query: {} }],
+    ["computers_providers", { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu_type: "H100", gpu_count: 2 } }, VIEW],
+    ["computers_providers", {}, { method: "GET", path: "/computers/providers", query: {} }, VIEW],
     ["computers_start", { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", minutes: 5, max_cost_usd: 2, gpu, image: "cuda", isolation: "gvisor", idempotency_key: "job-1" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", max_cost_usd: 2, needs: { gpu, image: "cuda", isolation: "gvisor" }, hold_minutes: 5 }, headers: { "idempotency-key": "job-1" } }],
     // A sandbox's size: by name, or CPUs and memory at least, beside GPUs; the route's own names under needs.
-    ["computers_providers", { kind: "sandbox", size: "cpu-4x8" }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", size: "cpu-4x8" } }],
-    ["computers_providers", { kind: "sandbox", cpus: 8, memory_gb: 16, gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", cpus: 8, memory_gb: 16, gpu_type: "H100", gpu_count: 2 } }],
+    ["computers_providers", { kind: "sandbox", size: "cpu-4x8" }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", size: "cpu-4x8" } }, VIEW],
+    ["computers_providers", { kind: "sandbox", cpus: 8, memory_gb: 16, gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", cpus: 8, memory_gb: 16, gpu_type: "H100", gpu_count: 2 } }, VIEW],
     ["computers_start", { kind: "sandbox", gpu, cpus: 16, memory_gb: 64, idempotency_key: "job-2" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { gpu, cpus: 16, memory_gb: 64 } }, headers: { "idempotency-key": "job-2" } }],
     ["computers_start", { kind: "sandbox", size: "cpu-4x8", idempotency_key: "job-3" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { size: "cpu-4x8" } }, headers: { "idempotency-key": "job-3" } }],
     ["computers_call", { id: "run/1", method: "files.list", params: { path: "/" } }, { method: "POST", path: "/computers/held/run%2F1/call", body: { method: "files.list", params: { path: "/" } } }],
@@ -104,9 +81,11 @@ test("a route's input_invalid is the tool's error with its fields named as the t
   assert.equal(started.content[0].text, JSON.stringify(started.structuredContent));
   const ranked = await tool("computers_providers").run({}, recording(refusal([{ field: "gpu_count", reason: "wrong_type", message: "c" }, { field: "prefer", reason: "not_an_option", message: "p" }])).context);
   assert.deepEqual(ranked.structuredContent.error.fields.map((one) => one.field), ["gpu", "prefer"]);
-  // Any other refusal is the route's as it is.
-  const other = { error: { code: "computer_unavailable", message: "none", retryable: false, request_id: "req_test", details: { skipped: [] } } };
-  assert.deepEqual((await tool("computers_start").run({ kind: "desktop" }, recording(() => answered(other, 409)).context)).structuredContent, other);
+  // Any other refusal is the route's as it is, but for the providers with no keys here, one unconfigured list.
+  const other = { error: { code: "computer_unavailable", message: "none", retryable: false, request_id: "req_test", details: { skipped: [{ provider: "e2b", reason: "save E2B_API_KEY" }, { provider: "docker", reason: "no daemon" }] } } };
+  const view = { kinds: [{ kind: "desktop", providers: [{ id: "e2b", required: ["computer.e2b.E2B_API_KEY"], secrets: [{ name: "computer.e2b.E2B_API_KEY", set: false }] }, { id: "docker", required: [], secrets: [] }] }] };
+  const refused = recording((request) => (request.path === "/computers" ? answered(view) : answered(other, 409)));
+  assert.deepEqual((await tool("computers_start").run({ kind: "desktop" }, refused.context)).structuredContent, { error: { ...other.error, details: { skipped: [{ provider: "docker", reason: "no daemon" }], unconfigured: ["e2b"] } } });
 });
 
 test("the six tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
@@ -138,9 +117,9 @@ test("the six tools are listed with their hints, and computers_providers ranks t
   // Ready as a held computer's start reads it (the run's start check, with no run folder), not Settings' ready: faux-broken
   // binds a folder of this machine and is no box here, so its start would be refused, and it is skipped in those words.
   assert.deepEqual(sandbox.picks, [], JSON.stringify(sandbox));
-  assert.deepEqual(sandbox.skipped.map((one) => one.provider), ["faux-sandbox", "faux-broken"]);
-  assert.match(sandbox.skipped[0].reason, /FAUX_SANDBOX_KEY/, "skipped for its key");
-  assert.equal(sandbox.skipped[1].reason, "This agent's computer is a Faux broken sandbox, and this server cannot run it: faux-broken is not a box this server has.");
+  // faux-sandbox has no key saved here: one name in unconfigured, never a row saying to save it in Settings.
+  assert.deepEqual([sandbox.skipped.map((one) => one.provider), sandbox.unconfigured], [["faux-broken"], ["faux-sandbox"]], JSON.stringify(sandbox));
+  assert.equal(sandbox.skipped[0].reason, "This agent's computer is a Faux broken sandbox, and this server cannot run it: faux-broken is not a box this server has.");
   assert.deepEqual(every.kinds[2].picks, [], "no faux provider gives a phone");
 
   const refused = await mcp.tool("computers_providers", { kind: "browser" }, { ok: false });
@@ -261,15 +240,17 @@ test("computers_start with an idempotency_key, retried, answers the computer the
 
 test("on a server whose operator names E2B's template and Daytona's snapshot: computers_providers takes and lists them, the providers being as a run's start reads them", async (t) => {
   const NAMED_IMAGES = { AGENTRUN_E2B_TEMPLATE: "my-template", AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" };
-  // Their keys left out: neither can run here, so each is skipped for that, never for the image.
+  // Their keys left out: neither can run here, so the route skips each for that, never for the image, and the tool names
+  // each among the unconfigured.
   withEnv(t, NAMED_IMAGES, [...Object.keys(NAMED_IMAGES), "E2B_API_KEY", "DAYTONA_API_KEY"]);
   const server = await serve(t, { faux: undefined });
   const mcp = mcpClient(server);
   for (const [image, provider] of [["my-template", "e2b"], ["my-snapshot", "daytona"]]) {
-    const routed = (await mcp.tool("computers_providers", { kind: "sandbox", image })).structuredContent;
+    const routed = (await server.api("GET", `/computers/providers?kind=sandbox&image=${image}`)).body;
     const why = [...routed.picks.map((one) => [one.provider, `a pick, images ${one.images.join(", ")}`]), ...routed.skipped.map((one) => [one.provider, one.reason])].find(([id]) => id === provider)?.[1];
     assert.ok(why !== undefined, JSON.stringify(routed));
     assert.doesNotMatch(why, /has no sandbox image/, `${provider} takes ${image}: ${why}`);
+    assert.ok((await mcp.tool("computers_providers", { kind: "sandbox", image })).structuredContent.unconfigured.includes(provider), provider);
   }
 });
 
@@ -331,7 +312,7 @@ test("computers_call: an exec.run that names no timeoutMs is sent with EXEC_MS (
     { method: "files.list", params: { path: "/" } },
     { method: "process.start", params: { argv } },
   ]);
-  assert.match(tool("computers_call").description, new RegExp(`timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}`));
+  assert.match(tool("computers_call").docs, new RegExp(`timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}`));
 });
 
 test("computers_call: a screen shot bigger than its first answer is read whole with screen.read and answered as one image; one over the limit is refused in words", async () => {

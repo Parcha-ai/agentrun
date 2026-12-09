@@ -11,7 +11,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { call, cookieOf, scratch, serve, withEnv } from "./support.mjs";
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_list", "computers_release"];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
 const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS];
 /** The protocol versions the endpoint speaks, newest first. */
 const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -593,19 +593,20 @@ test("a server with no provider keys and no Docker lists the computer tools all 
 
   const every = (await mcp.tool("computers_providers", {})).structuredContent;
   assert.deepEqual(every.kinds.map((one) => one.kind), ["sandbox", "desktop", "phone"]);
-  for (const { kind, picks, skipped } of every.kinds) {
+  for (const { kind, picks, skipped, unconfigured } of every.kinds) {
     assert.deepEqual(picks, [], `no ${kind} provider is ready: ${JSON.stringify(picks)}`);
-    assert.ok(skipped.length > 0 && skipped.every((one) => typeof one.reason === "string" && one.reason !== ""), `each ${kind} provider skipped says why: ${JSON.stringify(skipped)}`);
+    assert.ok(skipped.every((one) => typeof one.reason === "string" && one.reason !== ""), `each ${kind} provider skipped says why: ${JSON.stringify(skipped)}`);
+    assert.ok(skipped.every((one) => !unconfigured.includes(one.provider)), `a provider is skipped or unconfigured, never both: ${JSON.stringify({ skipped, unconfigured })}`);
   }
-  // A desktop holds no run folder, so a vendor's is skipped for its key alone, by name. (A Mode 1 sandbox on a vendor is
-  // skipped for the run folder it can't mount, Settings' words.)
-  assert.match(every.kinds[1].skipped.find((one) => one.provider === "e2b")?.reason ?? "", /E2B_API_KEY/, "a vendor is skipped for its key, by name");
-  const sandbox = every.kinds[0].skipped;
-  assert.ok(sandbox.some((one) => one.provider === "docker"), JSON.stringify(sandbox));
+  // A provider with no keys here is one name in unconfigured, never a row of its own saying to save them in Settings.
+  for (const kind of [0, 1]) assert.ok(every.kinds[kind].unconfigured.includes("e2b") && !every.kinds[kind].skipped.some((one) => one.provider === "e2b"), JSON.stringify(every.kinds[kind]));
+  const sandbox = every.kinds[0];
+  assert.ok(sandbox.skipped.some((one) => one.provider === "docker"), "Docker needs no key: skipped saying why");
 
   const refused = await mcp.tool("computers_start", { kind: "sandbox" }, { ok: false });
   const { error } = refused.structuredContent;
   assert.equal(error.code, "computer_unavailable", JSON.stringify(error));
-  assert.deepEqual(error.details.skipped.map((one) => one.provider).sort(), sandbox.map((one) => one.provider).sort(), "the start says what it skipped, as the ranking does");
+  assert.deepEqual(error.details.skipped.map((one) => one.provider).sort(), sandbox.skipped.map((one) => one.provider).sort(), "the start says what it skipped, as the ranking does");
+  assert.deepEqual([...error.details.unconfigured].sort(), [...sandbox.unconfigured].sort(), "and which providers have no keys here, as one list");
   assert.equal((await v2(server, "GET", "/runs?label=agentrun.mcp:computer")).body.runs.length, 0, "no run was made");
 });

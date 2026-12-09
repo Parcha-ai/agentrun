@@ -70,6 +70,21 @@ async function open(v2: ReturnType<typeof createClient>) {
 }
 
 describe("WebhookPage", () => {
+  it("reads and tests a webhook the server was started with, says where it is changed, and offers no save, rotation or removal", async () => {
+    const fromEnv: Webhook = { ...SET, signing: "env", secret: { name: "webhook:outbound", set: true, source: "env", changed_at: null } };
+    const { v2, calls } = server({ webhook: fromEnv, attempts: [] });
+    const page = await open(v2);
+    expect(page.host.textContent).toContain("https://hooks.example.test/agentrun");
+    expect(page.host.textContent).toContain("on");
+    expect(page.host.querySelector('[aria-label="Set where the server starts"]')?.textContent).toContain("AGENTRUN_WEBHOOK_URL");
+    expect(page.host.textContent).not.toContain("not signing");
+    expect(page.input()).toBeNull();
+    for (const label of [/^Save$/, /^Rotate secret$/, /^Remove$/]) expect(page.button(label)).toBeUndefined();
+    await page.click(/^Send a test$/);
+    expect(calls.filter((c) => c.method !== "GET").map((c) => [c.method, new URL(c.path, "http://serve.test").pathname])).toEqual([["POST", "/v2/settings/webhook/test"]]);
+    expect(page.host.querySelector('[aria-label="Test send"]')?.textContent).toContain("200");
+  });
+
   it("sets a webhook, shows its secret this once, and not after the page is read again", async () => {
     const { v2, calls } = server({ webhook: NONE, attempts: [] });
     const page = await open(v2);
