@@ -204,9 +204,10 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  for room pauses the run through `pause`, else through the ledger of the call it runs in (bookedIn's), as main's
  *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. On a run
  *  no raise will come to (`raises` "never": the caller's, else the ledger's of the call it runs in, Ledger.raises), one of
- *  the agent's own refused for room pauses nothing and answers in unraisedRefusal's words; an owed one pauses as ever. A
+ *  the agent's own refused for room pauses nothing, answers in unraisedRefusal's words, and is told to `refused` (the
+ *  caller's, else the call's ledger's, Ledger.refused); an owed one pauses as ever. A
  *  settle that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
@@ -216,10 +217,10 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
     // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
     const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;
     if (unraised !== undefined) {
-      // Kept for the run's view (Ledger.refused): the call it went on without. Under the call's id, so a replay is the
-      // same call; a step outside any call under its ref or name.
-      const tell = ledgers.getStore()?.refused;
-      if (tell) await tell(refusedOf(error, call ?? fee.ref ?? fee.name, fee.by)).catch((failed: unknown) => console.warn(`[paid-calls] a refused paid call was not kept for the run's view (it is refused all the same): ${String((failed as Error)?.message ?? failed)}`));
+      // Kept for the run's view (`refused`: the caller's, else the ledger's of the call it runs in, Ledger.refused): the
+      // call it went on without. Under the call's id, so a replay is the same call; a step outside any call under its ref
+      // or name.
+      if (refused) await refused(refusedOf(error, call ?? fee.ref ?? fee.name, fee.by)).catch((failed: unknown) => console.warn(`[paid-calls] a refused paid call was not kept for the run's view (it is refused all the same): ${String((failed as Error)?.message ?? failed)}`));
       return { refused: unraised };
     }
     await pauseOn(error, pause);

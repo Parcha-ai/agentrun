@@ -1306,7 +1306,6 @@ __all__ = [
     "RunSummaryNativeUsage",
     "RunSummaryNativeUsageReflectionItem",
     "RunSummaryNativeUsageTask",
-    "RunSummaryPaidCallsRefusedItem",
     "RunSummaryPending1",
     "RunSummaryPending2",
     "RunSummaryPending3",
@@ -3811,7 +3810,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    paid_calls_refused: list[RunSummaryPaidCallsRefusedItem]
     effort: Effort
     error: RunError | None
     learning: RunSummaryLearning | None
@@ -4083,12 +4081,6 @@ class RunSummaryFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
-
-
-class RunSummaryPaidCallsRefusedItem(TypedDict):
-    provider: str
-    allowance: Literal["none", "short"] | None
-    calls: int
 
 
 Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\"]"
@@ -7238,10 +7230,10 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    paid_calls_refused: list[RunPaidCallsRefusedItem]
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    paid_calls_refused: list[RunPaidCallsRefusedItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -7414,12 +7406,6 @@ class RunFactoryChildrenItem(TypedDict):
     label: str | None
 
 
-class RunPaidCallsRefusedItem(TypedDict):
-    provider: str
-    allowance: Literal["none", "short"] | None
-    calls: int
-
-
 class _RunToolQuotasItemRequired(TypedDict):
     tools: list[str]
     used: int
@@ -7431,6 +7417,12 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
     ask: bool
     check: bool
     reason: str
+
+
+class RunPaidCallsRefusedItem(TypedDict):
+    provider: str
+    allowance: Literal["none", "short"] | None
+    calls: int
 
 
 class RunRecordingsItem(TypedDict):

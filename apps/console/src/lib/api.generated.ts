@@ -1116,11 +1116,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    paid_calls_refused?: {
-      provider: string;
-      allowance: "none" | "short" | null;
-      calls: number;
-    }[];
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -1132,6 +1127,11 @@ export interface components {
     }[];
     cap_pricing?: "expected";
     raises?: "never";
+    paid_calls_refused?: {
+      provider: string;
+      allowance: "none" | "short" | null;
+      calls: number;
+    }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1683,11 +1683,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    paid_calls_refused?: {
-      provider: string;
-      allowance: "none" | "short" | null;
-      calls: number;
-    }[];
     effort?: components["Effort"];
     error?: components["RunError"] | null;
     learning?: {

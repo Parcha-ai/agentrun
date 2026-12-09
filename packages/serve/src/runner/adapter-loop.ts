@@ -543,6 +543,10 @@ export interface RunLedger {
    *  pause): its pause is journaled at once, as a refused request's is (pauseAtCap), and the run's next request is refused
    *  in its words, so the run parks there with the cap's figures. A take-over's refusal pauses nothing: it is not called. */
   pause(refusal: Refusal): Promise<void>;
+  /** A paid call of the agent's own its cap had no room for, on a run no raise will come to, which the run went on without
+   *  (paid-calls.ts Ledger.refused): kept on the run's root for its view (PAID_CALL_REFUSED). A native tool task (the
+   *  browser's) runs in no host tool call's ledger, so it is told here. Absent: none is kept. */
+  refused?(refusal: PaidCallRefused): Promise<void>;
   /** The store's flush (what the runner's flush before a side effect runs): a record a tool writes during its call that
    *  must be on disk before the call's next step leaves the box (a browser session's open, before its vendor is asked). */
   flush(): Promise<void>;
@@ -2320,6 +2324,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const paidOf = () => (paidOpen ??= specSet.then(() => sessions.open(TOOL_SESSION)).then((w) => theCap().tools(w, flushed)).then((p) => (paidReady = p)));
         /** The pause of a paid call the cap refused (ledger.pause), set once the claim's booking is: below. */
         let pauseFor: ((refusal: Refusal) => Promise<void>) | undefined;
+        /** The keeping of a paid call the run went on without (ledger.refused), set once the claim's journal is: below. */
+        let refusedFor: ((refusal: PaidCallRefused) => Promise<void>) | undefined;
         const ledger: RunLedger = {
           decisions: {
             admit: async (request) => {
@@ -2363,6 +2369,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           models: (label, tier) => portModels(() => session?.port?.(label, tier), undefined, tier === undefined ? PORT_PROVIDER : tierProvider(tier)),
           pause: async (refusal) => {
             await pauseFor?.(refusal);
+          },
+          refused: async (refusal) => {
+            await refusedFor?.(refusal);
           },
           flush: () => deps.flush(),
           judges: () => capJudges,
@@ -3066,6 +3075,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await wrapUpHarness.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind: PAID_CALL_REFUSED, data: { call: refusal.call, provider: refusal.provider, allowance: refusal.allowance } as unknown as JsonValue }), context);
           await deps.flush();
         };
+        refusedFor = paidCallRefused;
         const gateOf = preIntentGate(spec, hooks, wrapUpRefusal);
         // A CLI's run: the loop keeps its visible record (record: "loop"), every call a crash or a fault left open ended.
         const record = spec.record === "loop" ? await openCliRecord(harness, gate.journal, context, now, spec.cwd, false, spec.facts !== undefined && spec.facts.rerunsStarted !== false) : undefined;
