@@ -1135,7 +1135,7 @@ function pemLines(text: string, start: number, headerEnd: number, lines: LineBou
 }
 
 /** A URL's password as a URL holds one (ruling XXIX), which SECRET_SHAPES' URL shape (a user first, no `/` in the password)
- *  misses: a scheme, `://`, a user (none: `redis://:pw@`), `:`, then the password to the last `@` before a blank or a
+ *  misses: a scheme, `://`, a possibly empty user, `:`, then the password to the last `@` before a blank or a
  *  quote that a host follows (a name or a bracketed IPv6 address, then a port, a path, a query or the URL's end). `/`,
  *  `+`, `=` and `@` are a password's characters; a user is never bracketed or braced (`http://[::1]:8080/a@b`, a
  *  template's `{user}:{password}@`). */

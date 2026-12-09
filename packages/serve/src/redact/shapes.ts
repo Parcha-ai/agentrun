@@ -96,7 +96,7 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   { kind: "format", id: "jwt", name: "JWT", prefixes: ["eyJ"], scan: "named", display: true, release: { ...ALL_FORMAT, console: /eyJ(?<!eyJ[A-Za-z0-9_-]*?eyJ)[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}/ } },
   { kind: "format", id: "webhook-secret", name: "webhook signing secret", prefixes: ["whsec_"], scan: "named", display: true, release: { ...NO_SOURCE, source: FORMAT } },
   // Patterns already enforced on main stay byte-for-byte at that boundary; clean new families use their format scanner.
-  { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label", release: { source: /(?:https?:\/\/[^\s/:]+:[^\s/@]+@|\b[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\[)[^\s"'`<>\/${}:@]+:(?:(?!\$\{)[^\s"'`<>\/{}@])+@)/, archive: /https?:\/\/[^\s/:]+:[^\s/@]+@/, console: /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>/:@]+:[^\s"'`<>/@]+@/i } },
+  { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label", release: { source: /(?:https?:\/\/[^\s/:]+:[^\s/@]+@|\b[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\[)[^\s"'`<>\/${}:@]*:(?:(?!\$\{)[^\s"'`<>\/{}@])+@)/, archive: /https?:\/\/[^\s/:]+:[^\s/@]+@/, console: /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>/:@]+:[^\s"'`<>/@]+@/i } },
   { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true, release: { source: /\bBearer\s+[A-Za-z0-9._-]{24,}/, archive: FORMAT, console: FORMAT } },
   { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label", release: { source: FORMAT, archive: FORMAT, console: FORMAT } },
 
