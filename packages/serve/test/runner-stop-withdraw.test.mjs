@@ -10,7 +10,7 @@
 //   withdrawal in one commit. After 11 tries at the cap (the 18th refusal, about an hour in all) the run ends stopped on
 //   its row alone, said as an error by its name.
 // - A stopped end with nothing to withdraw keeps the row-only end when the journal refuses it, and a lost claim (Fenced)
-//   writes nothing, as before.
+//   records claim loss and writes nothing.
 // pi through the adapter loop, with a spec gate that asks about its one tool. Backoffs, leases and the runner's claim
 // deadline are read on the store's clock, which the test moves (no wall-clock waits).
 import assert from "node:assert/strict";
@@ -590,17 +590,33 @@ test("a stopped end with no call to withdraw still ends stopped on the run's row
   assert.deepEqual((await entriesOf(server)).filter((entry) => entry.kind === "agentrun.answer"), []);
 });
 
-test("a stopped end whose claim was lost (Fenced) writes nothing and is not retried here, as before", { timeout: LONG_TEST_MS }, async (t) => {
+test("a stopped end whose claim was lost (Fenced) is taken at a fresh epoch without another turn", { timeout: LONG_TEST_MS }, async (t) => {
   let fencing = false;
-  const { server, events } = await runOf(t, { onEnd: async () => {
-    if (fencing) throw new Fenced("run-1", 0);
+  let fenced = false;
+  const { server, clock, sent, requests, events } = await runOf(t, { onEnd: async () => {
+    if (fencing && !fenced) {
+      fenced = true;
+      throw new Fenced("run-1", 0);
+    }
   } });
+  const asked = requests.length;
   fencing = true;
   await server.command("run-1", { kind: "stop" });
-  await upon(() => events.some((event) => event.type === "error" && event.runId === "run-1" && /fenced/.test(event.step)), "the runner said the end was fenced");
+  const lost = await upon(() => events.find((event) => event.type === "claim-lost" && event.runId === "run-1" && event.why === "fenced"), "the runner recorded the claim lost to its fenced end");
   const row = await server.runs.get("run-1");
   assert.notEqual(row.state, "stopped", JSON.stringify(row));
   assert.equal(row.backoffUntil, null);
-  assert.equal((await server.commands("run-1", 0)).find((one) => one.kind === "stop").tries, 0);
+  const waiting = (await server.commands("run-1", 0)).find((one) => one.kind === "stop");
+  assert.equal(waiting.tries, 0);
+  assert.equal(waiting.takenAt, null, "the lost claim did not take the person's stop");
   assert.deepEqual(waitsSaid(events), []);
+  clock.skewMs += STEADY_LEASE.leaseMs + 1;
+  const outcome = await stopped(server);
+  assert.equal(outcome.status, "input_required");
+  assert.equal(outcome.state, "idle");
+  await staysWithdrawn(server, sent);
+  const fresh = events.find((event) => event.type === "claimed" && event.claim?.epoch > lost.epoch);
+  assert.ok(fresh, `the stop was taken under a fresh claim after epoch ${lost.epoch}: ${JSON.stringify(events)}`);
+  assert.equal(requests.length, asked, "no model turn ran between the lost claim and the stop's fresh claim");
+  assert.deepEqual(sent, [], "no tool effect ran between the lost claim and the stop's fresh claim");
 });
