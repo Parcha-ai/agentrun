@@ -1177,6 +1177,10 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
           return receipt.value;
         }
         if (params.produces.some(reserved)) throw failure("RUN_CONTROL_UNSUPPORTED", "Effect declares a host-owned output path");
+        // A read whose admission was taken back is a new attempt with a deadline of its own, whatever clock a commit after
+        // the retraction carried back (a sibling's completion can write state read before it): no admission, and a note of
+        // its retraction, is a clock left from the attempt that is over.
+        if (retractable && !journal.effect(id) && journal.notes().some((note) => note.kind === "effect_retracted" && (note.detail as { id?: unknown } | null)?.id === id)) delete snapshot.clocks[`attempt:${id}`];
         // The effect's own clock: the node's deadline, and the poll window when it is a poll.
         const deadline = Math.min(snapshot.clocks[`poll:${key}`] ?? Infinity,
           clock(`attempt:${id}`, params.node.deadline_s * 1000));

@@ -232,3 +232,20 @@ test('a deadline that fires while a read\'s receipt is being written leaves the 
   const out = await run(store, collecting(0.1), { effectOf: readsOnly, runEffect: ({ input: args }) => (args.path === 'slow.pdf' ? new Promise((resolve) => setTimeout(() => resolve({ pages: 2 }), 40)) : Promise.resolve({ pages: 1 })) }, { input: { docs: ['a.pdf', 'slow.pdf'] } });
   assert.equal(out.status, 'complete', 'the driver did not fail on a retraction of a completed receipt');
 });
+
+test('a retracted read whose old clock a later commit carried back still gets a deadline of its own at the resume', async () => {
+  // Every record the store took, in order: a sibling's completion can write state read before the retraction, so the
+  // test puts the admission's state (with the read's clock) back after the retraction, as that commit would.
+  const writes = []; let record;
+  const backend = { acquire: async () => async () => {}, read: async () => record && structuredClone(record), write: async (next) => { record = structuredClone(next); writes.push(structuredClone(next)); } };
+  const store = { open: (bound) => openJournal(backend, bound) };
+  const workflow = workflowOf(pages({ deadline_s: 0.05 })); let calls = 0;
+  const cooperative = ({ signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  await assert.rejects(run(store, workflow, { effectOf: readsOnly, runEffect: (params) => { calls += 1; return cooperative(params); } }));
+  const admitted = writes.find((one) => one.effects.some((effect) => effect.id === ID));
+  assert.ok(admitted && record.notes.some((note) => note.kind === 'effect_retracted'), 'admitted, then retracted');
+  record = { ...record, state: admitted.state };
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const resumed = await run(store, workflow, { effectOf: readsOnly, runEffect: async () => { calls += 1; return { pages: 1 }; } });
+  assert.deepEqual([resumed.status, calls], ['complete', 2]);
+});
