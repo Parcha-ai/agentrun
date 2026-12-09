@@ -184,17 +184,18 @@ function fileArtifact(raw: unknown, field: string, title: unknown): { main: Main
 }
 
 /** What a completed run's result shows first. `schema` is its revision's output schema (an agentic run's; undefined for
- *  none and for a workflow), `output` its result's output, `finalAnswer` its answer as served. */
-export function runArtifactOf(run: { readonly kind: "agentic" | "workflow"; readonly schema: unknown; readonly output: unknown; readonly finalAnswer: string | null }): RunArtifact {
-  const { kind, schema, output, finalAnswer } = run;
+ *  none and for a workflow), `output` its result's output, `finalAnswer` its answer as served, `selects` a workflow's
+ *  `output.path` (the state its output is). */
+export function runArtifactOf(run: { readonly kind: "agentic" | "workflow"; readonly schema: unknown; readonly output: unknown; readonly finalAnswer: string | null; readonly selects?: string }): RunArtifact {
+  const { kind, schema, output, finalAnswer, selects } = run;
   if (kind === "workflow") {
     const out = isObject(output) ? output : {};
     const text = typeof out.report_markdown === "string" ? out.report_markdown : undefined;
     const embeds = text ? embedsOf(text) : [];
-    // The terminal artifact node's `{path, filename, type}`: in the state's `artifact`, or the output itself when the
-    // workflow's output selects it (`output.path: "artifact"`).
-    const [declared, field] = isObject(out.artifact) && typeof out.artifact.path === "string" ? [out.artifact, "artifact"]
-      : typeof out.path === "string" && (typeof out.type === "string" || typeof out.filename === "string") ? [out, "output"] : [undefined, ""];
+    // The terminal artifact node's `{path, filename, type}`: the output itself when the workflow's output selects it
+    // (`output.path: "artifact"`), else the state's `artifact`. Never read from fields that merely look like one.
+    const [declared, field] = selects === "artifact" ? (typeof out.path === "string" ? [out, "output"] : [undefined, ""])
+      : selects === undefined && isObject(out.artifact) && typeof out.artifact.path === "string" ? [out.artifact, "artifact"] : [undefined, ""];
     if (declared !== undefined) {
       // A prose artifact (markdown, report) the DSL renders as a report node: its text is report_markdown.
       if (text !== undefined && (declared.type === "markdown" || declared.type === "report")) return { main: report("report_markdown", undefined), embeds, problem: null };
