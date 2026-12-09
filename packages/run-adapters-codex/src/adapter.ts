@@ -9,6 +9,7 @@
 // The host's skills (`skills`) are the only skills Codex lists to the model: written into the session's CODEX_HOME at the
 // start of every drive, where Codex finds a user's skills even in a turn with no environment, and Codex's own bundled
 // skills turned off. With no shell, the model reads a skill's files with `read_skill_file`.
+import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
@@ -20,8 +21,8 @@ import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentC
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
-import { type CodeModeHostJail, codeModeHostJailOf, hostJailFor } from "./host-jail.js";
-import { codexTarget } from "./binary.js";
+import { type CodeModeHostJail, codeModeHostJailOf, hostJailFor, replaceableBy, replaceableCodexWords } from "./host-jail.js";
+import { codexTarget, findCodex } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
@@ -176,6 +177,18 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`agentrun-harness-codex: ${skillsWrong.join("; ")}`);
   const seed = skills.length ? skillsSeed(skills) : undefined;
+  // The code-mode host's jail: read once, as serve's script jail reads its setting; "off" is said once, at the first
+  // code-mode session that runs its host unjailed.
+  const hostJail = options.codeModeHostJail ?? codeModeHostJailOf();
+  // Under required, a Codex the run user could change is never run, not even for the pin check's --version below: run as
+  // this process, a file swapped after its check would be the run user's code run as the server. Refused here, in
+  // words, whatever the model, before anything runs. Off keeps the check's order as it was.
+  if (!options.standIn && hostJail.mode === "required") {
+    // A Codex that isn't there runs nothing either: verifyCodex says it is not installed.
+    const found = options.binary ?? findCodex();
+    const reach = found && existsSync(found.path) ? replaceableBy(found.path) : undefined;
+    if (found && reach) throw new Error(`agentrun-harness-codex: ${replaceableCodexWords(found.path, reach)}`);
+  }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
   const checked = options.standIn ? undefined : verifyCodex(options.binary).path;
@@ -195,9 +208,6 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const heldWhy = !held ? undefined : checked === undefined || !pinnedSha ? "no checked binary" : held.codex !== CODEX_VERSION ? `it was made by Codex ${JSON.stringify(String(held.codex).slice(0, 40))}, and this binary is ${CODEX_VERSION}` : held.sha256 !== pinnedSha ? `it was made by another binary (sha256 ${String(held.sha256).slice(0, 12)}), not this one (${pinnedSha.slice(0, 12)})` : undefined;
   if (held && heldWhy) options.log?.(`codex: no state seed (${heldWhy}); Codex makes its own databases`, { version: CODEX_VERSION });
   const heldSeed = held && !heldWhy ? { files: held.files } : undefined;
-  // The code-mode host's jail: read once, as serve's script jail reads its setting; "off" is said once, at the first
-  // code-mode session that runs its host unjailed.
-  const hostJail = options.codeModeHostJail ?? codeModeHostJailOf();
   let saidUnjailed = false;
   const hostJailOf = (model: string): Record<string, string> => {
     if (checked === undefined) return {};

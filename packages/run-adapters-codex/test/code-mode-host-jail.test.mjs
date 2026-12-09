@@ -180,15 +180,15 @@ function realPackage({ wrapper = true } = {}) {
   return join(pkg, 'bin', 'codex');
 }
 
-/** Opens a session on `model` (and closes it), with the jail `jail`: the refusal's words, or undefined; what was logged;
- *  and whether the provider was asked anything. */
+/** Makes the adapter and opens a session on `model` (and closes it), with the jail `jail`: the refusal's words (the
+ *  adapter's or the session's), or undefined; what was logged; and whether the provider was asked anything. */
 async function openWith(codex, jail, model = 'gpt-6-sol') {
   const logged = [];
   let asked = 0;
-  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: codex }, codeModeHostJail: jail, log: (line) => logged.push(line) });
   const spec = { key: 'step:host-jail', label: 'jail', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();
   try {
+    const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: codex }, codeModeHostJail: jail, log: (line) => logged.push(line) });
     const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
     await session.close();
     return { refused: undefined, logged, asked };
@@ -199,24 +199,18 @@ async function openWith(codex, jail, model = 'gpt-6-sol') {
 
 const words = (why) => `agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
 
-test('required, a code-mode model\'s session opens only with the wrapper in place, the jail there, and neither in the run user\'s reach; else it is refused in words, nothing started', { skip, timeout: 120_000 }, async () => {
-  const jail = fakeJail();
+/** The adapter's words, under required, for a Codex the run user could change: made, it is refused. */
+const replaceable = (codex) => `agentrun-harness-codex: Codex at ${codex} can't run here: the code-mode host's jail is required, and the run user could change Codex before it runs (`;
+
+test('required, a Codex the run user could change is refused when the adapter is made, in words, whatever the model; misset refuses a code-mode session only', { skip, timeout: 120_000 }, async () => {
   const wrapped = realPackage();
   const uid = process.getuid();
-  // This test's own package is the run user's: it could swap the wrapper after the check.
-  const own = await openWith(wrapped, { mode: 'required', binary: jail });
-  assert.ok(own.refused?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex after its check: "), own.refused);
-  assert.ok(own.refused.includes(`is the run user's (uid ${uid})`), own.refused);
-  assert.equal(own.asked, 0);
-  for (const [codex, binary, why] of [
-    [wrapped, join(ROOT, 'no-such-jail'), `no jail at ${join(ROOT, 'no-such-jail')}`],
-    [wrapped, 'agentrun-jail', 'AGENTRUN_SCRIPT_JAIL_PATH "agentrun-jail" is not an absolute path'],
-    [realPackage({ wrapper: false }), jail, 'its wrapper is not at '],
-  ]) {
-    const r = await openWith(codex, { mode: 'required', binary });
-    assert.ok(r.refused?.startsWith(`agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}`), `${why}: ${r.refused}`);
-    assert.ok(r.refused.endsWith('and a code-mode model\'s scripts run jailed or not at all. Nothing was run.'), r.refused);
-    assert.equal(r.asked, 0);
+  // This test's own package is the run user's: it could swap Codex, the wrapper or the host after the check.
+  for (const model of ['gpt-6-sol', 'gpt-5.5']) {
+    const own = await openWith(wrapped, { mode: 'required', binary: fakeJail() }, model);
+    assert.ok(own.refused?.startsWith(replaceable(wrapped)), own.refused);
+    assert.ok(own.refused.includes(`is the run user's (uid ${uid})`) && own.refused.endsWith('). Nothing was run.'), own.refused);
+    assert.equal(own.asked, 0);
   }
   const misset = await openWith(wrapped, { mode: 'misset', value: 'on' });
   assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
@@ -243,55 +237,73 @@ async function startedDuring(during) {
   }
 }
 
-// Fail closed: a session the jail can't hold ends with its words from open, at once, and Codex is never started for it,
-// not unjailed, not from another layout, not on a retry. Making the adapter runs the checked binary once, `--version`
-// (src/verify.ts), whatever the setting and before any session: counted on its own. The control: the same session with
-// the jail off starts Codex, so the count sees a start when there is one.
-test('required and refused, a code-mode session ends at once in its words and no Codex is ever started for it, on a retry neither', { skip, timeout: 60_000 }, async () => {
+// Fail closed: under required, a Codex the run user could change is never started, not for the pin check's --version
+// (src/verify.ts), not unjailed, not from another layout, not on a retry: the adapter is refused when it is made, at
+// once, in its words. The control: the same Codex with the jail off is counted, its --version when the adapter is made
+// and its app-server when a session opens, so the count sees a start when there is one.
+test('required and refused, no Codex is ever started, not even the pin check\'s --version, on a retry neither, and the refusal is at once and in its words', { skip, timeout: 60_000 }, async () => {
   const codex = realPackage();
   const pkg = dirname(dirname(codex));
   const jail = fakeJail();
   let asked = 0;
   const adapterOn = (codeModeHostJail) => codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: codex }, codeModeHostJail });
-  const spec = { key: 'step:fail-closed', label: 'fail closed', system: [], tools: [], context: 'fresh' };
-  const openOn = async (adapter, hold = async () => {}) => {
-    const store = memorySessionStore();
+  const refusedOf = () => {
     try {
-      const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
-      await hold();
-      await session.close();
+      adapterOn({ mode: 'required', binary: jail });
       return undefined;
     } catch (error) {
       return String(error?.message ?? error);
     }
   };
-  const made = await startedDuring(() => adapterOn({ mode: 'required', binary: jail }));
-  assert.deepEqual(made.started, [`${codex} --version`], 'making the adapter runs only the pin check\'s --version');
   const t0 = performance.now();
-  const { result: refused, started } = await startedDuring(async () => [await openOn(made.result), await openOn(made.result)]);
+  const { result: refused, started } = await startedDuring(async () => [refusedOf(), refusedOf()]);
   const took = performance.now() - t0;
-  for (const words of refused) assert.ok(words?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex after its check: "), words);
-  assert.deepEqual(started, [], 'no process at all was started for the refused session or its retry');
+  for (const why of refused) assert.ok(why?.startsWith(replaceable(codex)), why);
+  assert.deepEqual(started, [], 'no process at all was started: no --version, no app-server, on the first try or the retry');
   assert.ok(took < 2000, `both refused after ${Math.round(took)} ms`);
   assert.equal(asked, 0, 'the provider was never asked');
   const running = spawnSync('ps', ['--ppid', String(process.pid), '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(pkg));
   assert.deepEqual(running, [], 'no Codex, host or jail of the package is running');
-  const off = adapterOn({ mode: 'off' });
+  const spec = { key: 'step:fail-closed', label: 'fail closed', system: [], tools: [], context: 'fresh' };
   // An opened session starts its Codex while its host writes the first message (adapter.ts, warm): held open until it has.
-  const control = await startedDuring((seen) => openOn(off, async () => {
+  const control = await startedDuring(async (seen) => {
+    const off = adapterOn({ mode: 'off' });
+    const store = memorySessionStore();
+    const session = await off.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
     for (const until = Date.now() + 15_000; Date.now() < until && !seen.some((line) => line.includes(`${codex} app-server`)); ) await new Promise((resolve) => setTimeout(resolve, 50));
-  }));
-  assert.equal(control.result, undefined, control.result);
-  assert.ok(control.started.some((line) => line.includes(`${codex} app-server`)), `the jail off, Codex is started and counted: ${JSON.stringify(control.started)}`);
+    await session.close();
+  });
+  assert.equal(control.started[0], `${codex} --version`, `the jail off, the pin check's --version is counted first: ${JSON.stringify(control.started)}`);
+  assert.ok(control.started.some((line) => line.includes(`${codex} app-server`)), `the jail off, Codex's app-server is counted: ${JSON.stringify(control.started)}`);
 });
 
 // Codex, its wrapper, its real host and the jail laid out as root lays them out (CI's runas job, under
 // /agentrun-codex): the session opens, the wrapper told the jail.
 const trusted = found && process.env.AGENTRUN_SCRIPT_JAIL_PATH ? trustedCodex(found.path, process.env.AGENTRUN_SCRIPT_JAIL_PATH) : { why: 'no AGENTRUN_SCRIPT_JAIL_PATH' };
-test('required, with Codex, its wrapper, its real host and the jail beyond the run user\'s reach, a code-mode model\'s session opens', { skip: skip || (trusted.why && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? trusted.why : false), timeout: 120_000 }, async () => {
+const skipTrusted = skip || (trusted.why && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? trusted.why : false);
+/** The same Codex as root lays it out, without the wrapper (CI: a hard-linked copy, AGENTRUN_CODEX_UNWRAPPED). */
+const UNWRAPPED = process.env.AGENTRUN_CODEX_UNWRAPPED;
+test('required, with Codex, its wrapper, its real host and the jail beyond the run user\'s reach, a code-mode model\'s session opens', { skip: skipTrusted, timeout: 120_000 }, async () => {
   assert.equal(trusted.why, undefined);
   const r = await openWith(found.path, { mode: 'required', binary: process.env.AGENTRUN_SCRIPT_JAIL_PATH });
   assert.equal(r.refused, undefined, r.refused);
+});
+
+test('required, with Codex beyond the run user\'s reach, a code-mode model\'s session without its wrapper or its jail is refused in words, nothing started', { skip: skipTrusted, timeout: 120_000 }, async () => {
+  assert.equal(trusted.why, undefined);
+  assert.ok(UNWRAPPED, 'AGENTRUN_CODEX_UNWRAPPED names the copy without the wrapper');
+  const jail = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
+  for (const [codex, binary, why] of [
+    [found.path, join(ROOT, 'no-such-jail'), `no jail at ${join(ROOT, 'no-such-jail')}`],
+    [found.path, 'agentrun-jail', 'AGENTRUN_SCRIPT_JAIL_PATH "agentrun-jail" is not an absolute path'],
+    [UNWRAPPED, jail, 'its wrapper is not at '],
+  ]) {
+    const { result: r, started } = await startedDuring(() => openWith(codex, { mode: 'required', binary }));
+    assert.ok(r.refused?.startsWith(`agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}`), `${why}: ${r.refused}`);
+    assert.ok(r.refused.endsWith('and a code-mode model\'s scripts run jailed or not at all. Nothing was run.'), r.refused);
+    assert.equal(r.asked, 0);
+    assert.deepEqual(started.filter((line) => !line.endsWith(' --version')), [], `${why}: only the pin check's --version ran`);
+  }
 });
 
 test('replaceableBy: a file of the run user\'s, or in a folder of its, can be changed; root\'s, in root\'s folders, can\'t; root changes any', () => {
@@ -315,8 +327,9 @@ test('replaceableBy: root\'s file in a folder the run user may write can be chan
   assert.equal(replaceableBy(`${ROWS}/world-writable`, uid), `${ROWS}/world-writable is writable by the run user (uid ${uid})`);
 });
 
-test('required, a classic model\'s session opens whatever the wrapper: Codex starts no host for it', { skip, timeout: 120_000 }, async () => {
-  for (const codex of [realPackage(), realPackage({ wrapper: false })]) {
+test('required, with Codex beyond the run user\'s reach, a classic model\'s session opens whatever the wrapper and the jail: Codex starts no host for it', { skip: skipTrusted, timeout: 120_000 }, async () => {
+  assert.ok(UNWRAPPED, 'AGENTRUN_CODEX_UNWRAPPED names the copy without the wrapper');
+  for (const codex of [found.path, UNWRAPPED]) {
     const r = await openWith(codex, { mode: 'required', binary: join(ROOT, 'no-such-jail') }, 'gpt-5.5');
     assert.equal(r.refused, undefined, r.refused);
   }
@@ -337,7 +350,7 @@ test('the adapter reads the setting from its process\'s environment when it is g
   process.env.AGENTRUN_SCRIPT_JAIL_PATH = fakeJail();
   try {
     const r = await openWith(codex, undefined);
-    assert.ok(r.refused?.includes('its wrapper is not at'), r.refused);
+    assert.ok(r.refused?.startsWith(replaceable(codex)), r.refused);
   } finally {
     delete process.env.AGENTRUN_SCRIPT_JAIL;
     delete process.env.AGENTRUN_SCRIPT_JAIL_PATH;

@@ -166,6 +166,12 @@ function writable(path: string): boolean {
   }
 }
 
+/** Under required, the adapter can't be made: the run user could change Codex at `codex` before it runs. Nothing ran,
+ *  not even the pin check's --version. */
+export function replaceableCodexWords(codex: string, why: string): string {
+  return `Codex at ${codex} can't run here: the code-mode host's jail is required, and the run user could change Codex before it runs (${why}). Nothing was run.`;
+}
+
 /** A code-mode model's session can't open: the setting or the jail. Nothing ran. */
 export function unjailedHostWords(why: string): string {
   return `${HOST} can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
@@ -174,7 +180,8 @@ export function unjailedHostWords(why: string): string {
 /** What a session of Codex at `codex` (the path it is started by) gets under `jail`: the value the wrapper is told
  *  (when the wrapper is there), or, for a code-mode model under a setting that can't be met, why it is refused. Under
  *  required, Codex, the wrapper, the real host and the jail must each be beyond the run user's reach (replaceableBy).
- *  A classic model's session is never refused: Codex starts no host for it. */
+ *  A classic model's session is never refused here: Codex starts no host for it. (Under required, the adapter refuses a
+ *  Codex the run user could change when it is made, before this: adapter.ts.) */
 export function hostJailFor(codex: string, jail: CodeModeHostJail, codeMode: boolean, uid?: number): { env: Record<string, string>; unjailed: boolean } | { refused: string } {
   let exe: string;
   try {

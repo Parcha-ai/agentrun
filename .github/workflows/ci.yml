@@ -720,8 +720,9 @@ jobs:
       # The adapter opens a code-mode session with the jail required only when the run user can't change Codex, its
       # host's wrapper, the real host or the jail (src/host-jail.ts replaceableBy). As an image lays them out: root's,
       # the wrapper written as root, in folders of root's up to /. Not under the runner's /opt, which anyone may write.
-      # For replaceableBy's rows: a folder anyone may write and a sticky one, each with a file of root's, and a file of
-      # root's anyone may write. The step ends checking, as the run user (it says its uid), that the four are root's up to
+      # A hard-linked copy without the wrapper, root's too, for the rows of a session Codex would start no jailed host
+      # for. For replaceableBy's rows: a folder anyone may write and a sticky one, each with a file of root's, and a file
+      # of root's anyone may write. The step ends checking, as the run user (it says its uid), that the four are root's up to
       # / and that it can change none of them (test/trusted-layout-check.mjs); the suite's step checks again, first, as
       # the uid that runs Codex.
       - name: A Codex and a jail the run user can't change (root's, under /agentrun-codex)
@@ -733,10 +734,11 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/agentrun-jail" /agentrun-codex/agentrun-jail
           sudo env "PATH=$PATH" node --input-type=module -e "import { installHostWrapper } from './packages/run-adapters-codex/dist/host-jail.js'; console.log('wrapper:', installHostWrapper('/agentrun-codex/pkg/bin/codex'))"
           sudo chown -R root:root /agentrun-codex && sudo chmod -R go-w /agentrun-codex
+          sudo cp -al /agentrun-codex/pkg /agentrun-codex/pkg-unwrapped && sudo rm /agentrun-codex/pkg-unwrapped/codex-resources/codex-code-mode-host
           sudo touch /agentrun-trust-rows/open/file /agentrun-trust-rows/sticky/file /agentrun-trust-rows/world-writable
           sudo chmod 0777 /agentrun-trust-rows/open && sudo chmod 1777 /agentrun-trust-rows/sticky && sudo chmod 0666 /agentrun-trust-rows/world-writable
           ls -la /agentrun-codex /agentrun-codex/pkg/bin /agentrun-codex/pkg/codex-resources
-          node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex /agentrun-codex/agentrun-jail /agentrun-trust-rows
+          node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex /agentrun-codex/agentrun-jail /agentrun-trust-rows /agentrun-codex/pkg-unwrapped/bin/codex
       - name: The Codex adapter's tests with its code-mode host jailed (packages/run-adapters-codex, AGENTRUN_SCRIPT_JAIL=required)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/run-adapters-codex
@@ -744,6 +746,7 @@ jobs:
           AGENTRUN_SCRIPT_JAIL: required
           AGENTRUN_SCRIPT_JAIL_PATH: /agentrun-codex/agentrun-jail
           CODEX_BIN: /agentrun-codex/pkg/bin/codex
+          AGENTRUN_CODEX_UNWRAPPED: /agentrun-codex/pkg-unwrapped/bin/codex
           AGENTRUN_CODEX_REQUIRE_BINARY: '1'
           AGENTRUN_CODEX_REQUIRE_JAIL: '1'
           AGENTRUN_TELEMETRY: '0'
@@ -753,7 +756,7 @@ jobs:
         # runner's flags: none reaches the adapter or changes what it refuses.
         timeout-minutes: 15
         run: |
-          node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows
+          node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows "$AGENTRUN_CODEX_UNWRAPPED"
           node --test --test-concurrency=4 --test-force-exit --test-timeout=300000 'test/*.test.mjs'
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
