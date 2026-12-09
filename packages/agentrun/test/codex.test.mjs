@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { test } from "node:test";
 import { cli, scratch as scratchOf } from "./support.mjs";
 
@@ -102,9 +102,9 @@ test("agentrun codex --agent: a pane asked for, the TUI attached through the ser
   writeFileSync(codex, FAKE_CODEX);
   chmodSync(codex, 0o755);
   const saw = join(dir, "saw.json");
-  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--max-cost-usd", "2", "--", "-C", "/workspace/app"]);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--max-cost-usd", "2", "--", "-C", "/workspace/app"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.creates, [{ input: { content: "Codex session" }, pane: "codex", max_cost_usd: 2 }]);
+  assert.deepEqual(seen.creates, [{ input: { content: `Codex · ${basename(dir)}` }, pane: "codex", max_cost_usd: 2 }], "titled by the folder it started in, outside a checkout");
   const tui = JSON.parse(readFileSync(saw, "utf8"));
   assert.deepEqual(tui.args.slice(2), ["-C", "/workspace/app"], "the arguments after -- go to codex, no override added");
   assert.match(tui.got, /^HTTP\/1\.1 101 /, "the TUI's handshake reached the session");
@@ -200,6 +200,17 @@ test("the TUI starts in the box's folder unless told another, and gets no sandbo
   assert.deepEqual(tuiArgs(["resume", "abc"]), ["-C", "/workspace", "resume", "abc"], "resume opens an earlier conversation");
 });
 
+test("--task names the run's title in place of the TUI and its folder", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-task");
+  const { seen, base } = await standIn(t, { readyAfter: 0 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--task", "Fix the login page"], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" }, pane: "codex" }]);
+});
+
 test("with no --agent the CLI runs the agent named codex (AGENTRUN_CODEX_AGENT names another), at the effort of the person's own Codex config", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-own", 'model = "gpt-x"\nmodel_reasoning_effort = "xhigh"\nmodel_reasoning_summary = "detailed"\napi_key = "nope"\n\n[tui]\ntheme = "dark"\n\n[model_providers.x]\nbase_url = "http://nope"\n');
   const { seen, base } = await standIn(t, { readyAfter: 0, agent: "codex" });
@@ -209,7 +220,7 @@ test("with no --agent the CLI runs the agent named codex (AGENTRUN_CODEX_AGENT n
   const saw = join(dir, "saw.json");
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--base-url", base, "--codex", codex], { cwd: dir });
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.creates, [{ input: { content: "Codex session" }, pane: "codex", effort: "high" }], "xhigh is a run's high");
+  assert.deepEqual(seen.creates, [{ input: { content: `Codex · ${basename(dir)}` }, pane: "codex", effort: "high" }], "xhigh is a run's high");
   assert.deepEqual(JSON.parse(readFileSync(saw, "utf8")).args.slice(2), ["-C", "/workspace"], "a pane started now has nothing to go back to: a new conversation");
   const config = JSON.parse(readFileSync(saw, "utf8")).config;
   assert.match(config, /^model_reasoning_effort = "xhigh"\nmodel_reasoning_summary = "detailed"$/m, "the person's own look and effort reach the TUI");
@@ -375,7 +386,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const definition = { id: "Widget-js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js" };
   assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget-js-2" } }, { definition }], "the default codex agent's computer and model, which a pane needs");
   assert.match(out.err, /agentrun codex: made agent Widget-js-3 for acme\/Widget\.js\n/);
-  assert.deepEqual(seen.runs, [{ agent: "Widget-js-3", body: { input: { content: "Codex session" }, pane: "codex" } }]);
+  assert.deepEqual(seen.runs, [{ agent: "Widget-js-3", body: { input: { content: "Codex · acme/Widget.js" }, pane: "codex" } }]);
 
   // With no default codex agent to take them from: an E2B sandbox, and the server's model.
   const { dir: dir2, env: env2 } = scratch("codex-make-bare");
