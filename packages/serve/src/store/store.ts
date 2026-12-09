@@ -821,6 +821,14 @@ export interface ChannelToldRow {
   readonly at: number;
 }
 
+/** Settlement has no lease to grant. Only a claim can enter sending. */
+export type ChannelOutcome = {
+  readonly state: Exclude<ChannelPostRow["state"], "sending">;
+  readonly attempts?: number;
+  readonly nextAt?: number;
+  readonly reason?: string | null;
+};
+
 /** A channel's outbox (channel_posts), the tries of its posts (channel_attempts) and what it told each run
  *  (channel_told), for a channel the server sends itself (the outbound webhook). */
 export interface Channels {
@@ -844,16 +852,16 @@ export interface Channels {
   release(channel: string): Promise<number>;
   /** A try's outcome: the post's new state (`to`, none for a try that leaves it as it is), with `attempt` added to its
    *  channel's tries in the same transaction, once by its tryId. Fenced by `claim`, the token of the claim that made the
-   *  try: the state is written only while the post still holds that claim (compare-and-set), so a write that comes late,
-   *  after a newer claim, a redelivery's landing or a drop, changes nothing; written again with the same fence (its
-   *  outcome unknown), it writes the same row. With no `claim`, the state is written whatever holds the post, and the
-   *  post's claim goes with it (a redelivery's landing: sent is final). Answers whether `to` was written; a try that
-   *  wrote nothing is logged with no retry_at. The channel keeps its newest `kept` tries (50 by default), and of its sent
-   *  or dropped posts only those a kept try names or `sending` lists (a try of it still in flight, which a redelivery may
-   *  send again). */
+   *  try: the state is written only while the post still holds that lease, so a write that comes late, after a newer
+   *  claim, a redelivery's landing or a drop, changes nothing. The same outcome under the same token
+   *  still answers true after an unknown commit. A conflicting replay changes neither the post nor the attempts log.
+   *  With no `claim`, the state is written whatever holds the post, and the post's claim goes with it (a redelivery's
+   *  landing: sent is final). Answers whether `to` was applied or replayed. A stale try is logged with no retry_at.
+   *  The channel keeps its newest `kept` tries (50 by default), and of its sent or dropped posts only those a kept try
+   *  names or `sending` lists (a try of it still in flight, which a redelivery may send again). */
   settle(
     id: string,
-    to: { state: ChannelPostRow["state"]; attempts?: number; nextAt?: number; reason?: string | null } | undefined,
+    to: ChannelOutcome | undefined,
     attempt?: ChannelAttemptRow,
     options?: { kept?: number; sending?: readonly string[]; claim?: string },
   ): Promise<boolean>;

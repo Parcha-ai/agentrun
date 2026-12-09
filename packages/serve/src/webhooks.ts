@@ -25,6 +25,7 @@ import type { TriggerFailed } from "./triggers.js";
 import { restartToAllow, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import { isObject, unknownFields } from "./validate.js";
 import { BODY_FIELDS } from "./body-fields.js";
+import type { ChannelOutcome } from "./store/store.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
@@ -767,7 +768,7 @@ export class Webhooks {
     // off, and the 410 is then a failure like any other.
     const standing = this.config;
     const gone = goneBy !== undefined && config !== undefined && standing !== undefined && standing.url === config.url && standing.updated_at === config.updated_at && !standing.disabled;
-    let to: { state: ChannelPostRow["state"]; attempts?: number; nextAt?: number; reason?: string | null } | undefined;
+    let to: ChannelOutcome | undefined;
     let delay: number | undefined;
     if (attempts === undefined) {
       if (!failure) to = { state: "sent", reason: null };
@@ -809,7 +810,7 @@ export class Webhooks {
    *  stands, whatever the message's state, since it is the receiver's answer. The 410 is checked again against the webhook
    *  as it stands now: one whose write landed late (resettle), after a PUT set another URL or a DELETE removed it, was the
    *  old URL's, and turns nothing off. */
-  private async afterSettle(id: string, written: boolean, to: { state: ChannelPostRow["state"]; nextAt?: number } | undefined, delay: number | undefined, attempt: Attempt, attempts: number | undefined, failure: string | undefined, gone: Gone | undefined, standing: Config | undefined): Promise<void> {
+  private async afterSettle(id: string, written: boolean, to: ChannelOutcome | undefined, delay: number | undefined, attempt: Attempt, attempts: number | undefined, failure: string | undefined, gone: Gone | undefined, standing: Config | undefined): Promise<void> {
     if (!written) {
       attempt.retry_at = null;
       if (to) this.say({ condition: "attempt_superseded", webhook_id: id, state: to.state });
