@@ -290,10 +290,14 @@ function forScreen(inside: string): boolean {
  * What `styles` (a page's own live style elements, InertDrop's styles) declare of each class's display and visibility:
  * a rule at the top level whose selector is that one class (`.x` in `.x, .y { … }`) declares for it, a later rule's
  * declaration after an earlier one's (after); a class a selector names otherwise (`.open .x`, `.x:hover`, `div.x`) is in
- * doubt for each property that rule sets, since when it applies is not known here. A rule inside an at-rule (`@media`)
- * is passed, and a style element not for the screen (forScreen) counts for nothing. Its style text is read once, at
- * most STYLE_READ_CHARS of it, each character a bounded number of times.
+ * doubt for each property that rule sets, since when it applies is not known here. So is every class a rule inside an
+ * at-rule (`@media`, `@supports`, nested up to AT_RULE_DEPTH) names, the one-class selector too: the condition may hold
+ * (a class hidden at the top level and shown by a media query is in doubt, so it hides nothing). A style element not for
+ * the screen (forScreen) counts for nothing. Its style text is read once, at most STYLE_READ_CHARS of it, each character
+ * a bounded number of times.
  */
+/** How deep pageHidingOf reads at-rules inside at-rules: each level reads its block's characters once more. */
+const AT_RULE_DEPTH = 3;
 export function pageHidingOf(styles: readonly Style[]): PageHiding {
   const hiding = new Map<string, Declarations>();
   const declare = (name: string, declared: Declarations) => {
@@ -303,6 +307,18 @@ export function pageHidingOf(styles: readonly Style[]): PageHiding {
       if (next) known[property] = after(known[property], next);
     }
     hiding.set(name, known);
+  };
+  const inDoubt = (selectors: string, declared: Declarations) => {
+    const doubt: Declarations = {};
+    for (const property of ["display", "visibility"] as const) if (declared[property]) doubt[property] = { outcome: "doubt", important: false };
+    for (const named of selectors.matchAll(CLASSES_IN)) declare(named[1]!, doubt);
+  };
+  const conditional = (depth: number) => (block: string) => {
+    if (depth > AT_RULE_DEPTH) return;
+    rulesOf(block, (selectors, inner) => {
+      const declared = declarationsOf(inner);
+      if (declared.display || declared.visibility) inDoubt(selectors, declared);
+    }, conditional(depth + 1));
   };
   let read = 0;
   for (const { inside, css } of styles) {
@@ -316,18 +332,17 @@ export function pageHidingOf(styles: readonly Style[]): PageHiding {
       for (const selector of selectors.split(",")) {
         const one = ONE_CLASS.exec(selector);
         if (one) { declare(one[1]!, declared); continue; }
-        const doubt: Declarations = {};
-        for (const property of ["display", "visibility"] as const) if (declared[property]) doubt[property] = { outcome: "doubt", important: false };
-        for (const named of selector.matchAll(CLASSES_IN)) declare(named[1]!, doubt);
+        inDoubt(selector, declared);
       }
-    });
+    }, conditional(1));
   }
   return hiding;
 }
 
 /** Each rule at the top level of `css` (its comments dropped): its selector text and its declaration block; an at-rule
- *  (a statement to its ";", or its block whole) is passed. One forward pass: each character is read once. */
-function rulesOf(css: string, rule: (selectors: string, block: string) => void): void {
+ *  statement (to its ";") is passed, and an at-rule's block goes whole to `atRule` when one is given. One forward pass:
+ *  each character is read once. */
+function rulesOf(css: string, rule: (selectors: string, block: string) => void, atRule?: (block: string) => void): void {
   const text = css.includes("/*") ? css.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, " ") : css;
   const { length } = text;
   for (let at = 0; at < length;) {
@@ -347,7 +362,9 @@ function rulesOf(css: string, rule: (selectors: string, block: string) => void):
       if (c === 123) depth += 1;
       else if (c === 125) depth -= 1;
     }
-    if (code !== 64) rule(text.slice(start, stop), text.slice(stop + 1, depth === 0 ? end - 1 : end));
+    const block = text.slice(stop + 1, depth === 0 ? end - 1 : end);
+    if (code !== 64) rule(text.slice(start, stop), block);
+    else atRule?.(block);
     at = end;
   }
 }

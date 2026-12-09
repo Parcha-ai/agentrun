@@ -92,3 +92,8 @@ for (const [name, hide] of [
     }
   });
 }
+
+test("a page with no text whose PDF is hidden by default and shown by a media query names the PDF: a rule that may show it puts it in doubt", async () => {
+  const html = `<html><head><style>.pdf-view { display: none } @media (min-width: 768px) { .pdf-view { display: block } }</style></head><body><div class="pdf-view"><embed src="/pub/q3-report.pdf" type="application/pdf"></div></body></html>`;
+  await refusedNaming({ url: "https://example.test/viewer", title: "Viewer", text: "", html, contentType: "text/html" }, "https://example.test/pub/q3-report.pdf", ["html"]);
+});
