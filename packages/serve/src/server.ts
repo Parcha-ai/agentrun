@@ -3125,7 +3125,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const keyEnv = () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway);
   // What a run's answers are read from beside the store: the server's own, or, for an answer that may be kept, the same
   // noted as they are read (kept-answers.ts).
-  type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings">>;
+  type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
   const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses });
   // A run's recordings folder on its Archil disk (Mode 2), read-only, where its runner puts each finished file
   // (recordings-disk.ts); null in Mode 1.
@@ -3142,7 +3142,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // machine (run-recordings.ts), where a runner beside the server writes them, and in Mode 2 those its runner put on its
   // disk (recordings-disk.ts), where a server apart from its runner reads them; every other read of the view opens none.
   const recordings = async (agentId: string, runId: string, endedAt: number | null) => recordingsOf(recordingsFolder(data, agentId, runId), endedAt, await keptRecordings(runId));
-  const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings };
+  // A run read as a whole also looks for its main artifact's file (run-artifact.ts) in its folder, through the server's
+  // read-only Workspace of it, as its files route reads it; a run with no folder has none there.
+  const runWorkspaceOf = (runId: string) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
+  const artifactFile = async (runId: string, path: string) => (await runWorkspaceOf(runId))?.stat(path);
+  const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings, artifactFile };
   // By the store an answer is built over, what it is built with: a timeline's page is handed its store alone.
   const sourcesBy = new WeakMap<Store, ReadSources>();
   const sourcesOf = (from: Store): ReadSources => sourcesBy.get(from) ?? readSources;
@@ -3151,11 +3155,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       ...from,
       signIns: { ...signIns, peek: recorder.outside("signIns.peek", signIns.peek), forgotten: recorder.outside("signIns.forgotten", signIns.forgotten) },
       keyEnv: recorder.environment("keyEnv", keyEnv), statuses: recorder.outside("statuses", statuses), recordings: recorder.outside("recordings", recordings),
+      artifactFile: recorder.outside("artifactFile", artifactFile),
     };
     sourcesBy.set(from.store, noted);
     return noted;
   });
-  const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings });
+  const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings, artifactFile: (from ?? readSources).artifactFile });
   /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`. */
   const runRead = async (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> => {
     const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from));
@@ -3185,7 +3190,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (liveViewerLink, the one the runner's browser tool wrote under its claim), opened with the server's seal key. The
   // timeline route keeps its own stub (store-reads journal + SSE) until E2c's timeline lands.
   const runReadsDeps: RunReadsDeps = {
-    runWorkspace: (_store, runId) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) }),
+    runWorkspace: (_store, runId) => runWorkspaceOf(runId),
     // A read of a run whose agent's purge runs (its disk deleted before its tombstone) is 410, as once it is purged.
     gone: (_store, runId) => purgeBegun(store, runId),
     recordings: async (_store, runId) => {

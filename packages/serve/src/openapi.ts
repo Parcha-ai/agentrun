@@ -1,3 +1,4 @@
+import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
@@ -5443,6 +5444,35 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `On a completed run whose answer was cut at the model's output limit, and only then: \`final_answer\` is the text the model wrote before the cut, as it came, unfinished. Read from that answer's stop, never from its words. A run whose answer was cut at the output its cap left it fails instead (\`run_failed\`, in the cap's words, \`details.reason\` \`cap_cut\`). With an \`output_schema\`, a cut answer is not asked again: when it misses the schema, \`output_error\` says why beside this. Absent on every other run, and on a run that ended before this field was added.`,
       "x-agentrun-serve": "cutanswer/1",
     },
+    artifact: {
+      type: "object", additionalProperties: false, required: ["main", "embeds", "problem"],
+      properties: {
+        main: {
+          type: ["object", "null"], additionalProperties: false, required: ["kind", "field"],
+          properties: {
+            kind: { type: "string", enum: [...ARTIFACT_KINDS], description: "What a console renders it as: `report` (Markdown: the field's text, or an `.md` file), `html`, `video`, `audio`, `image`, `pdf`, `slides` (`.pptx` and the like) or `file` (a download). Read from the file's extension. A closed set: another kind is a change to this schema, never a new value under it." },
+            path: { type: "string", description: "The run file, relative to the run's folder: read it at `GET /runs/{run_id}/files/{path}`. Absent for a report held as text (`field` names where)." },
+            content_type: { type: "string", description: "The type the file is served as, when this server knows its extension." },
+            size_bytes: { type: "integer", minimum: 0, description: "The file's size, on the run's own read (`GET /runs/{run_id}`), which looks for it in the run's folder; absent on every other read and for a report held as text." },
+            field: { type: "string", description: "Where it came from: the `output` field holding it, `final_answer` (a run whose agent has no `output_schema`), or `artifact` (a workflow's artifact node)." },
+            title: { type: "string", description: "Its output field's schema `title`, else the file's name; absent for an untitled report." },
+          },
+          description: "The deliverable a console shows first. An agentic run's is the `output` field its agent's `output_schema` names in `x-artifact` (a Markdown string is the report itself, any other string a run file's path), else the first field marked `contentMediaType: text/markdown`, else none; with no `output_schema`, its `final_answer`. A workflow run's is its terminal artifact node's file, else its report node's `report_markdown`. Null when the run names none, or when what it names is not shown (`problem`).",
+        },
+        embeds: { type: "array", items: { type: "string" }, description: "The run files the run's report embeds as images (`![title](path)`), in the order it shows them, each once: its other deliverables. A URL, a path outside the run's folder or under `inputs/` is not one." },
+        problem: {
+          type: ["object", "null"], additionalProperties: false, required: ["code", "field", "path"],
+          properties: {
+            code: { type: "string", enum: [...ARTIFACT_PROBLEMS], description: "`unset`: the named field is empty; `outside_workspace`: its value is no relative path in the run's folder; `input_file`: it names one of the files the run was handed; `missing`: the run's folder has no file there (said only on the run's own read)." },
+            field: { type: "string" },
+            path: { type: ["string", "null"], description: "The path as named; null for `unset`." },
+          },
+          description: "Why a main artifact the run named is not shown: never filled in with a guess. Null otherwise.",
+        },
+      },
+      description: "On a completed run: the deliverable a console shows first, named by what travels with the agent (its `output_schema`'s `x-artifact`, its workflow, else its answer), never guessed from a file's name. Absent on any other run, on a run whose output is withheld, and on a run that ended before this field was added.",
+      "x-agentrun-serve": "artifact/1",
+    },
   },
   RunError: {
     details: {
@@ -6303,7 +6333,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   }
   // A contract field this server takes with a meaning of its own, said on it.
   definition.properties.max_cost_usd = { ...definition.properties.max_cost_usd, "x-agentrun-serve-note": "The agent's default cap of each run started without a max_cost_usd of its own (a run's own wins), kept with its revision: above 0 sets it, 0 clears it (no default), and an edit that leaves the field out keeps the agent's, so leaving a field out never removes a spend limit. An agentic definition's or a workflow's alike." };
-  definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names." };
+  definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the root string field holding the run's main artifact (`result.artifact`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no root string property." };
   definition.properties.input_schema = { ...definition.properties.input_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's input is its workflow's own schema): a JSON Schema object schema (`type: object`), at most 64 KiB, refused at save when it does not compile. Every run's `input` is checked against it with the full compiler, by POST /agents/{agent_id}/runs, a trigger's start_run target (at save and when it fires) and a template's triggers, and refused 422 `input_invalid` with an issue at each path (`input.company`, `input.topics.1`). `content` is reserved: named, it is `{type: string}`; it is always taken as text (the run's message). It is required when the schema has no field of its own; when the schema's own fields are all optional, a run gives `content` or one of them, and an input with none is refused at `input.content`. The run's first message is `content`, then the other fields as one fenced json block under the line `Input:`. Absent: `{content: string}`. An edit that leaves the field out keeps the agent's. A template's `inputs` are set here at apply." };
   const runResult = schemas.RunResult as Json & { properties: Record<string, Json> };
   runResult.properties.output = { ...runResult.properties.output, "x-agentrun-serve-note": "A workflow run's output, as its workflow ended; an agentic run's, its final answer's json block (its last fenced one, or the whole answer when it is one JSON object) when it meets the agent's output_schema, else null (no schema, no block, not JSON, or a value the schema refuses). The runner gives the model the schema in its instructions on every harness, and asks once more, in the same session under the same cap, when the answer misses it; output_error says why one still missed." };

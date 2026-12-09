@@ -6449,6 +6449,27 @@ the text the model wrote before the cut, never with the note in it. `cut` is abs
 the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
 AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
 
+Every completed run's `result` also has `artifact` (`x-agentrun-serve: "artifact/1"`): `{main, embeds, problem}`, the
+deliverable a console shows first. What names it travels with the agent, never a guess from a file's name:
+
+- An agentic agent's `output_schema` may name, in the root keyword `x-artifact`, one root string field. A Markdown string
+  (`contentMediaType: "text/markdown"`) is the report itself; any other string is the path of one of the run's files
+  (`"x-artifact": "video_path"` with `video_path: "media/launch.mp4"`). Without it, the first Markdown field is the
+  report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
+  that names no root string property (`422`, field `definition.output_schema.x-artifact`).
+- An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
+- A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
+
+`main` is `{kind, path?, content_type?, size_bytes?, field, title?}`: `kind` is `report`, `html`, `video`, `audio`,
+`image`, `pdf`, `slides` or `file`, read from the file's extension; `path` is the run file (read it at
+`GET /v2/runs/{id}/files/{path}`), absent for a report held as text. `embeds` lists the run files the report shows as
+images (`![title](media/launch.mp4)`), in order, each once: the run's other deliverables. A path must be relative, stay in
+the run's folder and not be under `inputs/`; one that doesn't, or an empty field, leaves `main` null and says why in
+`problem` (`{code: unset | outside_workspace | input_file | missing, field, path}`): nothing else is shown in its place.
+Only the run's own read (`GET /v2/runs/{id}`) looks for the file in the run's folder, adding its `size_bytes` or
+`missing`; every other read names it by its path alone. `artifact` is absent on a run whose output is withheld and on a
+run that ended before it was added.
+
 ## Learning
 
 Learning is off unless an agent's definition says `learning: true` (an agentic one: a workflow refuses the field). A

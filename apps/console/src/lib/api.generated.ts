@@ -1545,6 +1545,22 @@ export interface components {
       output_tokens: number | null;
       message: string;
     };
+    artifact?: {
+      main: {
+        kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+        path?: string;
+        content_type?: string;
+        size_bytes?: number;
+        field: string;
+        title?: string;
+      } | null;
+      embeds: string[];
+      problem: {
+        code: "unset" | "outside_workspace" | "input_file" | "missing";
+        field: string;
+        path: string | null;
+      } | null;
+    };
   };
   RunState: "working" | "waiting" | "idle";
   RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
