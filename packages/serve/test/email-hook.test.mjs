@@ -33,7 +33,9 @@ test("the hook is both variables or neither, https off this machine, a whsec_ se
   assert.throws(() => emailHookFrom({ secret }), /AGENTRUN_EMAIL_HOOK_SECRET is set without AGENTRUN_EMAIL_HOOK_URL/);
   assert.throws(() => emailHookFrom({ url: "http://host.example/mail", secret }), /is http to host\.example/);
   assert.throws(() => emailHookFrom({ url: "ftp://host.example/mail", secret }), /http or https address/);
-  assert.throws(() => emailHookFrom({ url: "https://user:pw@host.example/mail", secret }), /no user or password/);
+  // A URL with a user and a password in it, made from its parts.
+  const withUser = Object.assign(new URL("https://host.example/mail"), { username: "someone", password: "not-a-secret" }).href;
+  assert.throws(() => emailHookFrom({ url: withUser, secret }), /no user or password/);
   assert.throws(() => emailHookFrom({ url: "https://host.example/mail", secret: "plain" }), /Standard Webhooks secret/);
   assert.throws(() => emailHookFrom({ url: "https://host.example/mail", secret: `whsec_${Buffer.alloc(8).toString("base64")}` }), /shorter than 24 bytes/);
   // Its words never hold the secret.
