@@ -106,7 +106,18 @@ test("a pi root with the run's booking and the browser granted carries pi-browse
   }
 });
 
-test("a pi root without the run's booking (host.ledger.paid) installs no browser extension: none of its tools is offered", { timeout: 120_000 }, async (t) => {
+test("a pi root with the browser bound carries the browser's section exactly once in every request: its extension renders it, and the run's system prompt adds no copy", { timeout: 120_000 }, async (t) => {
+  const r = await piRun(t, { body: { tools: ["read", "web_fetch", "browser"] }, script: [{ say: "done" }] });
+  assert.equal(r.row.state, "ended", JSON.stringify(r.row));
+  assert.ok(r.requests.length >= 1);
+  for (const [i, body] of r.requests.entries()) {
+    const sent = JSON.stringify(body);
+    assert.equal(sent.split("You control one remote browser:").length - 1, 1, `request ${i} carries the section once`);
+    assert.match(sent, /Never ask the user for a screenshot or a description of a page you can open yourself/, `request ${i}: the section's words`);
+  }
+});
+
+test("a pi root without the run's booking (host.ledger.paid) installs no browser extension: none of its tools is offered",{ timeout: 120_000 }, async (t) => {
   const r = await piRun(t, { body: { tools: ["read", "browser"] }, script: [{ say: "done" }], runAs: (run) => ({ ...run, ledger: { ...run.ledger, paid: undefined } }) });
   assert.equal(r.row.state, "ended", JSON.stringify(r.row));
   for (const body of r.requests) assert.deepEqual(offered(body).filter((name) => NINE.includes(name)), [], JSON.stringify(offered(body)));
