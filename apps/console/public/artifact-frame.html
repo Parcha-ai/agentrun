@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- The server's header (packages/serve/src/page.ts ARTIFACT_FRAME_CSP) without frame-ancestors, which a meta tag cannot
+     carry: the page holds its own policy wherever it is served (Vite's dev and preview servers too), and the run's page,
+     a srcdoc frame, inherits it. frame-src 'self' is what keeps that frame from navigating itself to another site. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; media-src data:; frame-src 'self'; form-action 'none'; base-uri 'none'">
 <title>Run artifact</title>
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#fff}iframe{display:block;width:100%;height:100%;border:0}</style>
 </head>
@@ -9,7 +13,7 @@
 <script>
   // A run's page, framed (the console's lib/artifact.ts framedPage): the console frames this page with scripts alone
   // (sandbox="allow-scripts"), so it has an opaque origin, and sends it the page once it says it is ready. The page runs in
-  // a frame of its own, sandboxed the same way, under this page's policy (the server's header): nothing it fetches, sends
+  // a frame of its own, sandboxed the same way, under this page's policy (its meta tag, and the server's header): nothing it fetches, sends
   // or frames leaves it.
   function receive(event) {
     if (event.source !== window.parent || event.origin !== new URL(location.href).origin || !event.data || event.data.type !== "agentrun-artifact-page" || typeof event.data.html !== "string") return;
