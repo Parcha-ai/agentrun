@@ -161,6 +161,18 @@ describe("FalModels", () => {
     expect(page.row("fal-ai/flux/schnell")).toBeTruthy();
   });
 
+  it("on the gateway, a category keeps the operator's price of a listed model its page does not name", async () => {
+    const VIDEO: FalModelsPage = { ...GATEWAY, models: [{ id: "fal-ai/kling-video/v3/pro/text-to-video", category: "text-to-video", priced_by: "length" }] };
+    const page = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings, [GATEWAY, VIDEO]);
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    await click(page.host.querySelector('button[aria-label="Category"]')!);
+    await act(async () => document.querySelector<HTMLElement>('[role="option"][data-value="text-to-video"]')!.click());
+    await flush();
+    expect(page.asked[1]).toEqual({ category: "text-to-video" });
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).not.toContain("priced when it runs");
+  });
+
   it("a page still being read when the search changes never lands on the new one", async () => {
     let release: (page: FalModelsPage) => void = () => {};
     const slow = (signal?: AbortSignal) => new Promise<FalModelsPage>((resolve, reject) => { release = resolve; signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))); });

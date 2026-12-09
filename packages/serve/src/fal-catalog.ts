@@ -219,10 +219,15 @@ export async function falModelOptions(params: URLSearchParams, env: NodeJS.Proce
     try {
       page = await falCatalogModels(params, deps);
     } catch (error) {
-      if (!prices.size || !(error instanceof ApiError) || error.code !== "upstream_failed") throw error;
+      // Only a first page with no category has the operator's models to stand in for it; a later page or a category
+      // that fails is the catalog's error, so the caller can try that page again.
+      if (!prices.size || query.cursor || query.category || !(error instanceof ApiError) || error.code !== "upstream_failed") throw error;
       return { route, pricing: GATEWAY_PRICING, models: operator(new Set()), note: `${error.message} The operator's priced models are listed alone.` };
     }
-    const offered = page.models.flatMap((model) => offerOf(model) ?? []).map((model): FalGatewayModel => (prices.has(model.id) ? { ...model, price_usd: prices.get(model.id)! } : model));
+    // A later page (no category) leaves out the operator's models its first page already listed beside fal's, so no
+    // model is listed twice across pages.
+    const listedFirst = (id: string): boolean => Boolean(query.cursor) && !query.category && prices.has(id) && (!needle || id.toLowerCase().includes(needle));
+    const offered = page.models.flatMap((model) => offerOf(model) ?? []).filter((model) => !listedFirst(model.id)).map((model): FalGatewayModel => (prices.has(model.id) ? { ...model, price_usd: prices.get(model.id)! } : model));
     return { route, pricing: GATEWAY_PRICING, models: [...offered, ...operator(new Set(offered.map((model) => model.id)))], ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
   }
   if (route === "direct") {

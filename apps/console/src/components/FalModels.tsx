@@ -68,8 +68,8 @@ export function FalModels({ settings, onChange, search }: {
         if (controller.signal.aborted) return;
         setFound({ page, models: page.models, ...(page.next_cursor ? { next: page.next_cursor } : {}) });
         setRoute(page.route);
-        // A search of the operator's list answers part of it: the prices it names are added to those known.
-        if (page.route === "gateway") setPrices((was) => new Map([...(query.q ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
+        // A search or a category answers part of the operator's list: the prices it names are added to those known.
+        if (page.route === "gateway") setPrices((was) => new Map([...(query.q || query.category ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
       },
       (e: unknown) => { if (!controller.signal.aborted) setFailed(why(e)); },
     );

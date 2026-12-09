@@ -183,6 +183,26 @@ test("on the gateway, a catalog fal does not answer leaves the operator's priced
   await assert.rejects(falModelOptions(query(), GATEWAY, { fetch: faked(busy()).fetch }), (error) => error.code === "upstream_failed");
 });
 
+test("on the gateway, a later page or a category fal does not answer is the catalog's error, so it can be read again", async () => {
+  const busy = () => json({ detail: "slow down" }, 429, { "retry-after": "30" });
+  for (const text of ["cursor=Mw", "category=text-to-image"]) {
+    forgetFalCatalog();
+    await assert.rejects(falModelOptions(query(text), PRICES, { fetch: faked(busy()).fetch }), (error) => error.code === "upstream_failed", text);
+  }
+});
+
+test("on the gateway, an operator's model its first page listed beside fal's is not listed again on a later page", async () => {
+  forgetFalCatalog();
+  const first = await falModelOptions(query(), PRICES, { fetch: faked(json({ models: [entry("fal-ai/new-image", "text-to-image")], has_more: true, next_cursor: "Mw" })).fetch });
+  assert.ok(first.models.some((model) => model.id === "fal-ai/flux/dev"), "listed beside fal's on the first page");
+  forgetFalCatalog();
+  const later = await falModelOptions(query("cursor=Mw"), PRICES, { fetch: faked(json({ models: [entry("fal-ai/flux/dev", "text-to-image"), entry("fal-ai/other", "text-to-image")], has_more: false })).fetch });
+  assert.deepEqual(later.models.map((model) => model.id), ["fal-ai/other"]);
+  forgetFalCatalog();
+  const category = await falModelOptions(query("category=text-to-image&cursor=Mw"), PRICES, { fetch: faked(json({ models: [entry("fal-ai/flux/dev", "text-to-image")], has_more: false })).fetch });
+  assert.deepEqual(category.models.map((model) => [model.id, model.price_usd]), [["fal-ai/flux/dev", 0.025]], "a category lists no operator models beside, so its pages keep them");
+});
+
 test("on the gateway with operator prices that do not read, no model and the server's start line as the note; fal is not asked", async () => {
   for (const env of [{ ...GATEWAY, AGENT_FAL_PRICES: "[]" }, { ...GATEWAY, AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0}' }]) {
     const fal = faked();
