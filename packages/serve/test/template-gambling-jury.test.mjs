@@ -29,7 +29,8 @@ test("gambling-jury: jurors who agree decide alone, a split jury goes to a perso
   const split = await decided(applied.body.agent_id, "jury-split");
   assert.equal(split.result?.output ?? null, null, "a case sent to a person has no decision");
   assert.deepEqual([split.review?.kind, split.review?.node], ["jury_review", "jury_split"]);
-  assert.match(split.review.reason, /A person decides case jury-split: the jurors disagree \(spread 0\.60\)\./);
+  // The person sees each juror's vote in the review itself, not only on the graph.
+  assert.match(split.review.reason, /A person decides case jury-split: the jurors disagree \(spread 0\.60: jev 0\.90, pplx_decider 0\.30, liquid_d1 0\.60, cloudflare_clef 0\.50\)\./);
   const wide = await server.api("POST", "/templates/gambling-jury/apply", { parameters: { max_spread: 0.7, yes_at: 0.5 } });
   assert.equal(wide.status, 201, JSON.stringify(wide.body));
   assert.deepEqual(decision(await decided(wide.body.agent_id, "jury-split")).slice(0, 2), ["gambling", "the jurors agree it is gambling (mean 0.57)"]);
