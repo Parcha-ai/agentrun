@@ -2152,17 +2152,32 @@ class SqliteStore implements Store {
       // to). Kept, and read at each start while their cost stays null: runs with a booked request whose booking still
       // gives no figure (a charge of no known cost, every request given back). Telling them apart is the booking rule
       // itself (turnCostOf over each turn's data), which no column holds.
-      costUnknown: async ({ limit, after }) => {
+      // The journal is asked of one run at a time, never in the list's own statement: a statement over every such run's
+      // journal grows with the store until no bound lets it answer. A record is parsed only when its text names the kind.
+      costUnknown: async ({ limit, after, stopped = () => false }) => {
         const agentic = "COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic'";
-        const rows = await db.all<{ id: string }>(
-          `SELECT id FROM runs WHERE ${COST_UNKNOWN}
-            AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND ${agentic})
-            AND NOT (${agentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
-            AND EXISTS (SELECT 1 FROM ${PI_TABLE.entries} AS entry WHERE entry.run_id = runs.id AND ${d.jsonText(readableJson(d, "entry.record"), ["kind"])} = ?)
-            ${after === undefined ? "" : "AND id > ? "}ORDER BY id LIMIT ?`,
-          RUNNER_RECORDS.turn, ...(after === undefined ? [] : [after]), limit,
-        );
-        return rows.map((row) => row.id);
+        const booked = async (runId: string): Promise<boolean> => (await db.get(
+          `SELECT 1 AS booked FROM ${PI_TABLE.entries} AS entry WHERE entry.run_id = ?
+            AND CASE WHEN entry.record LIKE ? THEN ${d.jsonText(readableJson(d, "entry.record"), ["kind"])} = ? ELSE FALSE END LIMIT 1`,
+          runId, `%"${RUNNER_RECORDS.turn}"%`, RUNNER_RECORDS.turn,
+        )) !== undefined;
+        const found: string[] = [];
+        for (let from = after; ; ) {
+          const rows = await db.all<{ id: string }>(
+            `SELECT id FROM runs WHERE ${COST_UNKNOWN}
+              AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND ${agentic})
+              AND NOT (${agentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
+              ${from === undefined ? "" : "AND id > ? "}ORDER BY id LIMIT ?`,
+            ...(from === undefined ? [] : [from]), limit,
+          );
+          for (const { id } of rows) {
+            if (stopped()) return found;
+            if (await booked(id)) found.push(id);
+            if (found.length === limit) return found;
+          }
+          if (rows.length < limit) return found;
+          from = rows[rows.length - 1]!.id;
+        }
       },
       relist: async ({ flags, agentId }) => {
         const [result] = await db.write([{
