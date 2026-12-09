@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.1.0-beta.519 (2026-12-09)
+
+- Codex and Claude Agents runs with the browser now get the browser's prompt section, the same text pi gets from pi-browser's extension. Before, only pi was told about the browser. A Codex agent granted the browser and asked to check a site's design read the page as text with `web_fetch`, called the design unverified, and asked the person for a screenshot. The runner now adds the section to the CLI system prompt when the browser's tools are in the session. A run whose revision names the browser but never gets it bound gets nothing. pi still renders the section once, from its extension. <!-- changes/browser-prompt-every-harness.md -->
+  - The section, `browserSection`, now covers which tool to use and how to use it on every harness. `web_fetch` reads a page's text. The browser is for a page's look, layout, images or behavior, or a page that needs a sign-in or an earlier page. A page opens with a `run` goto action and is read with `browser_read`; there is no navigate or extract tool. A screenshot is filed as evidence, and `save_as` keeps a named image in the workspace. That file is what to cite. The agent is told never to ask the user for a screenshot or a description of a page it can open, and that a harness may show the tools under a prefix.
+  - The `# Web` line in the system prompt tells a run that has the browser to use it when a page's look or behavior matters. A run without the browser gets the line as before.
+  - A run the browser is bound to (granted, or its computer is a browser) gets a `browser` skill in `.agents/skills/` beside its own, next to the desktop and phone kind skills: a short recipe for checking a site's design (goto, screenshot with `save_as`, `browser_read`, cite the file). An agent skill named `browser` takes its place.
+  - pi-browser: `BrowserExtensionHandle.section(tools, policy?)` returns the text the extension's prompt section renders, for a host that gives the browser's tools to another harness and writes that harness's system prompt.
+
+## 0.1.0-beta.475 (2026-12-08)
+
+- An agent's browser takes three more `run` actions, and its agent is no longer offered JavaScript, which that browser always refused. <!-- changes/browser-scroll-wait-back.md -->
+  - `scroll` goes `down` or `up` about one screen, or to the `top` or `bottom`; an `id` scrolls the panel that holds that element. It answers where it ended and whether the page grew.
+  - `wait` takes `seconds`, at most 30 in all in one call. Stopping the run, or taking the browser over, ends it within about a second.
+  - `back` goes back one page in the tab, in a single-page app too. With no earlier page it is refused and the page stays where it is.
+  - `cdpDriver()` marks its factory `actionsOnly`: `run`'s schema, its description and the prompt section then leave `code` out. A driver without the mark, `stagehandDriver()` among them, keeps the text, the inputs and the behavior it had.
+  - In a run's timeline, a `goto` action reads "Opened" and the site, and scroll, wait and back each say what they did.
+
 ## 0.1.0-beta.430 (2026-12-07)
 
 **Breaking:**
