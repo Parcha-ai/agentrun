@@ -15,7 +15,9 @@
 // The watch opens its own DevTools socket, attached to every page, frame and worker of the browser as each starts (new
 // ones start paused until it is on), beside the driver's: the driver's commands are not seen here, so the driver says when
 // an action starts and ends. Nothing about a send leaves this module but its host: never a URL, a path, a header or a body.
+import { BrowserFailureError } from "./custody.js";
 import { openDial } from "./dial.js";
+import { browserFailure } from "./failures.js";
 import type { AttachTarget } from "./host.js";
 
 /** What the host's meter is asked of a send: the host it goes to, the hostname of its first request alone. */
@@ -37,6 +39,11 @@ const WATCHED = new Set(["page", "iframe", "worker", "shared_worker", "service_w
 const EXTENSION = "chrome-extension://";
 /** How long one command to the browser may go unanswered while the watch attaches. */
 const SETUP_MS = 10_000;
+/** A command's failure that says its target is gone (a frame removed, a page closed while it was attached): nothing of it
+ *  is left to watch. */
+const TARGET_GONE = /session with given id not found|no target with given id|target closed|not attached to an active page/i;
+/** What the model is told of an action the driver did not do because the watch was lost. */
+export const SEND_WATCH_LOST = "The browser's send watch was lost, so this action was not done: what it sends could not be counted. Call the browser again to reconnect.";
 
 type Message = { id?: number; method?: string; params?: any; result?: any; error?: { message: string }; sessionId?: string };
 /** One agent action: from its start until `until` (open while the driver acts), and the meter's answer for its send once
@@ -90,6 +97,9 @@ export class SendWatch {
       for (const t of Array.isArray(listed) ? listed : []) {
         if (t.type === "page" && !watch.attached.has(t.targetId)) await watch.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
       }
+      // The pages open now are watched before the watch is used: one whose requests could not be held closed it.
+      await watch.settled(SETUP_MS);
+      if (watch.closed) throw new Error("the browser's send watch could not hold a page's requests");
       return watch;
     } catch (error) {
       watch.close();
@@ -100,6 +110,8 @@ export class SendWatch {
   /** An agent input action starts now: a request it starts counts as its send until the returned end, and SEND_WINDOW_MS
    *  after it. A later action replaces it. */
   input(): () => void {
+    // A lost watch counts nothing: the action is not done, and the session is attached again at the next call.
+    if (this.closed) throw new BrowserFailureError(browserFailure("browser_unavailable", SEND_WATCH_LOST, { retryable: true }));
     const action: Action = { until: Number.POSITIVE_INFINITY };
     this.action = action;
     return () => {
@@ -154,11 +166,15 @@ export class SendWatch {
     const watched = WATCHED.has(type) && !url.startsWith(EXTENSION);
     const steps: Array<Promise<unknown>> = [];
     // A dedicated worker's requests are paused in the page that runs it, as the effect observer holds them.
-    if (watched && this.meter.holds && type !== "worker") steps.push(this.send("Fetch.enable", { patterns: SEND_TYPES.map((resourceType) => ({ urlPattern: "*", resourceType, requestStage: "Request" })) }, sessionId));
+    const held = watched && this.meter.holds && type !== "worker";
+    if (held) steps.push(this.send("Fetch.enable", { patterns: SEND_TYPES.map((resourceType) => ({ urlPattern: "*", resourceType, requestStage: "Request" })) }, sessionId));
     else if (watched && !this.meter.holds) steps.push(this.send("Network.enable", {}, sessionId));
     if (WATCHED.has(type) || type === "tab") steps.push(this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: this.meter.holds, flatten: true }, sessionId));
     if (waitingForDebugger) steps.push(this.send("Runtime.runIfWaitingForDebugger", {}, sessionId));
-    await Promise.allSettled(steps);
+    const [hold] = await Promise.allSettled(steps);
+    // A live target whose requests could not be held would send past the meter: the watch is lost, and the browser is
+    // attached again (with a new watch) before anything else is done in it. A target already gone holds nothing.
+    if (held && hold?.status === "rejected" && !this.closed && !TARGET_GONE.test(String((hold.reason as Error)?.message ?? hold.reason))) this.close();
   }
 
   /** The action a request at `now` is a send of, if any: a send-shaped request inside the latest action's window. */

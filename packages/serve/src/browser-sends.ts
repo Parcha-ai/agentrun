@@ -264,12 +264,20 @@ export function browserSendMeter(options: {
   const weigh = async (host: string): Promise<string | undefined> => {
     let refused = limits.per_run !== undefined && counts.count >= limits.per_run;
     if (!refused && limits.per_day !== undefined && options.day) refused = (await options.day()) === "refused";
-    if (refused) counts.refused += 1;
+    // Recorded before it is counted or let go: a send the journal does not keep would be missing from the run's count at
+    // its next claim. Under a limit an unrecorded send is refused (the throw: pi-browser fails it as unweighed); with none
+    // it goes, counted here alone.
+    let unrecorded = false;
+    await record(refused ? { host, refused: true } : { host }).catch((error: unknown) => {
+      unrecorded = true;
+      log(logLine("browser_send_unrecorded", { run: runId, why: String((error as Error)?.message ?? error).slice(0, 200), level: "warn" }));
+    });
+    if (refused || (unrecorded && holds)) counts.refused += 1;
     else {
       counts.count += 1;
       countHost(counts.hosts, host);
     }
-    await record(refused ? { host, refused: true } : { host }).catch((error: unknown) => log(`run ${runId}: a browser send was not recorded in its journal (${String((error as Error)?.message ?? error).slice(0, 200)})`));
+    if (unrecorded && holds && !refused) throw new Error("the run's journal did not keep this send");
     return refused ? words : undefined;
   };
   return {

@@ -60,6 +60,17 @@ test("past the run's limit a send is refused in the limit's words and the meter 
   await noted.meter.admit({ host: "a.example" });
   assert.equal(await noted.meter.admit({ host: "a.example" }), WORDS.replace("2 per run", "1 per run") + " Ask your admin to raise it.");
 
+  // A send the journal does not keep: under a limit it is refused (pi-browser fails a throw as unweighed), and said in the
+  // log; with no limit it goes, counted here.
+  const logged = [];
+  const unkept = browserSendMeter({ runId: "run-c", limits: { per_run: 5 }, record: async () => { throw new Error("journal down"); }, log: (line) => logged.push(line) });
+  await assert.rejects(unkept.meter.admit({ host: "a.example" }), /did not keep this send/);
+  assert.deepEqual({ count: unkept.counts().count, refused: unkept.counts().refused }, { count: 0, refused: 1 });
+  assert.match(logged[0] ?? "", /event=browser_send_unrecorded run=run-c why="journal down" level=warn/);
+  const unkeptOpen = browserSendMeter({ runId: "run-d", record: async () => { throw new Error("journal down"); }, log: () => undefined });
+  assert.equal(await unkeptOpen.meter.admit({ host: "a.example" }), undefined);
+  assert.equal(unkeptOpen.counts().count, 1);
+
   // No limit: counted, never refused, and the browser is only watched.
   const open = meterOf({});
   assert.equal(open.meter.holds, false);

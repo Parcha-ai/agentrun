@@ -125,6 +125,12 @@ test("run: a send the host's meter refused (sends.ts) is told in the run's answe
   assert.ok(texts[1].endsWith(words), `the run's answer ends with the refusal:\n${texts[1]}`);
   assert.ok(texts[2].includes(`${words} Late.`), `a refusal after the run's answer leads the next call:\n${texts[2]}`);
 
+  // A run that fails after a send was refused tells the refusal in its failure.
+  told.length = 0;
+  runs = 0;
+  const failed = await session(t, [["browser_read"], ["run", { code: "await page.click('a')" }]], { sends: meter, openSendWatch, between: { 1: (b) => b.fail("driver.run", 1) } });
+  assert.ok(failed.texts[1].includes(words), `the failed run's answer tells the refusal:\n${failed.texts[1]}`);
+
   const unattached = await session(t, [["browser_read"]], { sends: meter, openSendWatch: async () => { throw new Error("no socket"); } });
   assert.match(unattached.texts[0], /send watch could not attach/, "no send is made unweighed: the browser is not used");
 });

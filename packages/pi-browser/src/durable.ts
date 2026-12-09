@@ -356,7 +356,15 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   const openWatch = c.options.openSendWatch ?? SendWatch.open.bind(SendWatch);
   const watch = !meter ? null : keptWatch && !keptWatch.closed ? keptWatch : await openWatch(target, meter).catch(() => null);
   if (meter && !watch) throw new BrowserFailureError(browserFailure("browser_unavailable", "The browser's send watch could not attach, and this run counts what its browser sends; the browser is not used without it.", { retryable: true }));
-  const driver = await c.options.driver(target, scope.signal, { batchTimeoutMs, ...(watch ? { input: () => watch.input() } : {}) });
+  // A watch opened here and left unheld by a failure below is closed, so no retry leaves a second one on the browser.
+  const dropWatch = () => { if (watch && watch !== keptWatch) watch.close(); };
+  let driver: D;
+  try {
+    driver = await c.options.driver(target, scope.signal, { batchTimeoutMs, ...(watch ? { input: () => watch.input() } : {}) });
+  } catch (error) {
+    dropWatch();
+    throw error;
+  }
   let unattached: unknown = null;
   // A healthy observer that outlived its driver's connection is kept, not opened a second time.
   const kept = c.held.observer(ref.tag);
@@ -364,6 +372,7 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   const observer = kept && !kept.closed ? kept : policy ? await open(target, policy === "allow" ? null : effectDecider(policy, c.options.decisions), batchTimeoutMs).catch((error) => { unattached = error; return null; }) : null;
   // A policy that holds requests never degrades to browsing without the hold.
   if (policy && policy !== "allow" && !observer) {
+    dropWatch();
     await closeDriver(driver);
     throw new BrowserFailureError(browserFailure("browser_unavailable", "The browser's request observer could not attach, and this run's action policy needs it to hold requests; the browser is not used without it.", { retryable: true }));
   }

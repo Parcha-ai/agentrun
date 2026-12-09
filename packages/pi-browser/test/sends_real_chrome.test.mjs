@@ -36,7 +36,7 @@ async function site(t) {
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }), { timeout: 30_000 });
   const seen = (hit) => hits.filter((one) => one === hit).length;
   const until = async (ready, what, ms = 15_000) => {
     for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (ready()) return;
@@ -71,7 +71,7 @@ async function driven(t, server, meter) {
   const devtools = await chromeOn(t, `${server.url}/`);
   await server.until(() => server.seen("GET /") > 0, "the page loaded");
   const watch = await SendWatch.open({ sdkCdpUrl: devtools }, meter);
-  t.after(() => watch.close());
+  t.after(() => watch.close(), { timeout: 30_000 });
   const driver = await cdpDriver()({ sdkCdpUrl: devtools }, undefined, { batchTimeoutMs: 60_000, input: () => watch.input() });
   t.after(() => driver.close(), { timeout: 30_000 });
   const ids = async () => {
@@ -158,4 +158,10 @@ test("a real Chrome, a meter that refuses past two sends: the third is failed be
   await server.until(() => server.seen("GET /next") === 1, "the link's page reached the server");
   await watch.settled();
   assert.equal(asked.length, 3, "GETs are never weighed");
+
+  // A lost watch counts nothing: the next input action is not done.
+  watch.close();
+  await assert.rejects(click("button", "Like"), /send watch was lost, so this action was not done/);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(server.seen("POST /api"), 2, "nothing was sent");
 });
