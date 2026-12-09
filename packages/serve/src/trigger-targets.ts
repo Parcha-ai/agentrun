@@ -369,6 +369,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           origin: from,
           requestId: key,
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
+          // A delivery sent as a steer never opens a run that ended before its write.
+          ...(expected === "steer" ? { steerOnly: true } : {}),
           queue: async (command) => {
             const done = await store.triggers.message({ triggerId, key, admittedAt: options?.handed?.admittedAt }, run.id, command, bound, options?.handed?.sealed);
             return done && "skipped" in done ? { skipped: done.skipped } : undefined;
