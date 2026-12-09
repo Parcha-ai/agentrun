@@ -104,6 +104,28 @@ const ROLLBACK_ANSWER_MS = 2_000;
  *  connection gone silent has failed before the next tick, which renews on a fresh connection instead of being skipped
  *  (STORE_CONNECT_TIMEOUT_MS). As long as fits: a renewMany of many claims on a loaded database still lands. */
 export const LEASE_DEADLINE_MS = 8_000;
+/** How far past its time a wall-clock bound may fire and still be on time (wallBound): a timer on a loop that is not held
+ *  fires within a few ms. */
+const LATE_FIRE_MS = 100;
+
+/** Calls `expire` once `ms` of wall time have passed, as a plain timer does; but a timer that fires late (this process's
+ *  event loop held past its time) expires one turn of I/O later, so an answer that came while the loop was held is read
+ *  first. Node runs due timers before it reads its sockets: without the turn, an answer the database sent in time would
+ *  be thrown away for the hold, and a renew it took called failed. */
+export function wallBound(ms: number, expire: () => void): { clear(): void } {
+  const due = performance.now() + ms;
+  let turn: NodeJS.Immediate | undefined;
+  const wall = setTimeout(() => {
+    if (performance.now() - due > LATE_FIRE_MS) turn = setImmediate(expire);
+    else expire();
+  }, ms);
+  return {
+    clear: () => {
+      clearTimeout(wall);
+      if (turn !== undefined) clearImmediate(turn);
+    },
+  };
+}
 /** How long the database lets a transaction sit idle, past its own deadline, before ending its session: a client that
  *  vanished mid-transaction (a partition: no FIN reached the database) holds its row locks no longer than this. */
 const IDLE_IN_TRANSACTION_SLACK_MS = 5_000;
@@ -786,6 +808,52 @@ export class PgConnection implements StoreConnection {
     });
   }
 
+  /** `statements`, each on its own (autocommit), in order, on the lease connection (TransactionOptions.lease's), all of
+   *  them bounded by the wall clock from the call (`deadlineMs`, at most LEASE_DEADLINE_MS): a claim renew in one round
+   *  trip for each chunk of claims. Once sent, a statement lands in the database whatever this process does next, so a
+   *  hold of the event loop after it costs it nothing while its answer came within the bound (wallBound reads an arrived
+   *  answer before it expires). Past the bound it is StoreDeadline and the client is let go (destroyed); whether the
+   *  statement in flight landed is then unknown, and the caller takes the whole call as not renewed. */
+  async leaseAll<T extends object>(statements: readonly { readonly sql: string; readonly params: readonly SqliteValue[] }[], deadlineMs: number = LEASE_DEADLINE_MS): Promise<T[][]> {
+    const ms = Math.min(deadlineMs, LEASE_DEADLINE_MS);
+    return this.#call(async () => {
+      let expired = false;
+      let bound: { clear(): void } | undefined;
+      const deadline = new Promise<never>((_, reject) => {
+        bound = wallBound(ms, () => {
+          expired = true;
+          reject(new StoreDeadline(ms));
+        });
+      });
+      deadline.catch(() => undefined);
+      try {
+        const connecting = this.#leasePool.connect();
+        let client: pg.PoolClient;
+        try {
+          client = await Promise.race([connecting, deadline]);
+        } catch (error) {
+          if (expired) connecting.then((unused) => unused.release(), () => undefined);
+          throw error instanceof StoreDeadline ? error : typed(error);
+        }
+        try {
+          const answers: T[][] = [];
+          for (const { sql, params } of statements) {
+            const result = await Promise.race([step(client, { sql, params: [...params] }, (index) => this.#columnsOf(index, client)), deadline]);
+            answers.push(result.rows as T[]);
+          }
+          client.release();
+          return answers;
+        } catch (error) {
+          // A statement's own failure leaves its client fine; one past the bound may be silent, and is destroyed.
+          client.release(expired ? (error as Error) : undefined);
+          throw error;
+        }
+      } finally {
+        bound?.clear();
+      }
+    });
+  }
+
   async get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
     return (await this.#single({ sql, params })).rows[0] as T | undefined;
   }
@@ -965,8 +1033,8 @@ export class PgConnection implements StoreConnection {
       const deadline = new Promise<never>((_, reject) => {
         const expire = () => reject(new StoreDeadline(deadlineMs));
         if (fromCall) {
-          const wall = setTimeout(expire, ms);
-          timer = { clear: () => clearTimeout(wall), held: () => 0 };
+          const wall = wallBound(ms, expire);
+          timer = { clear: () => wall.clear(), held: () => 0 };
         } else timer = runnableDeadline(ms, expire);
       });
       deadline.catch(() => undefined);

@@ -3600,6 +3600,7 @@ class SqliteStore implements Store {
   }
 
   async #renewAvailable(claims: readonly Claim[], leaseMs: number, revive: boolean, deadlineMs?: number): Promise<RenewResult[]> {
+    if (this.#db.leaseAll) return this.#renewInOneStatement(this.#db.leaseAll.bind(this.#db), claims, leaseMs, revive, deadlineMs);
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
     // their rows held, which on a database a few ms away outlast the lease's margin and lose every claim at once. A claim
@@ -3628,6 +3629,45 @@ class SqliteStore implements Store {
       });
       // On the lease connection (TransactionOptions.lease): a runner whose loops hold every pool client still renews.
     }, { lease: true, deadlineMs });
+  }
+
+  /** The renew on Postgres: for each RENEW_CHUNK claims, one statement on its own on the lease connection (leaseAll)
+   *  that holds the rows it can (SKIP LOCKED, as dialect lockRows), renews those under each claim's own fence, and names
+   *  the rows another transaction held (busy). An interactive transaction took four round trips through this process's
+   *  event loop, and a hold of the loop between them (a long synchronous step of a run's) rolled back a renew the
+   *  database had taken; one statement, once sent, lands whatever the loop does after it. The fences are the
+   *  transaction's: a claim another runner took, or an epoch moved on, changes no row and is answered Fenced. */
+  async #renewInOneStatement(leaseAll: NonNullable<StoreConnection["leaseAll"]>, claims: readonly Claim[], leaseMs: number, revive: boolean, deadlineMs?: number): Promise<RenewResult[]> {
+    const statements = [];
+    for (let at = 0; at < claims.length; at += RENEW_CHUNK) {
+      const chunk = claims.slice(at, at + RENEW_CHUNK);
+      const ids = [...new Set(chunk.map((claim) => claim.runId))];
+      const keys = ids.map(() => "?").join(", ");
+      // The deadlines' clock (the database's) judges each lease and stamps the next one.
+      const now = this.#clock();
+      // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
+      const fences = chunk.map((claim) => claimFence(claim, now, revive ? "revive" : "held"));
+      statements.push({
+        sql:
+          `WITH held AS (SELECT id FROM runs WHERE id IN (${keys}) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED), ` +
+          `renewed AS (UPDATE runs SET claimed_until = ${now.sql} + ? WHERE id IN (SELECT id FROM held) AND (${fences.map((fence) => `(${fence.where} AND runner = ?)`).join(" OR ")}) RETURNING id, epoch, runner, claimed_until) ` +
+          `SELECT 'renewed' AS kind, id, epoch, runner, claimed_until FROM renewed ` +
+          `UNION ALL SELECT 'busy' AS kind, id, NULL, NULL, NULL FROM runs WHERE id IN (${keys}) AND id NOT IN (SELECT id FROM held)`,
+        params: [...ids, ...now.params, leaseMs, ...fences.flatMap((fence, i) => [...fence.params, chunk[i]!.runner]), ...ids],
+      });
+    }
+    const answers = await leaseAll<{ kind: "renewed" | "busy"; id: string; epoch: number | null; runner: string | null; claimed_until: number | null }>(statements, deadlineMs);
+    const renewed = new Map<string, number>();
+    const busy = new Set<string>();
+    for (const row of answers.flat()) {
+      if (row.kind === "busy") busy.add(row.id);
+      else renewed.set(renewKey(row.id, Number(row.epoch), row.runner as string), Number(row.claimed_until));
+    }
+    return claims.map((claim): RenewResult => {
+      if (busy.has(claim.runId)) return { kind: "busy", runId: claim.runId, epoch: claim.epoch };
+      const until = renewed.get(renewKey(claim.runId, claim.epoch, claim.runner));
+      return until === undefined ? new Fenced(claim.runId, claim.epoch) : { ...claim, kind: "renewed", until };
+    });
   }
 
   async release(claim: Claim, { state, wakeAt = null, backoffUntil = null, cut, died, fault }: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<void> {
