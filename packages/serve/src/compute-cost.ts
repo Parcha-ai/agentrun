@@ -35,6 +35,7 @@ import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
 import { logLine } from "./print.js";
+import type { ComputerIntervals } from "./store/store.js";
 
 /** Each computer step that is owed, by name: booked and held past the cap's rule (kernel/cap port.ts), for money its
  *  provider is owed once the computer is made. The one place this file sets owed (owed-pin.test.mjs pins the list and
@@ -138,6 +139,59 @@ export const COMPUTE_TOOL = "compute";
 /** The tag of a booking of one resource: its resource, and a GPU's type. */
 export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): string => (one.resource === "gpu" ? `gpu:${one.gpuType ?? ""}` : one.resource);
 
+/** One stretch of a computer's time, `ms` from `from` on the runner's clock, booked on `paid`: one owed step per priced
+ *  resource, each named by its computer, its resource and the stretch (its ref), so a stretch is booked once on the run's
+ *  ledger whichever claim books it (a ref the run's ledger holds already opens no step). True when every step landed or
+ *  was the run's already; each refused one is said on `log` (compute_spend_unbooked). */
+async function bookStretch(paid: PaidBooking, provider: string, providerId: string, priced: readonly Priced[], from: number, ms: number, log: (line: string) => void, runId?: string): Promise<boolean> {
+  const landed = await Promise.all(priced.map(async (resource) => {
+    const usd = resource.usdPerSecond * (ms / 1000);
+    const tag = computeTag(resource);
+    const stepped = await paidStep(paid, undefined, { name: `${provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${provider}:${providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
+    if (!("refused" in stepped)) return true;
+    log(logLine("compute_spend_unbooked", { ...(runId ? { run: runId } : {}), said: `${ms / 1000} s of ${provider} ${providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
+    return false;
+  }));
+  return !landed.includes(false);
+}
+
+/** What the store keeps owed of a run's computers' time (store ComputerIntervals: owe, owedForRun, paidOwed). */
+export type OwedIntervals = Pick<ComputerIntervals, "owedForRun" | "paidOwed">;
+
+/**
+ * The time run `runId`'s computers are owed (a claim held it and its ledger refused it: compute-cost book, the claim
+ * having lost the run), booked on `ledger` by this claim, once its cap can judge: each stretch as the claim that held it
+ * named it (bookStretch, its refs), so what of it the run's ledger already holds opens no step, and the rest is booked
+ * owed (its provider is owed it: no cap refuses it). A stretch every step of which landed goes from the store, its time
+ * added to its computer's booked time; one refused again stays owed for the run's next claim. Never throws: a failure is
+ * said on `log`. `wait` false: a cap that can't judge yet books nothing now.
+ */
+export async function bookOwed(options: { readonly env: NodeJS.ProcessEnv; readonly ledger: ComputeLedger; readonly intervals?: OwedIntervals; readonly runId: string; readonly log?: (line: string) => void; readonly wait?: boolean }): Promise<void> {
+  const { env, ledger, intervals, runId, wait = true } = options;
+  const log = options.log ?? ((line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`));
+  const paid = ledger.paid;
+  // A store that keeps no owed time (an older test's) owes none.
+  if (!paid || typeof intervals?.owedForRun !== "function") return;
+  try {
+    // A cap that can't judge yet (the run's spec still built) is waited for, unless told not to (`wait`: a claim's settle,
+    // which a spec never built would hold up for good).
+    if (ledger.judges?.() === false) {
+      if (!wait || !ledger.judged) return;
+      await ledger.judged();
+    }
+    for (const stretch of await intervals.owedForRun(runId)) {
+      const ms = stretch.to - stretch.from;
+      const priced = pricedOf(stretch.provider, stretch.figures, env);
+      if (!(await bookStretch(paid, stretch.provider, stretch.providerId, priced, stretch.from, ms, log, runId))) continue;
+      if (await intervals.paidOwed(stretch.provider, stretch.providerId, stretch.from)) {
+        log(logLine("compute_owed_booked", { run: runId, said: `${ms / 1000} s of ${stretch.provider} ${stretch.providerId}'s time an earlier claim held was booked on the run's ledger` }));
+      }
+    }
+  } catch (error) {
+    log(logLine("compute_owed_unbooked", { run: runId, said: `the time the run's computers are owed was not booked (${String((error as Error)?.message ?? error).slice(0, 200)})` }));
+  }
+}
+
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
 
@@ -179,6 +233,8 @@ export type ComputeMeterOptions = {
   readonly ledger: ComputeLedger;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
   readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
+  /** Told each stretch the ledger refused, from `from` to `to` (owed on its computer, for the run's next claim). */
+  readonly owed?: (provider: string, providerId: string, from: number, to: number) => Promise<void>;
   readonly now?: () => number;
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
@@ -230,26 +286,19 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
 
-  /** The time `one` ran since its last booking, up to `to`, booked on the ledger: one owed step per priced resource, each
-   *  named by its computer, resource and time (ref), so it is booked once; then its interval's booked time, once every
-   *  step of it landed. A step the ledger refused (a run's spec never built, a ledger that can't be written) is said on
-   *  the log, and its time stays the run's unheld time. */
+  /** The time `one` ran since its last booking, up to `to`, booked on the ledger (bookStretch); then its interval's booked
+   *  time, once every step of it landed. A stretch the ledger refused (the claim lost the run, a run's spec never built, a
+   *  ledger that can't be written) is said on the log and kept owed on its computer (`owed`), for the run's next claim to
+   *  book (bookOwed). */
   const book = async (one: Held, to: number): Promise<void> => {
     const from = one.from;
     const ms = Math.max(0, Math.floor(to - from));
     one.from = from + ms;
     if (ms === 0 || one.priced.length === 0) return;
     const paid = ledger.paid;
-    if (paid) {
-      const landed = await Promise.all(one.priced.map(async (resource) => {
-        const usd = resource.usdPerSecond * (ms / 1000);
-        const tag = computeTag(resource);
-        const stepped = await paidStep(paid, undefined, { name: `${one.provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: one.provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${one.provider}:${one.providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
-        if (!("refused" in stepped)) return true;
-        log(logLine("compute_spend_unbooked", { ...(options.runId ? { run: options.runId } : {}), said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
-        return false;
-      }));
-      if (landed.includes(false)) return;
+    if (paid && !(await bookStretch(paid, one.provider, one.providerId, one.priced, from, ms, log, options.runId))) {
+      await options.owed?.(one.provider, one.providerId, from, from + ms).catch(() => undefined);
+      return;
     }
     await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);
   };

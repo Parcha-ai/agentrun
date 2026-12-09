@@ -14,7 +14,7 @@ import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { raw, sqliteOnly } from "./store-target.mjs";
 
 const TABLES = [
-  "agent_attaches", "agent_panes", "agents", "channel_attempts", "channel_posts", "channel_told", "commands", "computer_intervals", "computer_ledger", "computer_viewers", "hand_backs", "idempotency", "imported_templates", "learning", "learning_items", "learning_ledger", "learning_proposals", "learning_records", "learning_saves", "learning_spend", "mcp_oauth_pending",
+  "agent_attaches", "agent_panes", "agents", "channel_attempts", "channel_posts", "channel_told", "commands", "computer_intervals", "computer_ledger", "computer_owed", "computer_viewers", "hand_backs", "idempotency", "imported_templates", "learning", "learning_items", "learning_ledger", "learning_proposals", "learning_records", "learning_saves", "learning_spend", "mcp_oauth_pending",
   "mcp_servers", "minted_tokens", "paired_computers", "pairing_codes", "review_ledger", "revisions", "run_attempts", "run_changes", "run_launch", "run_live", "run_origins", "runners", "runs", "sealed_keys", "settings", "sign_in_tombstones", "sign_ins", "store_meta",
   "trigger_conversations", "trigger_firings", "trigger_scopes", "trigger_settings", "triggers",
 ];
@@ -240,6 +240,33 @@ test("computer_intervals is STRICT (SQLite), keyed by provider and its id, and o
   }
   const again = await storeOn(t, { file });
   assert.deepEqual((await again.store.computerIntervals.forRun("run-1")).map((row) => [row.provider, row.providerId, row.startedAt, row.endedAt]), [["e2b", "sbx-a", T0, null]]);
+});
+
+test("computer_owed is STRICT (SQLite), keyed by its computer and the stretch's start, refuses a stretch that is none, and outlives the store that wrote it", async (t) => {
+  const { store, file } = await storeOn(t);
+  await store.computerIntervals.opened({ runId: "run-1", provider: "e2b", providerId: "sbx-a", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0 });
+  await store.computerIntervals.owe("e2b", "sbx-a", T0, T0 + 300_000);
+  await store.computerIntervals.owe("e2b", "sbx-a", T0, T0 + 300_000);
+  await store.computerIntervals.owe("e2b", "sbx-none", T0, T0 + 300_000);
+  await store.flush();
+  await store.close();
+  const db = await raw(file);
+  try {
+    if (db.kind === "sqlite") assert.match((await db.get("SELECT sql FROM sqlite_schema WHERE name = 'computer_owed'")).sql, /\)\s*STRICT$/);
+    await assert.rejects(db.run(`INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms) VALUES ('e2b', 'sbx-a', ${T0}, ${T0 + 1})`), /UNIQUE|duplicate key/);
+    await assert.rejects(db.run(`INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms) VALUES ('e2b', 'sbx-a', ${T0 + 5}, ${T0 + 5})`), /CHECK|check constraint/);
+  } finally {
+    await db.close();
+  }
+  const again = await storeOn(t, { file });
+  assert.deepEqual(
+    (await again.store.computerIntervals.owedForRun("run-1")).map((row) => [row.provider, row.providerId, row.from, row.to, row.figures.cpus]),
+    [["e2b", "sbx-a", T0, T0 + 300_000, 2]],
+    "one stretch, once, for a computer with a row; none for one without",
+  );
+  assert.equal(await again.store.computerIntervals.paidOwed("e2b", "sbx-a", T0), true);
+  assert.equal(await again.store.computerIntervals.paidOwed("e2b", "sbx-a", T0), false, "booked once");
+  assert.equal((await again.store.computerIntervals.forRun("run-1"))[0].bookedMs, 300_000);
 });
 
 test("a store an earlier build left with two answers to one approval opens: the earliest stands, each later one is refused (never deleted), and a refused answer holds no place in the index", sqliteOnly("an earlier build's store file"), async (t) => {

@@ -29,6 +29,9 @@ export interface IntervalWrites {
   ended(provider: string, providerId: string): Promise<void>;
   /** A claim booked `ms` more of its time on the run's ledger (compute-cost.ts). */
   booked(provider: string, providerId: string, ms: number): Promise<void>;
+  /** A claim held it from `from` to `to` and the run's ledger refused to book that time: owed to the run's next claim
+   *  (compute-cost.ts bookOwed). */
+  owed(provider: string, providerId: string, from: number, to: number): Promise<void>;
 }
 
 /** The default log: the runner's stderr, as its other lines (line-out.ts errLine: off the event loop to a file). */
@@ -70,6 +73,8 @@ export function intervalWrites(store: IntervalsStore | undefined, log: (line: st
     ended: (provider, providerId) => safely(`${provider} ${providerId}`, (to) => to.ended(provider, providerId, now())),
     // A store with no booked writes (an older test's) keeps none.
     booked: (provider, providerId, ms) => safely(`${provider} ${providerId}'s booked time`, async (to) => void (await to.booked?.(provider, providerId, ms))),
+    // A store with no owed writes (an older test's) keeps none.
+    owed: (provider, providerId, from, until) => safely(`${provider} ${providerId}'s owed time`, async (to) => void (await to.owe?.(provider, providerId, from, until))),
   };
 }
 

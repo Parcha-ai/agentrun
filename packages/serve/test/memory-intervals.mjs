@@ -1,8 +1,10 @@
 // The store's computer intervals in memory (store.computerIntervals), as the store writes them: opened once per provider
 // and id (a second is ignored), kept, ended only while no end is written; `fail` makes every write throw (a store that
-// is down). Its rows are read back by run, in the order they were made.
+// is down). Its rows are read back by run, in the order they were made. The time a claim held and its ledger refused is
+// kept owed by computer and stretch (`owed`), as the store's computer_owed keeps it.
 export function memoryIntervals({ fail = false } = {}) {
   const rows = new Map();
+  const owed = new Map();
   const key = (provider, providerId) => `${provider}\u0000${providerId}`;
   const refuse = () => {
     if (fail) throw new Error("the store is down");
@@ -30,6 +32,30 @@ export function memoryIntervals({ fail = false } = {}) {
     },
     async forRun(runId) {
       return [...rows.values()].filter((row) => row.runId === runId).sort((a, b) => a.startedAt - b.startedAt).map((row) => ({ ...row }));
+    },
+    owed,
+    async owe(provider, providerId, from, to) {
+      refuse();
+      const row = rows.get(key(provider, providerId));
+      const at = `${key(provider, providerId)}\u0000${from}`;
+      if (row && Number.isSafeInteger(from) && Number.isSafeInteger(to) && to > from && !owed.has(at)) owed.set(at, { provider, providerId, from, to });
+    },
+    async owedForRun(runId) {
+      return [...owed.values()]
+        .map((one) => ({ one, row: rows.get(key(one.provider, one.providerId)) }))
+        .filter(({ row }) => row?.runId === runId)
+        .sort((a, b) => (a.one.providerId < b.one.providerId ? -1 : a.one.providerId > b.one.providerId ? 1 : a.one.from - b.one.from))
+        .map(({ one, row }) => ({ runId, ...one, figures: { cpus: row.cpus, memoryMb: row.memoryMb, gpuType: row.gpuType, gpuCount: row.gpuCount, diskGb: row.diskGb } }));
+    },
+    async paidOwed(provider, providerId, from) {
+      refuse();
+      const at = `${key(provider, providerId)}\u0000${from}`;
+      const one = owed.get(at);
+      if (!one) return false;
+      owed.delete(at);
+      const row = rows.get(key(provider, providerId));
+      if (row) row.bookedMs += one.to - one.from;
+      return true;
     },
   };
 }
