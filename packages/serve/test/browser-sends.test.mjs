@@ -101,7 +101,7 @@ test("the day's limit is one count per account and UTC day across its runs and r
   const [one, two, elsewhere] = [await start("user:7"), await start("user:7"), await start("user:8")];
   const limits = readLaunchBody((await store.runs.launch(one)).body)?.browserSends;
   assert.deepEqual(limits, { per_run: 10, per_day: 3 }, "the start's limits are kept with the run's launch");
-  const meter = (runId) => browserSendMeter({ runId, limits, day: () => runnerSendDay(store, runId, 3, () => undefined), record: async () => undefined }).meter;
+  const meter = (runId) => browserSendMeter({ runId, limits, day: (at) => runnerSendDay(store, runId, 3, () => undefined, { at }), record: async () => undefined }).meter;
   const [a, b, c] = [meter(one), meter(two), meter(elsewhere)];
   assert.equal(await a.admit({ host: "forum.example" }), undefined);
   assert.equal(await b.admit({ host: "forum.example" }), undefined);
@@ -117,17 +117,20 @@ test("the day's limit is one count per account and UTC day across its runs and r
 
   // A send the day counted but the run's journal did not keep is not made, and the day gets its count back.
   const lonely = await start("user:10");
-  const day = (back) => runnerSendDay(store, lonely, 1, () => undefined, back);
+  const day = (at, back) => runnerSendDay(store, lonely, 1, () => undefined, { at, back });
   const unkept = browserSendMeter({ runId: lonely, limits: { per_day: 1 }, day, record: async () => { throw new Error("journal down"); }, log: () => undefined }).meter;
   await assert.rejects(unkept.admit({ host: "forum.example" }), /did not keep this send/);
   assert.equal((await store.settings.get(dayKey(utcDay(Date.now()), "user:10")))?.sent, 0, "the count was given back");
   const kept = browserSendMeter({ runId: lonely, limits: { per_day: 1 }, day, record: async () => undefined }).meter;
   assert.equal(await kept.admit({ host: "forum.example" }), undefined, "the day's one send is still there to make");
+  // A give-back is on the day the send was counted, never on another: yesterday's give-back leaves today's count alone.
+  await runnerSendDay(store, lonely, 1, () => undefined, { at: Date.now() - 86_400_000, back: true });
+  assert.equal((await store.settings.get(dayKey(utcDay(Date.now()), "user:10")))?.sent, 1, "today's count is untouched");
 
   // A store that cannot count: the day is skipped and said, the run's own limit still holds.
   const lines = [];
   const broken = { runs: { fetchScope: async () => ({ name: "user:7", by: "group" }) }, settings: { get: async () => { throw new Error("store down"); } } };
-  const held = browserSendMeter({ runId: "run-b", limits: { per_run: 1, per_day: 3 }, day: () => runnerSendDay(broken, "run-b", 3, (line) => lines.push(line)), record: async () => undefined }).meter;
+  const held = browserSendMeter({ runId: "run-b", limits: { per_run: 1, per_day: 3 }, day: (at) => runnerSendDay(broken, "run-b", 3, (line) => lines.push(line), { at }), record: async () => undefined }).meter;
   assert.equal(await held.admit({ host: "forum.example" }), undefined, "the day skipped, the send goes");
   assert.match(lines[0] ?? "", /event=browser_sends_day_skipped run=run-b why=store/);
   assert.match((await held.admit({ host: "forum.example" })) ?? "", /^This account's browser send limit is reached \(1 per run, 3 per day\)/, "the run's limit holds");

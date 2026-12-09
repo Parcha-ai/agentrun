@@ -2285,9 +2285,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return (await admitFetch(args[0])) ?? null;
               case "browserSendDay": {
                 // A browser send's day count (browser-sends.ts): under the run's account and its launch's day limit, as
-                // this runner reads them, never as the process names them.
+                // this runner reads them, never as the process names them. The moment the process weighed it at is taken
+                // only within a minute of this runner's clock (a give-back lands on the day it was counted on); any other
+                // is now.
                 const perDay = read?.browserSends?.per_day;
-                return perDay === undefined ? "skipped" : runnerSendDay(deps.store, claim.runId, perDay, log, args[0] === true);
+                const now = Date.now();
+                const at = typeof args[0] === "number" && Math.abs(args[0] - now) <= 60_000 ? args[0] : now;
+                return perDay === undefined ? "skipped" : runnerSendDay(deps.store, claim.runId, perDay, log, { at, back: args[1] === true });
               }
               case "keyHeard": {
                 // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
