@@ -142,15 +142,22 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     // keeps the spend `look_back_pending`, and the run's ledger takes it from the run's cost at its end once that is known
     // (learn/ledger.ts lookBackSettledOf), never $0 or a guess. An unknown with nothing out is the booking's own: kept so.
     let asked = begun;
-    const spent = async (settle: boolean) => {
-      if (!asked) return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: 0 };
-      let read = await deps.facts(input.runId);
-      for (let waited = 0, pause = 50, bound = deps.settleMs ?? END_SIBLINGS_MS; settle && read.costUsd === null && job !== null && (read.open ?? 0) > 0 && waited < bound && !input.signal.aborted; pause = Math.min(pause * 2, 1_000)) {
+    // The run's facts from `read` on, read again while its cost is unknown only for a request still out (admitted, not
+    // booked yet), bounded (settleMs), so a booking that lands a moment later is counted: the newest read.
+    const settledRead = async (first: Awaited<ReturnType<ReflectDeps["facts"]>>) => {
+      let read = first;
+      for (let waited = 0, pause = 50, bound = deps.settleMs ?? END_SIBLINGS_MS; read.costUsd === null && (read.open ?? 0) > 0 && waited < bound && !input.signal.aborted; pause = Math.min(pause * 2, 1_000)) {
         const ms = Math.min(pause, bound - waited);
         await new Promise((resolve) => setTimeout(resolve, ms));
         waited += ms;
         read = await deps.facts(input.runId);
       }
+      return read;
+    };
+    const spent = async (settle: boolean) => {
+      if (!asked) return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: 0 };
+      const first = await deps.facts(input.runId);
+      const read = settle && job !== null ? await settledRead(first) : first;
       const total = read.costUsd;
       const pending = total === null && job !== null && (read.open ?? 0) > 0;
       return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: total === null || job === null ? null : Math.max(0, Math.round((total - job) * 1e9) / 1e9), ...(pending ? { look_back_pending: true } : {}) };
@@ -203,6 +210,12 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     // A draft the checks refused: their problems by rule (a draft never answered refused nothing).
     let draftProblems: Problem[] = [];
     if (compile) {
+      // The job's cost unknown as the step began only because a request of the job is still out (a turn beside its last
+      // one answered, its booking not written yet when its end was kept): waited for, bounded, before the compile turn's
+      // first request, as `spent` waits for the turn's own. Else the job's figure, and with it the compile's (the run's
+      // spend less the job's), stay unknown for good: no later end can tell the two apart. Past the bound it stays
+      // unknown, as before.
+      if (!begun && job === null && (facts.open ?? 0) > 0) job = (await settledRead(facts)).costUsd;
       // A revision of main's text keeps the commit of main it was read at (`compile_base`) with each attempt: an attempt
       // an earlier claim asked answers with that claim's commit, never the one this claim read (main may have moved
       // since), and it is the revised workflow's conflict base in every check of the turn.
