@@ -214,8 +214,8 @@ export type RunTrigger = { id: string; firing_key: string; name?: string; attrs?
  *  effort holds when the target sets none), and `told`, the lowest cap the hook told the host for the firing
  *  (FiringRow.hooked; absent when the firing keeps none), which the run takes the lower of with the target's (toldCap);
  *  the host may lower it again. The start writes its run with the firing's start in the same write (store.runs.create `firing`), so a
- *  release of the firing meanwhile refuses it (FiringMoved) and leaves no run. */
-export type HandedStart = { key: string; trigger: RunTrigger; from: MessageOrigin; title: string; target: Extract<Target, { kind: "start_run" }>; told?: FiringHooked; previous: boolean };
+ *  release of the firing meanwhile refuses it (FiringMoved) and leaves no run. `admittedAt` is the time of the host window check. */
+export type HandedStart = { key: string; admittedAt: number; trigger: RunTrigger; from: MessageOrigin; title: string; target: Extract<Target, { kind: "start_run" }>; told?: FiringHooked; previous: boolean };
 /** A host's delivery of a message firing the launch hook handed it (Triggers.handedMessage): the firing's key (the
  *  message's id), the trigger's origin, the bound its trigger's messages wait within, and the conversation it is an event
  *  of, all as send and converse would give TriggerDeps.message here. */
@@ -434,7 +434,7 @@ const START_WINDOW_MS = 60_000;
 
 /** The room a host start found for its firing (startRoom), held until `release`: `ran` once its run is
  *  written, and the startBy it pushed out (`pushed`, from and to), put back if it writes none. */
-type StartRoom = { firing: FiringRow; ran: (run: { run_id: string }) => void; release: () => void; pushed?: { from: number; to: number } };
+type StartRoom = { firing: FiringRow; admittedAt: number; ran: (run: { run_id: string }) => void; release: () => void; pushed?: { from: number; to: number } };
 
 export class Triggers {
   private readonly store: TriggerDeps["store"];
@@ -1640,7 +1640,7 @@ export class Triggers {
         const attrs = room.firing.attrs as Record<string, string> | null | undefined;
         try {
           run = await start({
-            key, trigger: { id: triggerId, firing_key: key, name: trigger.name, ...(attrs && Object.keys(attrs).length ? { attrs } : {}) }, from: this.originOf(trigger), title: this.titleOf(trigger, room.firing),
+            key, admittedAt: room.admittedAt, trigger: { id: triggerId, firing_key: key, name: trigger.name, ...(attrs && Object.keys(attrs).length ? { attrs } : {}) }, from: this.originOf(trigger), title: this.titleOf(trigger, room.firing),
             target: trigger.target, ...(room.firing.hooked ? { told: room.firing.hooked } : {}), previous: carriesPrevious(this.adapter(trigger.source)),
           });
         } catch (error) {
@@ -1823,16 +1823,16 @@ export class Triggers {
     const { state } = firing;
     if (state.kind === "awaiting_host_start") {
       if (now > state.startBy) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(state.startBy)}).`);
-      if (state.startBy >= now + START_WINDOW_MS) return { firing, ...this.startHold(trigger.id, key) };
+      if (state.startBy >= now + START_WINDOW_MS) return { firing, admittedAt: now, ...this.startHold(trigger.id, key) };
       const to = now + START_WINDOW_MS;
       const pushed = await this.store.triggers.settle(trigger.id, key, { status: "sent", reason: firing.reason, startBy: to, startByWas: state.startBy, holdsAt: now });
-      return pushed && { firing: pushed.firing, pushed: { from: state.startBy, to }, ...this.startHold(trigger.id, key) };
+      return pushed && { firing: pushed.firing, admittedAt: now, pushed: { from: state.startBy, to }, ...this.startHold(trigger.id, key) };
     }
     if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${minutes} minutes of its answer.`);
     // Another firing's run, or another hand or start on this server, may have taken its trigger's room since it was handed.
     const busy = await this.busy(trigger, firing);
     if (busy) return ranOr(`Firing ${key} does not start now. ${"skipped" in busy ? busy.skipped : busy.reason}`);
-    return { firing, ...this.startHold(trigger.id, key) };
+    return { firing, admittedAt: now, ...this.startHold(trigger.id, key) };
   }
 
   /** Run `runId`, which the host started for firing `key` (handedStart), started: a firing with no run yet, still due
