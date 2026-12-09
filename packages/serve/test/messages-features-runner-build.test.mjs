@@ -18,7 +18,7 @@ import { storeOn, T0 } from "./store-helpers.mjs";
 import { serve } from "./support.mjs";
 
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
-const OTHERS = { steer: true, answer: true, follow_up: true, steer_workflow_runs: false };
+const OTHERS = { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, expect_mode: true };
 const OLD = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
 const NEW = { runner: "runner-new", incarnation: "i-new", refused: null, slots: 4 };
 

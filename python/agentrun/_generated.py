@@ -10820,6 +10820,7 @@ class _FeaturesMessagesRequired(TypedDict):
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
     learn: bool
+    expect_mode: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):

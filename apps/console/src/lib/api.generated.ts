@@ -683,6 +683,7 @@ export interface components {
       steer_workflow_runs: boolean;
       said?: boolean;
       learn?: boolean;
+      expect_mode?: boolean;
     };
     timeline: {
       long_poll: boolean;
