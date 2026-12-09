@@ -39,6 +39,7 @@ import { isTerminalStatus } from "./run-status.js";
 import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
+import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
@@ -121,7 +122,6 @@ function checkOf(text: string | undefined): { at: string; ok: boolean; message: 
   }
 }
 /** Why a message_run trigger turned itself off: the run it messages is gone. */
-const RUN_DELETED = "its run was deleted";
 /** How long a trigger keeps a conversation after its last event, and the most it keeps (its latest): past either, the
  *  conversation is forgotten, and its next event that opens starts a new run. */
 export const CONVERSATION_KEPT_MS = 30 * 86_400_000;

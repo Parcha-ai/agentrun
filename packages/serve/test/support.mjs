@@ -150,6 +150,12 @@ export const launchHookCanary = (canary) => (assert.ok(canary.length <= 43, cana
  *  canary: a PEM reader skips the text before the key's first line, so the canary leads it. */
 export const relaySigningCanary = (canary) => `${canary}\n${generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" })}`;
 export const LAUNCH_HOOK_URL = { AGENTRUN_LAUNCH_HOOK_URL: `${NO_SLACK}/firings` };
+/** For a test that sets every launcher secret: the outbound webhook's URL a start needs beside its secret (the same port
+ *  nothing answers), its secret made as the launch hook's is (launchHookCanary). */
+export const WEBHOOK_URL = { AGENTRUN_WEBHOOK_URL: `${NO_SLACK}/messages` };
+/** For a test that sets every launcher secret: the email hook's URL a start needs beside its secret (the same port nothing
+ *  answers), its secret made as the launch hook's is (launchHookCanary). */
+export const EMAIL_HOOK_URL = { AGENTRUN_EMAIL_HOOK_URL: `${NO_SLACK}/mail` };
 
 // No test reaches a box provider: the boxes the environment running the suite lists are not the tests'. A server here,
 // or one a test starts in a process of its own, probes none, Docker included (on by default when AGENTRUN_BOXES is not
@@ -484,11 +490,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     // `childRuns` (a test's): each run a process of its own (run-child-host.ts childLoops), as the CLI's start runs them,
     // its keys and calls the runner's across the channel; the same user unless `childRuns.isolation` says otherwise (a
     // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter); its
-    // processes' liveness ask, OOM-kill count and resumes after a death (`liveness`, `oomKills`, `deathResumes`) a test's
-    // when given.
+    // processes' liveness ask, OOM-kill count and resumes after a death (`liveness`, `oomKills`, `deathResumes`), its
+    // tree's read for a kill (`walk`) and its trace's wait for the runner's decision (`traceDecisionMs`) a test's when
+    // given.
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
+    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes", "walk", "traceDecisionMs"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
     const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),

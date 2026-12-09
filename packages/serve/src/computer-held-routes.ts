@@ -47,9 +47,13 @@ export async function heldField(store: HeldStore, runId: string, options: HeldOp
   const agent = hold.agent === false ? { agent: false as const } : {};
   const read = heldIn(await entriesOf(store, runId, options));
   if (!read) return (await runOver(store, runId)) ? { state: "released", minutes: hold.minutes, ...agent } : { state: "starting", minutes: hold.minutes, ...agent };
-  // A run that ended while it held its computer (a stop, a failure) let it go with its end.
-  const state = read.state !== "released" && (await runOver(store, runId)) ? "released" : read.state;
-  return { state, minutes: read.minutes, ...(state === "released" ? {} : { until: new Date(read.until).toISOString() }), ...(read.why ? { why: read.why } : {}), ...agent };
+  // A run that ended while it held its computer (a stop, a failure) let it go with its end, its hold writing no why: a
+  // cancel of the run (POST /runs/{id}/cancel) says `cancel`, a failure `lost` (the computer went with its run).
+  const endedHeld = read.state !== "released" && (await runOver(store, runId));
+  const state = endedHeld ? "released" : read.state;
+  const row = endedHeld && !read.why ? await store.runs.get(runId) : undefined;
+  const why = read.why ?? (row?.outcome === "cancelled" ? "cancel" : row?.state === "failed" ? "lost" : undefined);
+  return { state, minutes: read.minutes, ...(state === "released" ? {} : { until: new Date(read.until).toISOString() }), ...(why ? { why } : {}), ...agent };
 }
 
 /** Whether parked run `runId`'s computer of `kind` was let go: a park's claim releases it but for a desktop, a phone or a

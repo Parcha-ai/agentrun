@@ -60,7 +60,7 @@ import { resolvedMcpKey } from "../mcp-workspace.js";
 import { readApprovers } from "../server-approvers.js";
 import { isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, cliModelWorked, runCostOf } from "./metrics.js";
+import { bookedCapSpend, cliModelWorked, openRequestsOf, runCostOf } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -146,7 +146,8 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       // earlier one) keeps it unknown; one a crash cut booked at its hold is an upper bound, not a spend: the job's and the
       // compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it ends.
       const booked = runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) });
-      return { learns: true, costUsd: booked.atMost > 0 ? null : booked.usd };
+      // Its requests still out (admitted, not booked yet): an unknown cost the step waits on, as it may still land.
+      return { learns: true, costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries) };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
     nothingNew: async (runId) => !pendingFeedbackOf(await runEntries(deps.store, runId, BACKGROUND_CONTEXT)) && onlyLearnedWorkflows(await runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false })),

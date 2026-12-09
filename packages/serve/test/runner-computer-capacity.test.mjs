@@ -132,11 +132,19 @@ test("a create whose provider was not reached past its tries fails the run compu
   assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
 });
 
-test("a create that fails for any other reason is said in serve's words for its class, the provider's on the server's log, and is not retryable", { timeout: 120_000 }, async (t) => {
+// A computer its provider would not start for any other reason (a key refused, a setting it rejects) is a computer that
+// could not be had too, never the run's own failure: computer_unavailable, reason start_refused, not retryable (the same
+// start fails the same way until its owner changes something). A caller (Grep) reads the reason to say so in its words.
+test("a create that fails for any other reason fails the run computer_unavailable, reason start_refused, not retryable, in serve's words for its class; the provider's on the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "denied", vendor: "docker", message: "Docker answered 401: the key was refused" });
-  assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
+  assert.equal(run.served.error.code, "computer_unavailable", JSON.stringify(run.served.error));
+  assert.deepEqual(run.served.error.details, { reason: "start_refused" });
   assert.equal(run.served.error.retryable, false);
+  assert.equal(run.served.status, "failed");
   assert.match(run.served.error.message, /^Docker could not start a sandbox computer: /);
+  const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(run.served.error.message)));
+  assert.ok(rows.length > 0, `a Timeline row says why in the run's error's words: ${JSON.stringify(run.timeline.map((row) => [row.kind, row.summary]))}`);
+  assert.doesNotMatch(JSON.stringify(run.timeline), /the key was refused/, "nothing of the provider's words is on the Timeline");
   assert.doesNotMatch(run.served.error.message, /couldn't be reached/);
   assert.doesNotMatch(JSON.stringify(run.served), /the key was refused/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the key was refused"));

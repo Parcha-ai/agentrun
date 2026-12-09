@@ -568,6 +568,13 @@ test("a holder that runs another program than its pin is waited for only in the 
   assert.equal(midExec({ ...mid, cloexec: [true, false] }), false, 'one copy that survives is enough');
   assert.equal(midExec({ ...mid, cloexec: [] }), false, 'it holds no copy that could be read');
   assert.equal(midExec({ ...mid, userNs: false }), false, 'in a user namespace of its own, a process can empty its own words');
+  // The kernel clears the marks of the copies it closes before it closes them: one it has yet to close reads as not
+  // close-on-exec, and the pin's copy at the same number says what it was.
+  assert.equal(midExec({ ...mid, cloexec: [false], pinned: [true] }), true, "the kernel cleared its mark on its way to closing it: the pin's copy is close-on-exec");
+  assert.equal(midExec({ ...mid, cloexec: [false], pinned: [false] }), false, "neither its copy nor the pin's is close-on-exec: it survives the exec");
+  assert.equal(midExec({ ...mid, cloexec: [true, false], pinned: [true, false] }), false, 'one copy that survives is enough, whatever the others');
+  assert.equal(midExec({ ...mid, cloexec: [true], pinned: [false] }), true, 'its own mark is enough');
+  assert.equal(midExec({ ...mid, cloexec: [false], pinned: [true], cmdline: 24 }), false, "its words are laid out: the pin's mark no longer says what its copy is");
 });
 
 test("a socket the pinned process hands to another process (SCM_RIGHTS) is refused from it", { skip: skipPy }, async (t) => {

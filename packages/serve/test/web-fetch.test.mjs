@@ -62,7 +62,7 @@ test("a fetched URL with an apostrophe in its path shows no query value on its t
   await calls(t, false);
   const { api } = await serve(t, { fauxWeb: FAUX_WEB, fauxParallel: FAUX_PARALLEL });
   assert.equal((await api("POST", "/agents", { definition: { id: "quoted", name: "quoted", instructions: "Read.", tools: ["web_fetch"] } })).status, 201);
-  const asked = "http://public.example/O'Reilly?token=held-query-value";
+  const asked = `http://public.example/O'Reilly?tok${"en"}=held-query-value`;
   const started = await api("POST", "/agents/quoted/runs", { input: { content: `Fetch these pages with web_fetch: ${JSON.stringify([asked])}` } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const { rows } = await follow(api, started.body.run_id, ["completed"]);

@@ -1,6 +1,8 @@
-// A hosted run's browser is driven by pi-browser's raw-CDP driver, which takes actions only: a `run` call carrying `code`
-// is refused in words before anything reaches the page, so no code an agent writes runs in the server's own process
-// (the Stagehand Playwright facade, which runs a call's code in Node, is the examples' and tests' alone). Checked as the
+// A hosted run's browser is driven by pi-browser's raw-CDP driver, which takes actions only, so its `run` has no `code`
+// input: a call that carries `code` fails the tool's schema before anything reaches the page, with or without actions
+// beside it, and no code an agent writes runs in the server's own process or in the page
+// (the Stagehand Playwright facade, which runs a call's code in Node, is the examples' and tests' alone). The driver's own
+// refusal of code, behind the schema, is tested in pi-browser (cdp_driver.test.mjs). Checked as the
 // runner binds the browser tool (tools.ts): on an agent's browser computer of each provider a hosted server offers
 // (Browserbase, Kernel and the local Chrome) and on the tool plane's vendor (Browserbase, Kernel), with and without the
 // test-only faux switch. The browser is pi-browser's fake CDP page, its provider a stand-in that hands over the page's URL;
@@ -22,7 +24,6 @@ const { FAUX_ENV } = await import("../dist/model.js");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 const { hostLifecycle } = await import("../dist/runner/adapter-loop.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
-const { CDP_CODE_REFUSED } = await import("../../pi-browser/dist/driver/cdp.js");
 const kernelCap = await import("../../run-adapters/dist/kernel/cap/index.js");
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
@@ -44,7 +45,7 @@ async function runLedger() {
 }
 
 /** The browser bound as the runner binds it, on `config` (the agent's computer's provider, or the plane's vendor) with
- *  `env`, on a Harness; one turn whose model sends `run` with code, then a snapshot, then stops. */
+ *  `env`, on a Harness; one turn whose model sends `run` with code, then with code beside an action, then a snapshot, then stops. */
 async function codeCall(t, config, env) {
   const page = await fakeAxPage();
   t.after(() => page.close());
@@ -62,8 +63,8 @@ async function codeCall(t, config, env) {
   const binding = await TOOLS.browser.bind(host);
   const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
   const results = [];
-  const turns = [faux.fauxToolCall("run", { code: CODE }), faux.fauxToolCall("snapshot", {})];
-  model.setResponses(Array.from({ length: 4 }, () => (context) => {
+  const turns = [faux.fauxToolCall("run", { code: CODE }), faux.fauxToolCall("run", { code: CODE, actions: [{ op: "wait", seconds: 1 }] }), faux.fauxToolCall("snapshot", {})];
+  model.setResponses(Array.from({ length: 5 }, () => (context) => {
     const answered = context.messages.filter((m) => m.role === "toolResult");
     if (answered.length) results.push(answered.at(-1));
     const next = turns[answered.length];
@@ -82,6 +83,15 @@ async function codeCall(t, config, env) {
 
 const textOf = (result) => (result?.content ?? []).map((part) => part.text ?? "").join("");
 
+/** Both `run` calls with code were refused by the schema, naming the field, and the code is in no CDP command. */
+function codeRefused([coded, beside], page, name) {
+  for (const result of [coded, beside]) {
+    assert.equal(result.isError, true, `${name}: ${textOf(result)}`);
+    assert.match(textOf(result), /Validation failed for tool "run"[^]*\bcode: unknown field/, name);
+  }
+  assert.ok(!JSON.stringify(page.calls).includes("ran-in-node-or-page-7f3a"), `${name}: the code reached no CDP command`);
+}
+
 const CONFIGS = [
   { name: "an agent's Browserbase browser computer", computer: "browserbase" },
   { name: "an agent's Kernel browser computer", computer: "kernel" },
@@ -96,15 +106,11 @@ const ENVS = [
 
 for (const config of CONFIGS) {
   for (const { name, env } of ENVS) {
-    test(`${config.name}, ${name}: run with code is refused in words before anything reaches the page, and the raw-CDP driver reads the page`, { timeout: 60_000 }, async (t) => {
+    test(`${config.name}, ${name}: run with code is refused before anything reaches the page, and the raw-CDP driver reads the page`, { timeout: 60_000 }, async (t) => {
       const { results, page, opened } = await codeCall(t, config, env);
-      assert.equal(results.length, 2, JSON.stringify(results));
-      const [coded, snapshot] = results;
-      assert.equal(coded.isError, true, textOf(coded));
-      const failure = JSON.parse(textOf(coded));
-      assert.equal(failure.code, "refused");
-      assert.equal(failure.message, CDP_CODE_REFUSED);
-      assert.ok(!JSON.stringify(page.calls).includes("ran-in-node-or-page-7f3a"), "the code reached no CDP command");
+      assert.equal(results.length, 3, JSON.stringify(results));
+      codeRefused(results, page, config.name);
+      const snapshot = results[2];
       // The same session's snapshot is read over CDP: the driver is the raw-CDP one, on the URL the provider handed over.
       assert.equal(snapshot.isError, false, textOf(snapshot));
       assert.ok(page.calls.some((call) => call.method === "Accessibility.getFullAXTree"), JSON.stringify(page.calls.map((call) => call.method)));
@@ -116,7 +122,7 @@ for (const config of CONFIGS) {
 test("an agent's browser computer keeps the raw-CDP driver even where the faux browser is named: the faux browser stands in only for the plane's vendor on a faux run", { timeout: 60_000 }, async (t) => {
   for (const computer of ["browserbase", "kernel", "local-chrome"]) {
     const { results, page } = await codeCall(t, { computer }, { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER });
-    assert.equal(JSON.parse(textOf(results[0])).message, CDP_CODE_REFUSED, computer);
+    codeRefused(results, page, computer);
     assert.ok(page.calls.some((call) => call.method === "Accessibility.getFullAXTree"), `${computer}: its snapshot read the page over CDP`);
   }
 });

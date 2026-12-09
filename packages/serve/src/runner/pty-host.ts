@@ -259,6 +259,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     const masked = opts.mask?.();
     proc.onData((written) => {
       const data = masked ? masked(written) : written;
+      // All of it held or taken by the mask (the jail's head, a value not yet whole): nothing drawn yet.
+      if (!data) return;
       const at = Date.now();
       if (t.inputAt !== undefined) {
         const ms = at - t.inputAt;
@@ -398,7 +400,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
         else if (which === "last") chosen = await lastOrNew(viewer.size);
         else chosen = terms.get(which);
         if (!chosen) {
-          control(viewer, { t: "error", message: `no terminal ${which} in this session` });
+          // `code` says it in a form a client reads even where a hop between drops the close code (4404).
+          control(viewer, { t: "error", code: "no_terminal", message: `no terminal ${which} in this session` });
           return ws.close(4404, "no such terminal");
         }
         if (ws.readyState !== ws.OPEN) return;

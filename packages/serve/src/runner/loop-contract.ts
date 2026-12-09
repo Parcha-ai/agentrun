@@ -106,9 +106,21 @@ export type EndOfRunTurn = (input: {
   readonly signal: AbortSignal;
 }) => Promise<{ readonly also: readonly AlsoRow[]; readonly compared?: Compared } | undefined>;
 
-/** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. */
+/** What an end wrote unknown because its read ran past its bound (loop.ts END_PATCH_MS) or failed every time, never
+ *  because the booking's rule says unknown: its cost (`cost`), its metrics (`metrics`). Its runner reads them again after
+ *  the end, from the same journal and store, and writes them in place (end-repair.ts). `metricsRead`: the end's own read
+ *  of its metrics (the run's spec, as the end read them), given only where the loop runs in its runner's process: a run
+ *  in a process of its own hands none over its channel (run-child.ts), and its runner says its metrics stay unknown. */
+export interface EndRepair {
+  readonly cost: boolean;
+  readonly metrics: boolean;
+  readonly metricsRead?: () => Promise<unknown>;
+}
+
+/** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. `endRepair`:
+ *  an end written with its cost or metrics unknown because their read was late or failed (EndRepair). */
 export type LoopEnd =
-  | { readonly state: "ended" | "stopped" }
+  | { readonly state: "ended" | "stopped"; readonly endRepair?: EndRepair }
   /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
    *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
    *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
@@ -118,7 +130,7 @@ export type LoopEnd =
    *  selfClosed). */
   | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
-  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause } }
+  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
@@ -176,6 +188,28 @@ export class RunProcessGone extends Error {
   constructor(message: string, readonly died: boolean = false) {
     super(message);
   }
+}
+
+/** Whether the runner may still hand `error`'s run back for its own close (runner.ts closesUnder) rather than end it
+ *  failed: a run's process gone with no end, or dead past its turn's budget by a signal a machine's stop sends. */
+export const closeMayHandBack = (error: unknown): boolean => error instanceof RunProcessGone || (error instanceof RunProcessDied && error.byStop);
+
+/** The end of a claim's trace its loop left to its runner, by the error it threw (traceEndsAfter): a throw the runner
+ *  may yet hand back for its close (closeMayHandBack) is a failed run only once the runner has decided. */
+const traceEnds = new WeakMap<object, (failed?: string) => Promise<void>>();
+
+/** Leaves the end of the trace of the claim that threw `error` to its runner's decision (endTraceAfter). */
+export function traceEndsAfter(error: object, end: (failed?: string) => Promise<void>): void {
+  traceEnds.set(error, end);
+}
+
+/** Ends the trace the claim that threw `error` left to its runner (traceEndsAfter), with `failed` (none: the run was
+ *  handed back); a no-op for any other error. */
+export async function endTraceAfter(error: unknown, failed: string | undefined): Promise<void> {
+  if (typeof error !== "object" || error === null) return;
+  const end = traceEnds.get(error);
+  traceEnds.delete(error);
+  await end?.(failed);
 }
 
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
