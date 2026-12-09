@@ -111,6 +111,7 @@ import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, ISOLATION_NEED
 import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_NAME as MAX_HELD_NAME, MAX_SECONDS as MAX_HELD_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK_MS } from "./computers-held.js";
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
 import { serveFile } from "./serve-file.js";
+import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 type Json = Record<string, unknown>;
 
@@ -1551,7 +1552,7 @@ const VOLUMES = {
   minProperties: 1,
   maxProperties: MAX_VOLUMES,
   propertyNames: { pattern: "^/[^\\0]+$" },
-  additionalProperties: { type: "string", pattern: VOLUME_NAME.source },
+  additionalProperties: { type: "string", pattern: VOLUME_NAME.source, maxLength: MAX_ASKED_NAME, description: `A volume's name, ${MAX_ASKED_NAME} characters at most: this server names it at its provider with its owner's tag before it.` },
   description: `Named volumes of the provider's account, each by the absolute path it is mounted at (\`{"/mnt/models": "my-models"}\`), up to ${MAX_VOLUMES}: a volume the account has none of is made, and it is kept when the computer ends, so the next computer that names it reads what this one wrote. A path is absolute and normal (no \`.\` or \`..\` part, no \`//\`), not \`/\`, not under /proc, /sys, /dev, /boot, /etc, /bin, /sbin, /lib, /lib64, /usr, /run, /var/run or /workspace, and not the computer's home \`/work\` or a folder above it (one inside it is fine); no volume twice, and no path inside another. A name is a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most. Modal sandboxes mount them (GET /computers/providers: a pick's \`volumes\`); any other provider is refused. GET /computers/volumes lists the ones computers here mounted, DELETE /computers/volumes/{name} deletes one.`,
 };
 /** A run's computer, on the run read (run-computer.ts runComputerField). */
@@ -3523,7 +3524,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     delete: {
       operationId: "deleteComputerVolume", tags: ["computers"], summary: "Delete a named volume and its files",
       description: "Deletes the volume on its provider, with this server's keys for it, and every file in it: it can't be undone. 409 volume_in_use while a computer not ended mounts it (`details.ids`): let it go first. 409 volume_busy (retryable) while a start naming it is on its way or another delete of it is; while this delete runs, a start that names it is refused volume_busy too, so none makes it again behind the delete. `deleted` false where the provider had none of it (a start that named it and never came up). 404 for a name GET /computers/volumes does not list.",
-      parameters: [{ name: "name", in: "path", required: true, description: "The volume's name, as GET /computers/volumes lists it.", schema: { type: "string", pattern: VOLUME_NAME.source } }],
+      parameters: [{ name: "name", in: "path", required: true, description: "The volume's name, as GET /computers/volumes lists it.", schema: { type: "string", pattern: VOLUME_NAME.source, maxLength: MAX_ASKED_NAME } }],
       responses: { "200": json(closed({ name: { type: "string" }, provider: { type: "string" }, deleted: { type: "boolean", description: "True where the provider had it and deleted it." } }), "Deleted."), ...errors(401, 404, 409, 429, 500, 501, 503), "424": { description: "`upstream_failed`: the provider refused the delete, in its words; the volume stays listed.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...HELD_MARK,
     },

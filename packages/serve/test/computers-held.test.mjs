@@ -1104,6 +1104,9 @@ test("needs.volumes: a name kept before pins the start to its provider (why volu
   await refusal({ kind: "sandbox", needs: { volumes: { "/proc/x": "v" } } }, "needs.volumes");
   await refusal({ kind: "sandbox", needs: { volumes: { "/data": "../up" } } }, "needs.volumes");
   await refusal({ kind: "desktop", needs: { volumes: { "/data": "v" } } }, "needs.volumes");
+  // A name of 48 characters or more: never named at the provider, where the owner's tag goes before it (volume-owner.ts).
+  await refusal({ kind: "sandbox", needs: { volumes: { "/data": "v".repeat(48) } } }, "needs.volumes");
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "v".repeat(63) } } } }), (error) => (assert.match(JSON.stringify(error.extra ?? error.fields ?? error.message), /47 at most/), true));
   assert.equal(routes.bodies.length, made, "no run made for a refusal");
 });
 

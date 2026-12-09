@@ -86,10 +86,11 @@ const VOLUME_BARRED = ["/proc", "/sys", "/dev", "/boot", "/etc", "/bin", "/sbin"
 /**
  * The one volumes rule every provider's check() shares, with no vendor call: none given is no refusal; given, an object
  * of at most MAX_VOLUMES absolute, normal paths (no `.` or `..` part, no `//`, not `/`, outside VOLUME_BARRED, and not
- * `home`, the computer's home, or a folder above it: one inside it is fine) to names VOLUME_NAME takes, no name twice
- * and no path inside another; a provider that declares no volumes refuses any.
+ * `home`, the computer's home, or a folder above it: one inside it is fine) to names VOLUME_NAME takes, `maxName`
+ * characters at most (63, VOLUME_NAME's own, by default; a caller that names them at the provider with a prefix of its
+ * own takes fewer), no name twice and no path inside another; a provider that declares no volumes refuses any.
  */
-export function checkVolumes(volumes: unknown, { volumes: offered }: Pick<ComputerCapabilities, "volumes">, home: string): Refusal[] {
+export function checkVolumes(volumes: unknown, { volumes: offered }: Pick<ComputerCapabilities, "volumes">, home: string, maxName = 63): Refusal[] {
 	if (volumes === undefined) return [];
 	const refuse = (message: string): Refusal[] => [{ field: "volumes", message }];
 	if (offered === undefined) return refuse("this provider keeps no named volumes: ask a provider that declares volumes (capabilities().volumes)");
@@ -103,7 +104,7 @@ export function checkVolumes(volumes: unknown, { volumes: offered }: Pick<Comput
 		const under = (root: string) => path === root || path.startsWith(`${root}/`);
 		const barred = VOLUME_BARRED.find(under) ?? (path === home || home.startsWith(`${path}/`) ? home : undefined);
 		if (barred !== undefined) return refuse(`volume path ${JSON.stringify(path)} is ${barred === home ? `the computer's home ${home}, or above it` : `under ${barred}`}, where no volume is mounted`);
-		if (typeof name !== "string" || !VOLUME_NAME.test(name)) return refuse(`volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most`);
+		if (typeof name !== "string" || !VOLUME_NAME.test(name) || name.length > maxName) return refuse(`volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, ${maxName} at most`);
 		if (names.has(name)) return refuse(`volume ${name} is mounted twice: one path for each volume`);
 		names.add(name);
 		const outer = entries.find(([other]) => other !== path && path.startsWith(`${other}/`));

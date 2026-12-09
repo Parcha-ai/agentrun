@@ -80,7 +80,7 @@ import type { Answered } from "./mcp-tool.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import type { Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
-import { ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
+import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
 import { workspaceNow } from "./workspace-scope.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
@@ -277,12 +277,12 @@ export function providersAsk(query: URLSearchParams): { kinds: readonly string[]
 /** The fields POST /computers/held takes, and its `needs` takes. */
 const START_FIELDS: readonly string[] = BODY_FIELDS.startHeldComputer;
 const NEEDS_FIELDS: readonly string[] = ["gpu", "image", "isolation", "size", "cpus", "memory_gb", "volumes"];
-/** needs.volumes' issue, in the words the computer package's checkVolumes gives (the paths and names a provider takes);
- *  a sandbox's alone. */
+/** needs.volumes' issue, in the words the computer package's checkVolumes gives (the paths and names a provider takes,
+ *  each name MAX_ASKED_NAME characters at most: volume-owner.ts); a sandbox's alone. */
 const volumesIssue = (volumes: unknown, kind: unknown): InputIssue | undefined => {
   if (volumes === undefined) return undefined;
   if (kind !== undefined && kind !== "sandbox") return issue("needs.volumes", "not_allowed", `only a sandbox mounts named volumes, not a ${String(kind)}`);
-  const [refused] = checkVolumes(volumes, { volumes: { via: "" } }, WORK);
+  const [refused] = checkVolumes(volumes, { volumes: { via: "" } }, WORK, MAX_ASKED_NAME);
   return refused === undefined ? undefined : issue("needs.volumes", "invalid", `needs.volumes maps each absolute path to a volume's name: ${refused.message}`);
 };
 

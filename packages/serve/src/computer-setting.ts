@@ -13,6 +13,7 @@ import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isIma
 import { needsIssues } from "./computer-needs.js";
 import { recorderMissing } from "./computer-record.js";
 import type { InputIssue } from "./errors.js";
+import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -116,11 +117,11 @@ const OPTIONAL: Readonly<Record<string, { readonly kinds?: readonly ComputerKind
     check: needsIssues,
   },
   // Named volumes of the provider's account, by the absolute path each is mounted at: made where missing, kept after
-  // the computer (the computer package's checkVolumes: the paths and names it takes). Whether the provider mounts
-  // them is the claim's check (resolve-computer.ts).
+  // the computer (the computer package's checkVolumes: the paths and names it takes, each name MAX_ASKED_NAME characters
+  // at most, volume-owner.ts). Whether the provider mounts them is the claim's check (resolve-computer.ts).
   volumes: {
     kinds: ["sandbox"],
-    check: (value, field) => checkVolumes(value, { volumes: { via: "" } }, WORK).map(({ message }) => ({ field, reason: "invalid", message })),
+    check: (value, field) => checkVolumes(value, { volumes: { via: "" } }, WORK, MAX_ASKED_NAME).map(({ message }) => ({ field, reason: "invalid", message })),
   },
 };
 

@@ -15,6 +15,7 @@ import { type LearningSetting, learningSettingIssue, learningSettingOf } from ".
 import { needsIssues } from "../computer-needs.js";
 import { type CallerImage, checkVolumes, imageSpecIssues, isImageSpec, keptImageSpec, WORK } from "@parcha/agentrun-computer";
 import { agentRepoIssue } from "../run-repo.js";
+import { MAX_ASKED_NAME } from "../volume-owner.js";
 
 /** A revision's body the store refuses: its content is not one the store keeps. The server maps it to an input refusal. */
 export class AgentBodyInvalid extends Error {
@@ -125,7 +126,7 @@ function computerOf(computer: unknown): RevisionComputer {
   const needsIssue = needs === undefined ? undefined : needsIssues(needs, "the computer's needs")[0];
   if (needsIssue) invalid(needsIssue.message);
   const volumes = (computer as { volumes?: unknown }).volumes;
-  const volumesIssue = volumes === undefined ? undefined : checkVolumes(volumes, { volumes: { via: "" } }, WORK)[0];
+  const volumesIssue = volumes === undefined ? undefined : checkVolumes(volumes, { volumes: { via: "" } }, WORK, MAX_ASKED_NAME)[0];
   if (volumesIssue) invalid(`the computer's volumes: ${volumesIssue.message}`);
   const kept = gpu as { type: string; count: number } | undefined;
   return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}), ...(volumes !== undefined ? { volumes: { ...(volumes as Record<string, string>) } } : {}) };

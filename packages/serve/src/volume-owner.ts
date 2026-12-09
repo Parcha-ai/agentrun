@@ -9,21 +9,22 @@ import { createHash } from "node:crypto";
 /** A volume's owner: a workspace's name, or null for the server's own (no workspace). */
 export type VolumeOwner = string | null;
 
-/** The most characters a provider's volume name has (VOLUME_NAME's 63). */
-const MAX_NAME = 63;
-const hex = (text: string, length: number): string => createHash("sha256").update(text).digest("hex").slice(0, length);
+/** The owner's tag's length: 12 hex. */
+const TAG = 12;
+/** The most characters a volume's name has as a caller gives it: VOLUME_NAME's 63 at the provider, less `ar-`, the tag
+ *  and its dash, so every name is named there whole and no two names are one there. Every validator takes this
+ *  (checkVolumes' maxName), and the schemas say it (openapi.ts, mcp-computers.ts). */
+export const MAX_ASKED_NAME = 63 - "ar-".length - TAG - "-".length;
 
 /** The owner's tag: 12 hex of a hash of who it is, the same on every server for the same owner. */
-export const ownerTag = (owner: VolumeOwner): string => hex(owner === null ? "agentrun-volume:server" : `agentrun-volume:workspace:${owner}`, 12);
+export const ownerTag = (owner: VolumeOwner): string => createHash("sha256").update(owner === null ? "agentrun-volume:server" : `agentrun-volume:workspace:${owner}`).digest("hex").slice(0, TAG);
 
-/** The name `owner`'s volume `name` has at its provider: `ar-<tag>-<name>`, 63 characters at most. A name too long for
- *  that keeps its first 38 characters and gains 8 hex of a hash of the whole name. Only letters, digits, `.`, `_` and
- *  `-`, as the name itself (VOLUME_NAME). */
+/** The name `owner`'s volume `name` has at its provider: `ar-<tag>-<name>`, the name whole (63 characters at most), so
+ *  two owners or two names never share one. A name past MAX_ASKED_NAME, which every validator refuses before this, is
+ *  thrown: it is never cut to fit. */
 export function providerVolumeName(owner: VolumeOwner, name: string): string {
-  const lead = `ar-${ownerTag(owner)}-`;
-  const whole = `${lead}${name}`;
-  if (whole.length <= MAX_NAME) return whole;
-  return `${lead}${name.slice(0, MAX_NAME - lead.length - 9)}-${hex(name, 8)}`;
+  if (name.length > MAX_ASKED_NAME) throw new Error(`volume name ${JSON.stringify(name)} is ${name.length} characters: ${MAX_ASKED_NAME} at most`);
+  return `ar-${ownerTag(owner)}-${name}`;
 }
 
 /** A computer's volumes ({path: name}) with each name as `owner`'s at its provider. */

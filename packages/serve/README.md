@@ -1799,8 +1799,8 @@ agentrun computers release "$ID"
   naming it is on its way; a start that names it while it is being deleted is `volume_busy` too. A name is its
   owner's: an agent's computer in a workspace (`AgentRun-Workspace`) mounts that workspace's volume of the name, and one
   of no workspace (an agent in none, a held computer) the server's own, so the same name in two workspaces is two
-  volumes. At the provider each is named `ar-<owner tag>-<name>`, the tag a hash of the owner (never a workspace's name);
-  a name too long for 63 characters keeps its first 38 and a hash of the whole.
+  volumes. At the provider each is named `ar-<owner tag>-<name>`, the tag a hash of the owner (never a workspace's name),
+  the name whole: so a name is 47 characters at most (a longer one is 422 `input_invalid`), and no two share a volume.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
   Before it does, it reads each command `/exec` started and keeps its end (killing one still running), listed under
   `processes` (`ended_by`: `itself` or `release`); `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a
