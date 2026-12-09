@@ -134,7 +134,7 @@ test("a real Chrome, a meter that never refuses: a click's POSTs are sends, same
 test("a real Chrome, a meter that refuses past two sends: the third is failed before it leaves and its words are told; a GET after a click still goes, and so does the next GET link", { skip: NO_CHROME, timeout: 120_000 }, async (t) => {
   const server = await site(t);
   const { asked, meter } = meterOf(true, 2);
-  const { watch, click } = await driven(t, server, meter);
+  const { watch, driver, click } = await driven(t, server, meter);
 
   await click("button", "Like");
   await server.until(() => server.seen("POST /api") === 1, "the first like reached the server");
@@ -159,7 +159,8 @@ test("a real Chrome, a meter that refuses past two sends: the third is failed be
   await watch.settled();
   assert.equal(asked.length, 3, "GETs are never weighed");
 
-  // A lost watch counts nothing: the next input action is not done.
+  // A lost watch counts nothing: the next input action is not done (a goto back to the board is no input).
+  await driver.run({ actions: [{ op: "goto", url: `${server.url}/` }] });
   watch.close();
   await assert.rejects(click("button", "Like"), /send watch was lost, so this action was not done/);
   await new Promise((r) => setTimeout(r, 500));
