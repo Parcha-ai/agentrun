@@ -141,17 +141,18 @@ test("forks whose parent is in no sessions directory walk the sessions tree once
   const sessions = join(home, ".codex", "sessions");
   // A parent that is not UUIDv7 has no day to look in first: its forks go straight to the walk, which finds nothing.
   const gone = "4b1d0c2e-1f3a-4c5d-8e6f-00000000000d";
-  const fork = (id) => [meta(id, 20, { forked_from_id: gone }), ...replayed(), ...ownTurn()];
+  const fork = (id, own = ownTurn()) => [meta(id, 20, { forked_from_id: gone }), ...replayed(), ...own];
   const fs = createRequire(import.meta.url)("node:fs/promises");
   const walks = async (forks) => {
     await writeJsonl(rollout(home, FORK), fork(FORK));
-    if (forks === 2) await writeJsonl(rollout(home, CHILD.replace(/c$/, "e")), fork(CHILD.replace(/c$/, "e")));
+    if (forks === 2) await writeJsonl(rollout(home, CHILD.replace(/c$/, "e")), fork(CHILD.replace(/c$/, "e"), ownTurn2()));
     const readdir = t.mock.method(fs, "readdir");
     syncBuiltinESMExports();
     try {
       // One thread: the mock sees this thread's listings, not a read pool's workers'.
       const lines = await parseHome(home, { sources: ["codex"], threads: 1 });
-      assert.deepEqual(lines.map((line) => line.calls), Array(forks).fill(4), "nothing to match: each fork counts its usage");
+      // Nothing to match: the first fork counts the copy; the second, a sibling with the same copy, its own request.
+      assert.deepEqual(lines.map((line) => line.calls), [4, 1].slice(0, forks));
       return readdir.mock.calls.filter((call) => call.arguments[0] === sessions).length;
     } finally {
       readdir.mock.restore();
@@ -453,4 +454,72 @@ test("sibling forks under a chain of ancestors read each ancestor's rollout once
     syncBuiltinESMExports();
   }
   assert.equal(reads, 1, "the second sibling finds the root's usages kept");
+});
+
+// Siblings sharing a copy their parent never wrote (Codex 0.144–0.153): each copy is the only record on disk but the
+// other's. A copied request counts once per root thread across rollouts, in the earliest rollout (the import's order is
+// the rollouts' paths, which start with their time); the same usage under another root is another request.
+const rolloutAt = (home, id, time) => join(home, ".codex", "sessions", "2026", "01", "01", `rollout-2026-01-01T${time}-${id}.jsonl`);
+const SIBLING = "019b76da-a800-7000-8000-00000000000e";
+/** A parent whose rollout holds its own request alone, none of the history its subagents copy. */
+const P_OWN = openaiUsage(13, 0, 1);
+const pagedParent = () => [meta(PARENT, 0), ...turn(1, P_OWN, P_OWN, 1)];
+const OWN2 = openaiUsage(9, 0, 4);
+const ownTurn2 = (i = 31) => turn(9, OWN2, openaiUsage(TOTALS.at(-1).input_tokens + 9, TOTALS.at(-1).cached_input_tokens, TOTALS.at(-1).output_tokens + 4), i);
+const sibling = (id, parent, extra, i, own) => [meta(id, i, { forked_from_id: parent, ...extra }), ...replayed(0, i + 1), ...own];
+
+test("subagent siblings that copy the same history their parent never wrote: the root's session counts it once", async (t) => {
+  const home = await tempHome(t);
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
+  await writeJsonl(rolloutAt(home, CHILD, "00-00-01"), sibling(CHILD, PARENT, spawned(PARENT), 20, ownTurn()));
+  await writeJsonl(rolloutAt(home, SIBLING, "00-00-02"), sibling(SIBLING, PARENT, spawned(PARENT), 21, ownTurn2()));
+  const sessions = await parseHome(home, { sources: ["codex"], catalog: false });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].calls, 1 + 3 + 1 + 1, "the parent's own, the shared history once, and each sibling's own");
+  assert.deepEqual(sessions[0].tokens, { input: 13 + PARENT_TOKENS.input + 7 + 9, output: 1 + PARENT_TOKENS.output + 3 + 4, cacheRead: PARENT_TOKENS.cacheRead, cacheWrite: 0, cacheWrite1h: 0 });
+});
+
+test("user forks that copy the same history their parent never wrote: the earliest fork keeps it, whatever its id", async (t) => {
+  const home = await tempHome(t);
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
+  // The later fork has the smaller id: the rollout's time, not its id, says which is earliest.
+  await writeJsonl(rolloutAt(home, FORK, "00-00-05"), sibling(FORK, PARENT, {}, 21, ownTurn2()));
+  await writeJsonl(rolloutAt(home, CHILD, "00-00-01"), sibling(CHILD, PARENT, {}, 20, ownTurn()));
+  const byId = new Map((await parseHome(home, { sources: ["codex"], catalog: false })).map((line) => [line.id, line]));
+  assert.equal(byId.get(PARENT).calls, 1);
+  assert.equal(byId.get(CHILD).calls, 4, "the earliest copy and its own request");
+  assert.equal(byId.get(FORK).calls, 1, "its own request alone");
+  assert.deepEqual(byId.get(FORK).tokens, { input: 9, output: 4, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 });
+});
+
+test("forks under different roots that hold the same usage each count it: a request is the same only under one root", async (t) => {
+  const home = await tempHome(t);
+  const other = "019b76da-a800-7000-8000-0000000000ff";
+  await writeJsonl(rolloutAt(home, FORK, "00-00-01"), sibling(FORK, PARENT, {}, 20, ownTurn()));
+  await writeJsonl(rolloutAt(home, CHILD, "00-00-02"), sibling(CHILD, other, {}, 21, ownTurn2()));
+  const byId = new Map((await parseHome(home, { sources: ["codex"], catalog: false })).map((line) => [line.id, line]));
+  assert.deepEqual([byId.get(FORK).calls, byId.get(CHILD).calls], [4, 4]);
+});
+
+test("parseHome with a state: an earlier sibling written after a later one was read totals as a fresh pass", async (t) => {
+  const home = await tempHome(t);
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
+  await writeJsonl(rolloutAt(home, FORK, "00-00-05"), sibling(FORK, PARENT, {}, 21, ownTurn2()));
+  const state = {};
+  assert.equal(totals(await pass(home, state)).find((line) => line.id === FORK).calls, 4, "alone, the copy is its");
+  await writeJsonl(rolloutAt(home, CHILD, "00-00-01"), sibling(CHILD, PARENT, {}, 20, ownTurn()));
+  const again = totals(await pass(home, state));
+  assert.deepEqual(again, totals(await pass(home)));
+  assert.deepEqual([again.find((line) => line.id === CHILD).calls, again.find((line) => line.id === FORK).calls], [4, 1]);
+});
+
+test("a fork's cursor from before forks shared copies with their siblings is read again from its start", async (t) => {
+  const home = await tempHome(t);
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
+  const file = await writeJsonl(rolloutAt(home, FORK, "00-00-05"), sibling(FORK, PARENT, {}, 21, ownTurn2()));
+  const { cursor } = await READERS.codex.read({ file });
+  assert.ok(cursor.state.own.replay, "a fork's read keeps its copy's state");
+  // As the version before wrote it: no copy of an ancestor's, so no replay.
+  cursor.state.own.replay = null;
+  assert.equal((await READERS.codex.read({ file }, cursor)).resumed, false);
 });
