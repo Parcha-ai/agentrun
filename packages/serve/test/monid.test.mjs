@@ -462,6 +462,15 @@ test("an async run monid's reads keep failing for (a gateway's 504 pages) is sto
   assert.doesNotMatch(JSON.stringify(gone), /<|html/i);
 });
 
+test("an async run whose reads hang unanswered is stopped once the first hanging read has been out unreadMs: a read is held to what is left of it, never a request's whole limit", { timeout: 10_000 }, async () => {
+  const from = calls.length;
+  // A request's own limit (requestMs) is 20 s: were a hanging read given all of it, this test would time out.
+  const ended = await monid({ pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck-hang" });
+  assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  const reads = calls.slice(from).filter((call) => /^\/v1\/runs\//.test(call.path)).map((call) => `${call.method} ${call.path.replace(/run\d+/, "<run>")}`);
+  assert.deepEqual(reads, ["GET /v1/runs/<run>", "POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"], "one hanging read, then the stop and the read after it");
+});
+
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {
   const charged = async (endpoint, extra = {}, signal) => chargeOf(await monid(extra).run({ provider: "faux", endpoint, input: { body: { name: "Ada" } } }, signal));
   assert.deepEqual(await Promise.all(["/person/enrich", "/tweets", "/missing"].map((endpoint) => charged(endpoint))), [0.003, 0.012, 0], "reported: a micro-dollar charge in dollars, a provider's error at $0");

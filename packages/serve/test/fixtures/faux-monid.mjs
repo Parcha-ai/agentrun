@@ -7,7 +7,8 @@
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
 // 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
 // is $1 a call; /gateway answers a gateway's 504 page; /stuck and /stuck-gone answer 202 and every read of them a 504
-// page, a stop of either 409, and a read of /stuck after its stop the run as it ended. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
+// page (/stuck-hang: every read never answered), a stop of any of them 409, and a read of /stuck or /stuck-hang after its
+// stop the run as it ended. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
 // monid refuses it (400 MAX_COST_EXCEEDED, naming the estimate). With AGENTRUN_TEST_FAUX_MONID_DOWN set, every call is filed and then
 // fails as a fetch to a host that can't be reached does; with AGENTRUN_TEST_FAUX_MONID_STATUS, it answers that status;
 // with AGENTRUN_TEST_FAUX_MONID_STALL, it is held, its signal ignored as a provider answering late, until release(), and
@@ -154,7 +155,9 @@ export default async function fakeMonid(url, init = {}) {
     held.reads++;
     // /stuck: every read a gateway's 504 page until a stop is asked, then the run read as it ended; /stuck-gone: every
     // read a 504 page.
-    if (held.endpoint === "/stuck" && held.stopAsked) return json(200, { ...done(run[1], held.endpoint, { rows: 1 }), cost: { value: 0.002, currency: "USD" } });
+    // /stuck-hang: every read hangs, never answered, until a stop is asked; then the run read as it ended.
+    if (held.endpoint === "/stuck-hang" && !held.stopAsked) return new Promise((_, refuse) => init.signal?.addEventListener("abort", () => refuse(init.signal.reason), { once: true }));
+    if (held.endpoint.startsWith("/stuck") && held.endpoint !== "/stuck-gone" && held.stopAsked) return json(200, { ...done(run[1], held.endpoint, { rows: 1 }), cost: { value: 0.002, currency: "USD" } });
     if (held.endpoint.startsWith("/stuck")) return new Response(GATEWAY_PAGE, { status: 504, headers: { "content-type": "text/html" } });
     if (held.endpoint === "/tweets" && held.reads >= 2) return json(200, { ...done(run[1], held.endpoint, [{ text: "a tweet" }]), cost: { value: 0.012, currency: "USD" } });
     if (held.endpoint === "/broken" && held.reads >= 2) held.status = "FAILED";
@@ -177,7 +180,7 @@ export default async function fakeMonid(url, init = {}) {
   switch (body.endpoint) {
     case "/person/enrich": return json(200, { ...done(runId, body.endpoint, { full_name: body.input?.body?.name ?? null }), billing: { reportedCost: { value: 3000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/gateway": return new Response(GATEWAY_PAGE, { status: 504, headers: { "content-type": "text/html" } });
-    case "/tweets": case "/slow": case "/broken": case "/stuck": case "/stuck-gone": return (runs.set(runId, { endpoint: body.endpoint, status: "RUNNING", reads: 0 }), json(202, { runId, provider: "faux", endpoint: body.endpoint, status: "READY", price: PRICE }));
+    case "/tweets": case "/slow": case "/broken": case "/stuck": case "/stuck-gone": case "/stuck-hang": return (runs.set(runId, { endpoint: body.endpoint, status: "RUNNING", reads: 0 }), json(202, { runId, provider: "faux", endpoint: body.endpoint, status: "READY", price: PRICE }));
     case "/wallet": return json(402, { code: 402, message: "Payment required: insufficient wallet balance" });
     case "/budget": return json(200, { runId, status: "BLOCKED", reason: "The workspace's monthly budget is spent.", controls: [{ type: "BUDGET" }] });
     case "/late": return json(408, { runId, status: "TIMED_OUT" });
