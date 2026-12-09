@@ -306,6 +306,8 @@ test('a token-billed endpoint whose model page no longer states its decided rate
   assert.deepEqual(await tokenRatesShape(table, async () => page), []);
   const changed = await tokenRatesShape(table, async () => page.replace('$35.294', '$40.000'));
   assert.deepEqual(changed, [{ endpoint: 'google/nano-banana-3', missing: ['image $35.294'] }]);
+  const extended = await tokenRatesShape(table, async () => page.replace('$1.764', '$1.7649'));
+  assert.deepEqual(extended, [{ endpoint: 'google/nano-banana-3', missing: ['input $1.764'] }], 'a price fal extends by a digit is a change');
   const quiet = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
   const listed = report({ table, diff: quiet, readAt: 'x', shape: [], tokens: changed });
   assert.equal(listed.behind, true);
