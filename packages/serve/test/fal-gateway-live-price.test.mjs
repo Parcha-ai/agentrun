@@ -66,9 +66,9 @@ test("no operator prices: held at fal's live price for its input, read through t
     assert.equal(call.auth, `Bearer ${KEY}`, "on the run's own model key");
     assert.equal(call.redirect, "error");
   }
-  // square_hd is 2 megapixels, two images: 4 at $0.003.
+  // square_hd is 1 megapixel (1024x1024, fal's megapixel), two images: 2 at $0.003.
   assert.equal(book.admits.length, 1);
-  assert.ok(near(book.admits[0].holdUsd, 0.012), `held at fal's price for its input: ${book.admits[0].holdUsd}`);
+  assert.ok(near(book.admits[0].holdUsd, 0.006), `held at fal's price for its input: ${book.admits[0].holdUsd}`);
   assert.equal(book.admits[0].onModelKey, true, "still on the run's model key: the gateway bills the key for it");
   assert.match(book.admits[0].basis, /fal's price for fal-ai\/flux\/schnell: \$0\.003 per megapixel/);
   assert.deepEqual(book.settles, [0.0125], "settled at what the gateway says it charged");
@@ -82,7 +82,7 @@ test("no cost header, or one that is not a cost: settled at the hold", async () 
     const book = ledger();
     const answer = await job(book, base, gw.fetch);
     assert.equal(answer.ok, true, JSON.stringify(answer));
-    assert.ok(book.settles.length === 1 && near(book.settles[0], 0.012), `${header}: ${JSON.stringify(book.settles)}`);
+    assert.ok(book.settles.length === 1 && near(book.settles[0], 0.006), `${header}: ${JSON.stringify(book.settles)}`);
   }
 });
 
@@ -103,7 +103,7 @@ test("an operator price list that does not name the model: held at fal's live pr
   const book = ledger();
   const answer = await job(book, base, gw.fetch, { prices: { prices: new Map([[KLING, 0.28]]) } });
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  assert.ok(near(book.admits[0].holdUsd, 0.012), String(book.admits[0].holdUsd));
+  assert.ok(near(book.admits[0].holdUsd, 0.006), String(book.admits[0].holdUsd));
 });
 
 test("a price read that fails, or names no price for the model, refuses the job unsent: nothing held, nothing sent", async () => {

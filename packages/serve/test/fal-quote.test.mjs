@@ -19,7 +19,7 @@ const FAL_KEY = "fal-server-key-quote";
  *  per second at a rate its settings set (Veo 3.1's audio and resolution), and one serve can't price (Kling v3 with shots). */
 const CASES = [
   { name: "a count model", endpoint: "fal-ai/recraft/v3/text-to-image", price: { unit: "images", unit_price: 0.04 }, input: { prompt: "a chair", num_images: 3 }, usd: 0.12, units: 3 },
-  { name: "a megapixel model", endpoint: "fal-ai/flux/schnell", price: { unit: "megapixels", unit_price: 0.003 }, input: { prompt: "a zebra", image_size: "square_hd", num_images: 2 }, usd: 0.012, units: 4 },
+  { name: "a megapixel model", endpoint: "fal-ai/flux/schnell", price: { unit: "megapixels", unit_price: 0.003 }, input: { prompt: "a zebra", image_size: "square_hd", num_images: 2 }, usd: 0.006, units: 2 },
   { name: "a length model (Kling v3 duration)", endpoint: "fal-ai/kling-video/v3/pro/text-to-video", price: { unit: "seconds", unit_price: 0.14 }, input: { prompt: "a fox in the snow", duration: "10" }, usd: 1.68, units: 10 },
   { name: "a tiered model (Veo 3.1 at 4k with audio)", endpoint: "fal-ai/veo3.1", price: { unit: "seconds", unit_price: 0.4 }, input: { prompt: "a wave", duration: "8s", resolution: "4k", generate_audio: true }, usd: 4.8, units: 8 },
   { name: "a tiered model (Veo 3.1 at 1080p, no audio)", endpoint: "fal-ai/veo3.1", price: { unit: "seconds", unit_price: 0.4 }, input: { prompt: "a wave", duration: "8s", resolution: "1080p", generate_audio: false }, usd: 1.6, units: 8 },

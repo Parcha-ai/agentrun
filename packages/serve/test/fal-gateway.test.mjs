@@ -346,7 +346,9 @@ test("direct: one job on fal's own queue with the server's fal key, priced from 
   const fal = gateway(completesDirect());
   const net = png();
   const book = ledger();
-  const answer = await run(book, { model: MODEL, input: SIZED }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: net.guard }));
+  // 1536x1024, not SIZED's square_hd: square_hd is one fal megapixel, $0.003, the same as the agent's price for one
+  // job, so this size (1.5 fal megapixels, billed as 2) keeps fal's price and the agent's apart.
+  const answer = await run(book, { model: MODEL, input: { ...SIZED, image_size: { width: 1536, height: 1024 } } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: net.guard }));
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(fal.calls.map((c) => `${c.method} ${c.url}`), [
     `GET ${PRICING}`,
@@ -358,8 +360,8 @@ test("direct: one job on fal's own queue with the server's fal key, priced from 
     assert.equal(call.auth, `Key ${FAL_KEY}`, "fal's key as fal names it");
     assert.equal(call.redirect, "error");
   }
-  // square_hd is 1024x1024, billed as 2 megapixels (fal-price.ts, as fal-meter.test.mjs prices it): $0.006, not the
-  // agent's $0.003 for one job.
+  // 1536x1024 is 1.5 of fal's megapixels (1024x1024 pixels), billed as 2 (fal-price.ts): $0.006, not the agent's
+  // $0.003 for one job.
   assert.deepEqual(book.admits.map((a) => ({ chargedBy: a.chargedBy, tool: a.tool, onModelKey: a.onModelKey === true })), [{ chargedBy: "fal", tool: FAL_TOOL, onModelKey: false }], "the run's tools_usd counts it: no gateway bills a model key for it");
   assert.ok(near(book.admits[0].holdUsd, 0.006), `held at fal's price for its input: ${book.admits[0].holdUsd}`);
   assert.match(book.admits[0].basis, /fal's price for fal-ai\/flux\/schnell: \$0\.003 per megapixel/);
@@ -399,13 +401,14 @@ test("direct, on a run never to be raised: a job its fal allowance has no room f
 });
 
 test("direct: a job its input asks more of is held at what fal bills for it, never at the agent's one price per job", async () => {
-  // Two square_hd images: 2 megapixels each at $0.003, $0.012 (fal-meter.test.mjs prices the same job the same).
+  // Two square_hd images: 1 megapixel each (1024x1024, fal's megapixel) at $0.003, $0.006 (fal-meter.test.mjs prices
+  // the same job the same).
   const fal = gateway(completesDirect());
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { ...SIZED, num_images: 2 } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  assert.ok(near(book.admits[0]?.holdUsd, 0.012), `held at $0.012: ${book.admits[0]?.holdUsd}`);
-  assert.ok(near(book.settles[0]?.[1], 0.012), "booked at it");
+  assert.ok(near(book.admits[0]?.holdUsd, 0.006), `held at $0.006: ${book.admits[0]?.holdUsd}`);
+  assert.ok(near(book.settles[0]?.[1], 0.006), "booked at it");
 });
 
 test("direct: a job whose price can't be read from its input is refused unsent in words that say what to name, nothing booked", async () => {
