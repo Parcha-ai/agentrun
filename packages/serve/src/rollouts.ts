@@ -14,6 +14,7 @@ import { redactSecrets } from "./learn/secrets.js";
 import { runCutValues } from "./run-cut.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { ROLLOUT } from "./runner/pane-rollout.js";
+import { carriedCutOf } from "./runner/redact.js";
 import type { Store } from "./store/index.js";
 
 /** The most text one page of a run's pieces carries (UTF-8 bytes): a page stops before the piece that would pass it, but
@@ -22,6 +23,12 @@ export const ROLLOUT_PAGE_BYTES = 4 * 1024 * 1024;
 /** The most journal entries one read of a run looks through for its pieces: a run whose pieces sit far apart answers a
  *  short page with has_more, never a long scan. */
 export const ROLLOUT_SCAN = 5000;
+/** How many entries one journal read takes at first, and at most: a piece can be up to the mirror's read (16 MiB), and a
+ *  read loads its entries whole, so a read starts small, drops to one entry after a piece of a MiB or more, and doubles
+ *  while its pieces stay small. */
+const BATCH_FIRST = 4;
+const BATCH_MOST = 128;
+const BIG_PIECE = 1024 * 1024;
 const LIMIT_MAX = 500;
 
 function limitOf(url: URL): number {
@@ -75,10 +82,13 @@ export async function runRollouts(deps: Parameters<typeof runCutValues>[0], stor
   let bytes = 0;
   let last = after;
   let scanned = 0;
-  let done = false;
-  scan: while (scanned < ROLLOUT_SCAN) {
+  // A pane queued and not yet claimed has no conversation: nothing to read yet, an empty page.
+  let done = !(await journal.conversation(ROOT_CONVERSATION_ID, context));
+  let batch = BATCH_FIRST;
+  scan: while (!done && scanned < ROLLOUT_SCAN) {
     const query = { conversationId: ROOT_CONVERSATION_ID, minEntryId: (last + 1) as unknown as EntryQuery["minEntryId"], order: "ascending" } as EntryQuery;
-    const page = await journal.scanEntries(query, Math.min(500, ROLLOUT_SCAN - scanned), undefined, context);
+    const page = await journal.scanEntries(query, Math.min(batch, ROLLOUT_SCAN - scanned), undefined, context);
+    let biggest = 0;
     if (page.items.length === 0) { done = true; break; }
     for (const entry of page.items as readonly EntryRecord[]) {
       const id = Number(entry.id);
@@ -87,6 +97,7 @@ export async function runRollouts(deps: Parameters<typeof runCutValues>[0], stor
         const path = typeof data?.path === "string" ? data.path : "";
         const text = typeof data?.text === "string" ? data.text : "";
         const size = Buffer.byteLength(text);
+        biggest = Math.max(biggest, size);
         if (pieces.length > 0 && bytes + size > ROLLOUT_PAGE_BYTES) break scan;
         pieces.push({ entry_id: id, path, text });
         bytes += size;
@@ -96,14 +107,19 @@ export async function runRollouts(deps: Parameters<typeof runCutValues>[0], stor
       if (pieces.length >= limit) break scan;
     }
     if (page.next === undefined) { done = true; break; }
+    batch = biggest >= BIG_PIECE ? 1 : Math.min(BATCH_MOST, batch * 2);
   }
   // The cut after the pieces: it only grows, so it holds every value saved before they were read.
   const cut = await runCutValues(deps, store, runId);
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // Each piece cut of the run's values in every form found in place, and of a head or tail that is a piece of one (a
+  // line longer than the mirror's read goes in pieces, so a value can be split across two: carriedCutOf's ends cut, as
+  // the runner's own cut of the journal makes it), then of every secret shape.
+  const values = carriedCutOf(cut.values);
   return {
     run_id: runId,
     harness,
-    rollouts: pieces.map((piece) => ({ ...piece, text: redactSecrets(piece.text, cut.values, Math.max(1, Buffer.byteLength(piece.text))) })),
+    rollouts: pieces.map((piece) => ({ ...piece, text: redactSecrets(values(piece.text), [], Math.max(1, Buffer.byteLength(piece.text))) })),
     cursor: String(last),
     has_more: !done,
   };

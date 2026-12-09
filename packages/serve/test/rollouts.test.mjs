@@ -102,11 +102,11 @@ test("a piece's text is cut by the run's cut at the read: a secret value in a se
   const { store } = await storeOn(t);
   await agentWithRevision(store);
   await pane(store, "p1");
-  const secret = "sk-live-ROLLOUTSECRET-0123456789abcdef";
+  const secret = "plum-velvet-orchid-42-quartz-river";
   await append(store, "p1", [{ path: "t.jsonl", text: `{"output":"the key is ${secret} ok"}\n` }]);
   const page = await runRollouts(deps([secret]), store, "p1", url("/runs/p1/rollouts"), ctx);
   assert.ok(!page.rollouts[0].text.includes(secret), page.rollouts[0].text);
-  assert.ok(!page.rollouts[0].text.includes("ROLLOUTSECRET"), "no part of it");
+  assert.ok(!page.rollouts[0].text.includes("orchid-42-quartz"), "no part of it");
   assert.match(page.rollouts[0].text, /the key is .* ok/, "the rest of the piece is kept");
 });
 
@@ -121,4 +121,27 @@ test(`a page stops before the piece that would pass ${ROLLOUT_PAGE_BYTES} bytes,
   assert.equal(first.has_more, true);
   const second = await runRollouts(deps(), store, "p1", url("/runs/p1/rollouts", { after: first.cursor }), ctx);
   assert.deepEqual(second.rollouts.map((piece) => piece.path), ["b"]);
+});
+
+test("a pane queued and not yet claimed (no conversation yet) answers an empty page, not an error", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "fresh");
+  const page = await runRollouts(deps(), store, "fresh", url("/runs/fresh/rollouts"), ctx);
+  assert.deepEqual([page.rollouts, page.cursor, page.has_more], [[], "0", false]);
+});
+
+test("a value split across two pieces of one file (a line longer than the mirror's read) is cut in both: neither piece holds a part of it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "p1");
+  const secret = "plum-velvet-orchid-42-quartz-river";
+  const cut = 15;
+  await append(store, "p1", [{ path: "long.jsonl", text: `{"output":"head ${secret.slice(0, cut)}` }, { path: "long.jsonl", text: `${secret.slice(cut)} tail"}\n` }]);
+  const page = await runRollouts(deps([secret]), store, "p1", url("/runs/p1/rollouts"), ctx);
+  const [first, second] = page.rollouts.map((piece) => piece.text);
+  assert.ok(!first.includes(secret.slice(0, cut)), first);
+  assert.ok(!second.includes(secret.slice(cut)), second);
+  assert.match(first, /^\{"output":"head /, "the rest of each piece kept");
+  assert.match(second, / tail"\}\n$/);
 });
