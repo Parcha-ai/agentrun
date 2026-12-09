@@ -3396,8 +3396,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // that asks; not waited for.
   withListedModels(caps.workflows);
   // What a stop left in the ChatGPT sign-in's row (a sign-in saved, its models unlisted or the sign-in it replaced not
-  // yet revoked) is settled now, out of the start's way, once the first offers are made: models it lists make them
-  // again (keysChanged). The server's alone: a runner's reader never settles.
+  // yet revoked) is settled now, out of the start's way, once the first offers are made, and a list of the plan's
+  // models older than a day, or kept by an earlier version, is read again: models it lists make them again
+  // (keysChanged). The server's alone: a runner's reader never settles.
   plan.settleLeft();
   // Under faux, a key the server starts with is checked only against a check's own fake (fauxBrowserbase,
   // fauxMonidCheck, fauxKernel): the fakes the runs use (monid, Parallel, Jev) see the runs' calls alone, and a key with no check fake
@@ -5507,7 +5508,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutHanded(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
       });
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
@@ -7057,7 +7058,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             // answers the same id, the firing's. Its launch secrets ride as a message's do.
             const mode = modeOf(run);
             const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
             );
             const { status, state } = await runStatusState(run.id);
             return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };

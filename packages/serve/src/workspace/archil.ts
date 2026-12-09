@@ -4,9 +4,10 @@
 // Keys. The workspace's root is a folder of the disk (paths.ts runKey); every key, prefix, directory
 // and exec mount it sends is the root or under it, or its exec spill folder beside it (spillFolderOf: a run's
 // "exec-out"), built from paths paths.ts has checked. An exec mounts those two folders alone (each a mount's
-// subdirectory): the rest of the owner's disk is not in its container. The spill folder holds an exec's stdin and its
-// output while the exec runs (archil-exec.ts); the workspace's own calls are rooted at the root, so they never meet it,
-// each exec's files are deleted on every path, and sweep() clears what a killed exec left.
+// subdirectory): the rest of the owner's disk is not in its container. The spill folder holds an exec's output, and a
+// stdin past INLINE_STDIN_MAX (a smaller one rides in the line, never on the disk), while the exec runs (archil-exec.ts);
+// the workspace's own calls are rooted at the root, so they never meet it, each exec's files are deleted on every path,
+// and sweep() clears what a killed exec left.
 //
 // An exec asked to run with no network (ExecOptions.network "deny", a bash policy's shell: run-tools.ts) is sent with
 // its egress denied (DENY_EGRESS): the container reaches the two mounted folders and nothing else. Archil refuses a
@@ -52,7 +53,7 @@
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
-import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
+import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
@@ -811,13 +812,19 @@ class ArchilWorkspace implements Workspace {
       const name = spillName();
       const files = spillKeys(this.#spill, name);
       try {
-        if (options.stdin !== undefined) {
+        // A small stdin (a token's header) rides in the exec's line, never on the disk (archil-exec.ts INLINE_STDIN_MAX),
+        // which other clients of the disk may read.
+        const inline = options.stdin !== undefined && options.stdin.length <= INLINE_STDIN_MAX ? options.stdin : undefined;
+        if (options.secretStdin === true && options.stdin !== undefined && inline === undefined) {
+          throw new WorkspaceError("REFUSED", `a secret stdin rides in an Archil exec's line, which carries ${INLINE_STDIN_MAX} bytes at most: ${options.stdin.length} were given, and a secret is never staged on the disk`);
+        }
+        if (options.stdin !== undefined && inline === undefined) {
           const stdin = options.stdin;
           await this.#settle("", () => this.#disk.putObject(files.in, stdin)).catch((error: unknown) => { throw this.#failed(error, "", "exec's stdin"); });
         }
         const job: ExecJob = {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
-          stdin: options.stdin !== undefined, tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
+          stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
         const deny = options.network === "deny";
         let read: ExecResult | undefined;

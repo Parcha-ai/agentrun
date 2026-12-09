@@ -10370,7 +10370,7 @@ class GetRunTraceResponse(TypedDict):
     dropped: int
 
 
-class GetRunTraceResponseSpansItem(TypedDict):
+class _GetRunTraceResponseSpansItemRequired(TypedDict):
     id: str
     kind: Literal["model", "tool"]
     parent_id: str | None
@@ -10389,6 +10389,10 @@ class GetRunTraceResponseSpansItem(TypedDict):
     input_preview: str | None
     result_preview: str | None
     result_size_bytes: int | None
+
+
+class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
+    tier: str
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -11196,6 +11200,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     note: str
     route: Literal["parallel", "openrouter"]
     models: list[str]
+    closed: bool
 
 
 class CapabilitiesLinks(TypedDict):

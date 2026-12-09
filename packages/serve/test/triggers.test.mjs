@@ -7,9 +7,10 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { raw } from "./store-target.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { flowAgent, follow, runDir, scratch, serve } from "./support.mjs";
-import { RUN_EXEC, fakeClock, firings, keyOf, leftDue, made, schedule } from "./trigger-support.mjs";
+import { RUN_EXEC, fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
 
 async function documented(t, baseUrl) {
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
@@ -202,6 +203,17 @@ test("a trigger that would fire on a source this server has no kind for is refus
   assert.equal((await api("GET", "/capabilities")).body.features.webhooks.at_rest, "sealed");
 });
 
+/** Set up the on-disk state between a run's commit and its firing's settlement. */
+async function leftDue(data, triggerId, key) {
+  const db = await raw(join(data, "store.sqlite"));
+  try {
+    const update = await db.run("UPDATE trigger_firings SET status = 'due', run_id = NULL WHERE trigger_id = ? AND key = ?", triggerId, key);
+    assert.equal(update.changes, 1);
+  } finally {
+    await db.close();
+  }
+}
+
 test("a firing left due by a server that went down mid-start is driven again at the next start and finds its run: one run, not two", { timeout: 180_000 }, async (t) => {
   const dir = await scratch(t);
   const data = join(dir, "agents");
@@ -214,7 +226,7 @@ test("a firing left due by a server that went down mid-start is driven again at 
   await follow(first.api, fired.run_id, ["completed"]);
   await first.close();
   // The run is in the store under the firing's key, and the firing still says due: the server went down between them.
-  await leftDue(first.store, body.id, fired.key);
+  await leftDue(data, body.id, fired.key);
   const second = await serve(t, { data, triggerClock: clock });
   const [again] = await firings(second.api, body.id, 1);
   assert.deepEqual([again.key, again.status, again.run_id], [fired.key, "started", fired.run_id], "the same run, found by its firing's key");
@@ -235,7 +247,7 @@ test("a firing left due by a server that went down, found started at the next st
   await follow(first.api, fired.run_id, ["completed"]);
   await first.close();
   // The 00:10 run is in the store and ended, and its firing still says due: the server went down between them.
-  await leftDue(first.store, body.id, fired.key);
+  await leftDue(data, body.id, fired.key);
   clock.to("2026-06-01T00:20:00Z");
   const second = await serve(t, { data, triggerClock: clock });
   const [now, before] = await firings(second.api, body.id, 2);

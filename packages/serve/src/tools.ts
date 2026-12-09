@@ -200,8 +200,10 @@ export type ToolHost = {
  *  description says, which a loopback account saved as `other` would otherwise read as folders. */
 export type EmailFake = { readonly imap: { readonly host: string; readonly port: number }; readonly smtp: { readonly host: string; readonly port: number }; readonly kind: "gmail" | "folders" };
 
-/** What a name stands for in the run: the pi tools it offers, and the extensions a conversation selects for them. */
-export type ToolBinding = { tools: readonly ToolRegistration[]; extensions: readonly Extension[] };
+/** What a name stands for in the run: the pi tools it offers, and the extensions a conversation selects for them.
+ *  `section`: the prompt text pi renders for those extensions (the browser's), for a harness other than pi, whose system
+ *  prompt the runner writes: given the session's tool names, undefined when none of these tools is among them. */
+export type ToolBinding = { tools: readonly ToolRegistration[]; extensions: readonly Extension[]; section?: (tools: readonly string[]) => string | undefined };
 
 /** `tool` alone in an extension named `name`, installed in the run's registry. */
 function installTool(host: Pick<ToolHost, "install">, name: string, tool: ToolRegistration): ToolBinding {
@@ -883,7 +885,8 @@ const browserTool: ToolEntry = {
       await letGoUnheld(harness);
       await spend.ledgerIdle();
     });
-    return { tools, extensions: [extension] };
+    // The conversation's Config holds DEFAULT_BROWSER_POLICY's idle release (onConversation, above), the handle's default.
+    return { tools, extensions: [extension], section: (names) => browser.section(names) };
   },
 };
 

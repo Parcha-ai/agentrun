@@ -610,10 +610,11 @@ test("capabilities(), the exported helper, gives a document that passes the publ
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ models, ...offer }) => offer) }), [], "a harness without its models is refused too");
 });
 
-test("the decision providers' widening is its own addition, decisions/4 (parallel, then its route, then its models), and info lists it", async (t) => {
+test("the decision providers' widening is its own addition, decisions/5 (parallel, then its route, then its models, then closed), and info lists it", async (t) => {
   const { doc } = await served(t);
   const decisions = doc.components.schemas.Capabilities.properties.workflows.properties.decisions;
-  assert.equal(decisions["x-agentrun-serve"], "decisions/4", "a client that validates against decisions/3 refuses models, so the widening is a new mark");
+  assert.equal(decisions["x-agentrun-serve"], "decisions/5", "a client that validates against decisions/4 refuses closed, so the widening is a new mark");
+  assert.equal(decisions.properties.providers.items.properties.closed.type, "boolean");
   const models = decisions.properties.providers.items.properties.models;
   assert.deepEqual([models.type, models.items], ["array", { type: "string" }]);
   assert.deepEqual(decisions.properties.providers.items.required, ["id", "available"], "models is optional: absent where none is listed");

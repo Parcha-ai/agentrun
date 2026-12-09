@@ -289,12 +289,22 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
     actionsOnly
       ? `- run: a list of actions, run in order. goto opens a "url"; click, hover, fill, type, press and select take an element's "id"; scroll, wait (at most ${MAX_WAIT_S} seconds in all in one call) and back move this tab. Every action uses "op", never "kind" or "ref".`
       : "- run: snapshot actions by ID, or JavaScript against the Playwright-shaped page API. Pass exactly one of code or actions; every action uses \"op\" and \"id\" (a goto action \"op\" and \"url\"), never \"kind\" or \"ref\". An agent's browser computer takes actions only.",
-    "- screenshot: the rendered page as an image.",
+    "- screenshot: the rendered page as an image, filed as evidence with its URL; with save_as, also saved in the workspace under the name you give.",
     "- browser_read: the current page's content, filed as evidence with its URL.",
     "- browser_relaunch: a fresh session, Verified or egressing from a given place.",
-    "- browser_release: drop the session mid-task; it is released for you when your work ends.",
+    "- browser_release: drop the session once you are done with it; it is released for you when your work ends.",
     ...(offered.downloads ? ["- browser_downloads: copy the files this session downloaded into the workspace, each with its SHA-256."] : []),
     ...(offered.upload ? ["- browser_upload: choose a workspace file in a file input on the page."] : []),
+    "These are the tools' own names: where your harness lists them under a prefix (an MCP server's, say), each is the tool of that name after the prefix.",
+    "",
+    // What a model without this section did: read a page's text with web_fetch, called its design unverified and asked the
+    // person for a screenshot. Said for every harness, since the choice and the steps are the same on each.
+    "Which to use: web_fetch, where you have it, reads a page's text. Use the browser when the page's look, layout, images or behavior matter, or when it needs a sign-in or an earlier page. Never ask the user for a screenshot or a description of a page you can open yourself: open it here and look.",
+    "",
+    "To look at a page: open it with a run goto action ({\"actions\":[{\"op\":\"goto\",\"url\":\"https://example.com\"}]}), snapshot it before acting on it, read and extract its content with browser_read, and screenshot it to see how it looks. There is no navigate or extract tool: opening a page is a run action, and extracting is browser_read. Call browser_release when you are done.",
+    "",
+    // A run asked for a full-page screenshot as a named file ended with the evidence image alone: save_as is what makes one.
+    "To deliver an image as a file, call screenshot with save_as (\"save_as\":\"<name>.png\"); without save_as the image is kept only as evidence. A capture over the size limit (a tall full page, say) comes back smaller or in parts, so read the answer's saved: line and report what it actually saved.",
     "",
     ...(actionsOnly
       ? [
@@ -316,7 +326,7 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
     "",
     `The browser is remote. It is launched on your first browser call and released when you call browser_release, after ${idle} seconds without a browser call, or when your work ends; the call after a release opens a fresh session with no cookies or page state.`,
     "",
-    "Evidence: browser_read and screenshot are citable, filed with the page URL. snapshot and run return values are working views, not evidence.",
+    "Evidence: browser_read and screenshot are citable, filed with the page URL. Each answer's evidence: line names the file it was filed as (a screenshot's image is filed beside it, under the same name with the image's extension), and a screenshot's saved: line names the image save_as saved. Cite that file for what the page showed or how it looks. snapshot and run return values are working views, not evidence.",
     "",
     `Never repeat a failing call unchanged: the third identical call that failed the same way is refused. Change the ${actionsOnly ? "actions" : "code"}, the IDs (snapshot again), the URL or the approach.`,
   ].join("\n");

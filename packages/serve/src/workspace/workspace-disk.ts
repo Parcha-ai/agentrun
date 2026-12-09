@@ -1,6 +1,6 @@
 // EXPERIMENTAL: a workspace's own Archil disk, which every pane of the workspace mounts whole. Its layout, at the root:
 //   wt/                 one folder per pane (wt/<pane>), each written by its own pane alone
-//   repos/              the server's bare mirrors of the workspace's repositories
+//   repos/              the server's full bare mirrors of the workspace's repositories, repos/<owner>/<name>.git (repo-mirror.ts)
 //   desk/               what every agent of the workspace reads: desk/AGENTS.md, the workspace's instructions
 //   agents/<agent>/     one folder per agent (agentDirName, as on an agent's own disk), holding its AGENTS.md
 // The disk is made on request (ensureWorkspaceDisk: POST /v2/workspace/disk, for a new workspace or one that has run for

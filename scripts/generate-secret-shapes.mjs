@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { isMain } from "./is-main.mjs";
 
-const output = new URL("../packages/serve/src/redact/shapes.json", import.meta.url);
+const outputs = [
+  new URL("../packages/serve/src/redact/shapes.json", import.meta.url),
+  new URL("../connector/src/agentrun_connector/secret_shapes.json", import.meta.url),
+];
 
 const portableBoundary = (boundary) => boundary === "format"
   ? { format: true }
@@ -53,10 +56,12 @@ export const secretShapesBytes = (rows) => JSON.stringify(portableSecretShapes(r
 async function main() {
   const { SHAPE_ROWS } = await import("../packages/serve/dist/redact/shapes.js");
   const bytes = secretShapesBytes(SHAPE_ROWS);
-  if (process.argv.includes("--check")) {
-    assert.equal(await readFile(output, "utf8").catch(() => ""), bytes, "credential shape artifact is stale; run pnpm run build && node scripts/generate-secret-shapes.mjs");
-  } else {
-    await writeFile(output, bytes);
+  for (const output of outputs) {
+    if (process.argv.includes("--check")) {
+      assert.equal(await readFile(output, "utf8").catch(() => ""), bytes, `${output.pathname} is stale; run pnpm run build && node scripts/generate-secret-shapes.mjs`);
+    } else {
+      await writeFile(output, bytes);
+    }
   }
 }
 

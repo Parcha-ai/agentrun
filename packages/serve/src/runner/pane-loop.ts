@@ -43,12 +43,15 @@ import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { archilWorkspace } from "../workspace/archil.js";
+import { keepRepoMirror, mirrorKey } from "./repo-mirror.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
+import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
@@ -425,6 +428,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
               ...(host.githubWeb ? { web: host.githubWeb } : {}),
             };
+            // The run's repository kept as a full bare mirror at repos/<owner>/<name>.git on the workspace's disk
+            // (repo-mirror.ts): made or fetched beside the clone, never awaited by the pane, told in the runner's log. Only
+            // where Archil runs the exec: in a region with none, no mirror is kept (no computer is started for it).
+            const mirrorAt = launch.repo === undefined ? undefined : mirrorKey(launch.repo);
+            if (paneDisk !== undefined && archil !== undefined && !noExec && mirrorAt !== undefined && launch.repo !== undefined) {
+              const say = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
+              const mirror = archilWorkspace(archil.disk, mirrorAt, { image: archil.image, region: archil.region, onCleanupFailed: say, tell: { runId: claim.runId, log: say } });
+              void keepRepoMirror({ ...repoAccess, workspace: mirror, repo: launch.repo, signal: held.signal }).then(
+                (kept) => say(kept.ok ? `${kept.made ? "made" : "fetched"} the mirror ${mirrorAt} (${kept.branch}, ${kept.kib} KiB in ${kept.packs} packs)` : `no mirror kept at ${mirrorAt}: ${kept.why}`),
+                (error: unknown) => say(`no mirror kept at ${mirrorAt}: ${(error as Error)?.message ?? error}`),
+              );
+            }
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
               signal: held.signal,
@@ -551,17 +566,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The turn, told to the run's view (PANE_TURN): busy as its work starts, idle once nothing has worked for the
             // settle time. A pane let go mid-turn (parked, its runner lost) said busy last: it starts between turns.
             const settleMs = host.paneTimes?.turnSettleMs ?? PANE_TURN_SETTLE_MS;
-            let turnBusy = (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true;
-            const tellTurn = (busy: boolean) => {
-              if (busy === turnBusy) return;
-              turnBusy = busy;
-              void append(PANE_TURN, { busy }).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`));
-            };
-            tellTurn(false);
+            const turnActivity = paneActivity(
+              (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true,
+              (busy) => append(PANE_TURN, { busy }),
+              (busy, error) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`),
+            );
+            turnActivity.want(false);
             stopTelling = clock.onWork((working) => {
               clearTimeout(settling);
-              if (working) return tellTurn(true);
-              settling = setTimeout(() => tellTurn(false), settleMs);
+              if (working) return turnActivity.want(true);
+              settling = setTimeout(() => turnActivity.want(false), settleMs);
               settling.unref?.();
             });
 
