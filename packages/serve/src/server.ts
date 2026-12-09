@@ -8535,10 +8535,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, withSecretOf(await triggers.get(id)));
       case "updateTrigger": {
         const body = await bodyOf(req);
-        // On an API-only server, `enabled` alone, and on only where its apply would make the trigger (api-only.ts).
+        // On an API-only server, held to what it makes (api-only.ts apiOnlyTriggerEdit): in a workspace any field, a new
+        // source or target checked as a make's (its agent or run in the workspace: triggerDeps); with the server's own
+        // token `enabled` alone. On only where its firings go to the launch hook.
         if (options.apiOnly) {
           const trigger = await triggers.get(id);
-          const refused = apiOnlyTriggerEdit(body, trigger.source.kind, options.launchHook !== undefined, trigger.target.kind);
+          const refused = apiOnlyTriggerEdit(body, trigger.source.kind, options.launchHook !== undefined, trigger.target.kind, workspaceNow() !== undefined);
           if (refused.length) throw invalid(refused);
         }
         // Its secret's metadata as a read answers it, so a page showing the changed trigger keeps saying it is set.
