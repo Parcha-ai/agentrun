@@ -69,3 +69,37 @@ test("a run whose process dies past the turn's death budget ends failed: only th
     { status: "error", type: "run-error" },
   ]);
 });
+
+// A death past the turn's budget by a signal a machine's stop sends (SIGTERM) is the runner's to decide: while its runner
+// closes (or within RUN_GONE_CLOSE_WAIT_MS of its close) the run is handed back for the close, never failed, so the claim's
+// span is no failed run either. While the runner goes on, the run ends failed and the span carries its error.
+test("a run whose process a SIGTERM ends past the turn's death budget while its runner closes is handed back, and its claim's span has no error", { timeout: 180_000 }, async (t) => {
+  const dir = scratchDir("child-death-trace-close-");
+  const faux = model(dir, { death: "term", at: "first", times: 1 });
+  const { exporter, tracing } = memoryTracing();
+  const lines = [];
+  const server = await serve(t, { faux: faux.file, childRuns: { log: (line) => void lines.push(line), tracing, deathResumes: 0 } });
+  const runId = await started(server.api, "termed-on-close");
+  // The close begins once the death past the budget is said, and so within RUN_GONE_CLOSE_WAIT_MS of the loop's throw:
+  // the runner's decision, never a stop for the shutdown that reached the claim before its process died.
+  const pastBudget = (line) => /its process died \(a signal: the run's process was killed by SIGTERM[^)]*\), the turn's death 1, past its 0 resumes: the run ends/.test(line);
+  for (const end = Date.now() + 60_000; !lines.some(pastBudget); await sleep(10)) assert.ok(Date.now() < end, `the run's process never died past its budget: ${lines.join("\n").slice(-3000)}`);
+  await server.stop();
+
+  const [claim] = await claimSpans(exporter, runId, 1);
+  assert.deepEqual(failedOf(claim), { status: "ok", type: null }, "a run its runner's close handed back is no failed run");
+});
+
+test("a run whose process a SIGTERM ends past the turn's death budget while its runner goes on ends failed, and its claim's span carries the error", { timeout: 180_000 }, async (t) => {
+  const dir = scratchDir("child-death-trace-term-failed-");
+  const faux = model(dir, { death: "term", at: "first", times: 1 });
+  const { exporter, tracing } = memoryTracing();
+  const lines = [];
+  const server = await serve(t, { faux: faux.file, childRuns: { log: (line) => void lines.push(line), tracing, deathResumes: 0 } });
+  const runId = await started(server.api, "termed-for-good");
+  const view = await ended(server.api, runId);
+  assert.equal(view.status, "failed", JSON.stringify(view));
+
+  const [claim] = await claimSpans(exporter, runId, 1);
+  assert.deepEqual(failedOf(claim), { status: "error", type: "run-error" });
+});

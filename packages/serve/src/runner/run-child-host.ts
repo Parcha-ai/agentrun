@@ -98,7 +98,7 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded, RunProcessDied, RunProcessGone } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
@@ -154,6 +154,9 @@ const commandGraceMs = (releaseBound: number, releaseMargin: number): number => 
 const EXIT_GRACE_MS = 5_000;
 /** How long a run's process whose channel closed is waited for to exit, to read how it died (run-death.ts deathOf), ms. */
 const DEATH_EXIT_WAIT_MS = 2_000;
+/** How long the trace of a claim whose run the runner may still hand back for its close (closeMayHandBack) waits for the
+ *  runner's decision (runner.ts endTraceAfter, within RUN_GONE_CLOSE_WAIT_MS of the throw) before it ends failed. */
+const TRACE_DECISION_MS = 30_000;
 /** A liveness tick this much later than its interval says the runner's own loop was held, not the run's process, ms. */
 const PING_LATE_MS = 5_000;
 /** A run's slowest answer to its runner's ping is said on the runner's log at its claim's end from this long, ms. */
@@ -2129,6 +2132,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // error; a failed end with its code; a throw (the run's process gone with no end, or dead past its budget) as a
         // run error.
         let traceFailed: string | undefined = "run-error";
+        // A throw the runner may still hand back for its own close (closeMayHandBack): the trace's end is the runner's,
+        // once it has decided (runner.ts endTraceAfter).
+        let leftToRunner: Error | undefined;
         const settled = (end: LoopEnd): LoopEnd => {
           traceFailed = end.state === "failed" ? end.error.code : undefined;
           return end;
@@ -2362,12 +2368,24 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           } finally {
             unwatch();
           }
+        } catch (error) {
+          if (closeMayHandBack(error)) leftToRunner = error as Error;
+          throw error;
         } finally {
           ready();
           viewer?.close();
           // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op), by how
-          // the claim ended (traceFailed).
-          await traced?.end(traceFailed);
+          // the claim ended (traceFailed). One the runner may still hand back ends once it has decided, or failed after
+          // TRACE_DECISION_MS where no runner decides.
+          const posts = traced;
+          if (posts && leftToRunner) {
+            const fallback = setTimeout(() => void posts.end("run-error"), TRACE_DECISION_MS);
+            fallback.unref?.();
+            traceEndsAfter(leftToRunner, async (failed) => {
+              clearTimeout(fallback);
+              await posts.end(failed);
+            });
+          } else await posts?.end(traceFailed);
           await heldSide.projectEnd?.();
           const reaped = await end(slot, tops).catch((error: unknown) => {
             log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
