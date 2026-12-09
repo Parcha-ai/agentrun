@@ -1828,6 +1828,7 @@ class CliProcessTests(unittest.TestCase):
         for failure in ["wrong_origin", "world_readable", "symlink", "redirect", "implicit_selection"]:
             with self.subTest(failure=failure):
                 peer, target = self.peer(), self.peer()
+                target.register("GET", "/steal")
                 file = Path(self.credential(target.origin if failure == "wrong_origin" else peer.origin))
                 if failure == "world_readable":
                     file.chmod(0o644)
