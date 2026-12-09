@@ -511,7 +511,7 @@ describe("demo mode's writes", () => {
     expect((await v2.listSuggestions()).repositories[0].scan).toMatchObject({ run_id: scan.run_id, status: "completed" });
   });
 
-  it("cancels a paused workflow run where its graph stood, however long after its pause", async () => {
+  it("cancels a paused workflow run where its graph stood, however long after its pause, its elapsed total standing where the cancel found it", async () => {
     const { v2, now } = demo();
     now.ms += 3_000;
     await v2.pauseRun("demo-run-certificates-live");
@@ -524,6 +524,9 @@ describe("demo mode's writes", () => {
     const graph = await v2.getRunGraph("demo-run-certificates-live");
     expect(graph.run.status).toBe("cancelled");
     expect(graph.decisions).toEqual(held.decisions);
+    expect(graph.totals.elapsed_ms).toBe(held.totals.elapsed_ms! + 60 * 60_000);
+    now.ms += 60_000;
+    expect((await v2.getRunGraph("demo-run-certificates-live")).totals.elapsed_ms).toBe(graph.totals.elapsed_ms);
   });
 
   it("starts a trigger's run now with the input it saved, and says when a schedule fires next", async () => {
