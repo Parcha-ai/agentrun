@@ -922,11 +922,19 @@ export interface Firing {
 }
 
 export type FiringStatus = "due" | "started" | "sent" | "skipped" | "failed" | "missed" | "ignored";
+/** The stored status and clock slot distinguish a due retry, either host window, and a delivery receipt. */
+export type FiringState =
+  | { readonly kind: "due"; readonly retryAt: number | null; readonly waitsOn: string | null }
+  | { readonly kind: "awaiting_host_start"; readonly startBy: number }
+  | { readonly kind: "awaiting_host_delivery"; readonly startBy: number; readonly runId: string }
+  | { readonly kind: "delivered"; readonly runId: string | null }
+  | { readonly kind: "started"; readonly runId: string | null }
+  | { readonly kind: "skipped" | "failed" | "missed" | "ignored" };
 /** A trigger's firing as its row keeps it. `shown`: in the trigger's history (the newest HISTORY_KEPT); false, kept only
  *  for its key's day. `retryAt`: a due firing's next try; `waitsOn`: what a due firing waits behind for its trigger's
  *  room, a run's id, or a firing's key while the trigger has no run yet (triggers.ts busy).
- *  `startBy`: a firing its launch hook's host took with no run (sent), the time until which the host may still start
- *  its run (triggers.ts handedStart); null on any other. `hooked`: what the launch hook told the host of the firing's
+ *  `startBy`: a sent firing's deadline for the host to start a run or deliver to its recipient. The typed state keeps
+ *  each window apart from a retry, including after it expires. `hooked`: what the launch hook told the host of the firing's
  *  run, written at its first hand (Triggers.hooked) and lowered by any later hand that told less: the lowest cap the
  *  host was told, which that run never passes; null for a firing never handed (or handed by a build that kept none). */
 export interface FiringRow {
@@ -934,6 +942,7 @@ export interface FiringRow {
   readonly key: string;
   readonly by: string;
   readonly nominalAt: number;
+  readonly state: FiringState;
   readonly status: FiringStatus;
   readonly at: number;
   readonly runId: string | null;

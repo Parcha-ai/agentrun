@@ -1,3 +1,4 @@
+import { pendingDeliveryFor } from "./trigger-firing-state.js";
 import type { Tx } from "./sqlite/connection.js";
 
 export const RUN_DELETED = "its run was deleted";
@@ -6,7 +7,7 @@ export const RUN_DELETED = "its run was deleted";
  *  run still identifies them as deliveries. This write takes no trigger lock. */
 export async function retireDeliveriesTo(tx: Tx, runId: string): Promise<void> {
   await tx.run(
-    "UPDATE trigger_firings SET status = 'skipped', reason = ?, run_id = NULL, retry_at = NULL, payload = NULL, attrs = NULL WHERE run_id = ? AND status = 'sent' AND retry_at IS NOT NULL",
+    `UPDATE trigger_firings SET status = 'skipped', reason = ?, run_id = NULL, retry_at = NULL, payload = NULL, attrs = NULL WHERE ${pendingDeliveryFor}`,
     RUN_DELETED, runId,
   );
 }
