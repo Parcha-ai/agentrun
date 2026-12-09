@@ -515,8 +515,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const budget = plan ? { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Number.POSITIVE_INFINITY } : undefined;
         let url: string | undefined;
         const taken: Array<{ shot: BudgetedScreenshot; receipt: Receipt; saved?: SaveOutcome }> = [];
-        // A tile after the first that cannot be taken (the call was cancelled, or its capture, filing or save threw) ends
-        // the tiles there: the answer reports the tiles already taken and saved, and says where it stopped. The first
+        // A tile after the first that cannot be taken (the call was cancelled, or its capture, filing or save failed on the
+        // page) ends the tiles there: the answer reports the tiles already taken and saved, and says where it stopped. The first
         // capture's failure is the call's failure, since nothing was taken.
         let stopped: { n: number; why: string } | undefined;
         for (const [i, part] of parts.entries()) {
@@ -529,7 +529,10 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
             const saved = plan && write ? await saveCapture({ path: parts.length === 1 ? plan.path : numbered(plan.path, i + 1), format: plan.format }, shot.size.type, bytes, write) : undefined;
             taken.push({ shot, receipt, ...(saved ? { saved } : {}) });
           } catch (error) {
-            if (i === 0) throw error;
+            // A dropped connection, an ended session, a cancel or a refused credential is the call's failure, so perform
+            // detaches the dead driver and reconnects (a screenshot is a read: it is taken again) as for any other call.
+            const kept = ["command_failed", "timeout"].includes(classifyBrowserError(error, false, { aborted: call.signal?.aborted === true, action: "screenshot", redact: call.redact }).code);
+            if (i === 0 || !kept) throw error;
             stopped = { n: i + 1, why: call.redact(error instanceof Error ? error.message : String(error)) };
             break;
           }

@@ -1814,6 +1814,17 @@ test("screenshot of tiles whose fourth capture fails keeps the three tiles taken
   assert.equal(run.seen[0].details.tiles.length, 3);
 });
 
+test("screenshot of tiles whose connection drops partway is the call's drop: the driver is detached and the read taken again", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = tall(15_600);
+  let shots = 0;
+  const driver = async (target) => { const d = await fakeDriver(backend)(target); return { ...d, screenshot: async (options) => { shots += 1; if (shots === 4) throw Object.assign(new Error("closed"), { name: "CDPConnectionClosedError" }); return d.screenshot(options); } }; };
+  const run = await session(t, [["screenshot", { fullPage: true, save_as: "page.png" }]], { workspace, backend, driver });
+  assert.doesNotMatch(run.texts[0], /^stopped: /m, "a drop is never reported as a partial screenshot");
+  assert.equal(run.seen[0].isError, false, run.texts[0]);
+  assert.equal(tree(workspace).length, 8, "taken again whole after the reconnect");
+});
+
 test("screenshot save_as whose shown-image retake fails names the file already saved in its failure", async (t) => {
   const { workspace } = saveRig(t);
   const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
