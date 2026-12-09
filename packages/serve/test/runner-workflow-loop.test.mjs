@@ -221,7 +221,7 @@ test("a rejected cancel handover is a failed task attempt, not an absent task, w
       if (args[2] !== "cancel") return real.stop(...args);
       asked.resolve();
       await answer.promise;
-      throw coded("WORKFLOW_STOP_FAILED");
+      throw coded("WORKFLOW_STOP_FAILED_secret-value");
     } };
   };
   const loop = heldNodeLoop(store, workflow, { question: "What is six times seven?" }, { started: nodeStarted.resolve }, undefined,
@@ -236,7 +236,7 @@ test("a rejected cancel handover is a failed task attempt, not an absent task, w
   await stopping;
   const row = (await store.commands("run-1", 0)).find((one) => one.id === stop.id);
   assert.equal(row.takenAt, null, "the next claim still receives the stop");
-  assert.ok(lines.some((line) => line.includes("stage=stop_handover") && line.includes("code=WORKFLOW_STOP_FAILED")), JSON.stringify(lines));
+  assert.ok(lines.some((line) => line.includes("stage=stop_handover") && line.includes("code=WORKFLOW_STOP_FAILED_[redacted]")), JSON.stringify(lines));
   assert.doesNotMatch(lines.join("\n"), /secret-value/);
 });
 
