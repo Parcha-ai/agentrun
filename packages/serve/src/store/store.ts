@@ -1458,8 +1458,9 @@ export interface Runs {
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
-   *  which are kept, and why). */
-  costUnknown(options: { limit: number; after?: string }): Promise<string[]>;
+   *  which are kept, and why). Each run's journal is asked in a short statement of its own; `stopped`, read before each,
+   *  ends the call with the ids found so far. */
+  costUnknown(options: { limit: number; after?: string; stopped?: () => boolean }): Promise<string[]>;
   /** Archives the run (its own archive time), or unarchives it: idempotent. */
   archive(runId: string, archived: boolean): Promise<void>;
   /** Every run of agent `agentId` with its state, oldest first, its built-in learning runs and purged runs included
