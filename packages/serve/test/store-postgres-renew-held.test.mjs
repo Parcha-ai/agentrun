@@ -77,8 +77,11 @@ test("a renew sent before a hold of the event loop longer than its deadline land
   renewing.catch(() => undefined);
   // Sent; its answer comes back about 100 ms on, while the loop is held past the renew's 1 s deadline (a run's long
   // synchronous step, as a runner's 12 s holds past the 8 s LEASE_DEADLINE_MS were), well inside the 30 s lease.
+  // The hold runs in the check phase (setImmediate), as a run's work does outside the timers phase: once it ends, the
+  // loop's next turn runs the overdue deadline before it reads the socket, so the answer is read only if the late
+  // deadline gives it that turn (wallBound).
   await new Promise((resolve) => setTimeout(resolve, 20));
-  hold(1_500);
+  await new Promise((resolve) => setImmediate(() => resolve(hold(1_500))));
   const [renewed] = await renewing;
   assert.equal(renewed.kind, "renewed", "the database took the renew: a held loop never throws its answer away");
   assert.ok(renewed.until > warm.until, `the lease moved on: ${warm.until} -> ${renewed.until}`);
