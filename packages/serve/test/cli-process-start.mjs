@@ -39,12 +39,21 @@ export function canonicalCliProcessStart(start, replacements) {
   };
 }
 
-/** The capture is complete for ordinary process inputs, stable in its ordering, and holds no secret-shaped entry. */
-export function assertCliProcessStart(start) {
+/** The capture is complete for ordinary process inputs, stable in its ordering, and holds no secret-shaped entry or
+ *  fixture-owned secret value. */
+export function assertCliProcessStart(start, secrets = []) {
   assert.ok(start.argv.length > 0, "the CLI has an argv");
   assert.ok(start.cwd.startsWith("/") || start.cwd.startsWith("<"), "the CLI has an absolute or canonical cwd");
   assert.deepEqual(start.environment, [...start.environment].sort(([a], [b]) => a.localeCompare(b)), "environment names are sorted");
   assert.ok(start.environment.every(([name, value]) => typeof name === "string" && typeof value === "string" && !keyShaped(name)), "secret-shaped environment entries are absent from the capture");
+  const fields = [
+    ...start.argv.map((value) => ["argv", value]),
+    ["cwd", start.cwd],
+    ...start.environment.map(([, value]) => ["environment value", value]),
+  ];
+  for (const secret of secrets.filter((value) => typeof value === "string" && value.length > 0)) {
+    for (const [field, value] of fields) assert.ok(!value.includes(secret), `fixture secret is absent from ${field}`);
+  }
 }
 
 /** Append a capture for the main-versus-head oracle when its private output file is named. */
