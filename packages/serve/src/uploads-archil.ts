@@ -139,6 +139,12 @@ async function readBody(body: AsyncIterable<Buffer>, keep: number): Promise<{ by
 
 const tooLarge = (): ApiError => new ApiError("payload_too_large", `the body is over ${MAX_UPLOAD_BYTES} bytes, this server's largest upload`, { details: { limit: "max_upload_bytes" } });
 
+/** Waits for every one of `works`, then throws the first failure in their order: what a failed make removes is never
+ *  written again by one still under way. */
+async function allSettled(works: readonly Promise<unknown>[]): Promise<void> {
+  for (const done of await Promise.allSettled(works)) if (done.status === "rejected") throw done.reason;
+}
+
 /** Uploads kept in a Workspace: `<file_id>/bytes`, `<file_id>/file.json` and `<file_id>/runs/<run id>` at its root (the
  *  uploads disk's files/ folder). The routes' rules are Mode 1's (uploads.ts): the same checks, words and answers. */
 export class WorkspaceUploads implements UploadStore {
@@ -211,6 +217,19 @@ export class WorkspaceUploads implements UploadStore {
     await this.write(`${indexOf(workspace)}/${id}`, "");
   }
 
+  /** New file `id`'s folder and its name in `workspace`'s index, side by side: a name with no record reads as no file. The
+   *  folder is a head start: a disk that makes no parent for a put refuses the first write under one not there, which
+   *  then looks for each folder above it and is sent again. Whatever its put meets, the write after it decides. */
+  private async folderFor(id: string, workspace: string | undefined): Promise<void> {
+    await allSettled([this.workspace.mkdir(id).catch(() => undefined), this.indexIn(id, workspace)]);
+  }
+
+  /** The folder of new file `id`'s run marks (mark), so the first run given the file writes its mark at its first put: a
+   *  head start, as its own folder is. */
+  private async marksFolder(id: string): Promise<void> {
+    await this.workspace.mkdir(`${id}/${MARKS}`).catch(() => undefined);
+  }
+
   /** File `id`'s name in `workspace`'s folder of the index, gone. */
   private async unindex(id: string, workspace: string | undefined): Promise<void> {
     await this.workspace.remove(`${indexOf(workspace)}/${id}`, { force: true });
@@ -267,8 +286,8 @@ export class WorkspaceUploads implements UploadStore {
         const file: UploadedFile = { file_id: uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
         const workspace = workspaceNow();
         try {
-          await this.write(`${file.file_id}/${BYTES}`, bytes);
-          await this.indexIn(file.file_id, workspace);
+          await this.folderFor(file.file_id, workspace);
+          await allSettled([this.write(`${file.file_id}/${BYTES}`, bytes), this.marksFolder(file.file_id)]);
           await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace));
         } catch (error) {
           await this.drop(file.file_id, workspace);
@@ -285,8 +304,8 @@ export class WorkspaceUploads implements UploadStore {
     const file = reservation(body, archilPathProblem);
     const workspace = workspaceNow();
     try {
-      await this.indexIn(file.file_id, workspace);
-      await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace));
+      await this.folderFor(file.file_id, workspace);
+      await allSettled([this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace)), this.marksFolder(file.file_id)]);
     } catch (error) {
       await this.drop(file.file_id, workspace);
       throw error;
