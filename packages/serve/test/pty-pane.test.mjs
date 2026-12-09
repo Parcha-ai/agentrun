@@ -114,4 +114,10 @@ test("the head the jail's lines take is bounded: so many lines, so many bytes, t
   // One line longer than the bound, never ended: shown once it passes the bound, not held for good.
   const long = `agentrun-jail: ${"x".repeat(JAIL_HEAD_BYTES)}`;
   assert.deepEqual(throughHead([long.slice(0, 100), long.slice(100)]), { shown: long, said: [] });
+  // The bound is bytes, not characters: a line of three-byte characters past it in bytes, under it in characters, is
+  // shown, ended or not.
+  const wide = `agentrun-jail: ${"字".repeat(Math.ceil(JAIL_HEAD_BYTES / 3))}`;
+  assert.ok(wide.length < JAIL_HEAD_BYTES && Buffer.byteLength(wide) > JAIL_HEAD_BYTES);
+  assert.deepEqual(throughHead([wide]), { shown: wide, said: [] });
+  assert.deepEqual(throughHead([`${wide}\n`]), { shown: `${wide}\n`, said: [] });
 });

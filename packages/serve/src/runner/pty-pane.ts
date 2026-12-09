@@ -184,8 +184,9 @@ export function jailHead(said: (line: string) => void): (chunk: string) => strin
       if (held.length < mark.length) return mark.startsWith(held) ? "" : pass();
       if (!held.startsWith(mark)) return pass();
       const end = held.indexOf("\n");
-      if (end < 0) return taken + held.length > JAIL_HEAD_BYTES ? pass() : "";
-      taken += end + 1;
+      // Counted in UTF-8 bytes, as the jail wrote them: a line of wide characters is bounded as its bytes are.
+      if (end < 0) return taken + Buffer.byteLength(held) > JAIL_HEAD_BYTES ? pass() : "";
+      taken += Buffer.byteLength(held.slice(0, end + 1));
       if (taken > JAIL_HEAD_BYTES) return pass();
       said(held.slice(0, end).replace(/\r$/, ""));
       held = held.slice(end + 1);
