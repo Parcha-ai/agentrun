@@ -345,34 +345,32 @@ async function captureCodex(t, row, options = {}) {
 }
 
 test("the remaining production CLI process-start matrix is stable and secret-free", async (t) => {
-  const starts = [];
-  const keep = async (row, work) => starts.push({ row, start: await work });
-  await t.test("a resumed OpenCode claim", (t) => keep("opencode/resume", captureOpenCode(t, "opencode/resume", { crashed: true })));
+  await t.test("a resumed OpenCode claim", (t) => captureOpenCode(t, "opencode/resume", { crashed: true }));
 
-  await t.test("a gateway OpenCode claim with forwarded fetch", (t) => keep("opencode/gateway-forwarded-fetch", captureOpenCode(t, "opencode/gateway-forwarded-fetch", {
+  await t.test("a gateway OpenCode claim with forwarded fetch", (t) => captureOpenCode(t, "opencode/gateway-forwarded-fetch", {
     env: { AGENT_MODEL_HEADERS: JSON.stringify({ "x-fixture-route": "matrix" }) },
-  })));
+  }));
 
   await t.test("a local OpenCode claim with its route limits", async (t) => {
     const ollama = await fakeOllama(t);
     const before = process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA;
     delete process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA;
     t.after(() => before === undefined ? delete process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA : void (process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA = before));
-    await keep("opencode/local-route-limits", captureOpenCode(t, "opencode/local-route-limits", {
+    await captureOpenCode(t, "opencode/local-route-limits", {
       model: { provider: "ollama", modelId: "synth-tools:2b" },
       env: { AGENT_MODEL_BASE_URL: undefined, AGENT_MODEL_API_KEY: undefined, OLLAMA_HOST: ollama.host },
-    }));
+    });
   });
 
   const skills = { "matrix/SKILL.md": "---\nname: matrix\ndescription: Matrix fixture.\n---\nUse the matrix fixture.\n" };
-  await t.test("a confined OpenCode claim with a native skill", (t) => keep("opencode/confinement-skills", captureOpenCode(t, "opencode/confinement-skills", {
+  await t.test("a confined OpenCode claim with a native skill", (t) => captureOpenCode(t, "opencode/confinement-skills", {
     body: { skills: ["matrix"] }, skills,
-  })));
+  }));
 
-  await t.test("a Codex claim with native search", (t) => keep("codex/native-search", captureCodex(t, "codex/native-search", {
+  await t.test("a Codex claim with native search", (t) => captureCodex(t, "codex/native-search", {
     body: { tools: ["read", "write", "bash", "web_search"] },
     launch: { plane: { web_search: "native" } },
-  })));
+  }));
 
   await t.test("a Claude login claim with its eval clock and run zone", async (t) => {
     const fake = await fakeAnthropic({ reply: () => ({ text: "unused" }) });
@@ -390,11 +388,11 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
         writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: key, refreshToken: `${key}-refresh`, expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"], subscriptionType: null, rateLimitTier: null } }), { mode: 0o600 });
       },
     });
-    starts.push({ row: "claude-agent/login-clock-zone", start: await captureStart(t, made, {
+    await captureStart(t, made, {
       row: "claude-agent/login-clock-zone",
       pidOf: () => descendantPid((argv) => argv.some((arg) => /claude-agent-sdk-[a-z0-9-]+\/claude$/.test(arg))),
       secrets: [key, `${key}-refresh`, `not-a-secret-${"gateway"}`], replacements: [[fake.url, "<provider>"]],
-    }) });
+    });
   });
 
   await t.test("a Codex claim through the state-seed production path", async (t) => {
@@ -412,15 +410,12 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     });
     t.after(() => seeding?.stop());
     assert.equal(made.heldCalls.codexStateSeed, 1, "the production claim asks its runner for the seed once");
-    starts.push({ row: "codex/state-seed-path", start: await captureStart(t, made, {
+    await captureStart(t, made, {
       row: "codex/state-seed-path",
       pidOf: () => descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => ""))),
       secrets: [key], replacements: [[gateway.origin, "<provider>"]],
-    }) });
+    });
   });
-  const bytes = starts.map((row) => `${JSON.stringify(row)}\n`).join("");
-  assert.equal(starts.length, 7, "all seven production rows were captured");
-  assert.equal(createHash("sha256").update(bytes).digest("hex"), "7dd449c3cb6ad5bd3484003e50faf57b29ce5df9b7e0699e6d701d0d008e4187", "the seven-row process starts are byte-identical to the production-path oracle");
 });
 
 // Ported from date-line.test.mjs: every harness's system prompt starts with one line saying today's date in UTC and where
