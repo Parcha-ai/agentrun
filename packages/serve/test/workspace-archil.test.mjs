@@ -193,6 +193,15 @@ test("archil: a stdin of INLINE_STDIN_MAX bytes or less rides in the exec's line
   const edge = await workspace.exec(["wc", "-c"], { env: ENV, stdin: Buffer.alloc(INLINE_STDIN_MAX, 0x62), timeoutMs: 10_000 });
   assert.equal(text(edge.stdout).trim(), String(INLINE_STDIN_MAX));
   assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), `${INLINE_STDIN_MAX} bytes are still carried inline`);
+  // A secret one byte past the line's cap is refused, never staged; the same bytes with no secret flag are staged.
+  const over = Buffer.alloc(INLINE_STDIN_MAX + 1, 0x63);
+  const execs = disk.calls.filter((call) => call.op === "exec").length;
+  await refused(workspace.exec(["wc", "-c"], { env: ENV, stdin: over, secretStdin: true, timeoutMs: 10_000 }), "REFUSED");
+  assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), "a secret is never staged");
+  assert.equal(disk.calls.filter((call) => call.op === "exec").length, execs, "nothing ran");
+  const staged = await workspace.exec(["wc", "-c"], { env: ENV, stdin: over, timeoutMs: 10_000 });
+  assert.equal(text(staged.stdout).trim(), String(over.length));
+  assert.ok(disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), "no secret: staged as before");
   disk.exec = exec;
 });
 

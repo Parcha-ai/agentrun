@@ -46,3 +46,12 @@ test("a small stdin is in the line alone: hex, decoded into the container's priv
   assert.match(line.split("\n").at(-1), /^rm -rf -- "\$d"$/, "so does the end");
   assert.throws(() => execLine({ ...job, stdinBytes: Buffer.alloc(INLINE_STDIN_MAX + 1) }, "MARK"), /at most/);
 });
+
+test("every exec the server hands a GitHub token header marks its stdin secret, so no Workspace ever stages it on a disk", () => {
+  const src = (name) => readFileSync(new URL(`../src/runner/${name}`, import.meta.url), "utf8");
+  for (const name of ["agent-repo.ts", "pr-checkout.ts"]) {
+    const calls = src(name).split("\n").filter((line) => /stdin: Buffer\.from\(`\$\{(got\.)?header\}/.test(line));
+    assert.ok(calls.length >= 2, `${name}: its token execs found (${calls.length})`);
+    for (const line of calls) assert.match(line, /secretStdin: true/, `${name}: ${line.trim().slice(0, 80)}`);
+  }
+});

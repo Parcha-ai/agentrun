@@ -815,6 +815,9 @@ class ArchilWorkspace implements Workspace {
         // A small stdin (a token's header) rides in the exec's line, never on the disk (archil-exec.ts INLINE_STDIN_MAX),
         // which other clients of the disk may read.
         const inline = options.stdin !== undefined && options.stdin.length <= INLINE_STDIN_MAX ? options.stdin : undefined;
+        if (options.secretStdin === true && options.stdin !== undefined && inline === undefined) {
+          throw new WorkspaceError("REFUSED", `a secret stdin rides in an Archil exec's line, which carries ${INLINE_STDIN_MAX} bytes at most: ${options.stdin.length} were given, and a secret is never staged on the disk`);
+        }
         if (options.stdin !== undefined && inline === undefined) {
           const stdin = options.stdin;
           await this.#settle("", () => this.#disk.putObject(files.in, stdin)).catch((error: unknown) => { throw this.#failed(error, "", "exec's stdin"); });

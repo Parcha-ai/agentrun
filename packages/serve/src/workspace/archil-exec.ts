@@ -16,8 +16,10 @@
 //   one; the file API makes none);
 // - takes a small stdin (INLINE_STDIN_MAX bytes at most: a token's header line, every secret this server hands an exec)
 //   from the line itself, written into the container's own private folder, never onto the disk, where any client that
-//   reads the disk could read it while the exec runs. A larger stdin comes from <out>/<name>.in, which the caller put
-//   there, because a call's command line has a length limit and stdin has none;
+//   reads the disk could read it while the exec runs. The line, and so that stdin, is in Archil's exec request (as the
+//   program's environment, `env -i -- NAME=value`, always was): what the vendor sees, accepted. A larger stdin comes
+//   from <out>/<name>.in, which the caller put there, because a call's command line has a length limit and stdin has
+//   none; a secret one (ExecOptions.secretStdin) is refused instead (archil.ts);
 // - runs the program as `env -i -- NAME=value… argv…` under GNU timeout, so nothing of the container's environment
 //   leaks in, in timeout's process group, which is killed when the program ends or at its deadline;
 // - drains stdout and stderr through FIFOs into <out>/<name>.out and <name>.err, keeping one byte past the cap of each
