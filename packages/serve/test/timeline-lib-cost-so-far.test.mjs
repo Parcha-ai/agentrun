@@ -65,6 +65,13 @@ test("an older request's answer leaves the newest request in flight until the tu
   assert.deepEqual(usageOf(entries), { usd: null, requests: 2, so_far_usd: 0.01, unpriced: 1 }, "settled: the newest request was cut");
 });
 
+test("a side request between generation starts and an answer does not close the newest generation request", () => {
+  const side = { request: "compaction" };
+  const entries = [user("go"), started(), custom(REQUEST_STARTED, side), custom(REQUEST_COST, { ...side, usd: 0.02 }), started(), priced("the older answer", 0.01)];
+  assert.deepEqual(usageOf(entries, false), { usd: 0.03, requests: 3 }, "live: the generation request is still in flight");
+  assert.deepEqual(usageOf(entries), { usd: null, requests: 3, so_far_usd: 0.03, unpriced: 1 }, "settled: the generation request was cut");
+});
+
 test("a cost still pending is not priced until its late cost comes; then the cost is known", () => {
   const pending = [user("go"), started(), priced("one", 0.01), started(), noPrice("early"), custom(REQUEST_COST_PENDING, { request: 2 })];
   assert.deepEqual(usageOf(pending), { usd: null, requests: 2, so_far_usd: 0.01, unpriced: 1 });
