@@ -23,12 +23,14 @@ import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, IMAGE_WALK_MS, JOB, MAX_AGE_DAYS, MAX_KEY, MAX_NAME, MAX_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
+import { MAX_IGNORE, MAX_PUSH_BYTES } from "./computers-push.js";
 import { uuidv7Ms } from "./ids.js";
 import { codeTools } from "./mcp-code.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
 import { isTerminalStatus } from "./run-status.js";
 import { isObject, type Json } from "./validate.js";
+import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 /** The longest computers_call asks the computer to wait, under the 60 s a stock Claude Code cuts a silent tool call at:
  *  an exec.run's timeoutMs (and its default: the computer refuses an exec.run without one), a process.wait's, the timed
@@ -40,7 +42,7 @@ const KILL_GRACE_S = 2;
 const ended = (status: unknown): boolean => typeof status === "string" && isTerminalStatus(status);
 
 export const COMPUTER_INSTRUCTIONS =
-  "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_exec runs a long command in the background, the computer held while it runs; computers_port opens a port a program on it listens on (a model server) to clients elsewhere, through the provider's own tunnel and guarded by its token; computers_release lets it go. computers_code runs a script over all of them in one tool call (start, fan commands out with Promise.all, release, return a summary); computers_search shows the typed API it calls, with each tool's full docs. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
+  "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_exec runs a long command in the background, the computer held while it runs; computers_push unpacks a tar of your code into a folder on it (skipped when the files are the same as last time); computers_port opens a port a program on it listens on (a model server) to clients elsewhere, through the provider's own tunnel and guarded by its token; computers_release lets it go. A sandbox's volumes (computers_start) are named volumes that outlive it: computers_volumes lists them, computers_volume_delete deletes one. computers_code runs a script over all of them in one tool call (start, fan commands out with Promise.all, release, return a summary); computers_search shows the typed API it calls, with each tool's full docs. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
 
 const KIND = { type: "string", enum: [...HELD_KINDS], description: "sandbox (a Linux machine with a shell and files), desktop (a screen, a pointer and keys) or phone." };
 const PREFER = { type: "string", enum: [...PREFERS], description: "fast (default): least boot time, then least round trip. cheap: least price an hour, then least boot time." };
@@ -72,6 +74,7 @@ const SIZE = { type: "string", minLength: 1, description: "Optional, a sandbox's
 const CPUS = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least CPUs it has. A provider that sizes each computer as asked (sizes.range) gives that many, with gpu too; one with named sizes gives the smallest that holds it (and memory_gb); a GPU computer whose provider fixes its size (sizes.gpus per_gpu) has that size; one whose sizes can't hold it is skipped saying why. The answer's size is what was given, and the computer's programs read it in ${SIZE_FILE} (JSON, the answer's size_file) and commands as AGENTRUN_CPUS (computers_exec's, and computers_call's exec.run and process.start): inside a Modal sandbox nproc counts physical cores (2 CPUs each), so 8 CPUs reads 4.` };
 const MEMORY_GB = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least memory it has, in GB, picked as cpus is. Its programs read it in ${SIZE_FILE} and its commands as AGENTRUN_MEMORY_MB (computers_exec's, and computers_call's exec.run and process.start): inside a Modal sandbox free and /proc/meminfo show less than this (gVisor reads out a smaller request); the limit asked is what its programs get.` };
 const NEEDS = { gpu: GPU, image: IMAGE, isolation: ISOLATION, size: SIZE, cpus: CPUS, memory_gb: MEMORY_GB };
+const VOLUMES = { type: "object", additionalProperties: { type: "string", maxLength: MAX_ASKED_NAME }, description: `Optional, a sandbox's alone: named volumes to mount, by absolute path ({"/data": "my-cache"}), each name ${MAX_ASKED_NAME} characters at most. Each is made on the provider where missing and outlives the computer: a computer started later with the same name reads what this one wrote. Only providers that keep named volumes are picked, no other provider is tried when the first can't start it, and a name used before pins the start to its provider. computers_volumes lists them; computers_volume_delete deletes one.` };
 /** The size arguments, which the routes take under the same names. */
 const SIZE_ARGS = ["size", "cpus", "memory_gb"];
 
@@ -130,19 +133,22 @@ async function providersRun(args: Json, context: Context): Promise<Json> {
 /** The query parameters of GET /computers/providers that are a tool argument of another name. */
 const PROVIDERS_NAMES = { gpu_type: "gpu", gpu_count: "gpu" };
 /** The body fields of POST /computers/held that are a tool argument of another name. */
-const START_NAMES = { hold_minutes: "minutes", "limits.max_seconds": "max_seconds", "needs.gpu": "gpu", "needs.image": "image", "needs.isolation": "isolation", "needs.size": "size", "needs.cpus": "cpus", "needs.memory_gb": "memory_gb" };
+const START_NAMES = { hold_minutes: "minutes", "limits.max_seconds": "max_seconds", "needs.gpu": "gpu", "needs.image": "image", "needs.isolation": "isolation", "needs.size": "size", "needs.cpus": "cpus", "needs.memory_gb": "memory_gb", "needs.volumes": "volumes" };
 
-/** GET /computers/providers for a tool's arguments: its needs as the query's parameters. */
+/** GET /computers/providers for a tool's arguments: its needs as the query's parameters, volumes (computers_start's map)
+ *  as volumes=true when it names one. */
 export function providersCall(args: Json): Call {
   const gpu = gpuOf(args);
-  return { method: "GET", path: "/computers/providers", query: { ...pick(args, ["kind", "prefer", "region", "image", "isolation", ...SIZE_ARGS]), ...(gpu ? { gpu_type: gpu.type ?? "", gpu_count: gpu.count ?? "" } : {}) } };
+  const volumes = args.volumes;
+  if (volumes !== undefined && !(isObject(volumes) && Object.values(volumes).every((name) => typeof name === "string"))) throw new ArgumentError("volumes", "wrong_type", `volumes is computers_start's map of named volumes by path, {"/data": "my-cache"}: only providers that keep named volumes are listed`);
+  return { method: "GET", path: "/computers/providers", query: { ...pick(args, ["kind", "prefer", "region", "image", "isolation", ...SIZE_ARGS]), ...(gpu ? { gpu_type: gpu.type ?? "", gpu_count: gpu.count ?? "" } : {}), ...(isObject(volumes) && Object.keys(volumes).length ? { volumes: "true" } : {}) } };
 }
 
 /** POST /computers/held for a tool's arguments: its needs under `needs`, its minutes as `hold_minutes`, its max_seconds
  *  as `limits.max_seconds`, its idempotency_key as the Idempotency-Key. It waits until the computer is up. */
 export function startCall(args: Json): Call {
   const gpu = gpuOf(args);
-  const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation", ...SIZE_ARGS]) };
+  const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation", ...SIZE_ARGS, "volumes"]) };
   const headers = keyHeader(args, MAX_KEY);
   return {
     method: "POST", path: "/computers/held",
@@ -564,21 +570,48 @@ export const EXEC_TASKS: TaskKind = {
 const execPoll = (computerId: string, processId: string): string =>
   `It runs in the background, and the computer stays held while it does. Wait for its end with computers_call {id: "${computerId}", method: "process.wait", params: {id: "${processId}", timeoutMs: ${WAIT_MS}}}, again while it answers running: true; exitCode and signal once it ended. Keep timeoutMs under your client's cut for a tool call that answers nothing meanwhile (Claude Code's is 60 s unless MCP_TOOL_TIMEOUT raises it). Read its output with process.read {id: "${processId}", stream: "stdout" or "stderr", offset} from offset 0, then each answer's nextOffset. Stop it with process.signal {id: "${processId}", signal: "TERM" or "KILL"}.`;
 
+/** Downloads a push's archive from `url`: https only, from a public host (pi-browser's guard: no private address, at
+ *  every redirect too), up to MAX_PUSH_BYTES. */
+export type Download = (url: string, signal: AbortSignal | undefined) => Promise<Uint8Array>;
+const publicArchive: Download = async (url, signal) => {
+  const { publicDownload } = await import("@parcha/pi-browser");
+  const file = await publicDownload(url, { httpsOnly: true, maxBytes: MAX_PUSH_BYTES, ...(signal ? { signal } : {}) });
+  if (!file.bytes) throw new ArgumentError("url", "wrong_type", `url answered ${file.status}, not the archive`);
+  return file.bytes;
+};
+
+/** computers_push's archive: tar_base64's bytes, or url's downloaded (one of the two). */
+async function archiveOf(args: Json, download: Download, signal: AbortSignal | undefined): Promise<Buffer> {
+  const { tar_base64: given, url } = args;
+  if ((given === undefined) === (url === undefined)) throw new ArgumentError(given === undefined ? "tar_base64" : "url", given === undefined ? "missing" : "wrong_type", "give the archive as tar_base64 or as url, one of the two");
+  if (given !== undefined) {
+    if (typeof given !== "string" || given === "" || !/^[A-Za-z0-9+/]*={0,2}$/.test(given)) throw new ArgumentError("tar_base64", "wrong_type", "tar_base64 is the archive's bytes in base64");
+    return Buffer.from(given, "base64");
+  }
+  if (typeof url !== "string" || !url.startsWith("https://")) throw new ArgumentError("url", "wrong_type", "url is an https address");
+  try {
+    return Buffer.from(await download(url, signal));
+  } catch (error) {
+    if (error instanceof ArgumentError) throw error;
+    throw new ArgumentError("url", "wrong_type", `the archive at url was not downloaded: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 /** The computer tools: each over its held computers' route, then computers_search and computers_code over those
- *  (mcp-code.ts). */
-export function computerTools(): Tool[] {
-  const calls = routeTools();
+ *  (mcp-code.ts). `download`: computers_push's url (a test's own). */
+export function computerTools(download: Download = publicArchive): Tool[] {
+  const calls = routeTools(download);
   return [...calls, ...codeTools(calls)];
 }
 
 /** The tools that are each a held computers' route: what a computers_code script calls as `computers.<name>`. */
-function routeTools(): Tool[] {
+function routeTools(download: Download): Tool[] {
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
       description: "Which providers can give a computer of kind here, best first, each with its measured boot time, round trip and price and what it offers (isolation, GPUs, images, sizes, ports); why each other one can't; and unconfigured, the ones whose keys this server lacks. gpu, image, isolation, size or cpus/memory_gb keep only the providers that give them.",
       docs: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers/providers, ranked by measured boot time, round trip and price). A provider can when its keys (and its daemon or program) are here: the computer mounts nothing of this server, so a vendor's sandbox can on any server. With gpu, image, isolation or a size (a sandbox's or a desktop's: size by name, or cpus and memory_gb at least), only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation, its sizes). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone); sizes, its catalog for a sandbox or a desktop ({range, types, gpus, unsized}: range, the CPUs and GB it sizes each computer in as asked; types, its named sizes {name, via, cpus, memory_gb, disk_gb?}; gpus, each GPU type {type, max, per_gpu} with what comes with one GPU where the provider fixes it, null where the range sizes it; unsized, why it takes no size asked; null for another kind) and size, the one this computer gets ({via, name?, cpus?, memory_gb?, disk_gb?}; null where none is known); ports, "provider_token" where computers_port opens a port of its computers through the provider's own tunnel, guarded by the provider's token, null for none. A provider whose keys this server has not saved is not among skipped but named in unconfigured. With kind, the answer is {kind, picks, skipped, unconfigured}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
-      inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS } },
+      inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS, volumes: { ...VOLUMES, description: `Optional: the volumes you'll pass computers_start ({"/data": "my-cache"}); with one, only providers that keep named volumes are listed. Each pick's volumes says how, null for none.` } } },
       run: providersRun,
     },
     {
@@ -592,6 +625,7 @@ function routeTools(): Tool[] {
           provider: { type: "string", description: "auto (default): the best provider here for what is needed; or a provider's id from computers_providers." },
           ...NEEDS,
           image: START_IMAGE,
+          volumes: VOLUMES,
           prefer: PREFER,
           region: REGION,
           minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `Optional: how long the computer waits with no call, and no process you started with process.start running, before it is let go (default ${HOLD_MINUTES}).` },
@@ -658,6 +692,44 @@ function routeTools(): Tool[] {
         return { resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt: createdAt, ttlMs: null, pollIntervalMs: TASK_POLL_MS };
       },
       late: (args) => `The command may have started: read the computer's processes with computers_call {id: ${JSON.stringify(String(args.id ?? ""))}, method: "process.list"} before you start it again.`,
+    },
+    {
+      name: "computers_push", title: "Push files onto a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      description: `Unpacks a tar archive (gzip or not) into the folder \`to\` on the computer, made where missing (POST /v2/computers/held/{id}/push, through the computer's tar.push), and answers {id, to, files_hash, files, bytes, unchanged, entries}. This server runs the tool, not your machine, so the archive comes as its bytes or from where this server can fetch it: tar_base64, a small archive's bytes in base64 (an MCP request is 1 MiB at most: about 700 KiB of archive); or url, an https address on a public host this server downloads it from (a presigned object-store link: up to ${MAX_PUSH_BYTES >> 20} MiB). A folder of yours bigger than you'd put in a tool call: archive it and send it to the route yourself (curl --data-binary @code.tar.gz '<server>/v2/computers/held/{id}/push?to=/home/user/app'). ignore leaves names out (node_modules, *.pyc, docs/**; a folder matched leaves out all in it). files_hash is a sha256 over the paths, permission bits and bytes pushed: a push whose hash is the last one's into the same \`to\` answers unchanged: true and sends nothing, unless force. A push adds and replaces files; it deletes none.`,
+      inputSchema: {
+        type: "object", required: ["id", "to"],
+        properties: {
+          id: { type: "string", description: "The computer's id, from computers_start." },
+          to: { type: "string", description: "The folder on the computer it unpacks into: an absolute path, made where missing." },
+          tar_base64: { type: "string", description: "The archive's bytes in base64 (a tar, or a tar.gz). Not with url." },
+          url: { type: "string", description: "An https address on a public host this server downloads the archive from. Not with tar_base64." },
+          ignore: { type: "array", items: { type: "string", minLength: 1 }, maxItems: MAX_IGNORE, description: "Optional: name patterns left out (* within one part, ** across parts, ? one character)." },
+          force: { type: "boolean", description: "Optional: push even when files_hash is the last push's." },
+        },
+      },
+      run: async (args, context) => {
+        const computerId = text(args, "id");
+        const to = text(args, "to");
+        const bytes = await archiveOf(args, download, context.signal);
+        if (args.ignore !== undefined && (!Array.isArray(args.ignore) || !args.ignore.every((one) => typeof one === "string" && one !== "" && !one.includes(",")))) throw new ArgumentError("ignore", "wrong_type", "ignore is a list of name patterns, none with a comma");
+        if (args.force !== undefined && typeof args.force !== "boolean") throw new ArgumentError("force", "wrong_type", "force is true or false");
+        const query = { to, ...(args.ignore === undefined || args.ignore.length === 0 ? {} : { ignore: args.ignore.join(",") }),...(args.force === true ? { force: "true" } : {}) };
+        return resultOf(await context.call({ method: "POST", path: `/computers/held/${id(computerId)}/push`, query, raw: bytes, headers: { "content-type": "application/octet-stream" } }));
+      },
+      late: (args) => `The push may still land: read what is in ${JSON.stringify(String(args.to ?? ""))} with computers_call {id: ${JSON.stringify(String(args.id ?? ""))}, method: "files.list"}; a push of the same files again answers unchanged once one landed whole.`,
+    },
+    {
+      name: "computers_volumes", title: "List named volumes", annotations: READ,
+      description: "The named volumes computers_start's volumes made or mounted here (GET /v2/computers/volumes): each one's name, provider, size_bytes (null where the provider reads none back), created_at, and mounted_by, the computers not ended that mount it. A volume outlives its computers: delete it with computers_volume_delete once its files are no longer needed.",
+      inputSchema: { type: "object", properties: {} },
+      run: async (_args, context) => resultOf(await context.call({ method: "GET", path: "/computers/volumes" })),
+    },
+    {
+      name: "computers_volume_delete", title: "Delete a named volume", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      description: "Deletes a named volume and every file in it on its provider (DELETE /v2/computers/volumes/{name}); it can't be undone. Refused (409 volume_in_use, details.ids) while a computer not ended mounts it: release that computer first.",
+      inputSchema: { type: "object", required: ["name"], properties: { name: { type: "string", maxLength: MAX_ASKED_NAME, description: "The volume's name, as computers_volumes lists it." } } },
+      run: async (args, context) => resultOf(await context.call({ method: "DELETE", path: `/computers/volumes/${id(text(args, "name"))}` })),
+      late: () => "Its delete may have landed: read computers_volumes, which no longer lists it once it is deleted.",
     },
     {
       name: "computers_port", title: "Open a port of a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },

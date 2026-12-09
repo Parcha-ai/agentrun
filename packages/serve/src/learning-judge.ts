@@ -28,6 +28,9 @@
 //   - a runner beside the server, in its process, asks the server's judge directly (besideLearningJudge);
 //   - a runner apart writes the ask as a settings row (LEARNING_ASK_PREFIX) and waits for its answer there, which the
 //     server's relay (startLearningRelay) writes once the host answered.
+// The same relay carries the email hook's sends (email-hook.ts), kind `email_send`, to that hook's own URL under its own
+// secret: a run's email_send on a server with an email hook is put to the relay by emailSendOf, as a tool check is, and
+// its answer (sent, refused, or not delivered) is the call's.
 // Approval asks are not that path: they are a run's parked calls, refused once the run is final (as it is at its learning
 // end), shown in its owner's queue and answered by a person, and their answer is an approval.
 //
@@ -40,6 +43,7 @@ import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
 import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
+import { EMAIL_SEND_MS, sendToEmailHost } from "./email-hook.js";
 import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
 import type { Settings } from "./store/index.js";
 
@@ -65,7 +69,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", learning_served: "keep" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", learning_served: "keep", email_send: "sent" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -88,17 +92,22 @@ export type ServedItem =
 /** What the host is asked before run `run_id` of agent `agent_id` is given what its agent learned: every item at once,
  *  and the run's labels, as its start gave them. */
 export type ServedQuestion = { readonly kind: "learning_served"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly items: readonly ServedItem[] };
-/** Any question the host is asked: a learning end's, a tool check's, or what a run is about to be given. */
-export type HostQuestion = LearningQuestion | ToolCheckQuestion | ServedQuestion;
+/** One email_send call of run `run_id` of agent `agent_id`, put to the email hook's host (email-hook.ts): its recipients,
+ *  subject and text as the model made the call, and the Message-ID it answers (`in_reply_to`, null for none). */
+export type EmailSendQuestion = { readonly kind: "email_send"; readonly agent_id: string; readonly run_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
+/** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, or a send. */
+export type HostQuestion = LearningQuestion | ToolCheckQuestion | ServedQuestion | EmailSendQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
+export type EmailSendAsk = EmailSendQuestion & { readonly event_id: string };
 
-/** The host's answer: yes (`keep`: the learned text kept, the call run; to a `learning_served` ask, an answer in its
- *  shape, its verdict on each item it named in `items`); refused (`category`, the host's name for why, when it gave one
- *  in CATEGORY's shape; `message`, its words for it, on one line); or unjudged, in words that say why (no hook, a status,
- *  no answer in time). */
-export type HostVerdict = { readonly keep: true; readonly items?: readonly ItemVerdict[] } | { readonly refused: true; readonly category?: string; readonly message?: string } | { readonly unjudged: string };
+/** The host's answer: yes (`keep`: the learned text kept, the call run, the mail sent; to a `learning_served` ask, an
+ *  answer in its shape, its verdict on each item it named in `items`; to an `email_send` ask, the sent message's
+ *  `message_id`, the host's, when it gave one); refused (`category`, the host's name for why, when it gave one in CATEGORY's shape; `message`, its words for
+ *  it, on one line; `fix`, an `email_send` host's words for what would send it); or unjudged, in words that say why (no
+ *  hook, a status, no answer in time). */
+export type HostVerdict = { readonly keep: true; readonly items?: readonly ItemVerdict[]; readonly message_id?: string } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string } | { readonly unjudged: string };
 /** The host's verdict on one item of a `learning_served` ask, by its id. */
 export type ItemVerdict = { readonly id: string; readonly verdict: "keep" | "refuse" };
 export type LearningVerdict = HostVerdict;
@@ -107,8 +116,9 @@ export type LearningVerdict = HostVerdict;
  *  was). Never throws: a failure is unjudged. */
 export type LearningJudge = (question: LearningQuestion) => Promise<LearningVerdict | undefined>;
 
-/** Whether this server judges (`judged`: API-only) and whether it has a hook to ask (`relay`). */
-export type LearningJudgeRow = { readonly judged: boolean; readonly relay: boolean };
+/** Whether this server judges (`judged`: API-only), whether it has a hook to ask (`relay`), and whether it sends its runs'
+ *  mail through an email hook (`email`; absent on a row from before it: no). */
+export type LearningJudgeRow = { readonly judged: boolean; readonly relay: boolean; readonly email?: boolean };
 
 /** What capabilities.learning says of what this server keeps of what its agents learn (learningKeptOf). */
 export type LearningKept = { readonly kept: boolean; readonly judged_by: "host" | null; readonly not_kept?: "no_launch_hook" };
@@ -121,7 +131,7 @@ export const learningKeptOf = (apiOnly: boolean, hooked: boolean): LearningKept 
 
 /** Writes whether this server judges what its agents learn: at its start, before any runner reads it. */
 export async function writeLearningJudge(settings: Pick<Settings, "put">, row: LearningJudgeRow): Promise<void> {
-  await settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: row.judged, relay: row.relay });
+  await settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: row.judged, relay: row.relay, ...(row.email ? { email: true } : {}) });
 }
 
 /** The row as the store says now: undefined when there is none (a server from before it: nothing judged); `unreadable`
@@ -134,9 +144,9 @@ export async function readLearningJudge(settings: Pick<Settings, "get">): Promis
     return "unreadable";
   }
   if (value === undefined) return undefined;
-  const row = value as { judged?: unknown; relay?: unknown } | null;
+  const row = value as { judged?: unknown; relay?: unknown; email?: unknown } | null;
   if (typeof row !== "object" || row === null || typeof row.judged !== "boolean" || typeof row.relay !== "boolean") return "unreadable";
-  return { judged: row.judged, relay: row.relay };
+  return { judged: row.judged, relay: row.relay, ...(row.email === true ? { email: true } : {}) };
 }
 
 const LONE_SURROGATES = new RegExp(LONE_SURROGATE.source, "gu");
@@ -149,10 +159,11 @@ export function hostWordsOf(value: unknown): string | undefined {
   return characters.length === 0 ? undefined : characters.length > MAX_HOST_WORDS ? `${characters.slice(0, MAX_HOST_WORDS - 1).join("")}…` : line;
 }
 
-/** A refusal's `category` and `message` as the host gave them, each left out when it is not in its shape. */
-function refusedOf(one: { category?: unknown; message?: unknown }): HostVerdict {
+/** A refusal's `category`, `message` and `fix` as the host gave them, each left out when it is not in its shape. */
+function refusedOf(one: { category?: unknown; message?: unknown; fix?: unknown }): HostVerdict {
   const message = hostWordsOf(one.message);
-  return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}), ...(message === undefined ? {} : { message }) };
+  const fix = hostWordsOf(one.fix);
+  return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}), ...(message === undefined ? {} : { message }), ...(fix === undefined ? {} : { fix }) };
 }
 
 /** The verdicts of a `learning_served` answer, each item's first, in its shape (an id, and keep or refuse); any other
@@ -172,10 +183,11 @@ function itemVerdictsOf(value: unknown): ItemVerdict[] | undefined {
 /** A verdict as a row or an answer holds it, or undefined when it is none. */
 export function verdictOf(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const one = value as { keep?: unknown; refused?: unknown; category?: unknown; message?: unknown; unjudged?: unknown; items?: unknown };
+  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown };
   if (one.keep === true) {
     const items = itemVerdictsOf(one.items);
-    return items ? { keep: true, items } : { keep: true };
+    if (items) return { keep: true, items };
+    return typeof one.message_id === "string" && one.message_id ? { keep: true, message_id: one.message_id } : { keep: true };
   }
   if (one.refused === true) return refusedOf(one);
   if (typeof one.unjudged === "string") return { unjudged: one.unjudged.slice(0, 300) };
@@ -248,6 +260,8 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const key = `${LEARNING_ASK_PREFIX}${ask.event_id}`;
+  // The bound as words say it: the whole ask's, from now.
+  const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
   const asked: AskRow = { v: 1, state: "asked", until, ask };
   try {
     if ((await settings.putIfAbsent(key, asked, { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX })) === undefined) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
@@ -259,7 +273,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
     const row = askRowOf(value);
     if (row?.state !== "answered") return undefined;
     await settings.removeIf(key, value).catch(() => undefined);
-    if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
+    if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${bound}` };
     return verdictOf(row.verdict) ?? { unjudged: "the relay's answer could not be read" };
   };
   while (now() < until) {
@@ -275,14 +289,21 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   const late = await answered(last);
   if (late) return late;
   if (last !== undefined) await settings.removeIf(key, last).catch(() => undefined);
-  return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
+  return { unjudged: `the host did not answer within ${bound}` };
 }
 
+/** `ask` put to its host: a send to the email hook's (`emailHook`), any other to the launch hook's (`hook`); unjudged
+ *  where the server has no hook for it. Never throws. */
+const hostAnswer = (hooks: { readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined }, ask: HostAsk, until: number, stop?: AbortSignal, now?: () => number): Promise<HostVerdict> => {
+  if (ask.kind === "email_send") return hooks.emailHook ? sendToEmailHost(hooks.emailHook, ask, until, stop, now) : Promise.resolve({ unjudged: "this server has no email hook to send mail with" });
+  return hooks.hook ? askHost(hooks.hook, ask, until, stop, now) : Promise.resolve({ unjudged: "this server has no launch hook to ask" });
+};
+
 /** The server's relay: every `pollMs` it reads the asks waiting, takes each one still in its bound (one relay, by compare
- *  and set), asks `hook`, and writes the verdict on its row; an ask its runner never took back is removed
- *  LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the next poll; close() stops it and cuts
- *  the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+ *  and set), asks its host (`hook`, or for a send `emailHook`: hostAnswer), and writes the verdict on its row; an ask its
+ *  runner never took back is removed LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the
+ *  next poll; close() stops it and cuts the asks in flight. */
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
   const inFlight = new Set<Promise<void>>();
@@ -290,7 +311,7 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
   let tick: Promise<void> = Promise.resolve();
   let failing = false;
   const answer = async (key: string, taken: AskRow): Promise<void> => {
-    const verdict = await askHost(deps.hook, taken.ask, taken.until, stopped.signal, now);
+    const verdict = await hostAnswer(deps, taken.ask, taken.until, stopped.signal, now);
     // Its runner took it back past its bound: the verdict lands nowhere. One written past it is read as unjudged.
     await deps.settings.replaceIf(key, taken, { ...taken, state: "answered", verdict, answeredAt: now() }).catch(() => false);
   };
@@ -349,10 +370,11 @@ const dataKey = (data: string): string => {
   }
 };
 
-/** Sets the judge runners beside a server on `data` ask in its process (the server's hook); answers its removal. */
-export function besideLearningJudge(data: string, hook: LaunchHook): () => void {
+/** Sets the judge runners beside a server on `data` ask in its process (the server's hooks: its launch hook, and for a
+ *  send its email hook); answers its removal. */
+export function besideLearningJudge(data: string, hook: LaunchHook | undefined, emailHook?: LaunchHook): () => void {
   const key = dataKey(data);
-  const judge = (ask: HostAsk, until: number) => askHost(hook, ask, until);
+  const judge = (ask: HostAsk, until: number) => hostAnswer({ hook, emailHook }, ask, until);
   beside.set(key, judge);
   return () => {
     if (beside.get(key) === judge) beside.delete(key);
@@ -373,9 +395,10 @@ export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" |
   };
 }
 
-/** `ask` put to the server's host: in this process when the runner is beside it, else through the store. */
-const asked = (settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, data: string, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }): Promise<HostVerdict> => {
-  const here = beside.get(dataKey(data));
+/** `ask` put to the server's host: in this process when the runner is beside it, else through the store (always, with no
+ *  `data` to find it by). */
+const asked = (settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, data: string | undefined, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }): Promise<HostVerdict> => {
+  const here = data === undefined ? undefined : beside.get(dataKey(data));
   return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
 };
 
@@ -418,3 +441,30 @@ export function servedCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "
 /** Run `run`'s check of its calls, each by the settings key it is asked as and its arguments, put to `check`. */
 export const runToolCheck = (check: ToolCheck, run: { readonly agentId: string; readonly runId: string; readonly labels: Readonly<Record<string, string>> }) => (tool: string, args: unknown): Promise<HostVerdict> =>
   check({ kind: "tool_check", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, tool, arguments: args });
+
+/** Sends one email_send call through the server's email hook (email-hook.ts). Never throws: a failure, or a server with no
+ *  email hook (or a row that can't be read), is unjudged, and an unjudged send did not go. */
+export type EmailSend = (question: EmailSendQuestion, eventId: string) => Promise<HostVerdict>;
+
+/** Where the server on this store sends its runs' mail, by its row read now: `host`, through its email hook; `account`,
+ *  over its own account (no hook, or a row from before it); `unknown`, the row can't be read, which sends nothing: a
+ *  send that may be the host's to check never goes another way. */
+export type EmailMode = "host" | "account" | "unknown";
+export async function emailModeOf(settings: Pick<Settings, "get">): Promise<EmailMode> {
+  const row = await readLearningJudge(settings).catch(() => "unreadable" as const);
+  if (row === "unreadable") return "unknown";
+  return row?.email === true ? "host" : "account";
+}
+
+/** The send a run's email_send on `data` makes, by the server's row read at each send: the server's email hook's host,
+ *  in this process when the runner is beside it, else through the store (always, with no `data`). `eventId`: the call's
+ *  own (`<run_id>:<call id>`), its webhook-id, the same on a retry, so the host sends it once. */
+export function emailSendOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): EmailSend {
+  const now = clock.now ?? Date.now;
+  return async (question, eventId) => {
+    const row = await readLearningJudge(settings);
+    if (row === "unreadable") return { unjudged: "whether this server sends mail through its host could not be read" };
+    if (row === undefined || row.email !== true) return { unjudged: "this server has no email hook to send mail with" };
+    return asked(settings, data, { ...question, event_id: eventId }, now() + EMAIL_SEND_MS, clock);
+  };
+}

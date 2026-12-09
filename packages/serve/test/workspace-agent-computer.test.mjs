@@ -14,7 +14,7 @@ import { after, test } from "node:test";
 import { ownerLabels, readBackOf } from "@parcha/agentrun-computer";
 import { computerIssues } from "../dist/computer-setting.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { holdAgentComputer } from "../dist/workspace/agent-computer.js";
+import { deleteUnderHold, holdAgentComputer } from "../dist/workspace/agent-computer.js";
 import { agentComputerOf, agentComputerView, computerForClaim, localWorkspace, ownerGoneOf, reconcileAgentComputer, serverIdOf, sweepServerComputers } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -56,9 +56,13 @@ function memoryStore(setting = PERSISTENT) {
     settings: {
       get: async (key) => rows.get(key),
       put: async (key, value) => void rows.set(key, structuredClone(value)),
-      async moveAgentComputerRecord(agent, expected, value) {
+      agentComputerRecordText: async (agent) => JSON.stringify(rows.get(`agent_computer:${agent}`)),
+      async moveAgentComputerRecord(agent, expected, change) {
         if (JSON.stringify(rows.get(`agent_computer_hold:${agent}`)) !== expected) return false;
-        await this.put(`agent_computer:${agent}`, value);
+        const key = `agent_computer:${agent}`;
+        if (change.kind !== "publish" && JSON.stringify(rows.get(key)) !== change.expected) return false;
+        if (change.kind === "remove") return rows.delete(key);
+        await this.put(key, change.value);
         return true;
       },
       putIfAbsent: async (key, value) => (rows.has(key) ? rows.get(key) : (rows.set(key, structuredClone(value)), value)),
@@ -397,7 +401,8 @@ async function publishFixture(t) {
   const reader = await raw(file);
   t.after(() => reader.close());
   const read = (key = RECORD_KEY) => reader.get("SELECT value, updated_at FROM settings WHERE key = ?", key);
-  return { ...await setup(PERSISTENT, KEYS, store), other, clock, read };
+  const replaceRecordText = (value) => reader.run("UPDATE settings SET value = ? WHERE key = ?", value, RECORD_KEY);
+  return { ...await setup(PERSISTENT, KEYS, store), other, clock, read, replaceRecordText };
 }
 
 function gate() {
@@ -428,7 +433,7 @@ for (const [name, attach, epoch, publish] of [
   const pending = gate();
   const move = store.settings.moveAgentComputerRecord;
   t.mock.method(store.settings, "moveAgentComputerRecord", async (...args) => {
-    if (args[0] === "agent-1" && args[2].state === "held") await pending.pause();
+    if (args[0] === "agent-1" && args[2].kind === "publish" && args[2].value.state === "held") await pending.pause();
     return move(...args);
   });
   const attempt = claim("run-1").then((answer) => ({ answer }), (error) => ({ error }));
@@ -629,6 +634,120 @@ test("a record written while a delete was under way (a replacement) is never era
     assert.deepEqual(done, outcome === "deleted" ? { deleted: "computer-c-1" } : { failed: "Orgo answered 503" }, outcome);
     assert.deepEqual(store.rows.get("agent_computer:agent-1"), replacement, outcome);
   }
+});
+
+test("failed launch cleanup preserves a successor's record of the same machine", { timeout: 15_000 }, async (t) => {
+  const { other, claim, provider, read } = await publishFixture(t);
+  const paused = gate();
+  t.mock.method(provider, "connect", async () => ({ ok: false, error: { code: "vendor", message: "could not connect" } }));
+  const release = provider.release;
+  t.mock.method(provider, "release", async (...args) => {
+    const result = await release(...args);
+    if (args[1] === "delete") await paused.pause();
+    return result;
+  });
+  const failed = assert.rejects(claim("run-1"), /Orgo could not start a desktop computer/);
+  try {
+    await Promise.race([paused.entered, failed.then(() => { throw new Error("launch cleanup did not wait"); })]);
+    await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    await other.settings.put(RECORD_KEY, nextRecord("c-1"));
+    const record = await read();
+    const hold = await read(HOLD_KEY);
+    paused.resume();
+    await failed;
+    assert.deepEqual(await read(), record, "failed launch cleanup preserves the successor's exact record");
+    assert.deepEqual(await read(HOLD_KEY), hold);
+  } finally {
+    paused.resume();
+    await failed;
+  }
+});
+
+for (const [name, janitor, moved, succeeded] of [
+  ["janitor completion preserves a same-machine record under a different hold", true, true, true],
+  ["janitor completion compares the record from before the provider call", true, false, true],
+  ["reconcile completion cannot remove a record after the hold moves", false, true, true],
+  ["reconcile failure cannot update a record after the hold moves", false, true, false],
+  ["reconcile completion preserves a replacement under its still-current hold", false, false, true],
+  ["reconcile failure preserves a replacement under its still-current hold", false, false, false],
+]) test(name, { timeout: 15_000 }, async (t) => {
+  const { store, other, claim, clock, read } = await publishFixture(t);
+  t.mock.method(Date, "now", () => clock.now);
+  await (await claim("run-1")).release();
+  await store.agents.archive("agent-1", true);
+  const paused = gate();
+  const release = async () => {
+    await paused.pause();
+    return succeeded ? { ok: true, value: undefined } : { ok: false, error: { code: "vendor", message: "provider unavailable" } };
+  };
+  const deletion = janitor
+    ? deleteUnderHold(store, "agent-1", "c-1", async () => true, release)
+    : reconcileAgentComputer(store, "agent-1", async () => ({ release }));
+  try {
+    await Promise.race([paused.entered, deletion.then(() => { throw new Error("provider delete did not wait"); })]);
+    if (moved) {
+      clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
+      await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    }
+    if (janitor || !moved) await other.settings.put(RECORD_KEY, nextRecord("c-1"));
+    const record = await read();
+    const hold = await read(HOLD_KEY);
+    paused.resume();
+    await deletion;
+    assert.deepEqual(await read(), record, "delete bookkeeping leaves the exact record after a crossing");
+    if (moved) assert.deepEqual(await read(HOLD_KEY), hold);
+  } finally {
+    paused.resume();
+    await deletion;
+  }
+});
+
+for (const [name, detach, moved] of [
+  ["reconcile cannot mark deleting after its janitor hold moves", false, true],
+  ["reconcile cannot mark deleting after its releasing hold moves", true, true],
+  ["reconcile cannot mark a byte-changed record deleting under its still-current hold", false, false],
+]) test(name, { timeout: 15_000 }, async (t) => {
+  const { store, other, claim, provider, clock, read, replaceRecordText } = await publishFixture(t);
+  t.mock.method(Date, "now", () => clock.now);
+  const run = await claim("run-1");
+  if (!detach) await run.release();
+  await store.agents.archive("agent-1", true);
+  const paused = gate();
+  const move = store.settings.moveAgentComputerRecord;
+  t.mock.method(store.settings, "moveAgentComputerRecord", async (agent, expected, change) => {
+    if (agent === "agent-1" && change.kind === "replace" && change.value.state === "deleting") await paused.pause();
+    return move(agent, expected, change);
+  });
+  const releases = t.mock.method(provider, "release");
+  const deletion = detach ? run.release() : reconcileAgentComputer(store, "agent-1", async () => provider);
+  try {
+    await Promise.race([paused.entered, deletion.then(() => { throw new Error("deleting mark did not wait"); })]);
+    if (moved) {
+      clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
+      await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    } else {
+      await replaceRecordText((await read()).value.replace('{"v":1,', '{ "v":1.0, '));
+    }
+    const record = await read();
+    paused.resume();
+    await deletion;
+    assert.deepEqual(await read(), record, "reconcile leaves the exact record when its deleting mark loses");
+    assert.equal(releases.mock.calls.filter(({ arguments: [, how] }) => how === "delete").length, 0);
+  } finally {
+    paused.resume();
+    await deletion;
+  }
+});
+
+test("reconcile accepts an exact record with noncanonical JSON", async (t) => {
+  const { store, claim, provider, replaceRecordText, read } = await publishFixture(t);
+  await (await claim("run-1")).release();
+  const { value } = await read();
+  await replaceRecordText(value.replace('{"v":1,', '{ "v":1.0, '));
+  await store.agents.archive("agent-1", true);
+  assert.deepEqual(await reconcileAgentComputer(store, "agent-1", async () => provider), { deleted: "computer-c-1" },
+    "reconcile compares the observed record text rather than encoding a parsed record");
+  assert.equal(await read(), undefined);
 });
 
 test("a persistent run needs its agent: without one it is refused in words, with nothing made", async () => {

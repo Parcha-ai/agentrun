@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { gzipSync } from "node:zlib";
+import { readBackOf, tarOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
 import { claimSeam, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
@@ -20,7 +21,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const { computerTools, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
 const { HELD_CAP_WORDS, WALK } = await import("../dist/computers-held.js");
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 
 async function onServer(t, options) {
@@ -52,6 +53,13 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
     ["computers_call", { id: "run/1", method: "files.list", params: { path: "/" } }, { method: "POST", path: "/computers/held/run%2F1/call", body: { method: "files.list", params: { path: "/" } } }],
     ["computers_list", {}, { method: "GET", path: "/computers/held" }, { method: "GET", path: "/runs", query: { label: "agentrun.mcp:computer", limit: 100 } }],
     ["computers_release", { id: "run-1" }, { method: "DELETE", path: "/computers/held/run-1" }],
+    // Named volumes: needs.volumes on a start, the same map as volumes=true on a ranking, and their own list and delete.
+    ["computers_start", { kind: "sandbox", volumes: { "/data": "cache-1" }, idempotency_key: "job-4" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } }, headers: { "idempotency-key": "job-4" } }],
+    ["computers_providers", { kind: "sandbox", volumes: { "/data": "cache-1" } }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", volumes: "true" } }, VIEW],
+    ["computers_volumes", {}, { method: "GET", path: "/computers/volumes" }],
+    ["computers_volume_delete", { name: "cache-1" }, { method: "DELETE", path: "/computers/volumes/cache-1" }],
+    // A push: the archive's bytes as the body, its folder, patterns (comma-joined) and force as the query.
+    ["computers_push", { id: "run-1", to: "/app", tar_base64: Buffer.from("tar!").toString("base64"), ignore: ["node_modules", "*.pyc"], force: true }, { method: "POST", path: "/computers/held/run-1/push", query: { to: "/app", ignore: "node_modules,*.pyc", force: "true" }, raw: Buffer.from("tar!"), headers: { "content-type": "application/octet-stream" } }],
   ];
   for (const [name, args, ...routes] of cases) {
     const { sent, context } = recording();
@@ -65,11 +73,34 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
   assert.deepEqual({ ...sent[0], headers: undefined }, { method: "POST", path: "/computers/held", body: { kind: "desktop" }, headers: undefined });
   assert.match(sent[0].headers["idempotency-key"], /^mcp-[0-9a-f-]{36}$/);
   // An argument the route can't carry is the tool's to refuse, by its own name, with nothing sent.
-  for (const [name, args, field] of [["computers_providers", { gpu: "H100" }, "gpu"], ["computers_providers", { gpu: { type: "H100", count: 1, vram: 80 } }, "gpu"], ["computers_start", { kind: "desktop", gpu: [1] }, "gpu"], ["computers_start", { kind: "desktop", idempotency_key: "k".repeat(201) }, "idempotency_key"]]) {
+  for (const [name, args, field] of [["computers_push", { id: "r", to: "/a" }, "tar_base64"], ["computers_push", { id: "r", to: "/a", tar_base64: "eA==", url: "https://x.test/a.tar" }, "url"], ["computers_push", { id: "r", to: "/a", url: "http://x.test/a.tar" }, "url"], ["computers_push", { id: "r", to: "/a", tar_base64: "not base64!" }, "tar_base64"], ["computers_push", { id: "r", to: "/a", tar_base64: "eA==", ignore: ["a,b"] }, "ignore"], ["computers_providers", { volumes: "yes" }, "volumes"], ["computers_providers", { gpu: "H100" }, "gpu"], ["computers_providers", { gpu: { type: "H100", count: 1, vram: 80 } }, "gpu"], ["computers_start", { kind: "desktop", gpu: [1] }, "gpu"], ["computers_start", { kind: "desktop", idempotency_key: "k".repeat(201) }, "idempotency_key"]]) {
     const { sent, context } = recording();
     await assert.rejects(tool(name).run(args, context), (error) => error.field === field, `${name} ${JSON.stringify(args)}`);
     assert.deepEqual(sent, []);
   }
+});
+
+test("computers_providers takes computers_start's volumes map: one with a volume keeps the providers that keep named volumes, an empty one asks nothing, anything else is wrong_type in words", async () => {
+  // The needs a start is given rank the providers as they are: a map with a volume is volumes=true, an empty map no filter.
+  for (const [volumes, query] of [[{ "/data": "x" }, { volumes: "true" }], [{ "/data": "x", "/models": "y" }, { volumes: "true" }], [{}, {}]]) {
+    const { sent, context } = recording();
+    await tool("computers_providers").run({ volumes }, context);
+    assert.deepEqual(sent[0], { method: "GET", path: "/computers/providers", query }, JSON.stringify(volumes));
+  }
+  // The old true, a string, an array, null or a map of something but names: refused on volumes, nothing sent.
+  for (const volumes of [true, false, "x", ["/data"], null, { "/data": 1 }]) {
+    const { sent, context } = recording();
+    await assert.rejects(tool("computers_providers").run({ volumes }, context), (error) => {
+      assert.equal(error.field, "volumes");
+      assert.equal(error.reason, "wrong_type");
+      assert.equal(error.message, `volumes is computers_start's map of named volumes by path, {"/data": "my-cache"}: only providers that keep named volumes are listed`);
+      return true;
+    }, JSON.stringify(volumes));
+    assert.deepEqual(sent, []);
+  }
+  // The schema is computers_start's own.
+  assert.equal(tool("computers_providers").inputSchema.properties.volumes.type, "object");
+  assert.deepEqual(tool("computers_providers").inputSchema.properties.volumes.additionalProperties, tool("computers_start").inputSchema.properties.volumes.additionalProperties);
 });
 
 test("a route's input_invalid is the tool's error with its fields named as the tool's arguments: minutes, gpu, image, isolation", async () => {
@@ -88,7 +119,7 @@ test("a route's input_invalid is the tool's error with its fields named as the t
   assert.deepEqual((await tool("computers_start").run({ kind: "desktop" }, refused.context)).structuredContent, { error: { ...other.error, details: { skipped: [{ provider: "docker", reason: "no daemon" }], unconfigured: ["e2b"] } } });
 });
 
-test("the six tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
+test("the computer tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
   const { mcp } = await onServer(t);
   const init = await mcp.request("initialize", INIT);
   assert.match(init.result.instructions, /computers_start.*computers_release/s);
@@ -363,4 +394,40 @@ test("on a server with no model key: computers_start holds a Docker sandbox (the
   assert.deepEqual((await mcp.tool("computers_release", { id: got.id })).structuredContent, { id: got.id, released: true, run_status: "cancelled", processes: [] });
   for (let at = Date.now(); !released.includes(got.id) && Date.now() - at < 30_000;) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(released.includes(got.id), "the claim let the sandbox go");
+});
+
+test("a push over HTTP lands on the held computer through its tar.push, and computers_push of the same files answers unchanged with nothing sent; a run that is no held computer is 404", { timeout: 240_000 }, async (t) => {
+  const { server, mcp, seam } = await onServer(t);
+  const got = (await mcp.tool("computers_start", { kind: "desktop", minutes: 5 })).structuredContent;
+  const tar = tarOf([{ name: "app", type: "dir", mode: 0o755, mtime: 1 }, { name: "app/main.py", type: "file", mode: 0o644, mtime: 1, body: Buffer.from("print('hi')\n") }, { name: "app/node_modules/x.js", type: "file", mode: 0o644, mtime: 1, body: Buffer.from("x") }]);
+  const push = (id, query) => fetch(`${server.baseUrl}/computers/held/${id}/push?${query}`, { method: "POST", headers: { authorization: `Bearer ${server.token}`, "content-type": "application/gzip" }, body: gzipSync(tar) });
+  const res = await push(got.id, "to=/workspace/code&ignore=node_modules");
+  const pushed = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(pushed));
+  assert.deepEqual({ ...pushed, files_hash: undefined }, { id: got.id, to: "/workspace/code", files_hash: undefined, files: 1, bytes: 12, unchanged: false, entries: 2 });
+  assert.equal(seam.boxes[0].calls.filter(([method]) => method === "tar.push.end").length, 1);
+  const read = (await mcp.tool("computers_call", { id: got.id, method: "files.read", params: { path: "/workspace/code/app/main.py" } })).structuredContent;
+  assert.deepEqual([read.value.data, read.value.encoding], ["print('hi')\n", "utf8"], "its bytes, as text");
+
+  const again = (await mcp.tool("computers_push", { id: got.id, to: "/workspace/code", tar_base64: tar.toString("base64"), ignore: ["node_modules"] })).structuredContent;
+  assert.deepEqual([again.unchanged, again.entries, again.files_hash], [true, 0, pushed.files_hash]);
+  assert.equal(seam.boxes[0].calls.filter(([method]) => method === "tar.push.begin").length, 1, "nothing sent the second time");
+
+  const none = await push("run_not_held", "to=/workspace/code");
+  assert.equal(none.status, 404, await none.text());
+  await mcp.tool("computers_release", { id: got.id });
+});
+
+test("computers_push's url is downloaded (https only) and sent as the push's body; a download that fails is the tool's refusal on url, nothing sent", async () => {
+  const fetched = [];
+  const tools = computerTools(async (url) => (fetched.push(url), Buffer.from("tar from url")));
+  const { sent, context } = recording();
+  await tools.find((one) => one.name === "computers_push").run({ id: "run-1", to: "/app", url: "https://bucket.test/code.tar.gz" }, context);
+  assert.deepEqual(fetched, ["https://bucket.test/code.tar.gz"]);
+  assert.deepEqual(sent, [{ method: "POST", path: "/computers/held/run-1/push", query: { to: "/app" }, raw: Buffer.from("tar from url"), headers: { "content-type": "application/octet-stream" } }]);
+
+  const failing = computerTools(async () => { throw new Error("refused: the host is private"); });
+  const refused = recording();
+  await assert.rejects(failing.find((one) => one.name === "computers_push").run({ id: "run-1", to: "/app", url: "https://10.0.0.1/a.tar" }, refused.context), (error) => (assert.equal(error.field, "url"), assert.match(error.message, /the host is private/), true));
+  assert.deepEqual(refused.sent, []);
 });

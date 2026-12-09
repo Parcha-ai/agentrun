@@ -125,9 +125,10 @@ test("a claim that can't read whom its server serves says the fact alone", { tim
   assert.equal(run.served.error.message, FACT);
 });
 
-test("a refused create with nothing the server lacks is still a provider's failure, run_failed in serve's words", { timeout: 120_000 }, async (t) => {
+test("a refused create with nothing the server lacks is still a provider's failure: computer_unavailable, reason start_refused, in serve's words", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "refused", message: FIX });
-  assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
+  assert.equal(run.served.error.code, "computer_unavailable", JSON.stringify(run.served.error));
+  assert.deepEqual(run.served.error.details, { reason: "start_refused" }, JSON.stringify(run.served.error));
 });
 
 test("the runner's deps say whom its server serves from its facts: a runner in a process of its own told nothing serves others", async () => {

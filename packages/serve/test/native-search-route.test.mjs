@@ -41,19 +41,23 @@ test("capabilities: on OPENROUTER_API_KEY alone codex's web_search resolves to k
   assert.equal(native.resolves.codex, "unavailable: no native search for codex on OpenRouter");
   assert.equal(native.resolves["claude-agent"], "unavailable: no native search for claude-agent on OpenRouter");
   assert.match(native.why.codex, /OpenRouter/);
-  // OpenAI's own key: Codex's own search where it is picked; auto is agentrun's own search.
+  // OpenAI's own key: auto is agentrun's own search. Picked, Codex's own search runs on a model Codex offers it on; its
+  // default model on that key (openai/gpt-6.1-terra) Codex 0.174 runs in code mode, which has none: said in words.
   assert.equal(view({ OPENAI_API_KEY: fake("openai") }).resolves.codex, "firecrawl-keyless");
-  assert.equal(view({ OPENAI_API_KEY: fake("openai") }, { web_search: { provider: "native" } }).resolves.codex, "native");
+  const picked = view({ OPENAI_API_KEY: fake("openai") }, { web_search: { provider: "native" } });
+  assert.equal(picked.resolves.codex, "unavailable: no native search for codex on openai/gpt-6.1-terra");
+  assert.match(picked.why.codex, /code mode/, picked.why.codex);
+  assert.equal(planeFor({ OPENAI_API_KEY: fake("openai") }, { harness: "codex", tools: ["web_search"], model: "openai/gpt-5.5" }, { web_search: { provider: "native" } }).web_search, "native");
 });
 
 test("a run's plane follows the route its model requests take, the one providerFor sends them on: native picked, Codex's own search off OpenRouter, unavailable on it", () => {
   const plane = (env, model) => planeFor(env, { harness: "codex", tools: ["web_search"], ...(model ? { model } : {}) }, { web_search: { provider: "native" } }).web_search;
   const cases = [
     [{ OPENROUTER_API_KEY: fake("or") }, undefined],
-    [{ OPENROUTER_API_KEY: fake("or") }, "openai/gpt-6.1-terra"],
-    [{ OPENROUTER_API_KEY: fake("or"), OPENAI_API_KEY: fake("openai") }, "openrouter/openai/gpt-6.1-terra"],
-    [{ OPENROUTER_API_KEY: fake("or"), OPENAI_API_KEY: fake("openai") }, "openai/gpt-6.1-terra"],
-    [{ OPENAI_API_KEY: fake("openai") }, "openai/gpt-6.1-terra"],
+    [{ OPENROUTER_API_KEY: fake("or") }, "openai/gpt-5.5"],
+    [{ OPENROUTER_API_KEY: fake("or"), OPENAI_API_KEY: fake("openai") }, "openrouter/openai/gpt-5.5"],
+    [{ OPENROUTER_API_KEY: fake("or"), OPENAI_API_KEY: fake("openai") }, "openai/gpt-5.5"],
+    [{ OPENAI_API_KEY: fake("openai") }, "openai/gpt-5.5"],
   ];
   for (const [env, model] of cases) {
     const named = model ?? "openai/gpt-6.1-terra";

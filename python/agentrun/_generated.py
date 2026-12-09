@@ -326,6 +326,7 @@ __all__ = [
     "DeleteAgentArchilResponseArchilDisk",
     "DeleteAgentArchilResponseRemoved",
     "DeleteComposioSubscriptionResponse",
+    "DeleteComputerVolumeResponse",
     "DeleteMcpServerResponse",
     "DeleteMcpServerResponseComposio",
     "DeleteModelGatewayResponse",
@@ -376,7 +377,9 @@ __all__ = [
     "FeaturesApiKeys",
     "FeaturesArchive",
     "FeaturesBrowserLive",
+    "FeaturesBrowserSends",
     "FeaturesComputers",
+    "FeaturesEmail",
     "FeaturesFetchBudget",
     "FeaturesFiles",
     "FeaturesHarnessKeys",
@@ -593,6 +596,7 @@ __all__ = [
     "GetRunTraceResponseSpansItem",
     "GetRunTraceResponseSpansItemTokens",
     "GetRunUsageResponse",
+    "GetRunUsageResponseBrowserSends",
     "GetRunUsageResponseBrowserSessionsItem",
     "GetRunUsageResponseBrowserSessionsItemProviderRecord",
     "GetRunUsageResponseComputerIntervalsItem",
@@ -836,6 +840,8 @@ __all__ = [
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem",
     "ListComputerProvidersResponseObject2KindsItemSkippedItem",
+    "ListComputerVolumesResponse",
+    "ListComputerVolumesResponseVolumesItem",
     "ListComputersResponse",
     "ListComputersResponseKindsItem",
     "ListComputersResponseKindsItemProvidersItem",
@@ -1076,6 +1082,7 @@ __all__ = [
     "PullLocalModelResponseOllama",
     "PullLocalModelResponsePull",
     "PullLocalModelResponseRecommended",
+    "PushHeldComputerResponse",
     "PutLearningCorrectionsBody",
     "PutLearningCorrectionsResponse",
     "PutMcpPrivateHostsBody",
@@ -1266,6 +1273,7 @@ __all__ = [
     "RunNativeUsage",
     "RunNativeUsageReflectionItem",
     "RunNativeUsageTask",
+    "RunPaidCallsRefusedItem",
     "RunPending1",
     "RunPending2",
     "RunPending3",
@@ -1891,6 +1899,7 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
+    volumes: dict[str, str]
     record: bool
     needs: list[str]
 
@@ -2426,6 +2435,7 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
+    volumes: dict[str, str]
     record: bool
     needs: list[str]
 
@@ -3919,6 +3929,7 @@ class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
     gpu: RunSummaryComputerGpu
     cpus: float
     memory_mb: int
+    volumes: dict[str, str]
     why: str
     held: RunSummaryComputerHeld
 
@@ -4121,7 +4132,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -4699,6 +4710,12 @@ class CallHeldComputerResponseObject2Error(TypedDict):
     message: str
 
 
+class DeleteComputerVolumeResponse(TypedDict):
+    name: str
+    provider: str
+    deleted: bool
+
+
 class _ExecHeldComputerBodyRequired(TypedDict):
     argv: list[str]
 
@@ -4920,6 +4937,7 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     own_images: ListComputerProvidersResponseObject1PicksItemOwnImages | None
     sizes: ListComputerProvidersResponseObject1PicksItemSizes | None
     size: ListComputerProvidersResponseObject1PicksItemSize | None
+    volumes: str | None
     ports: Literal["provider_token"] | None
 
 
@@ -5033,6 +5051,7 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     own_images: ListComputerProvidersResponseObject2KindsItemPicksItemOwnImages | None
     sizes: ListComputerProvidersResponseObject2KindsItemPicksItemSizes | None
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
+    volumes: str | None
     ports: Literal["provider_token"] | None
 
 
@@ -5118,6 +5137,16 @@ class ListComputerProvidersResponseObject2KindsItemSkippedItem(TypedDict):
     reason: str
 
 
+class PushHeldComputerResponse(TypedDict):
+    id: Id
+    to: str
+    files_hash: str
+    files: int
+    bytes: int
+    unchanged: bool
+    entries: int
+
+
 class ReleaseHeldComputerResponse(TypedDict):
     id: Id
     released: Literal[True]
@@ -5154,6 +5183,7 @@ class StartHeldComputerBodyNeeds(TypedDict, total=False):
     size: str
     cpus: float
     memory_gb: float
+    volumes: dict[str, str]
 
 
 class StartHeldComputerBodyNeedsGpu(TypedDict):
@@ -5189,7 +5219,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     limits: StartHeldComputerResponseObject1Limits | None
     age_s: int | None
     gpu_seconds: int
-    why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
+    why: StartHeldComputerResponseObject1Why | Literal["named", "volumes", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
 
 
@@ -5236,6 +5266,7 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     own_images: StartHeldComputerResponseObject1WhyOwnImages | None
     sizes: StartHeldComputerResponseObject1WhySizes | None
     size: StartHeldComputerResponseObject1WhySize | None
+    volumes: str | None
     ports: Literal["provider_token"] | None
 
 
@@ -5360,6 +5391,18 @@ class StartHeldComputerResponseObject2TriedItem(_StartHeldComputerResponseObject
     code: str
     reason: str
     left: str
+
+
+class ListComputerVolumesResponse(TypedDict):
+    volumes: list[ListComputerVolumesResponseVolumesItem]
+
+
+class ListComputerVolumesResponseVolumesItem(TypedDict):
+    name: str
+    provider: str
+    size_bytes: int | None
+    created_at: str
+    mounted_by: list[Id]
 
 
 class _CompleteRemoteCommandBodyRequired(TypedDict):
@@ -7232,6 +7275,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    paid_calls_refused: list[RunPaidCallsRefusedItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -7417,6 +7461,12 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
     reason: str
 
 
+class RunPaidCallsRefusedItem(TypedDict):
+    provider: str
+    allowance: Literal["none", "short"] | None
+    calls: int
+
+
 class RunRecordingsItem(TypedDict):
     path: str
     computer: str
@@ -7451,6 +7501,7 @@ class RunComputer(_RunComputerRequired, total=False):
     gpu: RunComputerGpu
     cpus: float
     memory_mb: int
+    volumes: dict[str, str]
     why: str
     held: RunComputerHeld
 
@@ -10321,7 +10372,7 @@ class GetRunTraceResponse(TypedDict):
     dropped: int
 
 
-class GetRunTraceResponseSpansItem(TypedDict):
+class _GetRunTraceResponseSpansItemRequired(TypedDict):
     id: str
     kind: Literal["model", "tool"]
     parent_id: str | None
@@ -10340,6 +10391,10 @@ class GetRunTraceResponseSpansItem(TypedDict):
     input_preview: str | None
     result_preview: str | None
     result_size_bytes: int | None
+
+
+class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
+    tier: str
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -10363,6 +10418,7 @@ class _GetRunUsageResponseRequired(TypedDict):
     total: GetRunUsageResponseTotal | None
     lines: list[GetRunUsageResponseLinesItem] | None
     browser_sessions: list[GetRunUsageResponseBrowserSessionsItem] | None
+    browser_sends: GetRunUsageResponseBrowserSends | None
     computer_intervals: list[GetRunUsageResponseComputerIntervalsItem] | None
     infra_usd: float | None
     reason: Literal["running", "not_booked", "credits"] | None
@@ -10444,6 +10500,11 @@ class GetRunUsageResponseBrowserSessionsItemProviderRecord(TypedDict):
     started_at: str | None
     ended_at: str | None
     proxy_bytes: int | None
+
+
+class GetRunUsageResponseBrowserSends(TypedDict):
+    count: int
+    refused: int
 
 
 class GetRunUsageResponseComputerIntervalsItem(TypedDict):
@@ -10729,10 +10790,12 @@ class Features(_FeaturesRequired, total=False):
     webhooks: FeaturesWebhooks
     workspaces: FeaturesWorkspaces
     fetch_budget: FeaturesFetchBudget
+    browser_sends: FeaturesBrowserSends
     api_keys: FeaturesApiKeys
     slack: FeaturesSlack
     triggers: FeaturesTriggers
     launch_hook: bool
+    email: FeaturesEmail
     sdk_runs: FeaturesSdkRuns
 
 
@@ -10861,6 +10924,11 @@ class FeaturesFetchBudget(TypedDict):
     groups: Literal[True]
 
 
+class FeaturesBrowserSends(TypedDict):
+    header: Literal["AgentRun-Browser-Sends"]
+    note_header: Literal["AgentRun-Browser-Sends-Note"]
+
+
 class FeaturesApiKeys(TypedDict):
     routes: bool
     limit: int
@@ -10895,6 +10963,10 @@ class FeaturesTriggersWebhook(TypedDict):
     max_body_bytes: int
     payload_kept_bytes: int
     at_rest: Literal["sealed"]
+
+
+class FeaturesEmail(TypedDict):
+    mode: Literal["account", "host"]
 
 
 class FeaturesSdkRuns(TypedDict):
@@ -11095,6 +11167,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     meta: bool
     sandbox_only: bool
     runner_only: bool
+    by_default: bool
     reason: str
     missing: list[str]
     providers: list[str]
@@ -11142,6 +11215,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     note: str
     route: Literal["parallel", "openrouter"]
     models: list[str]
+    closed: bool
 
 
 class CapabilitiesLinks(TypedDict):
@@ -14490,14 +14564,17 @@ OPERATIONS: dict[str, Operation] = {
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "deleteComputerVolume": Operation(method="DELETE", path="/computers/volumes/{name}", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "openHeldComputerPort": Operation(method="POST", path="/computers/held/{id}/ports", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "pushHeldComputer": Operation(method="POST", path="/computers/held/{id}/push", path_params=("id",), multi_segment=(), query=("to", "ignore", "force"), headers=(), body=OperationBody(required=True, types=("application/x-tar", "application/gzip", "application/octet-stream")), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerVolumes": Operation(method="GET", path="/computers/volumes", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "completeRemoteCommand": Operation(method="POST", path="/connectors/{connector_id}/commands/{command_id}/complete", path_params=("connector_id", "command_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollRemoteConnector": Operation(method="POST", path="/connectors/enrollment", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "grantSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/grant", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14624,7 +14701,7 @@ OPERATIONS: dict[str, Operation] = {
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createRunComputerViewer": Operation(method="POST", path="/runs/{run_id}/computer/viewer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14644,7 +14721,7 @@ OPERATIONS: dict[str, Operation] = {
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14867,6 +14944,10 @@ class ComputersResource(Group):
         """Send a held computer one protocol call (POST /computers/held/{id}/call)."""
         return self._call("callHeldComputer", (id,), body, None, timeout=timeout)
 
+    def delete_volume(self, name: str, *, timeout: float | None = None) -> DeleteComputerVolumeResponse:
+        """Delete a named volume and its files (DELETE /computers/volumes/{name})."""
+        return self._call("deleteComputerVolume", (name,), None, None, timeout=timeout)
+
     def exec(self, id: str, body: ExecHeldComputerBody, *, timeout: float | None = None) -> ExecHeldComputerResponse:
         """Start a command in the background on a held computer (POST /computers/held/{id}/exec)."""
         return self._call("execHeldComputer", (id,), body, None, timeout=timeout)
@@ -14887,9 +14968,13 @@ class ComputersResource(Group):
         """Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports)."""
         return self._call("openHeldComputerPort", (id,), body, None, timeout=timeout)
 
-    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
+    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, volumes: str | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
         """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""
-        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb}, timeout=timeout)
+        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb, "volumes": volumes}, timeout=timeout)
+
+    def push(self, id: str, body: RawBody, *, to: str | None = None, ignore: str | None = None, force: Literal["true", "false"] | None = None, body_type: str | None = None, timeout: float | None = None) -> PushHeldComputerResponse:
+        """Push a folder of files onto a held computer (POST /computers/held/{id}/push)."""
+        return self._call("pushHeldComputer", (id,), body, {"to": to, "ignore": ignore, "force": force}, timeout=timeout, body_type=body_type)
 
     def release(self, id: str, *, timeout: float | None = None) -> ReleaseHeldComputerResponse:
         """Let a held computer go (DELETE /computers/held/{id})."""
@@ -14898,6 +14983,10 @@ class ComputersResource(Group):
     def start(self, body: StartHeldComputerBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> StartHeldComputerResponse:
         """Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held)."""
         return self._call("startHeldComputer", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+    def volumes(self, *, timeout: float | None = None) -> ListComputerVolumesResponse:
+        """The named volumes computers here mounted (GET /computers/volumes)."""
+        return self._call("listComputerVolumes", (), None, None, timeout=timeout)
 
 
 class ConnectorsResource(Group):
@@ -15427,9 +15516,9 @@ class RunsResource(Group):
         """Let a held run's computer go (POST /runs/{run_id}/computer/release)."""
         return self._call("releaseRunComputer", (run_id,), body, None, timeout=timeout)
 
-    def create_inline_run(self, body: CreateInlineRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, timeout: float | None = None) -> CreateInlineRunResponse:
+    def create_inline_run(self, body: CreateInlineRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, agent_run_browser_sends: str | None = None, agent_run_browser_sends_note: str | None = None, timeout: float | None = None) -> CreateInlineRunResponse:
         """Start a run of an agent another system owns, given inline (POST /runs)."""
-        return self._call("createInlineRun", (), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group}, timeout=timeout)
+        return self._call("createInlineRun", (), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group, "AgentRun-Browser-Sends": agent_run_browser_sends, "AgentRun-Browser-Sends-Note": agent_run_browser_sends_note}, timeout=timeout)
 
     def create_run_computer_viewer(self, run_id: str, body: CreateRunComputerViewerBody | None = None, *, timeout: float | None = None) -> CreateRunComputerViewerResponse:
         """Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer)."""
@@ -15499,9 +15588,9 @@ class RunsResource(Group):
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
         return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, timeout: float | None = None) -> CreateRunResponse:
+    def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, agent_run_browser_sends: str | None = None, agent_run_browser_sends_note: str | None = None, timeout: float | None = None) -> CreateRunResponse:
         """Start a run (POST /agents/{agent_id}/runs)."""
-        return self._call("createRun", (agent_id,), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group}, timeout=timeout)
+        return self._call("createRun", (agent_id,), body, {"Idempotency-Key": idempotency_key, "AgentRun-Replay-Only": agent_run_replay_only, "AgentRun-Fetch-Group": agent_run_fetch_group, "AgentRun-Browser-Sends": agent_run_browser_sends, "AgentRun-Browser-Sends-Note": agent_run_browser_sends_note}, timeout=timeout)
 
     def start_held(self, run_id: str, body: StartRunBody | None = None, *, timeout: float | None = None) -> StartRunResponse:
         """Start a held run's agent (POST /runs/{run_id}/start)."""

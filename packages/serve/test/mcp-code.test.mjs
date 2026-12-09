@@ -17,7 +17,7 @@ const { computerTools } = await import("../dist/mcp-computers.js");
 const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
 
 const tool = (name) => computerTools().find((one) => one.name === name);
-const CALLS = ["providers", "start", "call", "exec", "port", "list", "release"];
+const CALLS = ["providers", "start", "call", "exec", "push", "volumes", "volume_delete", "port", "list", "release"];
 const answered = (body, status = 200) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
 /** A tool's context whose every route call is recorded and answered by `answer` (a 200 {} by default). */
 const recording = (answer = () => answered({}), timing) => {
@@ -48,7 +48,28 @@ test("computers_search answers the computers API as TypeScript, rendered from th
   assert.match(background, /^\s*exec\(args/m, background);
   const none = await search.run({ query: "zzqx" }, recording().context);
   assert.equal(none.isError, true);
-  assert.match(none.structuredContent.error.message, /its calls are providers, start, call, exec, port, list, release/);
+  assert.match(none.structuredContent.error.message, /its calls are providers, start, call, exec, push, volumes, volume_delete, port, list, release/);
+});
+
+test("computers_search narrows to the calls a query names, then those its short description matches, then its docs, and a call never matches through another call's name in its docs", async () => {
+  const search = tool("computers_search");
+  const declared = async (query) => [...textOf(await search.run({ query }, recording().context)).matchAll(/^\s*(\w+)\(args/gm)].map((match) => match[1]);
+  // Each word that is a call's name, in the query's order, and no other call: every call's docs name the others.
+  assert.deepEqual(await declared("start call release"), ["start", "call", "release"]);
+  assert.deepEqual(await declared("release start"), ["release", "start"]);
+  // providers answers what each provider offers, its GPU types and its sizes catalog; start only takes gpu and size.
+  const gpu = await declared("GPU sizes");
+  assert.equal(gpu[0], "providers", gpu.join(", "));
+  // exec's description starts a long command, call's sends exec.run: either leads.
+  const command = await declared("run a command");
+  assert.ok(["exec", "call"].includes(command[0]), command.join(", "));
+  // A call's name in another call's text is not a match: call's description names files.list, start's docs computers_list.
+  assert.deepEqual(await declared("list"), ["list"]);
+  // No query: all of them, in the tools' order.
+  assert.deepEqual(await declared(undefined), CALLS);
+  const none = await search.run({ query: "zzqx qqzz" }, recording().context);
+  assert.equal(none.isError, true);
+  assert.match(none.structuredContent.error.message, /matches "zzqx qqzz"/);
 });
 
 test("computers_code: each call of the script is its computer tool's route call with the caller's context, and the script sees no network, process, environment or keys", async () => {
@@ -62,9 +83,9 @@ test("computers_code: each call of the script is its computer tool's route call 
   const refused = recording(() => answered({ error: { code: "not_found", message: "no computer run-9" } }, 404));
   const thrown = await tool("computers_code").run({ code: "try { await computers.release({ id: 'run-9' }); } catch (error) { return 'threw: ' + error.message; }" }, refused.context);
   assert.match(textOf(thrown), /^threw: .*no computer run-9/);
-  const missing = await tool("computers_code").run({ code: "return await computers.push({});" }, recording().context);
+  const missing = await tool("computers_code").run({ code: "return await computers.nothing({});" }, recording().context);
   assert.equal(missing.isError, true);
-  assert.match(textOf(missing), /The script read computers\.push, which the computers API doesn't have\. Its calls are: providers, start, call, exec, port, list, release\./);
+  assert.match(textOf(missing), /The script read computers\.nothing, which the computers API doesn't have\. Its calls are: providers, start, call, exec, push, volumes, volume_delete, port, list, release\./);
   const language = await tool("computers_code").run({ code: "1", language: "ruby" }, recording().context).catch((error) => error);
   assert.equal(language.field, "language");
 });

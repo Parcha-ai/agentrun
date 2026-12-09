@@ -10,8 +10,8 @@ import { test } from "node:test";
 import { WITHHELD_SIGN_IN, WITHHELD_TITLE } from "../dist/run-view.js";
 import { marked, pointerOf, reads, runSaying as said, saved, server as served, sha } from "./custody-support.mjs";
 
-/** The shared server, its agent `alpha` of `tools`. */
-const server = (t, { tools = ["browser"], env = {} } = {}) => served(t, { agentTools: tools, env });
+/** The shared server, its agent `alpha` of `tools` (`more` beside them in its definition). */
+const server = (t, { tools = ["browser"], more = {}, env = {} } = {}) => served(t, { agentTools: tools, agentMore: more, env });
 /** A run of alpha repeating `text`, ended: its id. */
 const runSaying = async (s, text) => (await said(s, text)).runId;
 
@@ -55,7 +55,8 @@ test("a run whose hand can't be read back here is withheld: its answer, its titl
 });
 
 test("a run marked handed with no vendor browser on its launch is withheld alike: its words, title and Timeline", { timeout: 120_000 }, async (t) => {
-  const s = await server(t, { tools: [] });
+  // The browser is on by default on this keyed server, so an agent with no vendor browser on its launch denies it.
+  const s = await server(t, { tools: [], more: { tool_settings: { browser: { permission: "deny" } } } });
   const pointer = pointerOf();
   const runId = await runSaying(s, pointer);
   await saved(s, pointer);

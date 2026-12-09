@@ -50,7 +50,9 @@ export const FAUX_OPENROUTER_ENV = "AGENTRUN_SERVE_FAUX_OPENROUTER";
 /** One decision provider as capabilities lists it: whether this server runs it, when not why, what to know when it
  *  runs in a way the operator should hear of, and the models a node may name on it here (`models`, where it runs and
  *  some are known: openrouter's are laid on at each answer, from the catalog the server last read). */
-export type DecisionOffer = { id: "jev" | "parallel" | "openrouter"; available: boolean; reason?: string; note?: string; route?: ParallelRoute; models?: string[] };
+/** `closed`: true, beside `models`, when they are the only models the provider takes (parallel's); absent where they are
+ *  suggestions. */
+export type DecisionOffer = { id: "jev" | "parallel" | "openrouter"; available: boolean; reason?: string; note?: string; route?: ParallelRoute; models?: string[]; closed?: boolean };
 /** The models a node may name on Jev by TypeSafe's names: the alias of its latest, the version AgentRun's own web
  *  decisions pin (JEV_MODEL), and the preview alias. Not a closed list: Jev takes any model TypeSafe serves. */
 export const JEV_MODELS: readonly string[] = ["jev-latest", JEV_MODEL, "jev-preview"];
@@ -288,7 +290,7 @@ export function decisionsOf(env: NodeJS.ProcessEnv): DecisionOffer[] {
   const jevModels = { models: [...JEV_MODELS] };
   const jev: DecisionOffer = route === "typesafe" ? { id: "jev", available: true, ...jevModels } : route === "openrouter" ? { id: "jev", available: true, note: jevGatewayNote(env) } : route === "gateway" ? { id: "jev", available: true, note: jevGatewayRouteNote(env), ...jevModels } : { id: "jev", available: false, reason: jevMissing };
   const parallelOn = parallelRoute(env);
-  const parallel: DecisionOffer = parallelOn === "parallel" ? { id: "parallel", available: true, route: "parallel", models: [...PARALLEL_MODELS] } : parallelOn === "openrouter" ? { id: "parallel", available: true, route: "openrouter", note: parallelNote(env), models: [...PARALLEL_MODELS] } : { id: "parallel", available: false, reason: parallelMissing };
+  const parallel: DecisionOffer = parallelOn === "parallel" ? { id: "parallel", available: true, route: "parallel", models: [...PARALLEL_MODELS], closed: true } : parallelOn === "openrouter" ? { id: "parallel", available: true, route: "openrouter", note: parallelNote(env), models: [...PARALLEL_MODELS], closed: true } : { id: "parallel", available: false, reason: parallelMissing };
   const openrouter: DecisionOffer = openRouterKeyEnv(env) ? { id: "openrouter", available: true, note: openrouterNote(env) } : { id: "openrouter", available: false, reason: openrouterMissing };
   return [jev, parallel, openrouter];
 }

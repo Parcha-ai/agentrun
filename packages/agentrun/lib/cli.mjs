@@ -455,6 +455,11 @@ const RETRY_MS = 2_000;
 async function send(client, req) {
   const { response, bytes, code } = await request(client, req);
   if (code !== undefined) return code;
+  return printed(client, req, response, bytes);
+}
+
+/** An answer on stdout, as `send` prints it; 0. */
+function printed(client, req, response, bytes) {
   const { io } = client;
   if (response.status === 204 || bytes.length === 0) return 0;
   const json = !req.raw && JSON_TYPE.test(response.headers.get("content-type") ?? "") ? jsonOf(bytes) : undefined;
@@ -672,6 +677,8 @@ async function command(entry, argv, env, io) {
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
+  if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
+  if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -684,6 +691,49 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `fs ls`: the answer as `send` prints it; and when the server's list stopped short (`truncated`: past 2,000 files, or
+ *  16 folders deep), a line on stderr that says so and how to list one folder, since a cut list shows no sign of it. */
+async function diskListed(client, req) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const done = printed(client, req, response, bytes);
+  const answer = JSON_TYPE.test(response.headers.get("content-type") ?? "") ? jsonOf(bytes)?.value : undefined;
+  if (answer?.truncated === true) client.io.stderr.write("agentrun fs ls: the list stopped at 2,000 files or 16 folders deep (truncated). List one folder with --under, such as --under desk or --under agents/<agent>.\n");
+  return done;
+}
+
+/** How long `runs stop` reads the run for once its stop is taken, and how often. */
+const STOP_SETTLE_MS = 10_000;
+const STOP_POLL_MS = 250;
+
+/** `runs stop RUN_ID`: the server answers with the run as it reads when the stop is taken, and the run's runner applies
+ *  the stop a few seconds later, so a stopped turn's answer said `working`. When it does, the run is read again every
+ *  STOP_POLL_MS until it leaves `working`, for STOP_SETTLE_MS at most, and the answer is printed with the status and
+ *  state it settled on (`input_required` for a run that takes messages, `cancelled` for a TUI pane's), or with status
+ *  `stopping` when it still had not by then. A read that fails is read again until the bound. Any other answer (no turn
+ *  stopped, a refusal) is printed as the server gave it. */
+async function stopAndSettle(client, req, runId) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const answer = !req.raw && JSON_TYPE.test(response.headers.get("content-type") ?? "") ? jsonOf(bytes)?.value : undefined;
+  if (answer?.stopped !== true || answer.status !== "working") return printed(client, req, response, bytes);
+  const until = Date.now() + STOP_SETTLE_MS;
+  let settled;
+  while (!settled && Date.now() < until) {
+    await pause(STOP_POLL_MS);
+    try {
+      const read = await client.fetch(`/runs/${encodeURIComponent(runId)}`, { method: "GET", headers: new Headers(req.headers), signal: AbortSignal.timeout(timerMs(Math.max(1, until - Date.now()))) });
+      const run = read.ok ? jsonOf(Buffer.from(await read.arrayBuffer()))?.value : undefined;
+      if (typeof run?.status === "string" && run.status !== "working") settled = { status: run.status, state: run.state };
+    } catch {
+      // Read again until the bound: the stop was taken, and its answer is printed either way.
+    }
+  }
+  const value = { ...answer, ...(settled ?? { status: "stopping" }) };
+  client.io.stdout.write(client.io.stdout.isTTY ? `${JSON.stringify(value, null, 2)}\n` : `${JSON.stringify(value)}\n`);
+  return 0;
+}
 
 /** `runs start AGENT_ID ... --wait`: the start, then the run waited for (waitRun). Sending starts is bounded by
  *  --timeout, which the wait then has what is left of, else by START_MS. The answer to a start already sent is waited

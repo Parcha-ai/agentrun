@@ -65,6 +65,14 @@ test("a 5xx: the job may have been made, so it is booked at its hold, and the wo
   assert.deepEqual(book.settles, [null]);
 });
 
+test("a gateway that refuses the job before fal sees it (its pricer is down, fal_pricer_unavailable) made none: nothing charged, and the words say so", async () => {
+  const refusal = { error: { message: "The job could not be priced right now. Try again.", type: "fal_pricer_unavailable", param: null, code: "503" } };
+  const { out, book } = await gatewayJob(() => answer(503, refusal, { "x-litellm-call-id": CALL_ID }));
+  assert.match(out.error, /^the gateway answered 503: The job could not be priced right now\. Try again\. No job was made and nothing was charged\./);
+  assert.doesNotMatch(out.error, /may have been made/);
+  assert.deepEqual(book.settles, [0]);
+});
+
 test("a call id that is not a plain token is never echoed", async () => {
   const { out } = await gatewayJob(() => answer(404, { detail: "Not Found" }, { "x-litellm-call-id": "a b<script>" }));
   assert.doesNotMatch(out.error, /call id/);

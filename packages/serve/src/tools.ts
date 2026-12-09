@@ -30,11 +30,12 @@ import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_INPUT_SCHEMA, LLM_OUTPUT_SCHEMA, LLM_TOOL } from "./llm.js";
 import { DOCUMENTS_ENV, PDF_PAGES_INPUT_SCHEMA, PDF_PAGES_OUTPUT_SCHEMA, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
-import { bookedIn, booking, type Ledger, type PaidBooking } from "./paid-calls.js";
+import { bookedIn, booking, type Ledger, type PaidBooking, type PaidCallRefused } from "./paid-calls.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { browserPrice, browserSpend } from "./browser-cost.js";
 import { sessionEnds } from "./browser-sessions.js";
+import { BROWSER_SEND, type BrowserSendLimits, browserSendMeter, recordSend, runnerSendDay, sendDayVia } from "./browser-sends.js";
 import { sessionRecordings } from "./computer-record.js";
 import { forModel } from "./result.js";
 import { fetchAskOf, fetchFor, WEB_FETCH_TOOL, webFetchTool } from "./web-fetch.js";
@@ -155,7 +156,7 @@ export type ToolHost = {
    *  there, never on this process's own spend; `flush`, the runner's store flush, puts a session's open record on disk
    *  before the vendor is asked. The runner installs the browser only with `paid` and the grant, on pi's native route
    *  (adapter-run-spec.ts browserListed). */
-  ledger?: { paid: PaidBooking; pause?: (refusal: Refusal) => Promise<void>; flush: () => Promise<void>; /** "never": no raise will come to the run (RunLaunch.raises), so a browser call refused for room answers the agent and pauses nothing (paid-calls.ts Ledger.raises). */ raises?: "never" };
+  ledger?: { paid: PaidBooking; pause?: (refusal: Refusal) => Promise<void>; flush: () => Promise<void>; /** "never": no raise will come to the run (RunLaunch.raises), so a browser call refused for room answers the agent and pauses nothing (paid-calls.ts Ledger.raises). */ raises?: "never"; /** On such a run, the run's keeping of a browser call it went on without (paid-calls.ts Ledger.refused). */ refused?: (refusal: PaidCallRefused) => Promise<void> };
   /** The run's one redactor (the runner's: every secret value the runner and the claim hold, in every form): what the
    *  browser's answers pass through before pi stores them or the model reads them. */
   redact: (text: string) => string;
@@ -195,13 +196,18 @@ export type ToolHost = {
   /** The run's tool that keeps a URL whole as a file (web_save), where it has it: web_fetch names it on a page it can't
    *  read whole (webFetchText's `save`). Set where the run's grants are known (adapter-run-spec.ts webHostTools). */
   saves?: string;
+  /** The operator's limits on the run's browser sends, as its launch keeps them (RunLaunch.browserSends,
+   *  browser-sends.ts). Absent: the browser's sends are counted, never refused. */
+  browserSends?: BrowserSendLimits;
 };
 /** A fake mail account's servers, on loopback (email/email-faux.ts), and the kind of server it plays: what email_file's
  *  description says, which a loopback account saved as `other` would otherwise read as folders. */
 export type EmailFake = { readonly imap: { readonly host: string; readonly port: number }; readonly smtp: { readonly host: string; readonly port: number }; readonly kind: "gmail" | "folders" };
 
-/** What a name stands for in the run: the pi tools it offers, and the extensions a conversation selects for them. */
-export type ToolBinding = { tools: readonly ToolRegistration[]; extensions: readonly Extension[] };
+/** What a name stands for in the run: the pi tools it offers, and the extensions a conversation selects for them.
+ *  `section`: the prompt text pi renders for those extensions (the browser's), for a harness other than pi, whose system
+ *  prompt the runner writes: given the session's tool names, undefined when none of these tools is among them. */
+export type ToolBinding = { tools: readonly ToolRegistration[]; extensions: readonly Extension[]; section?: (tools: readonly string[]) => string | undefined };
 
 /** `tool` alone in an extension named `name`, installed in the run's registry. */
 function installTool(host: Pick<ToolHost, "install">, name: string, tool: ToolRegistration): ToolBinding {
@@ -255,8 +261,11 @@ export type ToolEntry = {
   /** Only an agent whose place is a sandbox may name it: it runs in the box (runnable.ts). */
   sandboxOnly?: true;
   /** No agent whose place is a sandbox may name it: it writes the run's work/ from this machine by paths a box's command
-   *  could turn through a link (runnable.ts). */
+   *  could turn through a link (runnable.ts, placeRefusal). */
   runnerOnly?: true;
+  /** An agentic run whose definition does not name it gets it anyway, where an explicit grant would run here and its
+   *  agent does not deny it (default-tools.ts); one it can't be given is said in the run's record, never a refusal. */
+  byDefault?: true;
   /** On the runner, before the intent of a call its setting allows: why this call asks a person anyway, in words (shown
    *  on its approval), or nothing. No setting lifts it; where no one can approve, the call is refused in those words. */
   asks?(args: Record<string, unknown>, ctx: AskContext): Promise<string | undefined>;
@@ -539,6 +548,9 @@ const browserTool: ToolEntry = {
   workspaceOrComputer: true,
   // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
+  // Every agentic run has it unless its agent denies it (default-tools.ts): sessions open at the first call, so an idle
+  // grant costs nothing.
+  byDefault: true,
   bind: async (host) => {
     const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
@@ -696,7 +708,7 @@ const browserTool: ToolEntry = {
     const price = browserPrice(providerName, host.env);
     // On the runner, the run's ledger (host.ledger): each call held and settled on its booking, and a session's release one
     // more request there. With none, every browser call is refused unsent (browserSpend).
-    const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush, ...(host.ledger?.raises ? { raises: host.ledger.raises } : {}) });
+    const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush, ...(host.ledger?.raises ? { raises: host.ledger.raises } : {}), ...(host.ledger?.refused ? { refused: host.ledger.refused } : {}) });
     // The run's own Workspace, the one its read opens (on the runner: Mode 1's local folder, Mode 2's folder on the run's
     // disk): the browser files its evidence there, and browser_upload chooses from it.
     const work = host.workspace ?? localWorkspace(host.where.work);
@@ -747,7 +759,18 @@ const browserTool: ToolEntry = {
     // vendor's refusal can quote it, as pi-browser's one-saver rule names Kernel's profile.
     // A run handed its agent's sign-in tells the model its browser keeps it (`run`'s description): one with none claims
     // cookies across pages only.
-    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
+    // The run's browser sends (browser-sends.ts): each counted on the run's root, held to the operator's limits where its
+    // start set them (its day's count on its runner's store, asked over the channel from a run's own process).
+    const runId = host.claim?.runId ?? host.where.ref.id;
+    const perDay = host.browserSends?.per_day;
+    const sends = browserSendMeter({
+      runId,
+      ...(host.browserSends ? { limits: host.browserSends } : {}),
+      day: sendDayVia(async (at, back) => (perDay !== undefined && host.store ? runnerSendDay(host.store, runId, perDay, undefined, { at, back }) : "skipped")),
+      record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
+      log: runLog,
+    });
+    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
@@ -760,6 +783,19 @@ const browserTool: ToolEntry = {
     });
     host.beforeResume(async (harness) => {
       opened = harness;
+      // The run's sends of its earlier claims, from its root: its limit counts them too.
+      if (await harness.conversation(ROOT_CONVERSATION_ID as never, context).catch(() => undefined)) {
+        const sent: { kind: string; data?: unknown }[] = [];
+        await harness.commit(async (tx) => {
+          for (let cursor: Parameters<Tx["scanEntries"]>[2] | undefined; ; ) {
+            const page = await tx.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending" }, 200, cursor);
+            for (const entry of page.items) if (entry.kind === BROWSER_SEND) sent.push({ kind: entry.kind, data: entry.data });
+            if (page.next === undefined) return;
+            cursor = page.next;
+          }
+        }, context);
+        sends.seed(sent);
+      }
       // A hand-over still waiting from an earlier pass or claim (its waiting entry, no answer yet): its answer, in this
       // pass, clears the row's waiting summary too, as the pass that asked would have.
       // A first claim has no root yet (the session creates it): nothing waits then.
@@ -860,6 +896,9 @@ const browserTool: ToolEntry = {
         // commit, which ends the claim, never fences one (nothing to wait for off the ledger).
         await spend.ledgerIdle();
       } finally {
+        // The run's sends so far, counts and hosts only (browser-sends.ts), when it sent anything.
+        const sendsLine = sends.line();
+        if (sendsLine) process.stderr.write(`agentrun-serve: ${sendsLine}\n`);
         // Every viewer's token dies with the process's hold on its sessions, and the hand-over with it; the person's
         // holds go. The asks are the journal's, and stay there with their answers.
         await view.close();
@@ -883,12 +922,13 @@ const browserTool: ToolEntry = {
       await letGoUnheld(harness);
       await spend.ledgerIdle();
     });
-    return { tools, extensions: [extension] };
+    // The conversation's Config holds DEFAULT_BROWSER_POLICY's idle release (onConversation, above), the handle's default.
+    return { tools, extensions: [extension], section: (names) => browser.section(names) };
   },
 };
 
 /** fal's call and its answers, the same for every reader of its summary. */
-const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }";
+const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }; { search, category?, cursor? } -> { ok: true, models, next_cursor? }, fal's catalog less every model this server can't price, with no job and no charge";
 
 export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   read: fileTool("Read a file in the run's work/; in a sandbox, an image anywhere in the run's box too (a render in /tmp)."),
@@ -930,13 +970,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   },
   // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
   // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
-  // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), held at fal's
+  // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), or on the gateway
+  // any other model fal's catalog has that the server can price (falFind), held at fal's
   // list price for its input (on the gateway, the operator's price where AGENT_FAL_PRICES names it), its outputs saved as
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
   // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models), at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
-    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models), at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price, at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price, at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
     needs: [],
     needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],
     nodes: false,
@@ -1058,6 +1099,12 @@ export async function grantedTools(revision: { kind: string; tools?: readonly st
   return [...new Set([...(revision.tools ?? []), ...named.nodes, ...named.calls])];
 }
 
+/** Why `tool` does not run in `place`, or undefined where it does: the one place rule a save, a run and a run's default
+ *  tools are held to (runnable.ts blockersOf, default-tools.ts). A runner-only tool (the browser) in a sandbox place: it
+ *  writes the run's work/ from this server by path, which a command in the box could point elsewhere. */
+export const placeRefusal = (tool: string, place: { readonly mode: string } | undefined): string | undefined =>
+  toolOf(tool)?.runnerOnly && place?.mode === "sandbox" ? `${tool} does not run in a sandbox place yet: it saves files into the run's work/ from this server, outside the box, and a command in the box could point those writes elsewhere on this server` : undefined;
+
 /** The table's entry for `name`, or undefined for a name it does not hold. */
 export const toolOf = (name: string): ToolEntry | undefined => (Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined);
 /** A tool's summary for a caller who can't change this server's keys, where it has one of its own (ToolEntry.callerSummary). */
@@ -1117,7 +1164,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).

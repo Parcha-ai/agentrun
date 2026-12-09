@@ -45,6 +45,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
+import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
@@ -93,6 +94,7 @@ import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startServerGauge } from "./server-gauge.js";
+import { LoadShed, type ShedLane, type ShedSettings, shedSettingsOf, WAITING_READS } from "./load-shed.js";
 import { startHeapWatch } from "./heap-watch.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "./stall-profile.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
@@ -108,9 +110,10 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
+import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
-import { agentlessCall, inProcess } from "./in-process.js";
+import { agentlessCall, inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -152,6 +155,7 @@ import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
+import { runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
@@ -262,6 +266,7 @@ import { permissionFrom, pinnedEffect, toolEffect } from "./tool-gate.js";
 import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
@@ -462,6 +467,9 @@ export type ServeOptions = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
+  /** The email hook (AGENTRUN_EMAIL_HOOK_URL and _SECRET, email-hook.ts): each email_send call of a run is handed to the
+   *  host, which sends it, and the tools that read a mailbox are not offered. None, the tools run on the server's account. */
+  emailHook?: LaunchHook;
   /** The outbound webhook the operator sets where the server starts (AGENTRUN_WEBHOOK_URL and _SECRET, webhooks.ts
    *  webhookFromEnv): the webhook while it is set, every message signed with its secret, and a PUT, a rotation or a
    *  removal of it refused. None, the webhook is the one /v2/settings/webhook keeps. */
@@ -604,6 +612,8 @@ export type ServeOptions = {
   /** For tests: what GET /v2/live reads (liveness.ts), on a test's clock and ticked by the test. Default: one of the
    *  server's own, its bound AGENTRUN_LIVE_STALL_MS, started with the server and stopped with it. */
   loopWatch?: LoopWatch;
+  /** For tests: load shedding's bounds (load-shed.ts), or false for none. Default: AGENTRUN_SHED and its bounds. */
+  shed?: ShedSettings | false;
   /** For tests: how often the server's gauge line is said (server-gauge.ts; default SERVER_GAUGE_EVERY_MS). */
   gaugeEveryMs?: number;
   /** For tests: how the server opens its store (store/open.ts openStore, the default), so a test can hand it a double. */
@@ -925,7 +935,10 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
   { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/push$/, name: "pushHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
+  { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
+  { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -1125,10 +1138,11 @@ export const ROUTES: readonly Route[] = [
  *  screen: off says so, never that its agent has none; its browser, where it has the tool, is its view, and why that
  *  browser is unavailable is said as for any run.
  *  TODO: the agent's own `computer: {kind, provider?}` setting once definitions carry it (desktop, phone). */
-function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string): ComputerOf {
+function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string, leftOut?: string): ComputerOf {
   if (kept === ON_COMPUTER) return { kind: "browser" };
   const browser = kept === undefined ? undefined : recheckPlane({ browser: kept }, env).browser;
-  if (browser === undefined) return { off: family === "browser" ? "this run's agent has no browser tool" : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
+  // A run its start would have given the browser by default and did not (default-tools.ts) says why in its start's words.
+  if (browser === undefined) return { off: family === "browser" ? (leftOut ?? "this run's agent has no browser tool") : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
   return isUnavailable(browser) ? { off: whyUnavailable(browser) } : { kind: "browser" };
 }
 
@@ -1139,17 +1153,21 @@ const SANDBOX_NO_SCREEN = "A sandbox has no screen: what the agent runs in it is
  *  a vendor, not a stored no-key sentinel; with no browser in the plane, the default vendor when the run's revision grants
  *  the browser tool, else none. A revision that grants the tool to an agent whose computer is a browser is ON_COMPUTER:
  *  the tool's sessions are that computer's (tools.ts browserComputer), whatever the plane says. */
-async function keptBrowserOf(store: Store, runId: string): Promise<KeptBrowser> {
+async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptBrowser; leftOut?: string }> {
   const runRow = await store.runs.get(runId);
   const revision = runRow ? await store.agents.revision(runRow.revisionId) : undefined;
   const body = revision?.body as { tools?: readonly string[]; computer?: { kind?: string } } | undefined;
-  const granted = (body?.tools ?? []).includes("browser");
-  if (granted && body?.computer?.kind === "browser") return ON_COMPUTER;
   const row = await store.runs.launch(runId).catch(() => undefined);
-  const plane = row ? readLaunchBody(row.body)?.plane : undefined;
+  const launch = row ? readLaunchBody(row.body) : undefined;
+  // The run's tools are its definition's and its start's defaults (default-tools.ts runTools); one it was not given by
+  // default keeps why.
+  const granted = runTools(body?.tools, launch).includes("browser");
+  const leftOut = launch?.toolsLeftOut?.find((one) => one.tool === "browser")?.why;
+  if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
+  const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
-  if (kept !== undefined) return kept;
-  return granted ? DEFAULT_BROWSER_VENDOR : undefined;
+  if (kept !== undefined) return { kept, ...(leftOut ? { leftOut } : {}) };
+  return { kept: granted ? DEFAULT_BROWSER_VENDOR : undefined, ...(leftOut ? { leftOut } : {}) };
 }
 
 /** keptBrowserOf's answer for a run whose browser is its agent's browser computer. */
@@ -1346,6 +1364,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  `header` (fetch-group.ts) from a server token, which the run's reads are counted under with other runs' when it is
        *  in no workspace. */
       fetch_budget: { header: FETCH_GROUP_NAME, groups: true },
+      /** A run's browser sends (browser-sends.ts): counted on every run, held to the limits a run's start names in
+       *  `header` from a server token, the operator's words in `note_header`. */
+      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -1421,6 +1442,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether the launch hook is set (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, launch-hook-off.ts): what the server hands
        *  its host goes there. False here, where no server's options are read; the server's own answer sets it (compose). */
       launch_hook: false as boolean,
+      /** Where the email tools' mail is (emailhook/1, email-hook.ts): `account`, the server's one email account (Settings →
+       *  Email); `host`, the email hook's host (AGENTRUN_EMAIL_HOOK_URL and _SECRET), which sends each email_send from its
+       *  own sender to the recipients it allows, with no mailbox here to read. `account` here, where no server's options
+       *  are read; the server's own answer sets it (compose). */
+      email: { mode: "account" as "account" | "host" },
     },
     /** A run's budgets (run-limits.ts): `allowances` is true because each provider's allowance is enforced (a charge
      *  draws its provider's allowance, then the run's pool); `limits` stays false while the pool's split between
@@ -1737,6 +1763,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
   // A start that fails stops it first, before the store closes, as every timer it set is.
   stops.unshift(async () => loopWatch.stop());
+  // Load shedding (load-shed.ts): a read refused before it starts while the loop is behind, as the same watch measures it,
+  // or while the server or the read's caller has its reads in flight. Off with AGENTRUN_SHED=0.
+  const shedSettings = options.shed === undefined ? shedSettingsOf(process.env) : options.shed || undefined;
+  const shed = shedSettings ? new LoadShed(shedSettings, () => ({ lagMs: loopWatch.lagMs(), busyMs: loopWatch.busyMs() })) : undefined;
   // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, background builds
   // first and then requests, newest first (loop-doing.ts): a listing's build, a webhook's notice, a request. One of them
   // held the loop.
@@ -1988,15 +2018,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Whether the host judges what this server's agents learn (learning-judge.ts): an API-only server's, asked over its
   // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
   // server: one beside it in this process, one apart through the store, which the relay answers.
-  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
+  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined, email: options.emailHook !== undefined });
   // An API-only server with no hook keeps nothing its agents learn: its start's launch_hook_off line names it
   // (launch-hook-off.ts), and capabilities.learning says it too (kept: false), for the console.
   // The same host answers a run's tool checks (tool-quotas.ts `check`) on any server with a launch hook, API-only or not:
   // its relay and its in-process answer are kept wherever there is a hook.
+  // The email hook's sends (email-hook.ts) go the same way, to that hook: the relay runs wherever there is either.
   let learningJudgeStop: (() => Promise<void>) | undefined;
-  if (options.launchHook) {
-    const unbeside = besideLearningJudge(data, options.launchHook);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+  if (options.launchHook || options.emailHook) {
+    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
@@ -2092,8 +2123,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const ids = (list: readonly string[]) => allowedOnly(offeredNow, list, (id) => id);
     return { ...made, features: { ...made.features, mcp_client: { ...made.features.mcp_client, harnesses: ids(made.features.mcp_client.harnesses) }, harness_keys: { ...made.features.harness_keys, harnesses: ids(made.features.harness_keys.harnesses) } } };
   };
-  /** `made` saying whether this server has its launch hook (features.launch_hook), which its start fixes. */
-  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, features: { ...made.features, launch_hook: options.launchHook !== undefined } });
+  /** `made` saying whether this server has its launch hook (features.launch_hook) and where its mail is (features.email,
+   *  with the tools no mailbox here serves unavailable: emailHookTools), both of which its start fixes. */
+  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -3381,8 +3413,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // that asks; not waited for.
   withListedModels(caps.workflows);
   // What a stop left in the ChatGPT sign-in's row (a sign-in saved, its models unlisted or the sign-in it replaced not
-  // yet revoked) is settled now, out of the start's way, once the first offers are made: models it lists make them
-  // again (keysChanged). The server's alone: a runner's reader never settles.
+  // yet revoked) is settled now, out of the start's way, once the first offers are made, and a list of the plan's
+  // models older than a day, or kept by an earlier version, is read again: models it lists make them again
+  // (keysChanged). The server's alone: a runner's reader never settles.
   plan.settleLeft();
   // Under faux, a key the server starts with is checked only against a check's own fake (fauxBrowserbase,
   // fauxMonidCheck, fauxKernel): the fakes the runs use (monid, Parallel, Jev) see the runs' calls alone, and a key with no check fake
@@ -5492,7 +5525,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutHanded(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
       });
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
@@ -5520,9 +5553,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** The fetch group a start's request names (fetch-group.ts), as its start's option: written with the run it makes, never
    *  part of the idempotency fingerprint (a header, not the body), so a replay under the key answers the run the first made. */
-  const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string } => {
+  const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string; browserSends?: BrowserSendLimits } => {
     const fetchGroup = fetchGroupOf(req);
-    return fetchGroup === undefined ? {} : { fetchGroup };
+    // The operator's browser send limits (browser-sends.ts), taken as the fetch group is: written with the run's launch,
+    // never part of the idempotency fingerprint.
+    const browserSends = browserSendsOf(req);
+    return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
   /** POST /runs: a run of an agent another system owns, given inline. The body is POST /agents/{agent_id}/runs' own, but
@@ -6283,6 +6319,35 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return undefined;
   }
 
+  /** Whose a read is, for load shedding (load-shed.ts), from the credential the token check took: the console's session,
+   *  a key made in the console, then a server token's workspace, its person (AgentRun-Caller), its light list of working
+   *  runs (a host's sweep), or the token's own. */
+  const shedLaneOf = (req: IncomingMessage, operation: string, url: URL): ShedLane => {
+    if (byOwnerSession(req) || byConsoleSession(req)) return { kind: "host", key: "session" };
+    const key = keyUsed.get(req);
+    if (key !== undefined) return { kind: "caller", key: `key ${key}` };
+    const token = tokenUsed.get(req) ?? "";
+    const workspace = workspaceNow();
+    if (workspace !== undefined) return { kind: "caller", key: `workspace ${workspace}` };
+    const person = req.headers[CALLER_HEADER];
+    if (typeof person === "string") return { kind: "caller", key: `person ${token} ${person}` };
+    if (operation === "listAllRuns" && url.searchParams.get("view") === "light") return { kind: "sweep", key: token };
+    return { kind: "host", key: token };
+  };
+
+  /** Lets read `operation` in, in flight until its answer is over, or refuses it: 503 `unavailable`, retryable, with
+   *  `retry_after_ms`, Retry-After and why in `details.reason`. An event stream or a long poll is not counted in flight. */
+  function shedRead(shed: LoadShed, req: IncomingMessage, res: ServerResponse, operation: string, url: URL): void {
+    // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
+    // or a stream is read at once, so it is counted as any read.
+    const waits = WAITING_READS.has(operation) && (String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
+    const verdict = shed.admit(shedLaneOf(req, operation, url), !waits);
+    if ("release" in verdict) return void res.once("close", verdict.release);
+    const seconds = verdict.retryAfterMs / 1000;
+    const why = verdict.refused === "loop_behind" ? "this server is behind on its work" : verdict.refused === "server_busy" ? "this server has as many reads under way as it takes" : "this caller has as many reads under way as it takes";
+    throw new ApiError("unavailable", `${why}; nothing was read: try again in ${seconds} s. Starting, messaging, stopping and cancelling a run are still served.`, { retry_after_ms: verdict.retryAfterMs, details: { reason: verdict.refused } }, { "retry-after": String(seconds) });
+  }
+
   async function routeOf(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
     const matching = ROUTES.filter((r) => r.pattern.test(path));
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
@@ -6609,6 +6674,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
     }
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
+    // A read past what the server can serve now is refused here, its credential checked and nothing of it read
+    // (load-shed.ts). Every other method goes on.
+    // A route's own call in process shares the admission of the request that made it (in-process.ts ROUTE_CALL): counted
+    // again, it could wait on a place its own caller holds. An MCP tool's call is checked as the tool's read.
+    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
     const id = first ? decodeURIComponent(first) : "";
@@ -7042,7 +7112,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             // answers the same id, the firing's. Its launch secrets ride as a message's do.
             const mode = modeOf(run);
             const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
             );
             const { status, state } = await runStatusState(run.id);
             return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
@@ -7200,7 +7270,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // and where a computer with no viewer is (sessionIn), both over one read of the run's journal.
         const entries = (await runEntries(store, run.id, ctx)) as unknown as readonly JournalEntry[];
         const hold = await computerHoldOf(store, run.id, { entries: async () => entries });
-        const kept = await keptBrowserOf(store, run.id);
+        const { kept, leftOut } = await keptBrowserOf(store, run.id);
         // A desktop or a phone (the run's revision's computer) whose screen is not open now is still the run's computer:
         // none with its kind, never off as if the agent had none (#2170).
         const own = family === "computer" ? await runComputerKind(store, run.id) : undefined;
@@ -7216,7 +7286,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             }
             return offeredViewer(await computerViewerLink(store, sealKey, run.id, answers(run.id)), parked);
           },
-          computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own)),
+          computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own, leftOut)),
           session: (kind) => sessionIn(kind, entries, run.terminal || (parked && kind !== "browser")),
           // The keep's `until` is on the store's clock (computer-kept.ts Kept.until), so its lapse is judged on it; a
           // clock or a row that can't be read says nothing.
@@ -7296,7 +7366,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "callHeldComputer":
       case "execHeldComputer":
       case "getHeldComputerExec":
-      case "openHeldComputerPort": {
+      case "pushHeldComputer":
+      case "openHeldComputerPort":
+      case "listComputerVolumes":
+      case "deleteComputerVolume": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "openHeldComputerPort") {
@@ -7324,6 +7397,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // release began first (computers-held.ts execStarted).
           if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
           return send(res, 200, started, { "cache-control": "no-store" });
+        }
+        if (found.name === "pushHeldComputer") {
+          // A tar unpacked by the computer's tar.push (computers-push.ts), each protocol call through that same handler.
+          // Past its limits.max_seconds it is refused as a call is, unchanged or not.
+          const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
+          const bytes = await bytesOf(req, MAX_PUSH_BYTES);
+          const client = { call: (method: string, params: Json) => heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }) };
+          return send(res, 200, await pushAnswer(client, store.settings, run.run_id, bytes, url.searchParams), { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];
@@ -7385,17 +7467,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "listWorkspaceDiskFiles": {
         // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
-        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files.
+        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files. Each root is sorted
+        // on its own and they keep their order, desk/ first: one sort over both put agents/ first, so a disk with
+        // FILE_LIST_CAP agent files listed no desk/ file at all, desk/AGENTS.md included.
         const under = url.searchParams.get("under");
         const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
         const files: { path: string }[] = [];
         let deep = false;
         for (const root of roots) {
           const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
-          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })));
+          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })).sort((a, b) => a.path.localeCompare(b.path)));
           deep ||= walked.deep;
         }
-        files.sort((a, b) => a.path.localeCompare(b.path));
+        // `complete` is the run-files lists' (false while a backend still syncs a run's files); this disk is read as it
+        // is now, so it is true. Where the list stopped is `truncated`'s.
         return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
       }
       case "readWorkspaceDiskFile": {
@@ -7627,15 +7712,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A scoped request's: its workspace's files alone (get reads another's as none), counted from the newest before the
         // page is cut, so a page is never short of them and the cursor counts them alone. One read more says if one follows.
         // Its ids are its workspace's index where the store keeps a whole one (UploadStore.idsIn), else every file's, and the
-        // index is then made once, in the background. Records are read FILE_LIST_BATCH at a time in parallel (each may be a
-        // remote read), taken in order.
-        const indexed = await kept.idsIn?.(workspace);
+        // index is then made once, in the background: once that pass has listed the index, the ids are the workspace's names
+        // and the files the pass found unnamed. Records are read FILE_LIST_BATCH at a time in parallel (each may be a remote
+        // read), taken in order.
+        let indexed = await kept.idsIn?.(workspace);
         if (indexed === undefined && kept.index && !uploadsIndexing) {
           const index = kept.index.bind(kept);
           uploadsIndexing = outsideWorkspace(index)
             .then(() => void log?.(logLine("uploads_indexed", {})))
             .catch((error: Error) => void log?.(logLine("uploads_index_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })))
             .finally(() => (uploadsIndexing = undefined));
+          indexed = await kept.idsIn?.(workspace);
         }
         const ids = indexed ?? (await kept.ids());
         const files: UploadedFile[] = [];
@@ -8551,7 +8638,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
-    intervals: (runId) => store.computerIntervals.forRun(runId) };
+    intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
+    // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
+    runOwner: (runId) => store.runs.workspace(runId) };
+  /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
+  async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
+    const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
+      throw new ApiError("unavailable", `this server can't reach ${provider} to delete volume ${name}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (typeof made.deleteVolume !== "function") throw new ApiError("unsupported_here", `${provider} keeps no named volumes here`);
+    const done = await made.deleteVolume(name);
+    if (!done.ok) throw new ApiError("upstream_failed", `${provider} did not delete volume ${name}: ${done.error.message}`, { details: { provider, code: done.error.code } });
+    return done.value;
+  }
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
@@ -8732,6 +8831,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const refused = fetchGroupRefusal(req, operation, serverToken);
       if (refused) return fail(new ApiError("bad_request", refused));
     }
+    // A run's browser send limits (browser-sends.ts): the operator's, taken as the fetch group is, on a run's start alone
+    // from a request a server token opened; malformed, or anywhere else, the request is refused before it is served.
+    if (req.headers[BROWSER_SENDS_HEADER] !== undefined || req.headers[BROWSER_SENDS_NOTE_HEADER] !== undefined) {
+      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
+      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
+      const serverToken = bearerOf(req.headers.authorization) !== undefined;
+      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
+      const refused = browserSendsRefusal(req, operation, serverToken);
+      if (refused) return fail(new ApiError("bad_request", refused));
+    }
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
     const named = req.headers[WORKSPACE_HEADER];
@@ -8881,7 +8990,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
   // Its gauge (server-gauge.ts): the loop's delay, its memory and the work under way, every minute, where it logs.
-  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
+  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(shed ? { shed: () => ({ reads: shed.inFlight(), refused: shed.refused() }) } : {}), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
   stops.unshift(async () => gauge?.stop());
   // Its heap watch (heap-watch.ts): a line naming the work under way while the heap climbs toward its limit, every second.
   const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;

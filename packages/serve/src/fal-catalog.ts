@@ -1,7 +1,9 @@
 // The fal models an agent can pick from (GET /settings/fal/models), priced models alone: an agent never prices a job.
-//  - On the model gateway (AGENT_MODEL_BASE_URL), the operator's price list (AGENT_FAL_PRICES, the server's config), each
-//    model with the price of one job, read from this process's settings and nothing else: fal is not asked, and a
-//    model the operator did not price is never offered.
+//  - On the model gateway (AGENT_MODEL_BASE_URL), fal's catalog as on a server's own fal key (below): each job is priced
+//    when it runs, at fal's list price for its input read through the gateway, so no price is shown. Where the operator
+//    still sets a price list (AGENT_FAL_PRICES, the server's config), a model it names carries the price of one job, and
+//    on a first page those fal's page does not list follow, by id. A list that does not read offers nothing (every job is
+//    refused), and a catalog fal does not answer leaves the operator's models alone, with a note.
 //  - On a server's own fal key (FAL_KEY), a short featured order, then fal's own model catalog (api.fal.ai/v1/models),
 //    searched by name or by category, each model one serve can price (falPricedBy): its rate decided, and, for a video
 //    model, the input that sets the length fal bills it by named. Each job is priced at fal's list price for its input
@@ -102,12 +104,13 @@ export const forgetFalCatalog = (): void => kept.clear();
 
 /** One page of fal's catalog for `query`, kept CACHE_MS. A 429 is 424 `upstream_failed` with fal's wait
  *  (`retry_after_ms`); any other failure is 424 too, in words; never an empty list. */
-async function catalogPage(query: { q?: string; category?: string; cursor?: string }, deps: FalCatalogDeps): Promise<FalCatalogPage> {
+async function catalogPage(query: { q?: string; category?: string; cursor?: string; endpoint_id?: string }, deps: FalCatalogDeps): Promise<FalCatalogPage> {
   const now = deps.now ?? Date.now;
   const params = new URLSearchParams({ limit: String(PAGE) });
   if (query.q) params.set("q", query.q);
   if (query.category) params.set("category", query.category);
   if (query.cursor) params.set("cursor", query.cursor);
+  if (query.endpoint_id) params.set("endpoint_id", query.endpoint_id);
   const url = `${FAL_CATALOG}?${params}`;
   const hit = kept.get(url);
   if (hit && now() - hit.at < CACHE_MS) return hit.page;
@@ -122,6 +125,14 @@ async function catalogPage(query: { q?: string; category?: string; cursor?: stri
     const seconds = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
     const wait = Number.isFinite(seconds) && seconds >= 0 ? seconds : 60;
     throw new ApiError("upstream_failed", `fal's model catalog is busy (it limits listings without a key): try again in ${wait} s. Nothing was listed.`, { retry_after_ms: wait * 1000 });
+  }
+  // One endpoint looked up (falCatalogModel) that fal's catalog does not have: fal answers 404, which lists none of it.
+  if (response.status === 404 && query.endpoint_id) {
+    await response.body?.cancel().catch(() => undefined);
+    const none: FalCatalogPage = { models: [] };
+    if (kept.size >= CACHE_MAX) kept.delete(kept.keys().next().value!);
+    kept.set(url, { at: now(), page: none });
+    return none;
   }
   if (!response.ok) throw new ApiError("upstream_failed", `fal's model catalog answered ${response.status}. Nothing was listed.`);
   let raw: string | undefined;
@@ -165,13 +176,23 @@ export async function falCatalogModels(params: URLSearchParams, deps: FalCatalog
   };
 }
 
+/** fal's catalog entry for one endpoint id (fal's `endpoint_id` lookup, kept as a page is), or undefined where fal's catalog
+ *  has none. A catalog that can't be read throws as a page does (424 `upstream_failed`, in words). */
+export async function falCatalogModel(id: string, deps: FalCatalogDeps = {}): Promise<FalCatalogModel | undefined> {
+  const page = await catalogPage({ endpoint_id: id }, deps);
+  return page.models.find((model) => model.id === id);
+}
+
 /** A model the operator prices on the model gateway: its id and the USD of one job (AGENT_FAL_PRICES). */
 export type FalPricedModel = { id: string; price_usd: number };
+/** A model offered on the gateway: one of fal's catalog serve can price (with the operator's price where it names one),
+ *  or one the operator prices that the page does not list. */
+export type FalGatewayModel = (FalOfferedModel & { price_usd?: number }) | FalPricedModel;
 /** GET /settings/fal/models: the server's route to fal (falRouteOf), how each job on it is priced (`pricing`, absent on
  *  `none`), the models offered, `next_cursor` on a catalog page with more after it, and `note` where nothing can be
  *  offered (no operator prices that read, or no route to fal). */
 export type FalModelOptions =
-  | { route: "gateway"; pricing: string; models: FalPricedModel[]; note?: string }
+  | { route: "gateway"; pricing: string; models: FalGatewayModel[]; next_cursor?: string; note?: string }
   | { route: "direct"; pricing: string; models: FalOfferedModel[]; next_cursor?: string }
   | { route: "none"; models: []; note: string };
 
@@ -185,46 +206,45 @@ export function offerOf(model: FalCatalogModel): FalOfferedModel | undefined {
 }
 
 /** How a job on the gateway is priced, and on a server's own fal key. */
-export const GATEWAY_PRICING = `each job is held at the operator's price for its model where its list names one (${FAL_PRICES_ENV}, this server's config), else at fal's list price for its input, read through the model gateway when it is made`;
-/** Why the gateway's listing offers no model where its operator lists none. */
-export const GATEWAY_UNLISTED = `this server's operator lists no fal models (${FAL_PRICES_ENV}): each fal job on the model gateway is priced at fal's list price for its input, and this listing offers the operator's list alone`;
+export const GATEWAY_PRICING = `each job is held at fal's list price for its input, read through the model gateway when it runs: a model with no price shown is priced when it runs (by its length from the input that sets it, or by its count where fal bills it per image, megapixel, audio or 1000 characters), and a job whose price can't be worked out is refused unsent; a model with a price shown is held at the operator's price of one job (${FAL_PRICES_ENV}, this server's config)`;
 export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
 /** Why a server with no route to fal offers nothing. */
 export const NO_ROUTE = `this server reaches fal neither through a model gateway (AGENT_MODEL_BASE_URL) nor on its own fal key (${FAL_KEY_ENV}), so the fal tool makes no job and no model is offered`;
 
-/** The operator's list's query: `q` alone, searched in its ids. 422 for `category` or `cursor`, which a list of ids and
- *  prices has none of, and for any other. */
-export function falGatewayQuery(params: URLSearchParams): { q?: string } {
-  const issues = [];
-  const q = params.get("q")?.trim() || undefined;
-  if (q && q.length > QUERY_MAX_CHARS) issues.push({ field: "q", reason: "too_long", message: `q is at most ${QUERY_MAX_CHARS} characters` });
-  for (const name of new Set(params.keys())) {
-    if (name === "q") continue;
-    if (name === "category") issues.push({ field: name, reason: "not_allowed", message: `category is not a query of this server's listing: its fal models are the operator's price list (${FAL_PRICES_ENV}), which names no categories; q searches its ids` });
-    else if (name === "cursor") issues.push({ field: name, reason: "not_allowed", message: `cursor is not a query of this server's listing: the operator's price list (${FAL_PRICES_ENV}) is answered whole, on one page` });
-    else issues.push({ field: name, reason: "not_allowed", message: `${name} is not a query of this listing: q is` });
-  }
-  if (issues.length) throw invalid(issues);
-  return q ? { q } : {};
-}
-
-/** GET /settings/fal/models on a server whose `env` reaches fal as falRouteOf says: on the gateway, the operator's priced
- *  models (sorted by id, `q` searching the ids), never a call to fal, and none with a `note` (the server's start line,
- *  falStartWords) where its prices are unset or do not read; on a server's own fal key, one page of fal's catalog
- *  (falCatalogModels) less every model serve can't price (offerOf); with neither, none and a note.
- *  Stores nothing, and never takes a price. */
+/** GET /settings/fal/models on a server whose `env` reaches fal as falRouteOf says: one page of fal's catalog
+ *  (falCatalogModels) less every model serve can't price (offerOf), read with no key, on the gateway and on a server's own
+ *  fal key alike. On the gateway, where the operator's price list (AGENT_FAL_PRICES) reads, a model it names carries its
+ *  price, and on a first page the ones the page does not list follow (searched by `q` in their ids, none under a
+ *  `category`); a list that does not read offers none, with the server's start line (falStartWords) as the note, fal not
+ *  asked; and a catalog fal does not answer leaves the operator's models, with fal's words as the note (with no list, the
+ *  catalog's error). With neither route, none and a note. Stores nothing, and never takes a price. */
 export async function falModelOptions(params: URLSearchParams, env: NodeJS.ProcessEnv, deps: FalCatalogDeps = {}): Promise<FalModelOptions> {
   const route = falRouteOf(env)?.route;
   if (route === "gateway") {
-    const { q } = falGatewayQuery(params);
+    const query = falCatalogQuery(params);
     const read = falOperatorPrices(env);
-    if (!read || "issue" in read) return { route, pricing: GATEWAY_PRICING, models: [], note: falStartWords(env)?.line ?? GATEWAY_UNLISTED };
-    const needle = q?.toLowerCase();
-    const models = [...read.prices]
-      .filter(([id]) => !needle || id.toLowerCase().includes(needle))
+    if (read && "issue" in read) return { route, pricing: GATEWAY_PRICING, models: [], note: falStartWords(env)?.line ?? read.issue };
+    const prices = read?.prices ?? new Map<string, number>();
+    const needle = query.q?.toLowerCase();
+    // The operator's models a first page lists beside fal's (none on a later page or under a category: they name none).
+    const operator = (shown: ReadonlySet<string>): FalPricedModel[] => (query.cursor || query.category ? [] : [...prices]
+      .filter(([id]) => !shown.has(id) && (!needle || id.toLowerCase().includes(needle)))
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([id, price_usd]) => ({ id, price_usd }));
-    return { route, pricing: GATEWAY_PRICING, models };
+      .map(([id, price_usd]) => ({ id, price_usd })));
+    let page: FalCatalogPage;
+    try {
+      page = await falCatalogModels(params, deps);
+    } catch (error) {
+      // Only a first page with no category has the operator's models to stand in for it; a later page or a category
+      // that fails is the catalog's error, so the caller can try that page again.
+      if (!prices.size || query.cursor || query.category || !(error instanceof ApiError) || error.code !== "upstream_failed") throw error;
+      return { route, pricing: GATEWAY_PRICING, models: operator(new Set()), note: `${error.message} The operator's priced models are listed alone.` };
+    }
+    // A later page (no category) leaves out the operator's models its first page already listed beside fal's, so no
+    // model is listed twice across pages.
+    const listedFirst = (id: string): boolean => Boolean(query.cursor) && !query.category && prices.has(id) && (!needle || id.toLowerCase().includes(needle));
+    const offered = page.models.flatMap((model) => offerOf(model) ?? []).filter((model) => !listedFirst(model.id)).map((model): FalGatewayModel => (prices.has(model.id) ? { ...model, price_usd: prices.get(model.id)! } : model));
+    return { route, pricing: GATEWAY_PRICING, models: [...offered, ...operator(new Set(offered.map((model) => model.id)))], ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
   }
   if (route === "direct") {
     const page = await falCatalogModels(params, deps);

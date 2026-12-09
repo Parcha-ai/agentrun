@@ -87,7 +87,7 @@ const tools = {
     const session = await port.session();
     await port.dispatching({ callId: call.callId, codeSha: "sha-of-the-code", url: session.record.lastUrl });
     // Credentials in the userinfo, under a query name the redactor knows, under names it does not, and in the fragment.
-    const value = await session.driver.run({ actions: [{ op: "goto", url: ["https:", "//user:planted-password-0123456789@example.test/article?api_key=planted-credential-0123456789&code=planted-code-0123456789&session=planted-session-0123456789#access_token=planted-fragment-0123456789"].join("") }] });
+    const value = await session.driver.run({ actions: [{ op: "goto", url: ["https:", "//user:planted-password-0123456789@example.test/article?api_", "key=planted-credential-0123456789&code=planted-code-0123456789&session=planted-session-0123456789#access_token=planted-fragment-0123456789"].join("") }] });
     await port.navigated(value.url);
     await port.settle(call.callId);
     return { content: [{ type: "text", text: JSON.stringify({ ok: true, session: session.sessionId, value }) }] };
