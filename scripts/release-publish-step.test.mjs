@@ -299,16 +299,15 @@ test('every package is checked, then published at once, then every published pac
 // package pins: 18 of its 20 minutes. Only the launcher waits now: beta.84 published it at once, npm listed it at 10:49:33Z, minutes
 // before the serve it pins, and `npx @parcha/agentrun` failed with ETARGET (notarget) until serve was listed.
 // The launcher goes up under a holding tag nobody installs from, and its own tag moves to it once npm lists and serves it and its
-// pins: a moved tag shows in about 6 s (beta.136, beta.137). It goes up only once npm serves what it pins: an upload under any tag
-// is installed by its exact version once npm lists it, and beta.151's launcher, listed under the holding tag before serve, failed
-// `npx @parcha/agentrun@0.4.119` with ETARGET at 13:31:15Z.
-test('only the launcher waits for the registry: it goes up under the holding tag once npm serves the packages it pins, after the others, and its tag moves once npm serves it too', async () => {
+// pins: a moved tag shows in about 6 s (beta.136, beta.137). When npm accepted every other upload it goes up at once, so npm lists
+// it while it lists serve: beta.498 to beta.515 spent 1:36 to 5:36 after serve's listing on the launcher's own. Until serve is listed,
+// its exact version fails with ETARGET (beta.151, `npx @parcha/agentrun@0.4.119` at 13:31:15Z); latest never names it before then.
+test('only the launcher waits for the registry: it goes up under the holding tag right after the others, and its tag moves once npm serves it and the packages it pins', async () => {
   const { status, stderr, events, npm } = await publish({ DEPS_LATE: 'c', PINS_LATE: 'c' });
   assert.equal(status, 0, stderr);
-  assert.deepEqual(events.filter(event => /^(deps|pins)/.test(event)), ['deps c', 'deps-served c', 'pins c', 'pins-listed c'], 'no other package asks for its pins');
-  assert.ok(Math.max(events.indexOf('publish a'), events.indexOf('publish b')) < events.indexOf('deps c'), `the others go up first: ${events.join(', ')}`);
-  assert.ok(events.indexOf('deps-served c') < events.indexOf('publish-start c'), `the launcher goes up once npm serves its pins: ${events.join(', ')}`);
-  assert.ok(events.indexOf(`tagged c ${HOLD}`) < events.indexOf('pins c'), 'under the holding tag, before its own wait');
+  assert.deepEqual(events.filter(event => /^(deps|pins)/.test(event)), ['pins c', 'pins-listed c'], 'no package waits for its pins before its upload');
+  assert.ok(Math.max(events.indexOf('publish a'), events.indexOf('publish b')) < events.indexOf('publish-start c'), `the others go up first: ${events.join(', ')}`);
+  assert.ok(events.indexOf(`tagged c ${HOLD}`) < events.indexOf('pins c'), 'under the holding tag, before its wait');
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
   assert.deepEqual(events.filter(event => /^verified /.test(event)).sort(), ['verified a', 'verified b', 'verified c']);
   assert.ok(events.indexOf('pins-listed c') < events.indexOf('older-launchers latest') && events.indexOf('older-launchers latest') < events.indexOf('tagged c latest'), `then it waits for the older releases' launchers, then its tag moves: ${events.join(', ')}`);
@@ -351,7 +350,7 @@ test('the launcher this attempt uploaded gets one timed dist-tag move, after its
   assert.equal(crashed.status, 0, 'a move it could not measure does not fail the release');
   assert.match(crashed.stdout, /::warning::npm's dist-tag move could not be measured for c\./);
   const held = await publish({ PINS_NEVER: 'c' });
-  assert.deepEqual(held.events.filter(event => event.startsWith('tag-move ')), [], 'a launcher not uploaded is not moved');
+  assert.deepEqual(held.events.filter(event => event.startsWith('tag-move ')), [], 'a launcher whose tag never moved is not timed');
   const [first, again] = await publishRuns([{}, {}]);
   assert.deepEqual(first.events.filter(event => event.startsWith('tag-move ')), ['tag-move c']);
   assert.deepEqual(again.events.filter(event => event.startsWith('tag-move ')), [], 'a re-run that found the launcher on npm already moves nothing');
@@ -365,7 +364,7 @@ test('a re-run measures only its own uploads: what an earlier attempt uploaded i
   assert.deepEqual(again.events.filter(event => event.startsWith('listing-lag ')), ['listing-lag a'], 'the re-run uploaded a alone');
 });
 
-test('pins npm never lists hold the launcher back as a refused publish: it stays under the holding tag, the others are published and verified, and the step fails naming it', async () => {
+test('pins npm never lists hold the launcher tag back as a refused publish: it stays under the holding tag, the others are published and verified, and the step fails naming it', async () => {
   const { status, stdout, stderr, events, npm, receipts } = await publish({ PINS_NEVER: 'c' });
   assert.equal(status, 1);
   assert.ok(events.includes('pins-never c') && events.includes(`tagged c ${HOLD}`), 'the launcher went up under the holding tag');
@@ -375,15 +374,35 @@ test('pins npm never lists hold the launcher back as a refused publish: it stays
   assert.match(stderr, /npm refused publishing c; every package published was verified/);
 });
 
-test('pins npm never serves keep the launcher from going up at all: nothing installs its exact version, the others are published and verified, and the step fails naming it', async () => {
-  const { status, stdout, stderr, events, npm, receipts } = await publish({ DEPS_NEVER: 'c' });
+// After a refused upload a pin may never come, so the launcher goes up only once npm serves what it pins: a launcher on npm whose
+// pin never comes would fail its exact version for good.
+test('after a refused upload the launcher waits for npm to serve its pins before it goes up, under the holding tag, then its tag moves as before', async () => {
+  const { status, stderr, events, npm, receipts } = await publish({ PUBLISH_FAILS: 'a', DEPS_LATE: 'c' });
+  assert.equal(status, 1);
+  assert.match(stderr, /npm refused publishing a; every package published was verified/);
+  assert.deepEqual(events.filter(event => /^(deps|pins)/.test(event)), ['deps c', 'deps-served c', 'pins c', 'pins-listed c'], events.join(', '));
+  assert.ok(events.indexOf('deps-served c') < events.indexOf('publish-start c'), `the launcher goes up once npm serves its pins: ${events.join(', ')}`);
+  assert.deepEqual(npm.filter(line => line.includes('.release/packages/c.tgz')), [published('c', HOLD)], 'one upload of the launcher, under the holding tag');
+  assert.deepEqual(npm.filter(line => line.startsWith('dist-tag ')), [moved('latest'), UNHELD]);
+  assert.deepEqual(receipts, { a: undefined, b: 'passed', c: 'passed' });
+});
+
+test('after a refused upload, pins npm never serves keep the launcher from going up at all: nothing installs its exact version, the others are verified, and the step fails naming both', async () => {
+  const { status, stdout, stderr, events, npm, receipts } = await publish({ PUBLISH_FAILS: 'a', DEPS_NEVER: 'c' });
   assert.equal(status, 1);
   assert.ok(events.includes('deps-never c'), 'it waited for its pins');
   assert.ok(!events.includes('publish-start c') && !events.includes('pins c'), `the launcher never went up: ${events.join(', ')}`);
   assert.deepEqual(npm.filter(line => line.includes('.release/packages/c.tgz') || /\bdist-tag\b/.test(line)), [], 'no upload of it and no tag moved');
-  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
+  assert.deepEqual(receipts, { a: undefined, b: 'passed', c: undefined });
   assert.match(stdout, /never served the tarball of @scope\/a@0\.1\.0-beta\.99/, 'its log says which pin npm never served');
-  assert.match(stderr, /npm refused publishing c; every package published was verified/);
+  assert.match(stderr, /npm refused publishing a c; every package published was verified/);
+});
+
+test('with every other upload accepted, the launcher never waits for its pins before it goes up', async () => {
+  const { status, stderr, events } = await publish({ DEPS_NEVER: 'c' });
+  assert.equal(status, 0, stderr);
+  assert.ok(!events.some(event => event.startsWith('deps')), `no wait before the upload: ${events.join(', ')}`);
+  assert.ok(events.includes('publish c') && events.includes('tagged c latest'), events.join(', '));
 });
 
 test('a failed verification fails the release, after every published package was verified', async () => {
