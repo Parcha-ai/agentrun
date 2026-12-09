@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -347,21 +347,31 @@ test('replaceableBy: a file of the run user\'s, or in a folder of its, can be ch
 
 // CI's runas job lays out, as root, a folder anyone may write (0777) and a sticky one (1777), each with a file of
 // root's, and a file of root's anyone may write (0666).
-// CI's runas job lays out link chains to the jail (/agentrun-chain): root's links through a link of the run user's, to
-// the jail (jail-via-relay) or to its folder (jail-via-relay-folder); root's all the way, a relative target
-// (jail-root-relative) and a folder link mid-path (codex-folder); and a root's link (jail-swap) the row retargets, as an
-// operator would, after the check, to a stand-in jail that leaves a mark.
+// CI's runas job lays out link chains to the jail (/agentrun-chain, root's): root's links through a link of the run
+// user's (relay-jail, relay-folder: links it owns, in root's folder, so each is the one entry of the run user's on its
+// chain), to the jail (jail-via-relay) or to its folder (jail-via-relay-folder); a root's link into a folder of the run
+// user's (jail-via-run-folder, to a link under its home); root's all the way, a relative target (jail-root-relative) and
+// a folder link mid-path (codex-folder); and a root's link (jail-swap) the row retargets, as an operator would, after
+// the check, to a stand-in jail that leaves a mark.
 const CHAIN = '/agentrun-chain';
 const skipChain = skip || (!existsSync(CHAIN) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${CHAIN}: CI lays it out as root` : false);
 const JAIL_REAL = '/agentrun-codex/agentrun-jail';
 
 test('replaceableBy walks every link: one of the run user\'s on the way to the jail, or to a folder on its way, is refused in words naming it', { skip: skipChain }, () => {
   const uid = process.getuid();
-  assert.match(replaceableBy(`${CHAIN}/jail-via-relay`, uid) ?? '', new RegExp(`/relay-jail is the run user's \\(uid ${uid}\\)`));
-  assert.match(replaceableBy(`${CHAIN}/jail-via-relay-folder`, uid) ?? '', new RegExp(`/relay-folder is the run user's \\(uid ${uid}\\)`));
+  assert.equal(replaceableBy(`${CHAIN}/jail-via-relay`, uid), `${CHAIN}/relay-jail is the run user's (uid ${uid}), a link on the way to ${CHAIN}/jail-via-relay`);
+  assert.equal(replaceableBy(`${CHAIN}/jail-via-relay-folder`, uid), `${CHAIN}/relay-folder is the run user's (uid ${uid}), a link on the way to ${CHAIN}/jail-via-relay-folder`);
   assert.equal(trusted.why, undefined);
   const verdict = hostJailFor(trusted.codex, { mode: 'required', binary: `${CHAIN}/jail-via-relay` }, true, uid);
-  assert.ok(verdict.refused?.includes('the run user could change the jail after its check: ') && verdict.refused.includes('/relay-jail is the run user\'s'), JSON.stringify(verdict));
+  assert.ok(verdict.refused?.includes(`the run user could change the jail after its check: ${CHAIN}/relay-jail is the run user's (uid ${uid}), a link on the way to`), JSON.stringify(verdict));
+});
+
+test('replaceableBy: a root\'s link into a folder of the run user\'s is refused in words naming that folder, before any link in it', { skip: skipChain }, () => {
+  const uid = process.getuid();
+  const why = replaceableBy(`${CHAIN}/jail-via-run-folder`, uid) ?? '';
+  const folder = /^(\S+) is the run user's \(uid \d+\)$/.exec(why)?.[1];
+  assert.ok(folder, why);
+  assert.ok(lstatSync(folder).isDirectory() && (process.env.RUNNER_TEMP ?? '').startsWith(`${folder}/`), `${folder}: a folder above the run's $RUNNER_TEMP, where the link is`);
 });
 
 test('a chain of root\'s links, a relative target and a folder link on the way, passes, and Codex is told the resolved jail and host, not the names', { skip: skipChain }, () => {
