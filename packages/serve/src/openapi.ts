@@ -3696,9 +3696,9 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workspace/disk/files": {
     get: {
       operationId: "listWorkspaceDiskFiles", tags: ["agents"], summary: "EXPERIMENTAL: files on the workspace's own disk",
-      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). Paths are from the disk's root. 404 when the workspace has no disk yet.",
+      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). With no `under`, `desk/`'s files come first, then `agents/`'s, each sorted by path, so a cut list keeps `desk/`. Paths are from the disk's root. 404 when the workspace has no disk yet.",
       parameters: [{ name: "under", in: "query", required: false, description: "A folder of the disk to list instead of `desk/` and `agents/`, from its root.", schema: { type: "string", minLength: 1, maxLength: 1024 } }],
-      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean" }, truncated: { type: "boolean" } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean", description: "Always true here: the disk is read as it is now, with nothing left to sync. Where the list stopped is `truncated`." }, truncated: { type: "boolean", description: "The list stopped at 2,000 files or 16 folders deep. `under` lists one folder." } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
       ...ARCHIL_MARK,
     },
   },

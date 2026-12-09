@@ -964,3 +964,29 @@ test("runs stop prints status stopping when the run is still working after 10 s"
   assert.ok(took >= 10_000 && took < 15_000, `bounded at about 10 s: ${took} ms`);
   assert.ok(server.requests.length > 10, `read every 250 ms or so: ${server.requests.length}`);
 });
+
+// `fs ls`: a list the server cut (`truncated`) shows no sign of it in the files, so the CLI says so on stderr, with how to
+// list one folder; a whole list prints as it came and says nothing more.
+const diskList = (truncated) => [200, "application/json", JSON.stringify({ files: [{ path: "desk/AGENTS.md", size_bytes: 3 }], complete: true, truncated })];
+const diskTarget = async (t, truncated) => {
+  const { env } = scratch(t);
+  const server = await listener(t, () => diskList(truncated));
+  return { server, target: { ...env, AGENTRUN_BASE_URL: server.base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") } };
+};
+
+test("fs ls on a cut list prints it and says on stderr to list one folder with --under", async (t) => {
+  const { server, target } = await diskTarget(t, true);
+  const done = await run(target, ["fs", "ls"]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), JSON.parse(diskList(true)[2]));
+  assert.match(done.err, /stopped at 2,000 files or 16 folders deep \(truncated\)\. List one folder with --under, such as --under desk or --under agents\/<agent>\./);
+  assert.deepEqual(server.requests.map((one) => [one.method, one.url]), [["GET", "/v2/workspace/disk/files"]]);
+});
+
+test("fs ls on a whole list prints it and nothing on stderr", async (t) => {
+  const { target } = await diskTarget(t, false);
+  const done = await run(target, ["fs", "ls", "--under", "desk"]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), JSON.parse(diskList(false)[2]));
+  assert.equal(done.err, "");
+});

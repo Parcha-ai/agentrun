@@ -66,7 +66,7 @@ test("files of a workspace's disk: none before it is made; then people's files a
   assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "Cased.\n");
 
   const listed = await env.api("GET", "/workspace/disk/files");
-  assert.deepEqual(listed.body.files.map((file) => file.path), ["agents/" + agentInstructionsKey(agentId).slice("agents/".length), "desk/AGENTS.md", "desk/notes/plan.md"].sort((a, b) => a.localeCompare(b)));
+  assert.deepEqual(listed.body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes/plan.md", agentInstructionsKey(agentId)], "desk/ first, then agents/, each by path");
   assert.equal(listed.body.truncated, false);
 
   // A pane's folder, as its box wrote it: read and listed, never written here.
@@ -133,7 +133,7 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
     assert.equal(again.json.error.code, "not_found");
   }
   const listed = (await env.api("GET", "/workspace/disk/files")).body.files.map((file) => file.path);
-  assert.deepEqual(listed, [agentInstructionsKey(agentId), "desk/AGENTS.md", "desk/notes/keep.md"].sort((a, b) => a.localeCompare(b)), "the rest is kept");
+  assert.deepEqual(listed, ["desk/AGENTS.md", "desk/notes/keep.md", agentInstructionsKey(agentId)], "the rest is kept");
 
   // Elsewhere is refused as a write is, in the same words; a folder is no file; nothing is removed.
   await disk.putObject("wt/pane-a/x.txt", Buffer.from("pane\n"));
@@ -168,4 +168,26 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.equal(failed.status, 424, failed.text);
   assert.equal(failed.json.error.code, "upstream_failed");
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
+});
+
+// A disk with more agent files than a list holds (FILE_LIST_CAP, 2,000): desk/ is walked and listed first, so the cut
+// falls on agents/ and desk/AGENTS.md is still listed. One sort over both roots once put agents/ first and cut desk/ away.
+test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by path, truncated", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t);
+  const made = await env.api("POST", "/workspace/disk");
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const disk = env.disks.get(made.body.workspace_disk.disk_id);
+  for (let i = 0; i < 2_005; i++) await disk.putObject(`agents/many-0123456789abcdef/f${String(i).padStart(4, "0")}.txt`, Buffer.from("x\n"));
+  await disk.putObject("desk/notes.md", Buffer.from("n\n"));
+  const listed = await env.api("GET", "/workspace/disk/files");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  const paths = listed.body.files.map((file) => file.path);
+  assert.equal(paths.length, 2_000);
+  assert.equal(listed.body.truncated, true);
+  assert.equal(listed.body.complete, true);
+  assert.deepEqual(paths.slice(0, 2), ["desk/AGENTS.md", "desk/notes.md"], "desk/ first");
+  assert.deepEqual(paths.slice(2, 4), ["agents/many-0123456789abcdef/f0000.txt", "agents/many-0123456789abcdef/f0001.txt"], "then agents/, by path");
+  assert.ok(!paths.includes("agents/many-0123456789abcdef/f2004.txt"), "the cut falls on agents/");
+  // One folder named with `under` is listed whole when it fits.
+  assert.deepEqual((await env.api("GET", "/workspace/disk/files?under=desk")).body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
 });
