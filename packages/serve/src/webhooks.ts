@@ -68,6 +68,12 @@ const ENV_SCOPE = "env";
 export type EnvWebhook = { url: string; secret: string };
 /** Why a write of the environment's webhook is refused: it is changed where the server starts. */
 const SET_BY_ENV = `This server is started with ${WEBHOOK_URL_ENV} and ${WEBHOOK_SECRET_ENV}: its webhook is changed where the server is started, not here.`;
+/** The store setting that holds when this server first used the environment's webhook at its URL: `{ url, since }`.
+ *  A restart with the same URL keeps that time as the webhook's `updated_at`, so an end a runner wrote while the server
+ *  was down is still due (due). Never the secret. */
+const ENV_SINCE_SETTING = "webhook-out:env";
+/** What a send to the environment's webhook a 410 turned off says: only a start puts it on again. */
+const envOffWith = (reason: string) => `the webhook is off (${reason}): it is set where the server starts (${WEBHOOK_URL_ENV}), so start the server again to turn it back on`;
 /** Plain http is for the server's own machine alone (127.0.0.0/8, ::1, localhost), as the launch hook's is. */
 const loopbackHost = (hostname: string): boolean => hostname === "localhost" || hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(hostname);
 
@@ -302,9 +308,10 @@ export class Webhooks {
   async load(): Promise<void> {
     await this.secrets.load();
     if (this.fromEnv) {
-      // The environment's webhook, from this start: the saved one (its setting and its secret) is left as it was, unread.
-      const now = new Date().toISOString();
-      this.config = { url: this.fromEnv.url, secret_at: now, secret_scope: ENV_SCOPE, updated_at: now };
+      // The environment's webhook: the saved one (its setting and its secret) is left as it was, unread. Its cutoff is
+      // when this server first used it at this URL, kept across restarts, so a restart loses no end written meanwhile.
+      const since = await this.envSince(this.fromEnv.url);
+      this.config = { url: this.fromEnv.url, secret_at: since, secret_scope: ENV_SCOPE, updated_at: since };
     } else {
       const kept = await this.store.settings.get(this.outbound.setting);
       this.config = isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
@@ -326,6 +333,21 @@ export class Webhooks {
       if (post.moment === this.outbound.testType) await this.store.channels.settle(post.id, { state: "dropped", reason: "a test send is tried once" });
       else this.schedule(post.id, Math.max(0, post.nextAt - Date.now()));
     }
+  }
+
+  /** When this server first used the environment's webhook at `url`: the time the store keeps for that URL, else now,
+   *  kept for the next start. A store that does not read or keep it gives now, and the start goes on. */
+  private async envSince(url: string): Promise<string> {
+    const now = new Date().toISOString();
+    try {
+      const kept = await this.store.settings.get(ENV_SINCE_SETTING);
+      if (isObject(kept) && kept.url === url && typeof kept.since === "string" && Number.isFinite(Date.parse(kept.since))) return kept.since;
+      await this.store.settings.put(ENV_SINCE_SETTING, { url, since: now });
+      await this.store.flush();
+    } catch (error) {
+      this.say({ condition: "webhook_env_since_unkept", error: (error as Error).message, level: "warn" });
+    }
+    return now;
   }
 
   /** Where the page is, for each notice's link to its run. */
@@ -963,7 +985,7 @@ export class Webhooks {
   private need(): Config {
     const config = this.config;
     if (!config) throw new ApiError("not_found", this.outbound.words.unset);
-    if (config.disabled) throw new ApiError(this.outbound.offCode, this.outbound.words.offWith(config.disabled.reason));
+    if (config.disabled) throw new ApiError(this.outbound.offCode, this.fromEnv ? envOffWith(config.disabled.reason) : this.outbound.words.offWith(config.disabled.reason));
     return config;
   }
 }

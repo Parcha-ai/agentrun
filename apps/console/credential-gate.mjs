@@ -7,19 +7,17 @@
 // under src/). The error names the asset, or "[redacted asset name]" when the name itself looks like a credential, and
 // never the text it matched.
 import { join } from "node:path/posix";
+import { CREDENTIAL_FAMILIES, credentialMatches } from "../../scripts/credential-shapes.mjs";
 
-/** Each kind of credential the bundle must not hold, with the shape that finds it. */
-export const CREDENTIAL_PATTERNS = [
-  ["private key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/],
-  ["GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b/],
-  ["API key (sk-)", /\bsk-(?:proj-|svcacct-|admin-|ant-(?:api|admin)\d{2}-)?[A-Za-z0-9_-]{20,}/],
-  ["Slack token", /\bxox[abeoprs]-[A-Za-z0-9-]{20,}/],
-  ["AWS access key", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
-  // From the first "eyJ" of its run of a part's characters: a token glued to a word ("id_eyJ...") is found, and a run
-  // of "eyJ" with no dot is tried once.
-  ["signed token (JWT)", /eyJ(?<!eyJ[A-Za-z0-9_-]*?eyJ)[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}/],
-  ["URL with a password", /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>/:@]+:[^\s"'`<>/@]+@/i],
-];
+const oldKind = new Map([
+  ["private-key-block", "private key"],
+  ["github-token", "GitHub token"],
+  ["sk-key", "API key (sk-)"],
+  ["slack-token", "Slack token"],
+  ["aws-access-key", "AWS access key"],
+  ["jwt", "signed token (JWT)"],
+  ["url-password", "URL with a password"],
+]);
 
 /** The emitted files not read: fonts, images, audio, video, archives and WebAssembly. Every other asset is read as
  *  text, whatever its extension: a .pem, .key, .yaml or .env imported with ?url is an asset like any other. */
@@ -29,8 +27,9 @@ const NONPRODUCTION_PART = /(?:^|\/)(?:__)?(?:fixtures?|samples?|mocks?|stories|
 const NONPRODUCTION_SUFFIX = /\.(?:fixtures?|samples?|mocks?|stories|story|tests?|spec)\.[^/]+$/i;
 
 /** The kind of the first credential `text` holds, or undefined. */
-export function credentialKind(text) {
-  return CREDENTIAL_PATTERNS.find(([, pattern]) => pattern.test(text))?.[0];
+export function credentialKind(text, families = CREDENTIAL_FAMILIES) {
+  const match = credentialMatches(text, families, "console")[0];
+  return match ? oldKind.get(match.id) ?? match.name : undefined;
 }
 
 /** `name` for an error message, unless the name itself looks like a credential. */
@@ -39,9 +38,12 @@ export function safeName(name) {
 }
 
 /** Throws when `text`, the content of the emitted file `name`, holds a credential; the message never holds the match. */
-export function assertNoCredential(text, name) {
-  const kind = credentialKind(text);
-  if (kind) throw new Error(`The console's browser bundle holds a credential-shaped ${kind} in ${safeName(name)}. Remove it from the source; dist is public.`);
+export function assertNoCredential(text, name, families = CREDENTIAL_FAMILIES) {
+  const match = credentialMatches(text, families, "console")[0];
+  if (match) {
+    const kind = oldKind.get(match.id) ?? match.name;
+    throw new Error(`The console's browser bundle holds a credential-shaped ${kind} (${match.id}) in ${safeName(name)}. Remove it from the source; dist is public.`);
+  }
 }
 
 /** The path under the console's src/ of a bundled module id or asset source, or undefined for anything else (a package,

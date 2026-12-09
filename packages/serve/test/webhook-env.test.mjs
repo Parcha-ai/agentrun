@@ -8,8 +8,8 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
-import { call, cookieOf, FAUX, printed, scratch, secretWritePath, serve, serverLog, withEnv } from "./support.mjs";
-import { meetsDocument, PRIVATE_OK, receiver, verifies } from "./webhook-support.mjs";
+import { call, client, cookieOf, FAUX, printed, scratch, secretWritePath, serve, serverLog, withEnv } from "./support.mjs";
+import { askerStore, endedInStore, meetsDocument, noticeId, ofType, PRIVATE_OK, receiver, startWithRunner, verifies } from "./webhook-support.mjs";
 
 const { webhookFromEnv, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV } = await import("../dist/webhooks.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
@@ -168,6 +168,50 @@ test("a webhook a PUT saved is kept, unread, while the server runs on the enviro
   assert.equal(after.secret.source, "console");
   assert.ok(after.url.startsWith(`http://127.0.0.1:${new URL(saved.url).port}/`));
   assert.match(savedSecret, /^whsec_/);
+});
+
+test("a restart with the same environment webhook keeps its cutoff: a run that ended while no server was up gives its run.ended from the next server, signed with the environment's secret", async (t) => {
+  const hook = await receiver(t);
+  const secret = mintSecret();
+  const envWebhook = { url: hook.url, secret };
+  const data = join(await scratch(t), "agents");
+  const first = await startWithRunner(t, { data, runner: false, envWebhook });
+  const since = (await client(first.baseUrl, first.token)("GET", "/settings/webhook")).body.updated_at;
+  await first.close();
+  // The run ends with no server up (a runner wrote its end), after the webhook was first used: no server told it.
+  const writer = await askerStore(t, data);
+  const at = await endedInStore(writer, "asker", "run-ends");
+  assert.ok(Date.parse(at) >= Date.parse(since), `${at} is after ${since}`);
+  const next = await startWithRunner(t, { data, runner: false, envWebhook });
+  assert.equal((await client(next.baseUrl, next.token)("GET", "/settings/webhook")).body.updated_at, since, "the cutoff is the first start's");
+  await hook.when((got) => ofType(got, "run.ended").length === 1, "the run.ended of run run-ends, from the next server's catch-up", data);
+  const [ended] = ofType(hook.got, "run.ended");
+  assert.equal(JSON.parse(ended.body).data.run_id, "run-ends");
+  assert.equal(ended.headers["webhook-id"], noticeId("run-ends", "run.ended", at));
+  assert.ok(verifies(secret, ended), "signed with the environment's secret");
+  await next.close();
+
+  // Another URL is another webhook: its cutoff is its own first start.
+  const other = await receiver(t);
+  const moved = await startWithRunner(t, { data, runner: false, envWebhook: { url: other.url, secret } });
+  assert.ok(Date.parse((await client(moved.baseUrl, moved.token)("GET", "/settings/webhook")).body.updated_at) > Date.parse(since));
+  await moved.close();
+  const kept = JSON.stringify(await writer.settings.get("webhook-out:env"));
+  assert.ok(kept.includes(other.url) && !kept.includes(secret), "the store keeps the URL and its time, never the secret");
+});
+
+test("a 410 turns the environment's webhook off until the server starts again, and a test send says so", async (t) => {
+  const hook = await receiver(t, () => 410);
+  const secret = mintSecret();
+  const { page, token } = await owned(t, { url: hook.url, secret });
+  assert.equal((await page("POST", "/settings/webhook/test")).body.status_code, 410);
+  const off = await token("GET", "/settings/webhook");
+  assert.match(off.body.disabled?.reason ?? "", /410 Gone/, JSON.stringify(off.body));
+  const refused = await page("POST", "/settings/webhook/test");
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "webhook_off");
+  assert.match(refused.body.error.message, /it is set where the server starts \(AGENTRUN_WEBHOOK_URL\), so start the server again to turn it back on/);
+  assert.ok(!refused.body.error.message.includes("PUT"), "it names no write the server refuses");
 });
 
 // The CLI's start ------------------------------------------------------------------------------------------------------

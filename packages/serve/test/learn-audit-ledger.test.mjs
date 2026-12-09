@@ -109,8 +109,9 @@ const FINAL = ["ended", "failed", "stopped"];
  *  first compile ask is answered with BROKEN_DRAFT, and a revision ask is refused. `says(body)`: the agent's answer to a
  *  request instead (undefined: AGENT_SAYS); `call(body)`: a tool call the agent makes instead of answering; `tools` and
  *  `toolSettings`: the agent's (none by default); `outputSchema`: its definition's output_schema (none by default);
- *  `grader(request)`: a grader request's answer (default: the faux grader's verdict, fixtures/faux-grader.mjs). */
-async function world(t, { learning, prior = 0, submit, paused = false, env = {}, priced, says, call, tools = [], toolSettings, outputSchema, grader } = {}) {
+ *  `grader(request)`: a grader request's answer (default: the faux grader's verdict, fixtures/faux-grader.mjs); `wait(request)`:
+ *  what a model request waits for before it is answered (none by default). */
+async function world(t, { learning, prior = 0, submit, paused = false, env = {}, priced, says, call, tools = [], toolSettings, outputSchema, grader, wait } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-audit-ledger-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -121,6 +122,7 @@ async function world(t, { learning, prior = 0, submit, paused = false, env = {},
     // whose drafts failed would be recorded as its stop (runner/learning-end.ts recordDraftFailed, S3b).
     refuse: ({ body }) => (compileAskOf(body).startsWith("One more turn: revise") ? { message: "the test lands any revision itself" } : undefined),
     ...(grader ? { grader } : {}),
+    ...(wait ? { wait } : {}),
   });
   let runner;
   t.after(async () => {
@@ -253,6 +255,60 @@ test("(b, c) an audit row lands in the audit records with both costs, and the sh
   const one = cost.runs.find((each) => each.run_id === "served-1");
   const usd = (value) => Math.round(value * 1e6) / 1e6;
   assert.deepEqual([one.path, one.cost_usd, one.learning_usd, one.total_usd], ["workflow", usd(served.costUsd), usd(shadowRow.costUsd), usd(served.costUsd + shadowRow.costUsd)], JSON.stringify(one));
+});
+
+// The run read a caller polls (GET /runs/{run_id}: its view's learning_work, and its cost as server.ts composes it from
+// runAllInOverStore and learningSpendOf) says a served run was audited, on the server's key (runner-keyed-learning covers
+// the run's own key): its shadow listed in learning_work from its start, in `runs` while it runs, then `shadow` completed
+// with its verdict and its cost, the one figure `cost.shadow_usd` already counts, never added again. A served run the
+// draw passed over lists none, and its cost carries no shadow.
+test("a served run's read lists its audit's shadow from its start: in learning_work.runs while it runs, then completed with its verdict and cost, that cost counted once; a served run not drawn lists none", { timeout: 240_000 }, async (t) => {
+  const { learningSpendOf } = await import("../dist/learning-cost.js");
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  t.after(() => open());
+  // The shadow is the one run here that asks the agent (a served run's node offers submit): its requests wait for the gate.
+  const w = await world(t, { learning: { audit_every: 2 }, wait: (request) => (offers(request.body, "submit") ? undefined : gate) });
+  const ids = Array.from({ length: 20 }, (_, i) => `served-${i}`);
+  const [hit, miss] = [ids.find((id) => drawn(id, 2)), ids.find((id) => !drawn(id, 2))];
+  const view = async (id) => (await viewOverStore(w.server, id, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY })).learning_work;
+  const costOf = async (id) => {
+    const all = await runAllInOverStore(w.server, id);
+    const spend = learningSpendOf({ capUsd: null, usd: all.usd, lines: { compile: all.compile_usd, followup: all.followup_usd, check: all.check_usd, shadow: all.shadow_usd } });
+    return { usd: all.usd, learning_usd: all.learning_usd, shadow_usd: all.shadow_usd, all_in_usd: all.all_in_usd, shadow_line: spend.lines.filter((line) => line.kind === "shadow").map((line) => line.usd) };
+  };
+  const usd = (value) => Math.round(value * 1e9) / 1e9;
+
+  // Not drawn: no shadow, none listed, nothing of one in its cost.
+  const plain = await w.start(miss, `Question for ${miss}`);
+  assert.equal(plain.metrics?.path, "workflow", JSON.stringify(plain.metrics));
+  assert.equal(await w.shadowOf(miss), undefined, "no shadow made");
+  const unaudited = await view(miss);
+  assert.deepEqual([unaudited.shadow, unaudited.runs, unaudited.state === "running"], [undefined, [], false], JSON.stringify(unaudited));
+  assert.deepEqual(await costOf(miss), { usd: plain.costUsd, learning_usd: 0, shadow_usd: 0, all_in_usd: plain.costUsd, shadow_line: [0] });
+
+  // Drawn: its shadow listed while it runs, its cost unknown (never $0) until it ends.
+  await w.create(hit, `Question for ${hit}`);
+  const served = await w.ended(hit);
+  assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
+  const shadow = await until(async () => (await w.shadowOf(hit))?.row, `${hit}'s shadow`);
+  await until(() => w.gw.requests.some((request) => !offers(request.body, "submit")), "the shadow at its first model request");
+  const going = await view(hit);
+  assert.deepEqual({ ...going, deadline_at: typeof going.deadline_at }, { state: "running", runs: [shadow.id], ended_at: null, deadline_at: "string", shadow: { run_id: shadow.id, state: "running", agreed: null, cost_usd: null } }, JSON.stringify(going));
+  assert.deepEqual(await costOf(hit), { usd: served.costUsd, learning_usd: null, shadow_usd: null, all_in_usd: null, shadow_line: [null] });
+
+  // Ended, its audit row written with no later claim: completed, agreed, at its cost.
+  open();
+  const ended = await w.ended(shadow.id);
+  assert.ok(ended.state === "ended" && ended.costUsd > 0, JSON.stringify(ended));
+  await until(async () => (await w.audits()).some((one) => one.run === hit && one.source === "shadow"), `${hit}'s audit row`);
+  assert.deepEqual(await view(hit), { state: "ended", runs: [], ended_at: new Date(ended.endedAt).toISOString(), deadline_at: null, shadow: { run_id: shadow.id, state: "completed", agreed: true, cost_usd: ended.costUsd } });
+  // The shadow's cost is the one figure in shadow_usd, learning_usd and the shadow line, beside the served run's own,
+  // never in it and never twice.
+  const settled = await costOf(hit);
+  assert.deepEqual(settled, { usd: served.costUsd, learning_usd: ended.costUsd, shadow_usd: ended.costUsd, all_in_usd: settled.all_in_usd, shadow_line: [ended.costUsd] });
+  assert.equal(usd(settled.all_in_usd), usd(served.costUsd + ended.costUsd), JSON.stringify(settled));
+  assert.equal((await w.server.runs.get(hit)).costUsd, served.costUsd, "the served run's own cost is as it ended");
 });
 
 /** The questions the workflow answers wrong (41, where the agent says 42): the first revision on `wrong`, the revision

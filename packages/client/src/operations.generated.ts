@@ -1472,6 +1472,24 @@ export type Capabilities = {
     model: string | null;
     needs: "key" | "model" | null;
     reason: string | null;
+    kinds?: {
+      managed: {
+        served: boolean;
+        ready: boolean;
+        model: string | null;
+        needs: "key" | "model" | null;
+        reason: string | null;
+        model_key: "run" | "server" | null;
+      };
+      connected: {
+        served: boolean;
+        ready: boolean;
+        model: string | null;
+        needs: "key" | "model" | null;
+        reason: string | null;
+        model_key: "run" | "server" | null;
+      };
+    };
   };
   store_schema?: {
     version: number | null;
@@ -1599,10 +1617,10 @@ export type Capabilities = {
     writes: boolean;
   };
   secrets?: {
-    names: Array<string>;
+    names?: Array<string>;
     handoff: "pipe";
-    condition: string;
-    limit: string;
+    condition?: string;
+    limit?: string;
   };
   run_isolation?: "uid" | "process";
   runner_refused?: string | null;
@@ -3130,6 +3148,21 @@ export type ListHeldComputersResponse = {
   }>;
 };
 
+/** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
+export type OpenHeldComputerPortBody = {
+  port: number;
+};
+export type OpenHeldComputerPortResponse = {
+  id: Id;
+  port: number;
+  url: string;
+  auth: {
+    type: "provider_token";
+    header: string;
+    value: string;
+  };
+};
+
 /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
 export interface ListComputerProvidersParams {
   kind?: "sandbox" | "desktop" | "phone";
@@ -3208,6 +3241,7 @@ export type ListComputerProvidersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    ports: "provider_token" | null;
   }>;
   skipped: Array<{
     provider: string;
@@ -3279,6 +3313,7 @@ export type ListComputerProvidersResponse = {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      ports: "provider_token" | null;
     }>;
     skipped: Array<{
       provider: string;
@@ -3421,6 +3456,7 @@ export type StartHeldComputerResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    ports: "provider_token" | null;
   } | "named" | "replayed";
   tried: Array<{
     provider: string;
@@ -9112,6 +9148,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9417,6 +9454,8 @@ export function resources(call: Call) {
       getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
       /** The computers held for you now, and those let go in the last day (GET /computers/held). */
       list: (params?: ListHeldComputersParams, options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, params, options),
+      /** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
+      port: (id: string, body: OpenHeldComputerPortBody, options?: RequestOptions): Promise<OpenHeldComputerPortResponse> => call("openHeldComputerPort", [id], body, undefined, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
       providers: (params?: ListComputerProvidersParams, options?: RequestOptions): Promise<ListComputerProvidersResponse> => call("listComputerProviders", [], undefined, params, options),
       /** Let a held computer go (DELETE /computers/held/{id}). */
