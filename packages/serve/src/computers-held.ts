@@ -1338,8 +1338,11 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     // Volumes are made on the provider that first mounts them: one pick alone, so no fallback makes them on another.
     candidates = picks.slice(0, ask.needs.volumes === undefined ? MAX_TRIES : 1).map((one) => ({ provider: String(one.provider), why: one }));
   } else {
-    // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words.
+    // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words. In a workspace
+    // (a backend's tenant), only a provider of the server's held list: never an operator's paired computer (cmp-...) or
+    // any other name its run would resolve on the server's own, refused before anything is made.
     const entry = (await deps.providers()).find((one) => one.id === named);
+    if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
     const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
     if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
     candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];

@@ -388,20 +388,26 @@ export type Replaced = { readonly kind: MadeKind; readonly folderKept: boolean; 
 /** A computer that cannot be had, with the code the run fails with and the server's words. */
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
 
-/** The owner of the run's named volumes: its agent's workspace (a run is its agent's workspace's, store Runs.workspace),
- *  null for an agent in none. A run of no agent (a computer POST /computers/held started) is its own run's workspace's
- *  (Runs.workspace): the workspace its start was made in, whose volume row the held routes keyed (computers-held.ts
- *  ownerNow), null for one made unscoped. An agent or a run the store no longer has is refused: whose volumes they are
- *  can't be told, and none is mounted as anyone's. */
+/** The workspace of the claim's run (null: none), as Runs.workspace reads it: the run's own, else its agent's. A held
+ *  computer (POST /computers/held) is a run of one agent every held computer of its kind and provider shares, in no
+ *  workspace, and its claim carries that agent as every claim does (adapter-run-spec.ts runRow.agentId): its run's own
+ *  workspace, the one its start was made in, is what says whose it is. A store with no runs reads the agent's alone.
+ *  Undefined when the store has no such run, or no such agent. */
+async function claimWorkspaceOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<string | null | undefined> {
+  if (store.runs) return store.runs.workspace(launch.runId);
+  return launch.agentId === undefined ? undefined : store.agents.workspace(launch.agentId);
+}
+
+/** The owner of the run's named volumes: its run's workspace (claimWorkspaceOf: its own, else its agent's), null for
+ *  none. A held computer's is the workspace its start was made in, whose volume row the held routes keyed
+ *  (computers-held.ts ownerNow), never its shared agent's. A run or an agent the store no longer has is refused: whose
+ *  volumes they are can't be told, and none is mounted as anyone's. */
 export async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<VolumeOwner> {
-  if (launch.agentId === undefined) {
-    const workspace = await store.runs?.workspace(launch.runId);
-    if (workspace === undefined) throw unavailable(`This computer names volumes, and its run ${launch.runId} can't be read here, so whose they are can't be told: none is mounted.`);
-    return workspace;
-  }
-  const workspace = await store.agents.workspace(launch.agentId);
-  if (workspace === undefined) throw unavailable(`This agent's computer names volumes, and its agent ${launch.agentId} is gone, so whose they are can't be told: none is mounted.`);
-  return workspace;
+  const workspace = await claimWorkspaceOf(launch, store);
+  if (workspace !== undefined) return workspace;
+  throw unavailable(launch.agentId === undefined
+    ? `This computer names volumes, and its run ${launch.runId} can't be read here, so whose they are can't be told: none is mounted.`
+    : `This agent's computer names volumes, and its agent ${launch.agentId} is gone, so whose they are can't be told: none is mounted.`);
 }
 /** The claim was lost (its live view's registration was fenced): the run's process holds it no more. */
 const claimLost = (words: string): Error => Object.assign(new Error(words), { code: "claim_lost" });
@@ -2143,8 +2149,9 @@ export async function computerForClaim(
     return { computer: undefined, off: true, release: noop };
   }
   const setting = await settingOf(launch, store);
-  // A run of an agent in a workspace never takes a paired computer, whatever its revision names (its save refuses one).
-  if (namesPaired(setting) && launch.agentId !== undefined && typeof (await store.agents.workspace(launch.agentId)) === "string") throw unavailable(scopedPairedWords(setting.provider));
+  // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
+  // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).
+  if (namesPaired(setting) && typeof (await claimWorkspaceOf(launch, store)) === "string") throw unavailable(scopedPairedWords(setting.provider));
   // Programs it needs (computer.needs) are checked in a sandbox's box alone: a setting that needs them and is any other
   // kind is refused before anything is rented, never run without them.
   const needs = (setting as { needs?: readonly string[] } | undefined)?.needs;
