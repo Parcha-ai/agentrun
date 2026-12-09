@@ -94,6 +94,7 @@ import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startServerGauge } from "./server-gauge.js";
+import { LoadShed, type ShedLane, type ShedSettings, shedSettingsOf, WAITING_READS } from "./load-shed.js";
 import { startHeapWatch } from "./heap-watch.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "./stall-profile.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
@@ -112,7 +113,7 @@ import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refuseP
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
-import { agentlessCall, inProcess } from "./in-process.js";
+import { agentlessCall, inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -611,6 +612,8 @@ export type ServeOptions = {
   /** For tests: what GET /v2/live reads (liveness.ts), on a test's clock and ticked by the test. Default: one of the
    *  server's own, its bound AGENTRUN_LIVE_STALL_MS, started with the server and stopped with it. */
   loopWatch?: LoopWatch;
+  /** For tests: load shedding's bounds (load-shed.ts), or false for none. Default: AGENTRUN_SHED and its bounds. */
+  shed?: ShedSettings | false;
   /** For tests: how often the server's gauge line is said (server-gauge.ts; default SERVER_GAUGE_EVERY_MS). */
   gaugeEveryMs?: number;
   /** For tests: how the server opens its store (store/open.ts openStore, the default), so a test can hand it a double. */
@@ -1760,6 +1763,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
   // A start that fails stops it first, before the store closes, as every timer it set is.
   stops.unshift(async () => loopWatch.stop());
+  // Load shedding (load-shed.ts): a read refused before it starts while the loop is behind, as the same watch measures it,
+  // or while the server or the read's caller has its reads in flight. Off with AGENTRUN_SHED=0.
+  const shedSettings = options.shed === undefined ? shedSettingsOf(process.env) : options.shed || undefined;
+  const shed = shedSettings ? new LoadShed(shedSettings, () => ({ lagMs: loopWatch.lagMs(), busyMs: loopWatch.busyMs() })) : undefined;
   // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, background builds
   // first and then requests, newest first (loop-doing.ts): a listing's build, a webhook's notice, a request. One of them
   // held the loop.
@@ -6312,6 +6319,35 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return undefined;
   }
 
+  /** Whose a read is, for load shedding (load-shed.ts), from the credential the token check took: the console's session,
+   *  a key made in the console, then a server token's workspace, its person (AgentRun-Caller), its light list of working
+   *  runs (a host's sweep), or the token's own. */
+  const shedLaneOf = (req: IncomingMessage, operation: string, url: URL): ShedLane => {
+    if (byOwnerSession(req) || byConsoleSession(req)) return { kind: "host", key: "session" };
+    const key = keyUsed.get(req);
+    if (key !== undefined) return { kind: "caller", key: `key ${key}` };
+    const token = tokenUsed.get(req) ?? "";
+    const workspace = workspaceNow();
+    if (workspace !== undefined) return { kind: "caller", key: `workspace ${workspace}` };
+    const person = req.headers[CALLER_HEADER];
+    if (typeof person === "string") return { kind: "caller", key: `person ${token} ${person}` };
+    if (operation === "listAllRuns" && url.searchParams.get("view") === "light") return { kind: "sweep", key: token };
+    return { kind: "host", key: token };
+  };
+
+  /** Lets read `operation` in, in flight until its answer is over, or refuses it: 503 `unavailable`, retryable, with
+   *  `retry_after_ms`, Retry-After and why in `details.reason`. An event stream or a long poll is not counted in flight. */
+  function shedRead(shed: LoadShed, req: IncomingMessage, res: ServerResponse, operation: string, url: URL): void {
+    // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
+    // or a stream is read at once, so it is counted as any read.
+    const waits = WAITING_READS.has(operation) && (String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
+    const verdict = shed.admit(shedLaneOf(req, operation, url), !waits);
+    if ("release" in verdict) return void res.once("close", verdict.release);
+    const seconds = verdict.retryAfterMs / 1000;
+    const why = verdict.refused === "loop_behind" ? "this server is behind on its work" : verdict.refused === "server_busy" ? "this server has as many reads under way as it takes" : "this caller has as many reads under way as it takes";
+    throw new ApiError("unavailable", `${why}; nothing was read: try again in ${seconds} s. Starting, messaging, stopping and cancelling a run are still served.`, { retry_after_ms: verdict.retryAfterMs, details: { reason: verdict.refused } }, { "retry-after": String(seconds) });
+  }
+
   async function routeOf(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
     const matching = ROUTES.filter((r) => r.pattern.test(path));
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
@@ -6638,6 +6674,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
     }
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
+    // A read past what the server can serve now is refused here, its credential checked and nothing of it read
+    // (load-shed.ts). Every other method goes on.
+    // A route's own call in process shares the admission of the request that made it (in-process.ts ROUTE_CALL): counted
+    // again, it could wait on a place its own caller holds. An MCP tool's call is checked as the tool's read.
+    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
     const id = first ? decodeURIComponent(first) : "";
@@ -8949,7 +8990,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
   // Its gauge (server-gauge.ts): the loop's delay, its memory and the work under way, every minute, where it logs.
-  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
+  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(shed ? { shed: () => ({ reads: shed.inFlight(), refused: shed.refused() }) } : {}), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
   stops.unshift(async () => gauge?.stop());
   // Its heap watch (heap-watch.ts): a line naming the work under way while the heap climbs toward its limit, every second.
   const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;

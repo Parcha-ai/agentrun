@@ -942,6 +942,31 @@ gives the three busiest functions with their callers. It opens no port, and hold
 value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
 
+A server that falls behind refuses reads before it starts them, so a run's start, message, stop and cancel, and the
+health, liveness and capabilities checks, still answer while clients poll more than it can serve. Only a read (a GET or
+HEAD, after its credential is checked) is refused, with `503 unavailable`, `retryable: true`, `retry_after_ms`,
+`details.reason` and a `Retry-After` header; nothing of it was read. A read is refused when:
+
+- `loop_behind`: over the last 5 s, the 99th percentile of the event loop's lag (the measure `GET /v2/live` reads) is
+  `AGENTRUN_SHED_LAG_MS` (default 500) or more, and the loop was held for `AGENTRUN_SHED_HELD_PCT` (default 50) percent
+  of that time or more. One stall of a second is not a loop behind; holds one after another are. Reads are let in again
+  once either falls below. A loop that falls behind
+  again within 10 s of that keeps reads refused for a cool-off past it, 5 s the first time, doubling up to 30 s. The wait
+  named is the cool-off plus the 5 s window.
+- `server_busy`: `AGENTRUN_SHED_READS` (default 64) reads are in flight on the server. The wait named is 1 s.
+- `caller_busy`: the read's caller already has as many in flight as it may. A caller is a workspace (a server token's
+  `AgentRun-Workspace`), a person (its `AgentRun-Caller`) or an API key, `AGENTRUN_SHED_CALLER_READS` (default 4) each; a
+  server token sent for no one, or the console's session, `AGENTRUN_SHED_HOST_READS` (default 32). The wait named is 1 s.
+
+A server token's list of working runs in the light view (`GET /v2/runs?status=working&view=light`, a host's sweep of the
+runs under way) has a lane of its own, `AGENTRUN_SHED_SWEEP_READS` (default 2), which no other caller's reads count
+against, and the loop's lag and `AGENTRUN_SHED_READS` never refuse it: refusing it would send the host to read each run on
+its own. The timeline's event stream and long poll (`wait_ms`) are not counted in flight, since they mostly wait; the
+loop's lag still refuses them before they start. `AGENTRUN_SHED=0` turns shedding off, and a bound that is not a number of 1 or more
+reads as its default; each is read at start. The `server_gauge` line, every minute, says `reads_in_flight` and how many
+reads were refused that minute for each reason (`shed_loop_behind`, `shed_server_busy`, `shed_caller_busy`), beside the
+loop's `loop_p99_ms`.
+
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
