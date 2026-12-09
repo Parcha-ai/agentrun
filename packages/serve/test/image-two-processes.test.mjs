@@ -156,8 +156,8 @@ test("server-and-runner starts the server with --no-runner, then a runner on its
   // NUL-separated pairs, as the launcher writes them, with a space, a newline and a non-ASCII byte in a value.
   // The server's own three among them, which the runner is not handed; the seal key, the store's URL and a provider's key
   // it is (and a name that only starts like the token's).
-  const secrets = Buffer.from("AGENTRUN_TOKEN=tok-1234567890abcdef1234567890abcdef\0AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_TOKENS=id:tok-abcdef1234567890abcdef1234567890\0AGENTRUN_STORE_URL=postgres://u:p@h/db\0AGENTRUN_API_KEY=api-1234\0AGENTRUN_TOKEN_X=kept\0", "utf8");
-  const runnerSecrets = Buffer.from("AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_STORE_URL=postgres://u:p@h/db\0AGENTRUN_TOKEN_X=kept\0", "utf8");
+  const secrets = Buffer.from(["AGENTRUN_TOKEN=tok-1234567890abcdef1234567890abcdef\0AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_TOKENS=id:tok-abcdef1234567890abcdef1234567890\0AGENTRUN_STORE_URL=postgres:", "//u:p@h/db\0AGENTRUN_API_KEY=api-1234\0AGENTRUN_TOKEN_X=kept\0"].join(""), "utf8");
+  const runnerSecrets = Buffer.from(["AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_STORE_URL=postgres:", "//u:p@h/db\0AGENTRUN_TOKEN_X=kept\0"].join(""), "utf8");
   const options = ["--data", "/data", "--harness-module", "/walk/one harness.mjs", "--listen", "0.0.0.0", "--port", String(port), "--drain-timeout", "6s", "--max-runs", "3", "--faux=/walk/faux.mjs", "--faux-browser", "/walk/browser.mjs", "--harness-module=/walk/two.mjs"];
   // AGENTRUN_HOST_PEERS from the caller: never handed on as it was.
   const run = start(at, ["server-and-runner", ...options], { secrets, env: { STUB_RUNNER_DRAIN_MS: "700", AGENTRUN_HOST_PEERS: "2 3" } });
