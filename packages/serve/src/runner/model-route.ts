@@ -19,7 +19,7 @@ import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
-import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
+import { chooseModel, FAUX_PROVIDER, gatewayBilledCost, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
@@ -1009,13 +1009,16 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
 /** How many times a text-tools reply is asked for when it opens a call block that holds no call it can read. */
 const TEXT_TOOL_TRIES = 3;
 
-/** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's). */
+/** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's).
+ *  On the gateway's Responses wire, an answer that reports no cache writes has its uncached input at the cache-write rate,
+ *  as the gateway bills it (model.ts gatewayBilledCost). */
 function priceOn(target: PiModel, given: RouteUsage | (Omit<RouteUsage, "cacheWrite"> & { cacheWrite?: number })): number {
   // A usage that says no cache write wrote none: Gemini's (agy's proxy, gemini-proxy.ts geminiUsage) never does, its cache
   // being implicit. Never undefined in the sum, which would price every such answer at NaN, booked as no price at all.
   const used = { ...given, cacheWrite: given.cacheWrite ?? 0 };
   const usage = { ...used, totalTokens: used.input + used.output + used.cacheRead + used.cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-  return calculateCost(target as never, usage as never).total;
+  const billed = gatewayBilledCost(target, target.cost, used);
+  return calculateCost((billed === target.cost ? target : { ...target, cost: billed }) as never, usage as never).total;
 }
 
 /** A text-tools re-ask's output limit: the most tokens it may answer with when what is left of the request's hold is

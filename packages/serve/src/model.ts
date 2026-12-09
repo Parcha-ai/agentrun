@@ -602,7 +602,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     baseUrl,
     auth: { apiKey: { name: GATEWAY_KEY_ENV, resolve: async () => ({ auth: { apiKey: env[GATEWAY_KEY_ENV] || "none" }, source: GATEWAY_KEY_ENV }) } },
     models: gatewayModels,
-    api: { "openai-responses": each(openAIResponsesApi()), "anthropic-messages": each(anthropicMessagesApi()) },
+    api: { "openai-responses": each(gatewayBilledApi(openAIResponsesApi(), ai)), "anthropic-messages": each(anthropicMessagesApi()) },
   } as never));
   return { models, model, byTier, unpriced };
 }
@@ -848,22 +848,71 @@ function withRequestKeys<M extends object>(models: M, env: NodeJS.ProcessEnv): M
  *  passes through it, a compaction's summary (`completeSimple`) included. */
 function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<string>, ai: typeof import("@earendil-works/pi-ai")): A {
   const strip = (message: { usage?: { cost?: { total?: number } } } | undefined) => void (message?.usage?.cost && delete message.usage.cost.total);
-  const unpricedOf = <F extends ProviderStreams["stream"] | ProviderStreams["streamSimple"]>(stream: F): F => ((model: Parameters<F>[0], context: Parameters<F>[1], options?: Parameters<F>[2]) => {
+  return answersOf(api, ai, (model) => (unpriced.has(model.id) ? strip : undefined));
+}
+
+/** A model as pi-ai prices it (calculateCost's). */
+type PricedModel = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[0];
+/** An answer's usage as pi-ai writes it, with its cost. */
+type PricedUsage = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[1] & { cost: { totalFromProvider?: boolean } };
+
+/** The rates the model gateway bills an answer at: on its OpenAI Responses wire, an answer whose usage reports no cache
+ *  writes has its uncached input billed at the cache-write rate where that rate is dearer than input (each tier alike).
+ *  Everywhere else, and wherever no cache-write rate is dearer, `cost` itself. Why: the gateway (LiteLLM) bills those
+ *  tokens as cache writes at its `cache_creation_input_token_cost`, while the usage it streams back says none were
+ *  written, so the plain input rate read about 18% under its bill on a cold request (GRE-5066: azure/gpt-6-sol, 66,787
+ *  uncached, 61,700 cache-read and 206 output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A
+ *  Messages answer reports its writes itself, an answer that reports writes is priced as reported, and a route off the
+ *  gateway is billed by its provider as its usage says. */
+export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
+  if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
+  const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
+  const base = written(cost);
+  const tiers = cost.tiers?.map(written);
+  if (base === cost && (tiers ?? []).every((tier, i) => tier === cost.tiers![i])) return cost;
+  return { ...base, ...(tiers ? { tiers } : {}) };
+}
+type Rates = { readonly input: number; readonly cacheWrite?: number };
+
+/** `api` (the gateway's Responses client), with each answer's cost as the gateway bills it (gatewayBilledCost). pi-ai
+ *  prices the uncached input at the input rate; where the gateway bills it as written, that part of the cost is scaled to
+ *  the cache-write rate of the same tier. The cost's other parts, any service-tier multiplier pi-ai applied to it, and a
+ *  cost the provider stated itself stay as they are. */
+function gatewayBilledApi<A extends ProviderStreams>(api: A, ai: typeof import("@earendil-works/pi-ai")): A {
+  const bill = (model: PricedModel) => (message: { usage?: PricedUsage } | undefined) => {
+    const usage = message?.usage;
+    if (!usage?.cost || usage.cost.totalFromProvider === true || !(usage.cost.input > 0)) return;
+    const billed = gatewayBilledCost(model, model.cost, usage);
+    if (billed === model.cost) return;
+    const blank = () => ({ ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+    const listed = ai.calculateCost(model, blank()).input;
+    if (!(listed > 0)) return;
+    usage.cost.input *= ai.calculateCost({ ...model, cost: billed }, blank()).input / listed;
+    usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+  };
+  return answersOf(api, ai, (model) => (gatewayBilledCost(model, model.cost, { input: 1 }) === model.cost ? undefined : bill(model)));
+}
+
+/** `api`, with `touch(model)` (none: the answer as it streams) given each final answer of a request on `model`: its
+ *  `done` message, its `error` one, or the stream's result. A stream that fails ends in an error answer of no usage. */
+function answersOf<A extends ProviderStreams>(api: A, ai: typeof import("@earendil-works/pi-ai"), touch: (model: PricedModel) => ((message: never) => void) | undefined): A {
+  const touchedOf = <F extends ProviderStreams["stream"] | ProviderStreams["streamSimple"]>(stream: F): F => ((model: Parameters<F>[0], context: Parameters<F>[1], options?: Parameters<F>[2]) => {
     const inner = stream(model, context, options as never);
-    if (!unpriced.has(model.id)) return inner;
+    const touched = touch(model as PricedModel) as ((message: unknown) => void) | undefined;
+    if (!touched) return inner;
     const outer = ai.createAssistantMessageEventStream();
     void (async () => {
       let last: Parameters<typeof outer.end>[0] | undefined;
       for await (const event of inner) {
         const message = event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
         if (message) {
-          strip(message);
+          touched(message);
           last = message;
         }
         outer.push(event);
       }
       const result = last ?? (await inner.result());
-      strip(result);
+      if (result !== last) touched(result);
       outer.end(result);
     })().catch((error: unknown) => {
       const message = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "error", timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, errorMessage: `the model request failed: ${String((error as Error)?.message ?? error).slice(0, 200)}` } as unknown as Parameters<typeof outer.end>[0];
@@ -872,7 +921,7 @@ function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<st
     });
     return outer;
   }) as F;
-  return { ...api, stream: unpricedOf(api.stream.bind(api)), streamSimple: unpricedOf(api.streamSimple.bind(api)) };
+  return { ...api, stream: touchedOf(api.stream.bind(api)), streamSimple: touchedOf(api.streamSimple.bind(api)) };
 }
 
 export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number };
