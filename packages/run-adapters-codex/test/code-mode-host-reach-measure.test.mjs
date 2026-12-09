@@ -37,13 +37,15 @@ const CANARY_ENV = 'not-a-secret-canary-measure-env-7411';
 const CANARY_TMP = 'not-a-secret-canary-measure-tmp-file-7412';
 const CANARY_FIXED = 'not-a-secret-canary-measure-fixed-file-7413';
 const ENV_NAME = 'AGENTRUN_REACH_MEASURE_CANARY';
-/** A fixed path outside the run's directories, for the file a script would have to know by name. */
-const FIXED = join('/tmp', `agentrun-codex-reach-canary-${process.getuid?.() ?? 'u'}.txt`);
+/** A path outside the run's directories, for the file a script would have to know by name: in a folder of this run's
+ *  own under /tmp, so two runs at once never share it or remove it under each other. */
+const FIXED_DIR = mkdtempSync(join('/tmp', 'agentrun-codex-reach-canary-'));
+const FIXED = join(FIXED_DIR, 'canary.txt');
 
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-reach-measure-'));
 after(() => {
   rmSync(ROOT, { recursive: true, force: true });
-  rmSync(FIXED, { force: true });
+  rmSync(FIXED_DIR, { recursive: true, force: true });
 });
 
 const place = (from, to) => { try { linkSync(from, to); } catch { copyFileSync(from, to); } };
