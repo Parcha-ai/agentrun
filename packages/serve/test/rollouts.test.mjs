@@ -145,3 +145,13 @@ test("a value split across two pieces of one file (a line longer than the mirror
   assert.match(first, /^\{"output":"head /, "the rest of each piece kept");
   assert.match(second, / tail"\}\n$/);
 });
+
+test("a piece holding a short value (8 bytes, shorter than the mark) keeps the rest of its text: only the value is cut", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "p1");
+  const secret = "velvet42";
+  await append(store, "p1", [{ path: "t.jsonl", text: `{"output":"before ${secret} after"}\n` }]);
+  const page = await runRollouts(deps([secret]), store, "p1", url("/runs/p1/rollouts"), ctx);
+  assert.equal(page.rollouts[0].text, '{"output":"before [redacted] after"}\n');
+});

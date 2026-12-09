@@ -119,7 +119,12 @@ export async function runRollouts(deps: Parameters<typeof runCutValues>[0], stor
   return {
     run_id: runId,
     harness,
-    rollouts: pieces.map((piece) => ({ ...piece, text: redactSecrets(values(piece.text), [], Math.max(1, Buffer.byteLength(piece.text))) })),
+    rollouts: pieces.map((piece) => {
+      // Bounded by the cut text's own length: "[redacted]" is longer than an 8- or 9-byte value, and a text past its
+      // bound is answered whole as "[redacted]", which would lose the rest of the piece.
+      const once = values(piece.text);
+      return { ...piece, text: redactSecrets(once, [], Math.max(1, Buffer.byteLength(once))) };
+    }),
     cursor: String(last),
     has_more: !done,
   };
