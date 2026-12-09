@@ -16,6 +16,11 @@ not, a `reason`. For a search report:
 - `email_send` sends from the server's own email account. The person saves that account in the console; the token
   can't.
 
+This report needs no shell. When an agent does, note that on AgentRun Cloud `bash`'s `available` in capabilities
+describes a run with no computer, and `places.boxes` lists where the agent's own process runs, not the computers it
+can drive. To give it a shell, give it a computer from `agentrun local list-computers` (such as
+`"computer": {"kind": "sandbox", "provider": "daytona"}`) and grant `bash`.
+
 On AgentRun Cloud, start with its tool catalogue: every tool Cloud hosts, each with the exact string that grants it.
 
 ```sh
@@ -270,3 +275,17 @@ Don't set `max_cost_usd` on the agent, the trigger's target or a run unless the 
 neither the trigger's target nor the agent sets one, a scheduled run starts with no cap (a hosted server may apply its
 own default, shown in the run's `cost.cap_usd`). A cap too small for a morning's work parks the run at its cap, and
 the mornings after it are skipped until the person raises it.
+
+## 10. Clean up a trial agent
+
+When the person wants a trial agent gone, ask first, then delete its trigger, archive the agent, and delete it:
+
+```sh
+agentrun triggers delete "$TRIGGER"
+agentrun agents archive "$AGENT_ID"
+agentrun agents delete-agent "$AGENT_ID"
+```
+
+Delete refuses an agent that is not archived (`409 agent_not_archived`). On AgentRun Cloud, archive works though
+capabilities' `archive.agents` reads false. Deleting an archived agent purges it: its instructions, skills, learning,
+triggers and runs' content go, and each run keeps only its cost. Archive alone hides it and keeps its history.
