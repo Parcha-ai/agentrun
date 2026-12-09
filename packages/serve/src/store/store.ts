@@ -214,6 +214,16 @@ export interface RevisionRow {
  *  failed run says so in its state. */
 export type RunOutcome = "completed" | "escalated" | "stopped" | "cancelled";
 
+/** A pane run as Runs.paneRuns reads it: its row's few fields and its pane's CLI (its launch's `pane`). */
+export interface PaneRunRow {
+  readonly id: string;
+  readonly agentId: string;
+  readonly harness: string;
+  readonly state: RunState;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
+
 /** A runs list's filter (Runs.listed). */
 export interface ListedFilter {
   readonly agentId?: string;
@@ -1383,6 +1393,12 @@ export interface Runs {
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
    *  learning child, or has no launch row, is absent. */
   learningDeadlines(runIds: readonly string[]): Promise<Map<string, number>>;
+  /** EXPERIMENTAL (GET /v2/rollouts): the pane runs (a launch whose body names a `pane`), newest first, each with its pane's
+   *  CLI. Neither purged nor archived (its own or its agent's), of `workspace` (a run's own, else its agent's) and
+   *  `agentId` when given. `since` (ms): only runs started at or after it, or still going (queued, running or parked),
+   *  read with runs_claimable. `after`: a scan's place, as ListedFilter.after. Existing indexes only: with `agentId`,
+   *  runs_by_agent; without, the runs a GET /runs would read. */
+  paneRuns(filter: { readonly workspace?: string; readonly agentId?: string; readonly since?: number; readonly after?: { readonly startedAt: number; readonly id: string }; readonly limit: number }): Promise<{ rows: PaneRunRow[]; more: boolean }>;
   /** Only the immutable CLI accounting identity/turn and (when requested) SDK completion usage. Projects these JSON
    *  members in the database: no launch input, policy, sealed bytes, completion answer or replay events are returned.
    *  Undefined for an absent run; absent members stay undefined. Historical identity may be read without completion.

@@ -112,6 +112,7 @@ import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_NAME as MAX_HELD_NAME, MAX_S
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
 import { serveFile } from "./serve-file.js";
 import { MAX_ASKED_NAME } from "./volume-owner.js";
+import { ROLLOUT_PAGE_BYTES, ROLLOUT_SCAN } from "./rollouts.js";
 
 type Json = Record<string, unknown>;
 
@@ -3187,6 +3188,47 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Each model request that answered and each tool call of the run as one span: when it started and ended, how it ended, a request's model, tokens (input, cache read, cache write, output) and cost, and a call's tool, the head of its arguments and output, and what was charged under it. Readable while the run goes: read it again to see new spans. Its words are the run's Timeline's, cut the same way. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its graph answers. A trace says only what the run's record keeps: see `model_requests`.",
       parameters: [ref("parameters/RunId")],
       responses: { "200": json(RUN_TRACE, "The run's spans as they stand."), ...errors(401, 403, 404, 429, 500) },
+    },
+  },
+  "/rollouts": {
+    get: {
+      operationId: "listRollouts", tags: ["runs"], summary: "EXPERIMENTAL: the pane runs whose session files can be read",
+      description: "The pane runs the caller reads (a workspace's own, as GET /runs lists them; neither archived nor purged), newest first, each with its pane's CLI (`harness`), state and times. `agent` keeps one agent's. `since` keeps the runs started at or after it and the ones still going (queued, running or parked), so a reader that polls does not list every pane run it read to the end. Read each run's pieces with GET /runs/{run_id}/rollouts. A page holds at most `limit` runs (1 to 500, default 500); `cursor` is sent back as `after` for the next.",
+      parameters: [
+        { name: "after", in: "query", required: false, description: "The `cursor` of an earlier page: opaque.", schema: { type: "string", pattern: "^[A-Za-z0-9_-]{1,400}$" } },
+        { name: "limit", in: "query", required: false, description: "At most this many runs (1 to 500, default 500).", schema: { type: "integer", minimum: 1, maximum: 500 } },
+        { name: "agent", in: "query", required: false, description: "Only this agent's pane runs.", schema: { type: "string" } },
+        { name: "since", in: "query", required: false, description: "Only the runs started at or after this time, and the ones still going.", schema: { type: "string", format: "date-time" } },
+      ],
+      responses: {
+        "200": json(closed({
+          runs: { type: "array", items: closed({ run_id: { type: "string" }, agent_id: { type: "string" }, harness: { type: "string" }, state: { type: "string" }, started_at: { type: "string", format: "date-time" }, ended_at: { type: ["string", "null"], format: "date-time" } }) },
+          cursor: { type: ["string", "null"] },
+          has_more: { type: "boolean" },
+        }), "The pane runs, newest first."),
+        ...errors(401, 403, 422, 429, 500),
+      },
+    },
+  },
+  "/runs/{run_id}/rollouts": {
+    get: {
+      operationId: "listRunRollouts", tags: ["runs"], summary: "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece",
+      description: `A pane run's pieces of its CLI's own session files (a Codex thread, a pi session), in the order they were appended, after \`after\` (the \`cursor\` of an earlier page; absent, from the start). Each piece is \`path\` (under the CLI's sessions folder) and \`text\` (what was appended there), with its \`entry_id\`. A piece's \`text\` is the run's journal text cut by the run's secrets at this read (as its timeline is): a granted secret value comes back cut, never raw, and a run whose cut cannot be read is 403. A page holds at most \`limit\` pieces (1 to 500, default 500) and about ${ROLLOUT_PAGE_BYTES / (1024 * 1024)} MiB of text (it stops before the piece that would pass it, and always holds at least one), and looks through at most ${ROLLOUT_SCAN} journal entries; \`has_more\` says a next page may hold more, and \`cursor\` is where it starts. A reader keeps one cursor per run. 404 for a run that is no pane run.`,
+      parameters: [
+        ref("parameters/RunId"),
+        { name: "after", in: "query", required: false, description: "The `cursor` of an earlier page: pieces after it.", schema: { type: "string", pattern: "^[0-9]{1,15}$" } },
+        { name: "limit", in: "query", required: false, description: "At most this many pieces (1 to 500, default 500).", schema: { type: "integer", minimum: 1, maximum: 500 } },
+      ],
+      responses: {
+        "200": json(closed({
+          run_id: { type: "string" },
+          harness: { type: "string", description: "The pane's CLI (codex, pi, claude, agy)." },
+          rollouts: { type: "array", items: closed({ entry_id: { type: "integer" }, path: { type: "string" }, text: { type: "string", description: "What was appended to the file, cut by the run's secrets." } }) },
+          cursor: { type: "string", description: "Where the next page starts: send it back as `after`." },
+          has_more: { type: "boolean" },
+        }), "The run's pieces after the cursor."),
+        ...errors(401, 403, 404, 422, 429, 500),
+      },
     },
   },
   "/runs/{run_id}/usage": {
