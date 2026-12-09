@@ -60,7 +60,25 @@ export const LISTING = [
   // exa's other two at the pointers prod refused on codex (12-03): /contents' summary schema and /agent/runs' outputSchema.
   { provider: "exa", endpoint: "/contents", price: PRICE },
   { provider: "exa", endpoint: "/agent/runs", price: PRICE },
+  // Prices of each kind, for what a call is held at (`estimate`: monid's own for any input, $ a call, and its charge):
+  // a per-call price with a flat fee; a per-unit matrix and a tiered price, each listed at $0.0006 and estimated higher.
+  { provider: "priced", endpoint: "/fee", price: { type: "PER_CALL", amount: { value: 0.002, currency: "USD" }, flatFee: { value: 0.001, currency: "USD" } } },
+  { provider: "priced", endpoint: "/matrix", estimate: 0.002, price: { type: "PER_UNIT_MATRIX", amount: { value: 0.0006, currency: "USD" }, unit: "result", per: 20, selectors: [{ label: "Route", key: "route", in: "body" }], variants: [{ when: { route: "a" }, price: { type: "PER_CALL", amount: { value: 0.0006, currency: "USD" } } }, { when: { route: "b" }, price: { type: "PER_CALL", amount: { value: 0.0012, currency: "USD" } } }] } },
+  { provider: "priced", endpoint: "/tiered", estimate: 0.0045, price: { type: "TIERED", amount: { value: 0.0006, currency: "USD" }, default: { type: "PER_CALL", amount: { value: 0.0006, currency: "USD" } }, tiers: [{ label: "Pages", selector: { label: "Pages", key: "pages", in: "output" }, price: { type: "PER_CALL", amount: { value: 0.0006, currency: "USD" } } }] } },
+  { provider: "priced", endpoint: "/metered", price: { type: "METERED", amount: { value: 0.01, currency: "USD" }, per: { unit: "MINUTE", count: 1 } } },
+  // A provider's 400 in each shape monid passes through (`providerResponse.error`), by the body's `shape`: a string, a
+  // `detail` beside an `error`, a nested object, nothing at all, one holding a secret-shaped token, one past the cut.
+  { provider: "picky", endpoint: "/search", price: PRICE },
 ];
+/** picky /search's provider errors, by the call's body `shape` (above). */
+export const PICKY_ERRORS = {
+  string: "queryType must be one of Latest, Top",
+  detail: { error: "Bad Request", detail: "missing required field: route" },
+  nested: { error: { code: "INVALID_ARGUMENT", message: "query is empty", field: "query" } },
+  none: undefined,
+  secret: { message: `upstream rejected token ${["gh", "p_", "Wc3MhT8qLz5NrB1v", "Xe6KpJ4dYs9GfA2u", "Qm7T"].join("")} for this query` },
+  long: "x".repeat(5_000),
+};
 /** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
 const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
 /** tupler /pair's input: a body whose `a` is a tuple, `items` an array of schemas (a shape Codex refuses, schema.ts). */
@@ -140,7 +158,7 @@ export default async function fakeMonid(url, init = {}) {
   // amount times the call's `limit` (one when it names none), which the call's charge may pass.
   const listed = LISTING.find((one) => one.provider === body.provider && one.endpoint === body.endpoint);
   const each = listed?.price.type === "PER_CALL" ? 1 : Number(body.input?.body?.limit ?? 1);
-  const estimate = Math.round((listed?.price.amount?.value ?? 0) * each * 1e6) / 1e6;
+  const estimate = listed?.estimate ?? Math.round(((listed?.price.amount?.value ?? 0) * each + (listed?.price.flatFee?.value ?? 0)) * 1e6) / 1e6;
   if (typeof body.maxCost === "number" && estimate > body.maxCost) return json(400, { code: 400, errorCode: "MAX_COST_EXCEEDED", message: `Run not started: estimated cost ~$${estimate} is above maxCost $${body.maxCost}. Raise maxCost to at least ${estimate} or choose a cheaper endpoint.` });
   const runId = `run${String(++next).padStart(4, "0")}`;
   const delay = Number(process.env.AGENTRUN_TEST_FAUX_MONID_DELAY_MS ?? 0);
@@ -158,6 +176,11 @@ export default async function fakeMonid(url, init = {}) {
     case "/people/match": return json(200, { ...done(runId, body.endpoint, { person: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 26000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/search": return json(200, { ...done(runId, body.endpoint, [{ full_name: body.input?.body?.name ?? null }]), billing: { reportedCost: { value: 1_420_000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/lookup": return json(200, { ...done(runId, body.endpoint, { full_name: body.input?.body?.name ?? null }), billing: { reportedCost: { value: 1_000_000, unit: "MICRO_DOLLAR", currency: "USD" } } });
+    case "/fee": case "/matrix": case "/tiered": case "/metered": case "/rows": return json(200, { ...done(runId, body.endpoint, { rows: [] }), provider: body.provider, billing: { reportedCost: { value: Math.round(estimate * 1e6), unit: "MICRO_DOLLAR", currency: "USD" } } });
+    case "/search": if (body.provider === "picky") {
+      const error = PICKY_ERRORS[body.input?.body?.shape ?? "string"];
+      return json(400, { runId, provider: "picky", endpoint: body.endpoint, status: "COMPLETED", output: null, providerResponse: { httpStatus: 400, ...(error === undefined ? {} : { error }) }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+    } break;
     case "/organizations/enrich": return json(200, { ...done(runId, body.endpoint, { organization: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 10000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/news_articles/search": return json(200, { ...done(runId, body.endpoint, [{ title: "news" }]), provider: "apollo", billing: { reportedCost: { value: 4000, unit: "MICRO_DOLLAR", currency: "USD" } } });
   }

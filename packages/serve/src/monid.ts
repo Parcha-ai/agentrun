@@ -13,8 +13,9 @@
 // endpoint's inspect is kept for PIN_READ_MS, so a save that ran out of time leaves what it read to the next save of the
 // agent. A run reads only its pin.
 //
-// An endpoint priced by usage (per result, per unit, metered, a matrix or tier with a usage part) is pinned too, with no
-// fixed price, and the save's warnings name it (usageWords): monid can't cap what such a call charges. Its maxCost
+// An endpoint priced by usage (per result, per unit, metered, a per-unit matrix, a tiered price: every price but a flat
+// per-call one, fixedUsd) is pinned too, with no fixed price, and the save's warnings name it (usageWords): monid can't
+// cap what such a call charges. Its maxCost
 // checks only monid's estimate, which such a call can pass (monid's API reference, POST /v1/run). Which endpoints an
 // agent may call is the control: named grants, a provider's wildcard, and deny or ask per tool. An endpoint that searches
 // the web or reads its pages (tool-names.ts MONID_WEB), granted beside the built-in web_search or
@@ -22,8 +23,9 @@
 //
 // At a run (runner/monid-run.ts): each pinned endpoint is one host tool, by its catalog name (its wire name on the
 // harness, catalog.ts wireName). The gate asks about it by that name, its card shows what it is held at, and a call is a
-// paid step on the run's one ledger (paid-calls.ts paidStep) named by it: held before it is sent, at its pinned price,
-// or for one priced by usage at monid's estimate for the call's own input (estimateOf); refused unsent unless that fits
+// paid step on the run's one ledger (paid-calls.ts paidStep) named by it: held before it is sent, at its pinned price
+// (sent at monid's price now, never above the pin), or for one priced by usage, at the save or since, at monid's
+// estimate for the call's own input (estimateOf); refused unsent unless that fits
 // the cap with what the run has spent and holds, then settled once at what monid says it charged, else at its hold
 // unless monid says it charged nothing. It is sent with its hold as maxCost: monid refuses it unrun when its estimate is
 // above it, so a fixed-price call is never charged past what it was held at. A call priced by usage can be; its charge
@@ -141,15 +143,33 @@ function failure(status: number, body: Json, unsent?: true): MonidAnswer {
   return status ? { error: `monid answered ${status}: ${said}`, status } : { error: `monid could not be reached: ${said}` };
 }
 
-/** A run's record as the model reads it: its output, or why it has none, with its id and cost. */
-function outcome(status: number, record: Json): MonidAnswer {
+/** The most characters of a provider's error the model reads in a refusal's words (providerWords). */
+export const PROVIDER_ERROR_MAX = 1_000;
+/** Keys of a provider's error object that carry no words of their own: an object of a `message` and only these reads as
+ *  that message. */
+const STATUS_KEYS = new Set(["status", "code", "statusCode", "httpStatus"]);
+/** What a provider's error says, as monid passes its body through (`providerResponse.error`, which may be a string, an
+ *  object with a `message`, or one whose words sit under `error`, `detail`, `errors` or a body of its own; else the run's
+ *  `output`): a lone message as it is, anything else as compact JSON, so a field the provider names (which body field it
+ *  wants, which value it refused) reaches the model. Cut of `key` and of every secret-shaped run (key-refusal.ts
+ *  redacted), and shown to PROVIDER_ERROR_MAX characters, a longer one ending "...". "no message" when the provider sent
+ *  nothing. */
+export function providerWords(error: unknown, key: string): string {
+  const lone = isObject(error) && typeof error.message === "string" && Object.keys(error).every((name) => name === "message" || STATUS_KEYS.has(name));
+  const said = typeof error === "string" ? error.trim() : lone ? String((error as { message: string }).message).trim() : error === undefined || error === null || (isObject(error) && !Object.keys(error).length) ? "" : JSON.stringify(error);
+  return said ? redacted(said, key ? [key] : [], PROVIDER_ERROR_MAX) : "no message";
+}
+
+/** A run's record as the model reads it: its output, or why it has none, with its id and cost. A provider's error is
+ *  said in its own words (providerWords), cut of `key`. */
+function outcome(status: number, record: Json, key: string): MonidAnswer {
   const cost = costOf(record);
   const at = { ...(typeof record.runId === "string" ? { runId: record.runId } : {}), ...(cost ? { cost } : {}) };
   const state = typeof record.status === "string" ? record.status : status === 408 ? "TIMED_OUT" : undefined;
   const provider = isObject(record.providerResponse) ? record.providerResponse : {};
   const code = Number(provider.httpStatus ?? 200);
   if (state === "COMPLETED" && code >= 400) {
-    const said = isObject(provider.error) && typeof provider.error.message === "string" ? provider.error.message : "no message";
+    const said = providerWords(provider.error ?? provider.body ?? provider.detail ?? record.output, key);
     return uncharged({ error: `the provider answered ${code}: ${said} (monid charges nothing for a provider's error)`, status: code, ...at });
   }
   if (state === "COMPLETED") return { ...record, ...at };
@@ -235,13 +255,13 @@ export function monidClient(options: MonidOptions) {
       const first = await call("POST", "/v1/run", { provider: args.provider, endpoint: args.endpoint, input: args.input ?? {}, ...maxCost }, signal, waitMs);
       if (first.status === 0) return { error: `${first.body.message}: the run may have gone ahead at monid, and is not sent again` };
       if (first.status !== 202 || typeof first.body.runId !== "string") {
-        const answered = outcome(first.status, first.body);
+        const answered = outcome(first.status, first.body, key);
         const estimate = first.status === 400 ? namedEstimate(first.body) : undefined;
         return estimate === undefined ? answered : Object.assign(answered, { [ESTIMATE]: estimate });
       }
       const runId = first.body.runId;
       for (let record = first.body; ; ) {
-        if (TERMINAL.includes(String(record.status))) return outcome(200, record);
+        if (TERMINAL.includes(String(record.status))) return outcome(200, record, key);
         if (signal?.aborted) return stop(runId, "was stopped by the caller");
         if (Date.now() >= deadline) return stop(runId, `did not end in ${waitMs / 1000} s`);
         await sleep(Math.max(0, Math.min(pollMs, deadline - Date.now())), signal);
@@ -275,23 +295,18 @@ export async function monidText(answer: MonidAnswer, work: Workspace, label: str
   return `${cut}the whole answer is in the run's files at evidence/monid/${name}]`;
 }
 
-/** The fixed USD price of one call priced `price` (monid's listing): a per-call amount; the dearest variant of a matrix
- *  of fixed prices; a tiered price's default and every tier added up (tiers add, so all of them is the most one call
- *  can be charged): a call's hold and maxCost. Undefined for a price by usage, or one in another currency. */
+/** The fixed USD price of one call priced `price` (monid's listing): a per-call amount, and its flat fee when it has
+ *  one: a call's hold and maxCost. Undefined for every other price, which is priced by usage: per result, per unit,
+ *  metered, a matrix (its variant picks a rate per unit of the call's own input) and a tiered price (its tier is picked
+ *  by the call's input or output), each held at monid's estimate for the call's input (runner/monid-run.ts); and for a
+ *  price in another currency. */
 export function fixedUsd(price: unknown): number | undefined {
-  if (!isObject(price)) return undefined;
-  const of = (parts: readonly unknown[]) => (parts.every((part) => fixedUsd(part) !== undefined) ? parts.map((part) => fixedUsd(part)!) : undefined);
-  if (price.type === "PER_CALL") {
-    const amount = money(price.amount);
-    return amount?.currency === "USD" && amount.value >= 0 ? amount.value : undefined;
-  }
-  const variants = Array.isArray(price.variants) ? of(price.variants.map((variant) => (isObject(variant) ? variant.price : undefined))) : undefined;
-  if (price.type === "PER_UNIT_MATRIX") return variants?.length ? Math.max(...variants) : undefined;
-  if (price.type === "TIERED" && Array.isArray(price.tiers)) {
-    const parts = of([...(price.default === undefined ? [] : [price.default]), ...price.tiers.map((tier) => (isObject(tier) ? tier.price : undefined))]);
-    return parts?.reduce((sum, usd) => sum + usd, 0);
-  }
-  return undefined;
+  if (!isObject(price) || price.type !== "PER_CALL") return undefined;
+  const amount = money(price.amount);
+  if (amount?.currency !== "USD" || !(amount.value >= 0)) return undefined;
+  if (price.flatFee === undefined) return amount.value;
+  const fee = money(price.flatFee);
+  return fee?.currency === "USD" && fee.value >= 0 ? amount.value + fee.value : undefined;
 }
 
 /** The reason of a save's warning (usageWords). */
