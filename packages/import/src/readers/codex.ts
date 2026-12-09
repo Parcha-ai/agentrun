@@ -574,16 +574,17 @@ async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?
     // Whether the read reached the file's end with the copy's end unknown: no own marker, and the run could still grow.
     let ended = true;
     // For each ancestor, whether the usages so far are its first ones, and where in its usages they could start a run
-    // that ends at its end: while either holds for any ancestor the copied run can grow, so the read goes on.
+    // that ends at its end: while either holds for any ancestor the usages so far are a copied run, so the read goes on,
+    // to the usage after the longest such run ends (a sibling's copy can follow one).
     const runs: { prefix: boolean; starts: number[] }[] = [];
-    const grows = (ancestors: string[][], use: string): boolean => {
+    const matches = (ancestors: string[][], use: string): boolean => {
       const i = uses.length - 1;
       let any = false;
       ancestors.forEach((stream, a) => {
         const run = (runs[a] ??= { prefix: true, starts: [] });
         run.prefix &&= stream[i] === use;
         run.starts = i === 0 ? stream.flatMap((u, j) => (u === use ? [j] : [])) : run.starts.filter((j) => j + i < stream.length && stream[j + i] === use);
-        any ||= uses.length < stream.length && (run.prefix || run.starts.length > 0);
+        any ||= run.prefix || run.starts.length > 0;
       });
       return any;
     };
@@ -610,10 +611,11 @@ async function forkReplay(file: string, lookups?: Map<string, unknown>, maxLine?
       const use = usageOf(value, last);
       if (use === undefined) continue;
       uses.push(use);
-      const grew = grows(await ancestorStreams(), use);
+      const copy = matches(await ancestorStreams(), use);
       held.push(!recorded && seen !== undefined && seen.has(sharedKey(root!, value)));
-      // Read on only while a copied run can still grow, or while a thread's marker may yet bound one.
-      if (!grew && !held.at(-1) && !marked) {
+      // Read on only while the usages may still be copies (an ancestor's or a sibling's), or while a thread's marker may
+      // yet bound them.
+      if (!copy && !held.at(-1) && !marked) {
         ended = false;
         break;
       }
@@ -791,8 +793,8 @@ export function codexReader(source: LineSource<"codex", Own>): Reader<"codex", F
       if (own?.replay?.open === true && (await sessionSize(locator.file)) > cursor.offset) return fresh();
       // An ancestor its last read looked for come or gone since (restored from an archive, archived): what the fork copied
       // counts in one place again, as a read from its start would have it.
-      // A fork's cursor with no replay is from before every fork kept one, keying its usages for its siblings: read again.
-      if (own?.looked && (!own.replay || !(await sameAncestors(locator.file, own.looked, options?.lookups)))) return fresh();
+      // A fork's cursor whose replay has no root is from before forks keyed their usages for their siblings: read again.
+      if (own?.looked && (!own.replay?.root || !(await sameAncestors(locator.file, own.looked, options?.lookups)))) return fresh();
       // Rewritten between the check and this read, the line reader starts over without the copy and says so (resumed
       // false): the caller reads again from nothing (parseHome), and that read is fresh.
       return lines.read(locator, cursor, options);

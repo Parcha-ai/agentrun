@@ -518,8 +518,48 @@ test("a fork's cursor from before forks shared copies with their siblings is rea
   await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
   const file = await writeJsonl(rolloutAt(home, FORK, "00-00-05"), sibling(FORK, PARENT, {}, 21, ownTurn2()));
   const { cursor } = await READERS.codex.read({ file });
-  assert.ok(cursor.state.own.replay, "a fork's read keeps its copy's state");
-  // As the version before wrote it: no copy of an ancestor's, so no replay.
-  cursor.state.own.replay = null;
-  assert.equal((await READERS.codex.read({ file }, cursor)).resumed, false);
+  assert.ok(cursor.state.own.replay?.root, "a fork's read keeps its copy's state, with its root");
+  // As the versions before wrote it: no replay where no ancestor's copy was found, else one with no root.
+  for (const old of [null, { skip: [[0, 1]], until: 0, seen: 3, open: false }]) {
+    const stale = structuredClone(cursor);
+    stale.state.own.replay = old;
+    assert.equal((await READERS.codex.read({ file }, stale)).resumed, false, JSON.stringify(old));
+  }
+  assert.notEqual((await READERS.codex.read({ file }, cursor)).resumed, false, "a cursor of this version goes on");
+});
+
+test("siblings that copy their parent's first request, which its rollout holds, and the history after it, which it does not: that history counts once", async (t) => {
+  const home = await tempHome(t);
+  // The parent's rollout holds its first request alone; both subagents copy all three, then make one of their own.
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), parentLines().slice(0, 5));
+  await writeJsonl(rolloutAt(home, CHILD, "00-00-01"), sibling(CHILD, PARENT, spawned(PARENT), 20, ownTurn()));
+  await writeJsonl(rolloutAt(home, SIBLING, "00-00-02"), sibling(SIBLING, PARENT, spawned(PARENT), 21, ownTurn2()));
+  const [session] = await parseHome(home, { sources: ["codex"], catalog: false });
+  assert.equal(session.calls, 1 + 2 + 1 + 1, "the parent's first, the two after it once, and each sibling's own");
+});
+
+/** Lines with Codex's rate limits on each token_count, as read at `percent`. */
+const limited = (lines, percent) => lines.map((line) => (line.payload?.type === "token_count" ? { ...line, payload: { ...line.payload, rate_limits: { primary: { used_percent: percent, window_minutes: 300 }, secondary: null } } } : line));
+
+test("siblings whose counts are alike but whose rate limits differ made their requests apart: each counts its own", async (t) => {
+  const home = await tempHome(t);
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
+  await writeJsonl(rolloutAt(home, CHILD, "00-00-01"), limited(sibling(CHILD, PARENT, spawned(PARENT), 20, ownTurn()), 10));
+  await writeJsonl(rolloutAt(home, SIBLING, "00-00-02"), limited(sibling(SIBLING, PARENT, spawned(PARENT), 21, ownTurn2()), 11));
+  const [session] = await parseHome(home, { sources: ["codex"], catalog: false });
+  assert.equal(session.calls, 1 + 4 + 4);
+});
+
+test("a shared copy with its rate limits counts once, in a totals read and in a read of the turns", async (t) => {
+  const home = await tempHome(t);
+  await writeJsonl(rolloutAt(home, PARENT, "00-00-00"), pagedParent());
+  // The copy repeats the rate limits it was written with; each sibling's own request was read at its own.
+  const copied = (id, i, own, percent) => [...limited(sibling(id, PARENT, spawned(PARENT), i, []), 10), ...limited(own, percent)];
+  const first = await writeJsonl(rolloutAt(home, CHILD, "00-00-01"), copied(CHILD, 20, ownTurn(), 20));
+  const second = await writeJsonl(rolloutAt(home, SIBLING, "00-00-02"), copied(SIBLING, 21, ownTurn2(), 21));
+  const [session] = await parseHome(home, { sources: ["codex"], catalog: false });
+  assert.equal(session.calls, 1 + 3 + 1 + 1);
+  const seen = new Set();
+  const requests = async (file) => (await READERS.codex.read({ file }, undefined, { seen })).sessions[0].requests.length;
+  assert.deepEqual([await requests(first), await requests(second)], [4, 1]);
 });
