@@ -263,7 +263,10 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   };
   const term = person();
   const url = `ws://127.0.0.1:${handed[0].port}`;
-  const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  // Every terminal this test attaches ends with it, a failed assertion's included: an open one holds the file open.
+  const over = Promise.withResolvers();
+  t.after(() => over.resolve("test over"));
+  const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
   const screen = () => session.host.terminals()[0];
   try {
     await until(() => /accept edits on/.test(term.written), "Claude Code's prompt", 60_000);
@@ -338,7 +341,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.equal(resumed(first.pid), undefined, "the first terminal a new conversation");
   const attach = async (hello, until_) => {
     const view = person();
-    const done = runPtyPane({ url, token: handed[0].token, terminal: view, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const done = runPtyPane({ url, token: handed[0].token, terminal: view, hello, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
     await until(() => until_(view.written), "the terminal's screen", 60_000);
     view.type("\x1d");
     assert.equal((await done).left, "escape");
