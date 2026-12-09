@@ -152,14 +152,14 @@ const actionsRun = (signIns: boolean): ToolContract => ({
 });
 
 /** save_as's words, as the screenshot tool keeps them (tools.ts savePlanOf). */
-const SAVE_AS = "Also save the capture as this file: a path relative to the workspace, folders separated by a forward slash, ending .png, .jpg or .jpeg (shots/home.png). A .png name captures a PNG; a .png name with type jpeg, or a .jpg name with type png, is refused. Missing folders are made and a file already there is replaced. The answer says where it was saved, or why it was not (a PNG over the size budget comes back as a JPEG, which is not saved under a .png name).";
+const SAVE_AS = "Save the capture into your files as this file: a path relative to the workspace, folders separated by a forward slash, ending .png, .jpg or .jpeg (shots/home.png). Without save_as nothing is saved to your files. A .png name captures a PNG; a .png name with type jpeg, or a .jpg name with type png, is refused. A full page captured as several tiles is saved as one numbered file per tile, from the top, in the same folder (shots/home-1.png, shots/home-2.png, ...); a single capture is saved under the name itself. A saved file is held to the 2,000 px long edge but not to the size limit of the image you are shown, so a .png name keeps its PNG. Missing folders are made and a file already there is replaced. The answer lists every file saved (saved: <path>), or says why one was not.";
 
 const screenshot: ToolContract = {
   name: "screenshot",
   label: "Browser: screenshot",
-  description: 'Capture a screenshot of the active page. For size-constrained MCP clients, prefer a viewport JPEG: {"type":"jpeg","quality":40,"fullPage":false}. With save_as, the capture is also saved as a file in the workspace.',
+  description: 'Capture a screenshot of the active page. For size-constrained MCP clients, prefer a viewport JPEG: {"type":"jpeg","quality":40,"fullPage":false}. A full page over 2,000 px on its long edge is captured as tiles from the top, each the page\'s full width and within 2,000 px, at most 16 (the answer says where a longer page was cut off); you are shown the first tile, and every tile is filed as evidence. Only with save_as is the capture (every tile) saved as a file in your files.',
   parameters: object({
-    fullPage: { type: "boolean" },
+    fullPage: { type: "boolean", description: "Capture the whole page, not only the viewport. A page over 2,000 px on its long edge is captured as tiles from the top (save_as saves one numbered file per tile)." },
     type: { type: "string", enum: ["png", "jpeg"] },
     quality: { type: "number", minimum: 0, maximum: 100 },
     ask: { type: "string", description: "What you want to know from this capture. It travels with the image, so a host can answer it from the pixels when your model cannot see them." },

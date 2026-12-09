@@ -8,7 +8,7 @@ import type { WorkspaceFiles } from "./host.js";
 import { workspacePathRefusal } from "./files.js";
 import { createRepeatGuard, type RepeatGuard } from "./guard.js";
 import { regionOf, type Locate } from "./clip.js";
-import { captureWithinBudget, type ScreenshotOptions } from "./images.js";
+import { captureWithinBudget, SCREENSHOT_MAX_BASE64_BYTES, SCREENSHOT_MAX_EDGE_PX, tilesOf, type BudgetedScreenshot, type Capture, type ScreenshotOptions } from "./images.js";
 import { decodeEntities } from "./entities.js";
 import { FrameScan } from "./page-scan.js";
 import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, thousands } from "./read-page.js";
@@ -101,6 +101,8 @@ export type BrowserToolArgs = {
 export type BrowserToolImpls<D extends BrowserDriver = BrowserDriver> = { [K in keyof BrowserToolArgs]: ToolImpl<D, BrowserToolArgs[K]> };
 
 type Session = AttachedSession<PageDriver>;
+/** Where a page tool's evidence was filed. */
+type Receipt = { path: string | null; bodyLine: number | null; bodyPath: string | null; sha256: string };
 type Read = { body: string; extractor?: EvidenceRecord["facts"]["extractor"]; ext: string };
 
 const WHATS = ["markdown", "text", "html", "url", "title"] as const;
@@ -156,15 +158,26 @@ export function savePlanOf(given: unknown, type: "png" | "jpeg" | undefined): { 
   return { path, format };
 }
 
+/** The answer to a save_as on a host that gives the browser nowhere to write. */
+const NO_WORKSPACE_TO_SAVE = "This host gives the browser no workspace to save a screenshot into, so save_as cannot be used here: the screenshot is not saved to your files. Take it without save_as; it is still filed as evidence.";
+/** The last line of a screenshot taken without save_as, where the host could have saved it. */
+export const NOT_SAVED_PASS_SAVE_AS = "Not saved to your files: pass save_as to save it.";
+/** The same, on a host that gives the browser no workspace to save into. */
+export const NOT_SAVED_NO_WORKSPACE = "Not saved to your files: this host gives the browser no workspace to save a screenshot into.";
+
+/** Where tile `n` of a full page saved as `path` goes: its number before the extension (shots/home.png, tile 2:
+ *  shots/home-2.png), in the same folder. */
+export const numbered = (path: string, n: number): string => path.replace(/(\.[^./]+)$/, `-${n}$1`);
+
 /** What became of a screenshot's save_as: saved at `path`, or not, with the reason in a word and in a sentence. */
 export type SaveOutcome = { path: string; saved: true } | { path: string; saved: false; reason: "format_changed" | "refused"; message: string };
 
 /** The capture's own bytes (the ones filed as evidence) written at the plan's path through the host's write, unless the
- *  capture came back in another format than the name says (a PNG over the size budget is retaken as a JPEG): a file
- *  whose bytes are not what its name says is never written. */
+ *  capture came back in another format than the name says (a PNG whose size could not be read is retaken as a JPEG): a
+ *  file whose bytes are not what its name says is never written. */
 async function saveCapture(plan: { path: string; format: "png" | "jpeg" }, taken: "png" | "jpeg", bytes: Uint8Array, write: NonNullable<WorkspaceFiles["write"]>): Promise<SaveOutcome> {
   if (taken !== plan.format) {
-    return { path: plan.path, saved: false, reason: "format_changed", message: `the ${plan.format === "png" ? "PNG" : "JPEG"} was over the size budget and was taken as a ${taken === "png" ? "PNG" : "JPEG"}, so it was not saved as ${plan.path}; save a .${taken === "png" ? "png" : "jpg"} name, or capture a smaller region (clip, id or selector)` };
+    return { path: plan.path, saved: false, reason: "format_changed", message: `the browser's ${plan.format === "png" ? "PNG" : "JPEG"} could not be used and the capture was taken as a ${taken === "png" ? "PNG" : "JPEG"}, so it was not saved as ${plan.path}; save a .${taken === "png" ? "png" : "jpg"} name, or capture a smaller region (clip, id or selector)` };
   }
   const out = await write(plan.path, bytes).catch((error: unknown): { refused: string } => ({ refused: `${plan.path} could not be written: ${(error as Error)?.message ?? String(error)}` }));
   return "refused" in out ? { path: plan.path, saved: false, reason: "refused", message: out.refused } : { path: out.path, saved: true };
@@ -436,7 +449,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     }
   }
 
-  async function file(s: Session, call: ToolCall, record: Omit<EvidenceRecord, "facts"> & { facts: Omit<EvidenceRecord["facts"], "sha256"> }) {
+  async function file(s: Session, call: ToolCall, record: Omit<EvidenceRecord, "facts"> & { facts: Omit<EvidenceRecord["facts"], "sha256"> }): Promise<Receipt> {
     const facts = orderFacts({ ...record.facts, ...receiptFacts({ body: record.body, session: s.record, recorded: s.recorded }) });
     const filed = await call.evidence.file(call.label, { ...record, facts });
     return { path: filed?.path ?? null, bodyLine: filed?.bodyLine ?? null, bodyPath: filed?.bodyPath ?? null, sha256: facts.sha256 };
@@ -483,23 +496,63 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       const plan = saveAs === undefined ? undefined : savePlanOf(saveAs, asks.type);
       if (plan && "refused" in plan) return Promise.resolve(text(browserFailure("refused", plan.refused), true));
       const write = call.files?.write?.bind(call.files);
-      if (plan && !write) return Promise.resolve(text(browserFailure("refused", "This host gives the browser no workspace to save a screenshot into."), true));
+      if (plan && !write) return Promise.resolve(text(browserFailure("refused", NO_WORKSPACE_TO_SAVE), true));
       const requested = plan?.format === "png" ? { ...asks, type: "png" as const } : asks;
       return perform("screenshot", args ?? {}, port, call, "read", async (s, news) => {
+        const capture: Capture = (options) => s.driver.screenshot(options);
         // A region goes through the same capture as the whole page, so whatever guards a capture guards a clipped one.
         const region = await regionOf({ clip: wantedClip, id: wantedId, selector: wantedSelector, fullPage: requested.fullPage }, s.driver.locate?.bind(s.driver));
-        const shot = await captureWithinBudget((options) => s.driver.screenshot(options), region ? { ...requested, fullPage: false, clip: region.clip } : requested);
-        const url = pageUrl(call, await s.driver.url());
-        const receipt = await file(s, call, { tool: "screenshot", args: region ? { ...requested, clip: region.clip, ...region.of } : requested, status: "ok", facts: { final_url: url }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
-        const first = shot.adjusted?.first;
-        const over = shot.adjusted?.why === "long_edge" ? "was over the 2,000 px long edge budget" : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
-        const taken = shot.options.clip ? "the clip" : shot.options.fullPage ? "the full page" : "the viewport";
-        const scaled = shot.options.scale !== undefined && shot.options.scale < 1 ? ", scaled down" : "";
-        const adjusted = shot.adjusted && `adjusted: the first capture${first ? ` (${first.width}x${first.height})` : ""} ${over}; this is ${taken} at ${shot.size.width}x${shot.size.height}${scaled}`;
-        const saved = plan && write ? await saveCapture(plan, shot.size.type, Buffer.from(shot.data, "base64"), write) : undefined;
-        const lines = [news, `url: ${url}`, `evidence: ${receipt.path ?? "(not filed)"}`, adjusted, saved && (saved.saved ? `saved: ${saved.path}` : `not saved: ${saved.message}`)].filter(Boolean).join("\n");
-        const media = { kind: "screenshot", path: receipt.bodyPath, mime: shot.mimeType, bytes: Buffer.from(shot.data, "base64").byteLength, width: shot.size.width, height: shot.size.height, ...(region ? { clip: region.clip, ...region.of } : {}), ...(ask ? { ask } : {}) };
-        return { content: [{ type: "text", text: lines }, { type: "image", data: shot.data, mimeType: shot.mimeType }], details: { evidence: receipt.path, sha256: receipt.sha256, media, ...(saved ? { save_as: saved } : {}) } };
+        // A full page over the long edge is captured as tiles, on a driver that says how big the page is (and so takes a
+        // pageClip); on any other, it is shrunk as captureWithinBudget shrinks it.
+        const size = !region && requested.fullPage && s.driver.locate ? (await s.driver.locate()).page : undefined;
+        const tiles = size ? tilesOf(size) : null;
+        const { fullPage: _whole, ...look } = requested;
+        const parts: Array<{ options: ScreenshotOptions; args: Record<string, unknown> }> = tiles
+          ? tiles.tiles.map((tile, i) => ({ options: { ...look, pageClip: tile, ...(tiles.scale === undefined ? {} : { scale: tiles.scale }) }, args: { ...requested, tile: { n: i + 1, of: tiles.tiles.length, y: tile.y, height: tile.height } } }))
+          : [{ options: region ? { ...requested, fullPage: false, clip: region.clip } : requested, args: region ? { ...requested, clip: region.clip, ...region.of } : requested }];
+        // A file saved into the workspace is never sent to a model, so it is held to the long edge alone: a .png name keeps
+        // its PNG. What the model sees is held to the size budget too (below).
+        const budget = plan ? { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Number.POSITIVE_INFINITY } : undefined;
+        let url: string | undefined;
+        const taken: Array<{ shot: BudgetedScreenshot; receipt: Receipt; saved?: SaveOutcome }> = [];
+        for (const [i, part] of parts.entries()) {
+          const shot = await captureWithinBudget(capture, part.options, budget);
+          url ??= pageUrl(call, await s.driver.url());
+          const bytes = Buffer.from(shot.data, "base64");
+          const receipt = await file(s, call, { tool: "screenshot", args: part.args, status: "ok", facts: { final_url: url }, body: bytes, ext: shot.size.type === "png" ? "png" : "jpg" });
+          const saved = plan && write ? await saveCapture({ path: parts.length === 1 ? plan.path : numbered(plan.path, i + 1), format: plan.format }, shot.size.type, bytes, write) : undefined;
+          taken.push({ shot, receipt, ...(saved ? { saved } : {}) });
+        }
+        // The image the model sees: the first capture, or, when it is a saved file over the size budget, the same region
+        // taken again within it (and filed, so the image seen has its receipt too).
+        let shown = taken[0]!;
+        if (Buffer.byteLength(shown.shot.data, "utf8") > SCREENSHOT_MAX_BASE64_BYTES) {
+          const shot = await captureWithinBudget(capture, { ...parts[0]!.options, type: "jpeg", quality: 40 });
+          const receipt = await file(s, call, { tool: "screenshot", args: { ...parts[0]!.args, shown: true }, status: "ok", facts: { final_url: url! }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
+          shown = { shot, receipt };
+        }
+        const shot = shown.shot;
+        const lines: Array<string | undefined | null | false> = [news, `url: ${url}`, `evidence: ${[...taken, ...(shown === taken[0] ? [] : [shown])].map((t) => t.receipt.path ?? "(not filed)").join(", ")}`];
+        if (tiles) {
+          const n = tiles.tiles.length;
+          const device = (edge: number) => Math.round(edge * tiles.page.scale);
+          const first = taken[0]!.shot.size;
+          lines.push(`tiles: the full page (${device(tiles.page.width)}x${device(tiles.page.height)}) is over the 2,000 px long edge budget, so it was captured from the top as ${n} tile${n === 1 ? "" : "s"}, each the page's full width and up to ${tiles.step} CSS px of its height (tile 1 is ${first.width}x${first.height}); the image here is tile 1 (y 0 to ${tiles.tiles[0]!.height})`);
+          if (tiles.cutAt !== null) lines.push(`cut off: the page is ${tiles.page.height} CSS px high, and only its first ${n} tiles were captured, down to y ${tiles.cutAt}. For the rest, scroll down past y ${tiles.cutAt} with run and take another screenshot.`);
+        } else {
+          const first = shot.adjusted?.first;
+          const over = shot.adjusted?.why === "long_edge" ? "was over the 2,000 px long edge budget" : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
+          const what = shot.options.clip ? "the clip" : shot.options.fullPage ? "the full page" : "the viewport";
+          const scaled = shot.options.scale !== undefined && shot.options.scale < 1 ? ", scaled down" : "";
+          lines.push(shot.adjusted && `adjusted: the first capture${first ? ` (${first.width}x${first.height})` : ""} ${over}; this is ${what} at ${shot.size.width}x${shot.size.height}${scaled}`);
+        }
+        if (shown !== taken[0]) lines.push(`shown: the saved file is over the size budget of an image you are shown, so the image here is the same capture taken again as a ${shot.size.width}x${shot.size.height} JPEG`);
+        if (plan) for (const { saved } of taken) lines.push(saved && (saved.saved ? `saved: ${saved.path}` : `not saved: ${saved.message}`));
+        else lines.push(write ? NOT_SAVED_PASS_SAVE_AS : NOT_SAVED_NO_WORKSPACE);
+        const media = { kind: "screenshot", path: shown.receipt.bodyPath, mime: shot.mimeType, bytes: Buffer.from(shot.data, "base64").byteLength, width: shot.size.width, height: shot.size.height, ...(region ? { clip: region.clip, ...region.of } : {}), ...(tiles ? { tile: 1, tiles: tiles.tiles.length } : {}), ...(ask ? { ask } : {}) };
+        const tileRows = tiles && taken.map((t, i) => ({ y: tiles.tiles[i]!.y, height: tiles.tiles[i]!.height, width: t.shot.size.width, image_height: t.shot.size.height, mime: t.shot.mimeType, evidence: t.receipt.path, path: t.receipt.bodyPath, sha256: t.receipt.sha256, ...(t.saved ? { save_as: t.saved } : {}) }));
+        const details = { evidence: shown.receipt.path, sha256: shown.receipt.sha256, media, ...(tiles && tileRows ? { tiles: tileRows, ...(tiles.cutAt !== null ? { cut_at: tiles.cutAt } : {}) } : taken[0]!.saved ? { save_as: taken[0]!.saved } : {}) };
+        return { content: [{ type: "text", text: lines.filter(Boolean).join("\n") }, { type: "image", data: shot.data, mimeType: shot.mimeType }], details };
       });
     },
 

@@ -1,12 +1,14 @@
 // A screenshot of a region: the page's own rectangle for a clip the model names, or for an element it names by snapshot ID or CSS
 // selector. Every refusal is typed and says why, before a capture is made.
 import { refusedError } from "./custody.js";
-import type { Clip } from "./images.js";
+import type { Clip, PageSize } from "./images.js";
 
 export type Target = { id?: string; selector?: string };
 /** What the page says about a target now: the viewport, and for an element how many match and, when one does, its box in CSS pixels
- *  from the viewport's top-left corner after it was scrolled into view. */
-export type Located = { viewport: { width: number; height: number }; matches?: number; box?: Clip | null };
+ *  from the viewport's top-left corner after it was scrolled into view. `page`, from a driver that captures a region of the
+ *  document beyond the viewport (ScreenshotOptions.pageClip): the whole document's size and the device pixels per CSS pixel,
+ *  by which a full page over the size budget is captured as tiles (tilesOf). */
+export type Located = { viewport: { width: number; height: number }; matches?: number; box?: Clip | null; page?: PageSize };
 export type Locate = (target?: Target) => Promise<Located>;
 export type Region = { clip: Clip; of: { id: string } | { selector: string } | null };
 

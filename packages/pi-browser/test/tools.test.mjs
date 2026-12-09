@@ -114,7 +114,7 @@ test("screenshot: a full page over the 2,000 px long edge is captured as tiles o
     "url: https://example.test/start",
     `evidence: ${ys.map((_, i) => `evidence/node-a/${i + 1}-screenshot.md`).join(", ")}`,
     "tiles: the full page (2576x16638) is over the 2,000 px long edge budget, so it was captured from the top as 7 tiles, each the page's full width and up to 1288 CSS px of its height (tile 1 is 2000x2000); the image here is tile 1 (y 0 to 1288)",
-    "Not saved to your files: pass save_as to save it.",
+    "Not saved to your files: this host gives the browser no workspace to save a screenshot into.",
   ].join("\n"));
   assert.equal(filed[0].record.facts.sha256, sha(Buffer.from(seen[0].content[1].data, "base64")), "the image shown is tile 1's filed bytes");
 });
