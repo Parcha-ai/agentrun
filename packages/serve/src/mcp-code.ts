@@ -20,7 +20,7 @@
 // end, and the script counts among MAX_SCRIPTS until each has: what a script leaves running is bounded with it.
 import { renderDeclarations } from "@earendil-works/pi-codemode";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
-import { type ScriptAnswer, type ScriptBinding, runScript, searchTools } from "./runner/meta-tools.js";
+import { rankDocuments, type ScriptAnswer, type ScriptBinding, runScript, schemaWords, tokenize } from "./runner/meta-tools.js";
 import { ArgumentError, type Context, MCP_TIMING, ownResult, READ, text, type Tool, withKey } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
 
@@ -45,6 +45,22 @@ const callName = (tool: Tool): string => tool.name.slice(PREFIX.length);
  *  description and docs, its argument typed by the tool's input schema. */
 export function declarations(tools: readonly Tool[]): string {
   return renderDeclarations({ globals: tools.map((tool) => ({ name: `${COMPUTERS.name}.${callName(tool)}`, description: [tool.description, tool.docs].filter(Boolean).join("\n\n"), inputSchema: tool.inputSchema, execute: () => undefined })) });
+}
+
+/** The calls of `tools` matching `query`, best first: each whose name is a word of the query, in the query's order; then
+ *  those whose title or description has its words, a word of the title counting most; then those whose docs or
+ *  arguments do. Every call's docs name others, so a call's words are read without the other calls' names: a call never
+ *  matches through another's name. */
+function searchCalls(query: string, tools: readonly Tool[]): Tool[] {
+  const byWord = new Map(tools.map((tool) => [tokenize(callName(tool)).join(" "), tool]));
+  const own = (tool: Tool, words: string) => tokenize(words).filter((word) => byWord.get(word) === tool || !byWord.has(word)).join(" ");
+  const found = [...new Set(tokenize(query).flatMap((word) => byWord.get(word) ?? []))];
+  for (const words of [(tool: Tool) => tool.description, (tool: Tool) => [tool.description, tool.docs ?? "", schemaWords(tool.inputSchema)].join(" ")]) {
+    // rankDocuments weighs a document's name over its text: the title, as the name, is the call's shortest account.
+    const rest = new Map(tools.filter((tool) => !found.includes(tool)).map((tool) => [own(tool, `${callName(tool)} ${tool.title}`), tool]));
+    found.push(...rankDocuments(query, [...rest].map(([name, tool]) => ({ name, text: own(tool, words(tool)) })), rest.size).map((name) => rest.get(name)!));
+  }
+  return found;
 }
 
 /** A tool's MCP result as a script's call reads it: its text, its images, its structured answer, and whether it failed. */
@@ -171,8 +187,7 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
       inputSchema: { type: "object", properties: { query: { type: "string", description: "Optional: what the call should do, in a few words (\"run a command\", \"GPU sizes\")." } } },
       run: async (args) => {
         const query = args.query === undefined ? "" : text(args, "query");
-        const found = query ? new Set((await searchTools(query, hosts, async () => true, hosts.length)).map((one) => one.name)) : undefined;
-        const matched = found ? tools.filter((tool) => found.has(callName(tool))).sort((a, b) => [...found].indexOf(callName(a)) - [...found].indexOf(callName(b))) : tools;
+        const matched = query ? searchCalls(query, tools) : tools;
         if (matched.length === 0) return ownResult({ error: { code: "not_found", message: `no call of the ${COMPUTERS.name} API matches ${JSON.stringify(query)}; its calls are ${names}: computers_search with no query answers them all` } }, true);
         return { content: [{ type: "text", text: declarations(matched) }] };
       },

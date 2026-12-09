@@ -34,8 +34,9 @@ const CUSTOMER = [
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
   "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
   // The held computers (computers-held.ts): a computer for an API user's code or coding agent.
-  "callHeldComputer", "execHeldComputer", "getHeldComputer", "getHeldComputerExec", "listComputerProviders", "listHeldComputers",
-  "openHeldComputerPort", "releaseHeldComputer", "startHeldComputer",
+  "callHeldComputer", "deleteComputerVolume", "execHeldComputer", "getHeldComputer", "getHeldComputerExec",
+  "listComputerProviders", "listComputerVolumes", "listHeldComputers", "openHeldComputerPort", "pushHeldComputer",
+  "releaseHeldComputer", "startHeldComputer",
 ];
 
 const OWNER = [

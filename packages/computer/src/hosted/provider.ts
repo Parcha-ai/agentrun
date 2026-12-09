@@ -15,7 +15,7 @@ import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
-import { mountsOf, syncs } from "../descriptor.js";
+import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
@@ -65,6 +65,7 @@ import {
 	type CreateMark,
 	checkGpu,
 	checkTenure,
+	checkVolumes,
 	marked,
 	type NetworkPolicy,
 	type NetworkSpec,
@@ -73,6 +74,7 @@ import {
 	type ReleaseContext,
 	type ReleaseHow,
 	runLifetimeMs,
+	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
 import { type ComputerError, failFor, ok, type Result } from "../result.js";
@@ -102,6 +104,7 @@ import {
 	portCommands,
 	READY_DONE,
 	START_REFUSED,
+	volumesCommand,
 } from "./scripts.js";
 import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
@@ -333,7 +336,13 @@ export const IMAGE_LABEL = `${COMPUTER_LABEL}.image`;
 export const MAX_LABEL = `${COMPUTER_LABEL}.max-deadline`;
 /** A GPU computer's GPUs, type:count: a retry and attach read them here, so no vendor need read them back. */
 export const GPU_LABEL = `${COMPUTER_LABEL}.gpu`;
-const NAME = /^computer-[0-9a-f]{12}$/;
+/** A computer's named volumes (ComputerSpec.volumes): a hash of its map, so a retry of its request held to other volumes,
+ *  or none, is refused rather than handed the computer that mounts these. Absent for none. */
+export const VOLUMES_LABEL = `${COMPUTER_LABEL}.volumes`;
+/** The hash VOLUMES_LABEL records: sha256 over the map's paths and names, sorted by path, cut to 16 hex. */
+const volumesHash = (volumes: Readonly<Record<string, string>>): string =>
+	createHash("sha256").update(JSON.stringify(Object.entries(volumes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))).digest("hex").slice(0, 16);
+const NAME =/^computer-[0-9a-f]{12}$/;
 const MACHINE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const USER = /^(\d+):(\d+)$/;
 /** A spec's user, where the host takes one: a uid, or uid:gid, in numbers (a uid alone is its own gid). */
@@ -414,7 +423,7 @@ const DEFAULT_PROBE_TARGETS = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1
 /** A probe target: host:port, over TCP, or host:port/udp, a DNS query over UDP. */
 const TARGET = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}(?:\/udp)?$/;
 /** The spec's fields the adapter passes on or holds itself: a size goes in the request, for the host's check to refuse. */
-const SPEC_FIELDS = new Set(["image", "lifetimeMs", "network", "labels", "mount", "gpu", "owner", "cpus", "memoryMb"]);
+const SPEC_FIELDS = new Set(["image", "lifetimeMs", "network", "labels", "mount", "gpu", "owner", "cpus", "memoryMb", "volumes"]);
 
 const policyWords = (policy: NetworkPolicy) => (typeof policy === "string" ? policy : "other" in policy ? policy.other : JSON.stringify(policy));
 /** What makes a computer's labels smaller, in words: the list only where its network is one. */
@@ -672,7 +681,7 @@ export class HostedProvider implements ComputerProvider {
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
 	capabilities(): ComputerCapabilities {
 		const { facts, descriptor } = this.host;
-		const { gpu } = this.#configuration;
+		const { gpu, volumes } = this.#configuration;
 		return {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
@@ -694,6 +703,9 @@ export class HostedProvider implements ComputerProvider {
 			vendorAgentPorts: [...facts.vendorAgentPorts],
 			...(gpu === undefined ? {} : { gpu: structuredClone(gpu) }),
 			...(facts.user === undefined ? {} : { user: [...facts.user] }),
+			// The account's named volumes, where the configuration declares them and the host can delete one; none on dial,
+			// whose machines run nothing as root to make a mount the computer user's (check refuses them in words).
+			...(volumes === undefined || this.host.deleteVolume === undefined || this.#dialing ? {} : { volumes: { ...volumes } }),
 		};
 	}
 
@@ -746,6 +758,8 @@ export class HostedProvider implements ComputerProvider {
 			if (over) refuse(archil && over.bytes ? "mount" : "labels", over.why);
 		}
 		refusals.push(...checkGpu(given.gpu, capabilities, mount));
+		if (given.volumes !== undefined && this.#dialing && this.#configuration.volumes !== undefined) refuse("volumes", dialVolumesRefusal(this.host.descriptor));
+		else refusals.push(...checkVolumes(given.volumes, capabilities, WORK));
 		for (const [field, value] of Object.entries(given)) {
 			if (SPEC_FIELDS.has(field) || (field === "user" && this.#takesUser) || value === undefined) continue;
 			if (field === "pids") refuse(field, `${a(label)} computer has the size of its image: name an image of the size you need, not ${field}`);
@@ -979,6 +993,8 @@ export class HostedProvider implements ComputerProvider {
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
+		// Named volumes asked for none find a computer that mounts some too: the loop above reads only what was asked.
+		if (asked[VOLUMES_LABEL] === undefined && labels[VOLUMES_LABEL] !== undefined) differ.push(`volumes: asked none, ${seen} ${show(labels[VOLUMES_LABEL])}`);
 		return differ;
 	}
 
@@ -1282,6 +1298,7 @@ export class HostedProvider implements ComputerProvider {
 			...(network === "" ? {} : { [NETWORK_LABEL]: network }),
 			...(spec.mount?.kind === "archil" ? archilLabels(spec.mount) : spec.mount?.kind === "sync" ? SYNC_LABELS : {}),
 			...(typeof spec.gpu?.type === "string" && typeof spec.gpu.count === "number" ? { [GPU_LABEL]: `${spec.gpu.type}:${spec.gpu.count}` } : {}),
+			...(spec.volumes !== undefined && Object.keys(spec.volumes).length > 0 ? { [VOLUMES_LABEL]: volumesHash(spec.volumes) } : {}),
 		};
 	}
 
@@ -1358,6 +1375,7 @@ export class HostedProvider implements ComputerProvider {
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
+			...(spec.volumes === undefined ? {} : { volumes: { ...spec.volumes } }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
 			...(this.#takesUser && spec.user !== undefined ? { user } : {}),
@@ -1396,12 +1414,12 @@ export class HostedProvider implements ComputerProvider {
 	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
 	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
 	 * Archil computer, whose mount is its own step before init; a GPU computer, whose machine is not the seed's kind (the
-	 * seed has no GPU); or where the provider bakes nothing. A build's key holds its entrypoint's sha256 too: another
-	 * baked-start is another image.
+	 * seed has no GPU); one with volumes, which a warm machine made before it was asked for has none of; or where the
+	 * provider bakes nothing. A build's key holds its entrypoint's sha256 too: another baked-start is another image.
 	 */
 	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
 		const bake = this.host.bake;
-		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined) return undefined;
+		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined || spec.volumes !== undefined) return undefined;
 		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? []), ...(this.#built === undefined ? [] : [`built ${this.#built.sha256}`])]);
 	}
 
@@ -1743,6 +1761,14 @@ export class HostedProvider implements ComputerProvider {
 		if (drift.length > 0) return this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const gpu = spec.gpu !== undefined;
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
+		// Named volumes mount root's: each made the computer user's before anything of the create's runs as it.
+		if (spec.volumes !== undefined) {
+			at = performance.now();
+			const owned = await runToExit(this.host, ref.id, volumesCommand(user, Object.keys(spec.volumes)), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `making the volumes ${user}'s in ${ref.name}` });
+			marked(mark, "volumes", at);
+			if (!owned.ok) return owned;
+			if (owned.value.exitCode !== 0) return this.#fail("refused", `making the volumes the computer user's failed (exit ${owned.value.exitCode}): ${`${owned.value.stdout} ${owned.value.stderr}`.trim().slice(0, 300)}`);
+		}
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
@@ -2753,6 +2779,18 @@ export class HostedProvider implements ComputerProvider {
 	 * Settings' test: one list by the adapter's label, its computers counted as the listing reads them (no get of each),
 	 * which makes nothing; a refused key is unauthorized, a vendor not reached unreachable, the message never carrying a key.
 	 */
+	/** The account's volume `name` deleted through the host (MachineHost.deleteVolume), within requestMs: whether there
+	 *  was one. A provider whose configuration declares no volumes, or whose host deletes none, refuses as unsupported; a
+	 *  name no volume has, as invalid. On dial too, which mounts none (capabilities()): the delete is the account's API
+	 *  alone, so a volume made while this server was on exec still goes. */
+	async deleteVolume(name: string, { signal }: CallContext = {}): Promise<Result<{ deleted: boolean }>> {
+		const host = this.host;
+		if (this.#configuration.volumes === undefined || host.deleteVolume === undefined) return this.#fail("unsupported", `${a(this.#label)} computer keeps no named volumes`);
+		if (!VOLUME_NAME.test(name)) return this.#fail("invalid", `volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most`);
+		const deleted = await this.#call(`${this.#label}'s delete of volume ${name}`, (ctx) => host.deleteVolume!(name, ctx), this.#timeouts.requestMs, signal);
+		return deleted.ok ? ok({ deleted: deleted.value }) : deleted;
+	}
+
 	async testConnection({ signal }: CallContext = {}): Promise<Result<{ detail: string }>> {
 		const listed = await listedBy(this.host, "the listing", { [COMPUTER_LABEL]: "1" }, this.#timeouts.listMs, signal);
 		const counted = (machine: Machine) => ours(machine.labels) && alive(machine.state);

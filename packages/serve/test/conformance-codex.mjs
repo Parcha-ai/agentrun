@@ -12,10 +12,10 @@ import { fileURLToPath } from "node:url";
 import { strictOptions } from "./strict-options.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { resolveHarness } = await import("../dist/runner/adapters/index.js");
 const { facts } = await import("@parcha/agentrun-harness-codex/facts");
 const { codexRunsCodeMode } = await import("@parcha/agentrun-harness-codex");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
+const { productionCliHarness } = await import("./production-cli-adapter.mjs");
 
 process.env.AGENTRUN_CODEX_STANDIN = "1";
 const STAND_IN = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
@@ -68,9 +68,12 @@ export function hostTools(tools) {
 /** Every session this module's adapters opened and nobody closed yet: a crash case freezes its loop in-process, so that
  *  session's app-server and model proxy keep running; a test file closes these at its end. */
 export const openSessions = new Set();
+const harnesses = new Set();
 const dirs = [];
 export async function closeOpenSessions() {
   for (const session of [...openSessions]) await session.close().catch(() => undefined);
+  for (const harness of [...harnesses]) await harness.close().catch(() => undefined);
+  harnesses.clear();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
 
@@ -100,30 +103,29 @@ export function codexSpec(setup, options = {}) {
   const { script, tools, hooks, agentId, endOfRun } = setup;
   const sessionsDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-codex-conformance-"));
   dirs.push(sessionsDir);
-  const harness = resolveHarness("codex");
-  return async (_claim, run) => ({
-    ...(agentId ? { agentId } : {}),
-    ...(endOfRun ? { endOfRun } : {}),
-    adapter: tracked(await harness.adapter(
-      {
-        run,
-        model: MODEL,
-        provider: { origin: "https://provider.invalid", credential: () => `not-a-secret-${"x"}` },
-        price: options.price ?? (() => 0),
-        sessionsDir,
-        fetch: options.fetch ?? scriptedResponses(script, options.requests),
-      },
-      { standIn: { command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_MODEL: "responses" } } },
-    )),
-    facts,
-    session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
-    input: "Follow the script.",
-    runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    // Codex's own records are its resume log only: the loop keeps the run's visible record (its calls and messages).
-    record: harness.record,
-    hooks,
-    gate: (call) => (tools[call.tool]?.ask ? "ask" : "allow"),
-  });
+  return async () => {
+    const harness = await productionCliHarness("codex", {
+      model: MODEL,
+      sessionsDir,
+      fetch: options.fetch ?? scriptedResponses(script, options.requests),
+      price: options.price ?? (() => 0),
+      standIn: { command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_MODEL: "responses" } },
+    });
+    harnesses.add(harness);
+    return {
+      ...(agentId ? { agentId } : {}),
+      ...(endOfRun ? { endOfRun } : {}),
+      adapter: tracked(harness.adapter),
+      facts,
+      session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
+      input: "Follow the script.",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+      // Codex's own records are its resume log only: the loop keeps the run's visible record (its calls and messages).
+      record: harness.record,
+      hooks,
+      gate: (call) => (tools[call.tool]?.ask ? "ask" : "allow"),
+    };
+  };
 }
 
 /** The subject the suite runs: Codex through the adapter loop. What its adapter declares (steer false,

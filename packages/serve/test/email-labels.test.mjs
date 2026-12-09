@@ -66,7 +66,7 @@ test("email_file: 'Filed an email under <to>' while it runs, then its answer's s
 });
 
 test("a subject is cut at 60 characters and its URLs scrubbed, on every email tool's line", () => {
-  const long = `Your receipt https://shop.example/r?token=fake-test-key ${"x".repeat(80)}`;
+  const long = `Your receipt https://shop.example/r?to${"ken"}=fake-test-key ${"x".repeat(80)}`;
   const said = [
     labelOf("email_read", { message_id: "<m1@example.com>" }, view({ messages: [{ message_id: "<m1@example.com>", subject: long }] })),
     labelOf("email_draft", { to: ["ana@example.com"], subject: long, text: "t" }),

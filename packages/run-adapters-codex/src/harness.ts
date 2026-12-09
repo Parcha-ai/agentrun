@@ -37,6 +37,7 @@ import {
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { threadInstructions } from './catalog.js';
+import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -260,8 +261,6 @@ export function codexItemReplay(item: { type?: string; commandActions?: { type?:
  */
 export const KEY_ENV = 'HARNESS_CODEX_GATEWAY_KEY';
 
-/** How long the drive waits for a call's `function_call` line before it declines the call: `SYNC` and look again, this many times, with a growing pause. */
-const BARRIER_TRIES = 5;
 /** What the model is told when a call was declined because its line wasn't in the log yet. */
 export const LAGGING_NOTE = "[harness] The previous tool call was not run: the session's log had not caught up with it yet. Nothing happened; make the same call again.";
 /** A dynamic tool's result when its call was declined for the same reason. */
@@ -871,7 +870,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
+      const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -888,19 +889,18 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
-       * asynchronous, so the line is looked for again after each drain, a
-       * bounded number of times. False: it never came, and the call must be
-       * declined (it never ran; the model is told to make it again).
+       * asynchronous, so the line is looked for again after each drain, until
+       * the barrier's time bound (barrier.ts). False: it never came, and the
+       * call must be declined (it never ran; the model is told to make it again).
        */
       const barrier = async (callId: string): Promise<boolean> => {
-        for (let i = 0; ; i++) {
+        const look = async () => {
           await synced();
-          if (logged.has(callId)) {
-            await journal.flush();
-            return true;
-          }
-          if (i + 1 >= BARRIER_TRIES) break;
-          await sleep(50 * 2 ** i);
+          return logged.has(callId) || undefined;
+        };
+        if (await untilLogged(look, barrierWaitMs(), machine.signal)) {
+          await journal.flush();
+          return true;
         }
         log('codex: declined a call whose function_call line is not in the log', { callId });
         return false;

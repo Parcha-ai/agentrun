@@ -83,8 +83,9 @@ export function inProcess(route: Route, caller: IncomingMessage, requestId: stri
   return async (call, limit = MAX_ANSWER) => {
     const search = new URLSearchParams(Object.entries(call.query ?? {}).map(([k, v]) => [k, String(v)]));
     const target = `/v2${call.path}${search.size ? `?${search}` : ""}`;
-    const body = call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
-    const headers = { ...from, accept: "application/json", ...(call.body === undefined ? {} : { "content-type": "application/json" }), ...call.headers };
+    const body = call.raw !== undefined ? [call.raw] : call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
+    const type = call.raw !== undefined ? { "content-type": "application/octet-stream" } : call.body === undefined ? {} : { "content-type": "application/json" };
+    const headers = { ...from, accept: "application/json", ...type, ...call.headers };
     const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(call.agentless && where === "request" ? { [AGENTLESS]: call.agentless } : {}) }) as unknown as IncomingMessage;
     const res = new Answer(limit, requestId);
     try {

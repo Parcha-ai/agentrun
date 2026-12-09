@@ -14,6 +14,7 @@ import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { closeOpenSessions, hostTools, MODEL, offeredTools, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { productionCliHarness } from "./production-cli-adapter.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -539,7 +540,6 @@ function codexScript(calls) {
  *  the server's store. `options.gate`, `options.settled`, `options.restartAt` and `options.beforeNext` as codemodeRun takes them;
  *  `options.computer(computer)` sets the desktop up before the run starts. */
 async function codexRun(t, calls, options = {}) {
-  const { resolveHarness } = await import("../dist/runner/adapters/index.js");
   const standIn = new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url).pathname;
   const saved = process.env.AGENTRUN_CODEX_STANDIN;
   process.env.AGENTRUN_CODEX_STANDIN = "1";
@@ -548,11 +548,18 @@ async function codexRun(t, calls, options = {}) {
   dirs.push(sessionsDir);
   const { computer, run, tools } = await desktop({ more: VENDOR });
   options.computer?.(computer);
-  const harness = resolveHarness("codex");
   const fetch = codexScript(calls);
+  const harness = await productionCliHarness("codex", {
+    model: "gpt-6-sol",
+    sessionsDir,
+    fetch,
+    price: () => 0,
+    standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } },
+  });
+  t.after(() => harness.close());
   // A model Codex runs its own code mode for (its catalog's code-mode only), whose `exec` the stand-in runs: the host
   // offers no codemode beside it, and lists the computer's tools for Codex's scripts.
-  const adapterOf = (run_) => harness.adapter({ run: run_, model: "gpt-6-sol", provider: { origin: "https://provider.invalid", credential: () => "not-a-secret" }, price: () => 0, sessionsDir, fetch }, { standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } } });
+  const adapterOf = async () => harness.adapter;
   const { server } = await codemodeRun(t, [], tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
   return { computer, server };
 }
