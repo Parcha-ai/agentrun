@@ -258,22 +258,24 @@ async function captureStart(t, made, { row, pidOf, secrets = [], replacements = 
     signal: stopped.signal,
     onEvent: () => {},
   });
-  t.after(async () => {
+  let sent;
+  try {
+    sent = opened.send("Capture this process start.");
+    const pid = await until(pidOf, `${row}'s CLI process`, 10_000);
+    const start = canonicalCliProcessStart(await cliProcessStart(pid), [
+      [realpathSync(made.dir), "<data>"],
+      [made.dir, "<data>"],
+      [process.env.TMPDIR ?? "", "<tmp>"],
+      ...replacements,
+    ]);
+    assertCliProcessStart(start, secrets);
+    await recordCliProcessStart(row, start);
+    return start;
+  } finally {
     stopped.abort();
     await opened.close().catch(() => {});
-  });
-  const sent = opened.send("Capture this process start.");
-  t.after(() => sent.catch(() => {}));
-  const pid = await until(pidOf, `${row}'s CLI process`, 10_000);
-  const start = canonicalCliProcessStart(await cliProcessStart(pid), [
-    [realpathSync(made.dir), "<data>"],
-    [made.dir, "<data>"],
-    [process.env.TMPDIR ?? "", "<tmp>"],
-    ...replacements,
-  ]);
-  assertCliProcessStart(start, secrets);
-  await recordCliProcessStart(row, start);
-  return start;
+    await sent?.catch(() => {});
+  }
 }
 
 const tracedPid = async (path) => {
