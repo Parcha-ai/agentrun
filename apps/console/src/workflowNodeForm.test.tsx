@@ -736,7 +736,7 @@ describe("NodeForm, choices from the server", () => {
     expect(options.map((option) => [option.value, option.disabled])).toEqual([["", false], ["parallel-fast", false], ["parallel-ultra", false]]);
     expect(options.find((option) => option.value === "parallel-ultra")!.text).toContain("Not a model parallel takes.");
   });
-  it("takes the server's word on which lists are closed: a closed Jev list keeps one off it, an open Parallel list lets one be typed", async () => {
+  it("takes the server's word on which lists are closed: a Jev list it says is closed keeps one off it, a Parallel list it says is open lets one be typed", async () => {
     const said: NonNullable<NodeFormOptions["capabilities"]> = { ...modelled, workflows: { ...modelled.workflows, decisions: { providers: [
       { id: "jev", available: true, models: ["jev-latest"], closed: true },
       { id: "parallel", available: true, models: ["parallel-fast"], closed: false },

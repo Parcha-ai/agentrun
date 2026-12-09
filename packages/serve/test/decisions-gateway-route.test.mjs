@@ -139,7 +139,7 @@ test("2. TYPESAFE_API_KEY, set, still wins on a gateway server: TypeSafe's API i
   asked.length = 0;
   const server = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, TYPESAFE_API_KEY: TYPESAFE_KEY };
   assert.equal(jevRoute(server), "typesafe");
-  assert.deepEqual(decisionsOf(server)[0], { id: "jev", available: true, models: JEV_MODELS, closed: false }, "TypeSafe's route, with no gateway note");
+  assert.deepEqual(decisionsOf(server)[0], { id: "jev", available: true, models: JEV_MODELS }, "TypeSafe's route, with no gateway note");
   // The claim's environment as the runner lays it on that server: TypeSafe's key for the Jev node; the run holds its own
   // model key too. layJevRunKey lays no reader there, and the providers are TypeSafe's.
   const claimEnv = layJevRunKey({ ...server, [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, { origin: gw.url, key: () => RUN_KEY });
