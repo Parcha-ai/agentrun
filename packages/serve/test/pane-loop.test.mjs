@@ -11,11 +11,12 @@ import { EventEmitter } from "node:events";
 import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
 import { fileURLToPath } from "node:url";
+import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openSqliteStore, openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
@@ -28,7 +29,7 @@ const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
-const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { KINDS, PANE_TURN } = await import("../dist/runner/journal-kinds.js");
 const { paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
@@ -72,6 +73,14 @@ const until = async (done, what, ms = 20_000) => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 };
+
+// This file's broad pane suite remains SQLite-only. `storeTest` is the one focused store-contract case that also runs in
+// the Postgres shard through store-target.mjs.
+const test = (name, options, run) =>
+  typeof options === "function"
+    ? nodeTest(name, { skip: onPostgres ? "the broad pane suite is SQLite-only" : false }, options)
+    : nodeTest(name, { ...options, skip: onPostgres ? "the broad pane suite is SQLite-only" : options.skip }, run);
+const storeTest = nodeTest;
 
 /** A person's terminal ends when its test does, including after a failed assertion. */
 function runTestPtyPane(t, run, options) {
@@ -506,10 +515,10 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
   const dir = scratch(t, "pane-run");
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const server = await storeOpen({ dataDir: dir, role: "server" });
+  const store = await storeOpen({ dataDir: dir, role: "runner" });
   t.after(async () => {
     await store.close().catch(() => {});
     await server.close().catch(() => {});
@@ -1092,6 +1101,88 @@ test("an agy pane's run reads working while its turn asks its model and between 
   release();
   await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written), `both turns answered: ${JSON.stringify(screen.written)}`);
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf()), "working/idle", "the turn's end reaches the run: between turns");
+  input(Buffer.from([0x1d]));
+  await done;
+});
+
+storeTest("a pane retries a busy turn whose journal commit failed before the next turn, on either store", { timeout: 120_000 }, async (t) => {
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const storeOpen = (options) => openStore({
+    ...options,
+    url: PG_URL ?? "",
+    env: { ...process.env, ...(schema ? { AGENTRUN_STORE_SCHEMA: schema } : {}) },
+  });
+  let failed = 0;
+  const journalOf = (real) => new Proxy(real, {
+    get(target, key) {
+      if (key === "commit") {
+        return async (batches, ...rest) => {
+          const busy = batches.flat().some((write) => write.type === "entry" && write.value.kind === PANE_TURN && write.value.data?.busy === true);
+          if (busy && failed === 0) {
+            failed = 1;
+            throw new Error("the busy turn write was refused");
+          }
+          return target.commit(batches, ...rest);
+        };
+      }
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  let releaseSecond;
+  const held = new Promise((resolve) => (releaseSecond = resolve));
+  let sawSecond;
+  const second = new Promise((resolve) => (sawSecond = resolve));
+  let asked = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    asked += 1;
+    if (asked === 2) {
+      sawSecond();
+      await held;
+    }
+    const chunks = [
+      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: asked === 1 ? "one" : "two" }, finish_reason: null }] },
+      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 } },
+    ];
+    return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  let pane;
+  try {
+    pane = await paneRun(t, {
+      storeOpen,
+      journalOf,
+      turnSettleMs: 5_000,
+      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+      hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+      hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+    });
+  } catch (error) {
+    if (schema) await dropSchema(schema);
+    throw error;
+  }
+  if (schema) t.after(() => dropSchema(schema));
+  const said = () => pane.logged.join("\n");
+  const statusOf = async () => {
+    const now = await viewOverStore(pane.server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    return `${now.status}/${now.state}`;
+  };
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(pane.server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await Promise.race([second, new Promise((_, reject) => setTimeout(() => reject(new Error(`the second request did not start: ${said()}`)), 10_000))]);
+  assert.equal(failed, 1, "the first busy write was refused once");
+  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the second turn reads busy", 5_000).catch(statusOf), "working/working");
+  releaseSecond();
+  assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
+  assert.deepEqual((await pane.entries()).filter((entry) => entry.kind === PANE_TURN).map((entry) => entry.data.busy), [true, false], "the successful start and end are each committed once, in order");
   input(Buffer.from([0x1d]));
   await done;
 });
