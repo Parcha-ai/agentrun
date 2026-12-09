@@ -485,3 +485,75 @@ test("generate-clients --check passes on the committed skill, and fails on a han
     assert.match(refused.stderr, new RegExp(`saveMcpServer's public field ${field.replace(/[.*]/g, "\\$&")}, which is not a string field of its body`));
   }
 });
+
+
+test("shared creation read pins exact installed bytes without credentials, survives an upgrade and refuses changed pins", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-creation-skill-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pkg = join(dir, "cli");
+  for (const part of ["bin", "lib", "skills", "package.json"]) cpSync(join(ROOT, "packages", "agentrun", part), join(pkg, part), { recursive: true });
+  const serve = join(pkg, "node_modules", "@parcha", "agentrun-serve");
+  const source = join(serve, "skills", "agentrun-create");
+  cpSync(join(ROOT, "packages", "serve", "skills", "agentrun-create"), source, { recursive: true });
+  writeFileSync(join(serve, "package.json"), JSON.stringify({ name: "@parcha/agentrun-serve", exports: { "./package.json": "./package.json" } }));
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !DROPPED.includes(name))), HOME: dir };
+  const command = (...args) => spawnSync(process.execPath, [join(pkg, "bin", "agentrun.mjs"), "skill", ...args], { env, encoding: "utf8", timeout: 30_000 });
+  const read = (name, ...args) => command("read", "--name", name, ...args);
+  const manifest = JSON.parse(readFileSync(join(source, "manifest.json"), "utf8"));
+  const generate = (...args) => spawnSync(process.execPath, [join(ROOT, "scripts", "generate-creation-skills.mjs"), "--directory", source, ...args], { env, encoding: "utf8" });
+  assert.equal(generate("--check").status, 0);
+  writeFileSync(join(source, "unlisted.txt"), "not part of the public skill bundle");
+  const first = read("agentrun-create", "--base-url", "https://server.example/v2");
+  assert.equal(first.status, 0, first.stderr);
+  const pinned = JSON.parse(first.stdout);
+  assert.deepEqual({ name: pinned.name, version: pinned.version, sha256: pinned.sha256, bundle_sha256: pinned.bundle_sha256 }, { name: "agentrun-create", version: manifest.version, sha256: manifest.sha256, bundle_sha256: manifest.sha256 });
+  assert.equal(readFileSync(pinned.path, "utf8"), readFileSync(join(source, "SKILL.md"), "utf8"));
+  assert.equal(existsSync(join(pinned.release, "unlisted.txt")), false);
+  assert.equal(read("agentrun-create", "--revision", "../outside").status, 2);
+  assert.equal(read("../../private").status, 2);
+  assert.equal(read("agentrun-create", "--revision", "0".repeat(64)).status, 1);
+  for (const name of ["generative-ai", "gtm", "coding", "research", "personal-automation"]) {
+    const found = read(`agentrun-create-${name}`, "--revision", pinned.bundle_sha256);
+    assert.equal(found.status, 0, found.stderr);
+    const module = JSON.parse(found.stdout);
+    const path = `use-cases/agentrun-create-${name}/SKILL.md`;
+    assert.equal(module.bundle_sha256, pinned.bundle_sha256);
+    assert.equal(module.sha256, manifest.files[path]);
+    assert.equal(readFileSync(module.path, "utf8"), readFileSync(join(source, path), "utf8"));
+  }
+  const installed = command("install", "--name", "agentrun-create", "--dir", join(dir, "project", ".agents", "skills"));
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.deepEqual(treeOf(JSON.parse(installed.stdout).installed[0]), treeOf(pinned.release));
+  for (const parent of [join(serve, "skills"), join(pinned.release, "inside")]) {
+    assert.equal(command("install", "--name", "agentrun-create", "--dir", parent).status, 2, "never overwrite package source or a retained task pin");
+  }
+  assert.equal(readFileSync(join(source, "manifest.json"), "utf8"), JSON.stringify(manifest, null, 2) + "\n");
+
+  const next = { ...manifest, version: "1.2.1", files: { ...manifest.files } };
+  const changed = "references/local-server.md";
+  writeFileSync(join(source, changed), readFileSync(join(source, changed), "utf8") + "\nA later installed release.\n");
+  const beforeCheck = readFileSync(join(source, "manifest.json"), "utf8");
+  assert.equal(generate("--check").status, 1, "a source edit with old manifest hashes must fail CI");
+  assert.equal(readFileSync(join(source, "manifest.json"), "utf8"), beforeCheck, "check never writes the manifest");
+  writeFileSync(join(source, "SKILL.md"), readFileSync(join(source, "SKILL.md"), "utf8").replace(`version: "${manifest.version}"`, 'version: "1.2.1"'));
+  next.files["SKILL.md"] = createHash("sha256").update(readFileSync(join(source, "SKILL.md"))).digest("hex");
+  next.files[changed] = createHash("sha256").update(readFileSync(join(source, changed))).digest("hex");
+  next.files = Object.fromEntries(Object.entries(next.files).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  next.sha256 = createHash("sha256").update(JSON.stringify(next.files)).digest("hex");
+  const generated = generate();
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(join(source, "manifest.json"), "utf8")), next);
+  const upgraded = read("agentrun-create");
+  assert.equal(upgraded.status, 0, upgraded.stderr);
+  assert.equal(JSON.parse(upgraded.stdout).sha256, next.sha256);
+  const resumed = read("agentrun-create", "--revision", pinned.bundle_sha256);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.deepEqual(JSON.parse(resumed.stdout), pinned);
+
+  chmodSync(pinned.path, 0o644);
+  writeFileSync(pinned.path, "changed after review");
+  const refused = read("agentrun-create", "--revision", pinned.bundle_sha256);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /does not match its manifest/);
+  assert.equal(readFileSync(pinned.path, "utf8"), "changed after review", "a damaged pin is never silently repaired or replaced");
+});

@@ -1,5 +1,5 @@
 ---
-packages: repo
-kind: docs
+packages: "@parcha/agentrun, @parcha/agentrun-serve"
+kind: feature
 ---
-Cloud setup loads the Console's shared, pinned creation skill when a person chooses a new agent. Guided choices and plan confirmation precede relevant partner-credit claims, with a browser continuation when API access is not ready. Existing-agent deployment and local setup keep their own flows.
+Guided agent creation shares one versioned workflow and five use-case skills across local, self-hosted and Cloud destinations. The server publishes its installed skill files, and `agentrun skill read` retains a verified release for the task across CLI upgrades. `skill install --name agentrun-create` installs the shared tree for coding agents. Local creation uses the native API without partner claims; hosted offers require confirmed plans and the person's separate claim action.

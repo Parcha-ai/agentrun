@@ -238,7 +238,10 @@ const usedEndpoints = new Set();
 // dist/box-image.js imports box/recipe.mjs at run time, to name the published box image Agent37 registers.
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
+const creationManifest = await json(join(root, 'packages/serve/skills/agentrun-create/manifest.json'));
+const creationFiles = ['manifest.json', ...Object.keys(creationManifest.files)];
 const requiredFiles = {
+  serve: creationFiles.flatMap(file => [`package/skills/agentrun-create/${file}`, `package/dist/skills/agentrun-create/${file}`]),
   // The workflow views a host app installs: the bundled entry, its declarations, its stylesheet, and the files every
   // package carries.
   'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/styles.css'],
@@ -291,6 +294,13 @@ async function packAndInspect() {
     await mkdir(extracted);
     await run('tar', ['-xzf', tarball, '-C', extracted]);
     for (const name of requiredFiles[directory] ?? []) assert.ok(names.includes(name), `${manifest.name} must hold ${name.slice('package/'.length)}${name.includes('/computerd') ? ': run pnpm --filter @parcha/agentrun-computer run build:daemon after the build' : ''}`);
+    if (directory === 'serve') {
+      for (const file of creationFiles) {
+        const source = await readFile(join(cwd, 'skills/agentrun-create', file));
+        for (const prefix of ['skills', 'dist/skills']) assert.deepEqual(await readFile(join(extracted, 'package', prefix, 'agentrun-create', file)), source, `Published creation skill ${prefix}/${file} matches the canonical source`);
+      }
+      receipt.checks.push('The server archive carries the exact canonical creation manifest, adapters and five use cases for CLI and HTTP readers.');
+    }
     if (directory === 'computer') {
       for (const [arch, machine] of Object.entries(daemonMachines)) {
         const name = `package/dist/computerd-linux-${arch}`;
@@ -542,6 +552,20 @@ syncBuiltinESMExports();
   receipt.checks.push('The harness module example installed from the tarballs, typechecked against the installed harness and conformance types, and passed the conformance suite on the installed fake ACP agent.');
   console.log('Harness module example: installed packages, typecheck and the conformance suite on the fake ACP agent passed.');
   const offlineNode = args => run(process.execPath, ['--import', './deny-network.mjs', ...args], consumer);
+  const skillData = join(temporary, 'creation-skills');
+  const skillRead = async (name, ...args) => JSON.parse((await offlineNode(['node_modules/@parcha/agentrun/bin/agentrun.mjs', 'skill', 'read', '--name', name, '--data', skillData, ...args])).stdout);
+  const pinnedSkill = await skillRead('agentrun-create');
+  assert.equal(pinnedSkill.bundle_sha256, creationManifest.sha256);
+  assert.equal(pinnedSkill.version, creationManifest.version);
+  for (const file of creationFiles) assert.deepEqual(await readFile(join(pinnedSkill.release, file)), await readFile(join(root, 'packages/serve/skills/agentrun-create', file)), `Installed CLI retained exact ${file} without a network request`);
+  for (const file of Object.keys(creationManifest.files).filter(file => file.startsWith('use-cases/'))) {
+    const name = file.split('/')[1];
+    const module = await skillRead(name, '--revision', pinnedSkill.bundle_sha256);
+    assert.equal(module.sha256, creationManifest.files[file]);
+    assert.equal(module.bundle_sha256, pinnedSkill.bundle_sha256);
+    assert.equal(module.path, join(pinnedSkill.release, file));
+  }
+  receipt.checks.push('The installed CLI reads the shared creation workflow and all five use cases with one immutable revision, without credentials or network.');
   for (const scenario of ['billing', 'technical', 'ambiguous']) {
     const result = JSON.parse((await offlineNode(['node_modules/@parcha/agentrun-dsl/dist/cli.js', 'demo', '--scenario', scenario, '--json'])).stdout);
     assert.equal(result.mode, 'scripted');

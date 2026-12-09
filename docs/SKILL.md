@@ -1,6 +1,6 @@
 ---
 name: agentrun-setup
-description: Set up AgentRun in Cloud, locally or on a self-hosted server. Create a new Cloud agent or deploy a local agent's instructions and portable text skills with the same harness and model, or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
+description: Set up AgentRun in Cloud, locally or on a self-hosted server. Create a new agent at the chosen destination or deploy a local agent's instructions and portable text skills with the same harness and model, or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
 ---
 
 # Set up AgentRun
@@ -169,7 +169,7 @@ The following account setup and CLI steps apply to **Deploy an existing agent**.
 2. **Resolve funding when needed.** Reuse available funding or credits. Otherwise use the question tool to offer
    relevant partner credits or [Billing](https://console.agentrun.ai/settings?section=billing) to add funds. For
    credits, first establish the selected agent's instructions, harness, model and compute as the deployment recipe
-   below describes, reading only the chosen content. Load the shared creation skill described below with an explicit
+   below describes, reading only the chosen content. Load the shared creation skill in step 7 with an explicit
    **credit-only handoff for this existing-agent deployment**. Preserve that configuration, prepare its plan, obtain
    confirmation, and let the person claim relevant offers in the Console. If API access is unavailable, the shared
    skill uses Build's browser plan/claim flow. Stop at the claim and return to this deployment recipe; do not start
@@ -209,36 +209,11 @@ setup. Cloud supplies model access. Never request a provider key or transfer a l
 
 #### Create a new agent
 
-Load the chosen Console's `<console-origin>/agentrun-skills/SKILL.md`, then its `references/setup.md`. Follow
-its installation and access guidance, reusing a working connection for the same account and server. Resolve the
-shared creation skill only at this step:
-
-```sh
-node ~/.agentrun-skills/current/scripts/cli.mjs skill --name agentrun-create
-```
-
-Read the returned immutable skill path and its relevant host reference. Keep its bundle and workflow hashes for
-this task; use the same release through clarification, plan confirmation and creation. Check for updates at the
-start of a new task, not halfway through a reviewed plan. The Console's coding-agent handoff uses this same skill.
-Do not scan or copy local setup on the creation path.
-
-Use the host's question tool for unresolved choices, including suggested agents or a custom goal, required access,
-and available model, harness and compute. Reuse the person's existing answers. The shared skill reads the current
-catalogue, prepares a concrete plan, and asks for explicit confirmation of that revision before its relevant
-partner offers can unlock. Credit amounts and eligibility come from the current service response. Confirmation,
-claiming, creating and running are separate actions; never claim credits or start a run for the person.
-
-Reading or installing the skill needs no API credential. If personal API access is unavailable or device sign-in
-requires funding, open the chosen Console's `/build?view=onboarding` to prepare and confirm the plan before the
-person claims relevant credits. Preserve their brief and choices in the handoff. Resume supported authentication
-only when its requirements are met; do not send them through repeated device codes or a claim-before-plan loop.
-If the shared skill is unavailable, explain that and finish creation in the chosen Console; do not invent its API.
-
-After creation, read the saved agent and report its title, description, model, harness, compute and Console link.
-Do not treat a confirmed plan or pending build as a created agent. Ask through the question tool whether they want
-an optional first run or to stop here, unless they already requested a run. Start it only after that explicit request,
-using the shared package's run workflow and the saved agent ID. Otherwise stop with the agent available and no run
-started. Skip the deployment recipe.
+Go to the shared creation flow in step 7, keeping this Cloud destination and the person's brief. Reading the
+installed workflow needs no API credential. It guides plan confirmation and relevant offers before creation when
+this destination advertises hosted onboarding. If API access is not ready, it preserves the brief in that Console's
+browser flow instead of repeatedly attempting device authorization. Do not scan or copy local setup for a new agent.
+After creation and the optional first-run choice, hand over in step 8; skip the deployment and local setup recipes.
 
 #### Deploy an existing agent
 
@@ -570,6 +545,46 @@ ANTHROPIC_API_KEY=<its key, or any placeholder when it adds its own>`; the gatew
 
 ## 7. Create the first agent and run it
 
+Use one guided creation workflow for Cloud, this computer and self-hosted servers. Reuse the destination, purpose,
+inputs and choices already established. Do not replace an existing server or start a new local server to create on
+another destination. Read the installed CLI's `skill --help`; if it is missing or has no `read`, install or upgrade
+only the command with `curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`, then check again. If the command
+is still unavailable, explain that and offer the chosen server's Console; never silently change destinations.
+
+Load the shared workflow only now:
+
+```sh
+~/.agentrun/bin/agentrun skill read --name agentrun-create
+```
+
+Read the returned immutable `path` and `references/coding-agent.md` beside it. Keep `bundle_sha256` for this task;
+load the selected use-case skill using `skill read --name <skill-name> --revision <bundle_sha256>`. Check for a newer
+installed release only at the beginning of a new task. Installing or reading these public instructions needs no
+API credential and makes no server request.
+
+Use the target's capabilities to select the adapter. `backend: "local"` means the local/self-hosted flow even when
+its address is remote. `backend: "hosted"` or `hosted: true` identifies hosted support; conflicting signals need
+clarification, not a guess. A hostname, saved key or model gateway does not identify the product. Confirm hosted
+onboarding is actually available through its authenticated discovery before offering partner claims. Missing
+credentials are not evidence of a local server. Keep the selected API base throughout.
+
+Use the host's question tool for unresolved choices: suggested agents or a custom goal, input, output and required
+access. Review the actual model, harness, compute and exact tools from this destination's catalog. Follow the
+matching shared adapter for the concrete configuration and explicit confirmation. Local and self-hosted creation
+uses its native API without hosted plan, credit, verification or billing steps. Hosted creation separates plan
+confirmation, claims and creation; never claim credits for the person. If hosted personal access is unavailable,
+use the chosen Console's browser continuation while retaining their brief and choices.
+
+After creation, read the saved agent and report its title, description, model, harness, compute and Console link.
+A plan or pending build is not a created agent. Use the question tool to offer an optional first run or stopping
+here, unless a run was already requested. Creating an agent does not enable a schedule or start a run. For an existing-agent
+credit-only handoff, return to that deployment's next step after the person's claim instead of creating another agent.
+
+### Optional quick example
+
+Use this local/native example only when the person explicitly chooses a minimal release-notes demo. Otherwise
+continue with the agent chosen through the shared workflow above; do not substitute this example for their goal.
+
 Check `agents list` first. Reuse a `release-notes` agent only when `agents get release-notes` shows this one, with no
 tools; if another agent has that id, use the first free `release-notes-N` (N from 2) in both commands. Otherwise:
 
@@ -593,6 +608,8 @@ If they want an agent to use a service such as Sentry, GitHub or Slack, follow [
 
 ## 8. Hand over
 
+When no run was requested, show the saved agent and its configuration, link it in the Console, and state that no
+run or schedule was started. Include any remaining setup before it can run. When a run was requested,
 `runs start --wait` prints the run's `status`, `result.final_answer`, `cost.usd` and `console_url` once it ends: show
 the answer, the cost and the `console_url` link. A run waiting on its cap (`status` `input_required`, `pending.kind`
 `budget`) is theirs to raise in the console: link it. A failed run: show its `error`, and never retry silently.
@@ -606,7 +623,8 @@ When something doesn't work, at any step, run `~/.agentrun/bin/agentrun doctor` 
 checks the setup read-only and prints each problem with what to change (`--json` for you to read; exit 3 means no
 server answers).
 
-Report the console address, the run's link and cost, the data folder, `server.version` and any step still pending.
+Report the console address, the agent link and any requested run's link and cost, the data folder where applicable,
+`server.version` and any step still pending.
 On this computer, say how it runs: as a service that starts again at login (`~/.agentrun/bin/agentrun service
 uninstall` removes it and keeps the data), or in the background until the machine stops. Offer **Learning** (off by
 default; turned on in the agent's **Learning** tab; reflection and grading add model usage). Don't turn on learning or

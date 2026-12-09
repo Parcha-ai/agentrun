@@ -6,6 +6,15 @@ The creation workflow loads when setup reaches agent creation. `agentrun skill r
 
 The server distributes the same files beneath `/skills/agentrun-create/`. `manifest.json` records the version, each content file's SHA-256, and the SHA-256 of the compact JSON object mapping sorted relative paths to their hashes. A consumer verifies all files before using the release. A new release may change instructions for new tasks; existing tasks retain their saved revision. A missing or corrupt saved revision is an error, never a reason to substitute the latest content silently.
 
+After editing the canonical files, set `metadata.version` in the common `SKILL.md` and regenerate the manifest:
+
+```sh
+node scripts/generate-creation-skills.mjs
+node scripts/generate-creation-skills.mjs --check
+```
+
+Commit the content and manifest together. The check reads the canonical files without modifying them and fails on stale hashes or version metadata; the repository's generated-file CI gate runs it too. `skill read` reports this common bundle version for every module, with the module's own file SHA and the same `bundle_sha256`.
+
 Local and self-hosted servers advertise `backend: "local"`, including servers reached at public HTTPS addresses. Their creation adapter uses the native template dry-run/apply and agent-create APIs. It reviews the exact configuration and permissions, creates only after confirmation, and keeps first runs and trigger activation explicit. It never calls hosted plan or claim routes.
 
 Hosted claims require a positive hosted capability and successful authenticated onboarding discovery on the selected server. Confirming the exact hosted plan unlocks eligible offers before creation; the person still uses the normal browser verification and claim controls. A remote URL, managed model gateway or category selection does not establish eligibility. Contradictory or unavailable capability responses leave the mode unresolved.
