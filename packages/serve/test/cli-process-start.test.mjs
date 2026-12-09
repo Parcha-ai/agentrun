@@ -16,4 +16,5 @@ test("a CLI process-start capture has deterministic fixture names and no secret-
     environment: [["HOME", "<scratch>/harness/1/home"]],
   });
   assert.throws(() => assertCliProcessStart({ ...start, environment: [["MODEL_API_KEY", "never serialized"]] }), /secret-shaped environment/);
+  assert.throws(() => assertCliProcessStart({ ...start, environment: [["ORDINARY_SETTING", "prefix fixture-key suffix"]] }, ["fixture-key"]), /fixture secret.*environment value/);
 });
