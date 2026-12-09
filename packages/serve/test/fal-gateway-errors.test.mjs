@@ -73,7 +73,9 @@ test("a call id that is not a plain token is never echoed", async () => {
 test("a model the operator does not price whose price can't be read is refused in the pricer's words, nothing sent", async () => {
   const book = ledger();
   const sent = [];
-  const deps = { base: BASE, key: () => KEY, wait: async () => {}, fetch: async (_url, init = {}) => (sent.push(init.method ?? "GET"), answer(200, {})), models: [FLUX, KLING], prices: { prices: new Map([[KLING, 0.28]]) } };
+  // fal's OpenAPI read offline (no default size), so the refused unsized job is not quoted again over the network.
+  const lengths = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
+  const deps = { base: BASE, key: () => KEY, wait: async () => {}, fetch: async (_url, init = {}) => (sent.push(init.method ?? "GET"), answer(200, {})), models: [FLUX, KLING], prices: { prices: new Map([[KLING, 0.28]]) }, lengths };
   const out = await bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: FLUX, input: { prompt: "x" } }, deps));
   assert.match(out.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: fal's price for fal-ai\/flux\/schnell could not be read \(its get_pricing lists no USD price for it\)\. .* Nothing was sent\.$/);
   assert.ok(!sent.includes("POST"), "nothing submitted");

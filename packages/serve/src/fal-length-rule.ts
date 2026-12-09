@@ -220,12 +220,14 @@ export type FalSchemaReader = (endpoint: string, signal: AbortSignal) => Promise
 
 /** fal's public OpenAPI for `endpoint`, read on fal's host alone: https, no redirect followed, under
  *  FAL_SCHEMA_MAX_BYTES and FAL_SCHEMA_TIMEOUT_MS, no key sent. */
-export const readFalOpenApi = (fetchFn: typeof fetch = fetch): FalSchemaReader => async (endpoint, signal) => {
+export const readFalOpenApi = (fetchFn?: typeof fetch): FalSchemaReader => async (endpoint, signal) => {
   const issue = falModelIdIssue(endpoint);
   if (issue) throw new Error(`the endpoint id ${issue}`);
   const url = new URL(FAL_OPENAPI);
   url.searchParams.set("endpoint_id", endpoint);
-  const response = await fetchFn(url, { headers: { accept: "application/json", "user-agent": FETCH_USER_AGENT }, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(FAL_SCHEMA_TIMEOUT_MS)]) });
+  // The fetch named, else the global one as it is at this read (not as it was when the module loaded), as every other
+  // fal read here takes it.
+  const response = await (fetchFn ?? globalThis.fetch)(url, { headers: { accept: "application/json", "user-agent": FETCH_USER_AGENT }, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(FAL_SCHEMA_TIMEOUT_MS)]) });
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`fal's OpenAPI answered ${response.status}`);

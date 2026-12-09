@@ -575,7 +575,9 @@ test("gateway: a model the operator prices no job of (none set, or a list withou
     const { answer, book, gw } = await boundJob([MODEL], prices);
     assert.equal(answer.ok, false, JSON.stringify(answer));
     assert.match(answer.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: .* Nothing was sent\.$/);
-    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && call.url.startsWith(`${BASE}/fal-pricing?`)), JSON.stringify(gw.calls));
+    // Price reads through the gateway, and (the job names no image_size) one read of the model's OpenAPI for its default
+    // size, which this fetch answers 404: nothing else, nothing submitted.
+    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && (call.url.startsWith(`${BASE}/fal-pricing?`) || call.url.startsWith("https://fal.ai/api/openapi/"))), JSON.stringify(gw.calls));
     assert.equal(book.admits.length, 0, "nothing booked");
   }
 });
