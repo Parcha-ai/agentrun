@@ -2,7 +2,7 @@
 name: agentrun-create-media
 description: Guide the creation of an AgentRun agent that produces images, video or audio. Use for the Media onboarding category and equivalent custom media-agent requests.
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Create a media agent
@@ -28,6 +28,8 @@ Ask only for consequential details still missing, one question at a time, with c
 2. **Deliverable:** a short audio briefing, a longer narrated episode, or a custom format. For an image or video agent, ask for the output format, intended use and relevant visual references instead of audio-specific questions.
 3. **Style and audience:** concise factual reporting, an explanatory presentation, or their own style. Reuse any supplied tone, language and length.
 4. **Delivery:** an on-demand artifact, a proposed recurring briefing, or another destination. Distinguish producing a file from publishing or sending it; record any requested cadence without silently enabling a schedule.
+
+When the person names a generation model ("Nano Banana 3", "Veo 3.1"), find its exact id with their own words before saying it is unavailable: `GET /v2/settings/fal/models?q=<words>` on a server that runs fal, or, on a hosted server, the `fal` source of its tool catalog (`GET /v2/tools/catalog?source=fal&q=<words>`, or its `tools_catalog` MCP tool). Grant `fal` and add the listed id to `tool_settings.fal.models`; the agent's fal tool makes a job only on a model its definition lists. A catalog that is still loading or busy says when to read it again: search again then before concluding a model is missing. A listed price is per fal unit (an image, a megapixel, a second) and the job's input decides how many units it uses, so describe it that way, never as a fixed price per run.
 
 Preserve supplied factual material and distinguish sourced facts from generated narration. Do not turn a voice reference into an assumption that the person wants voice cloning. If publishing, source access or a generation tool needs setup, carry that requirement into the plan instead of inventing a working connection.
 
