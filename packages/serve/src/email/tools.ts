@@ -21,7 +21,7 @@ import type { AskContext, ToolBinding, ToolHost } from "../tools.js";
 import { isObject } from "../validate.js";
 import { isGmailAccount, keepsSentCopy, keptAccount, NO_ACCOUNT, openAccount, type OpenedAccount } from "./account.js";
 import { held } from "../runner/held.js";
-import { emailRelayed, emailSendOf, type HostVerdict } from "../learning-judge.js";
+import { type EmailMode, emailModeOf, emailSendOf, type HostVerdict } from "../learning-judge.js";
 import { stopRun } from "../paid-calls.js";
 
 /** Whether this process can open the server's email account: with the seal key, or through its runner (held.ts). */
@@ -397,7 +397,7 @@ const listed = (names: readonly string[]) => (names.length < 2 ? names.join("") 
 export async function sendAsks(args: Record<string, unknown>, ctx: AskContext): Promise<string | undefined> {
   // A server that sends through its host (email-hook.ts) has no account whose Sent mail or thread a send is checked
   // against: its host decides whom each send may go to, and refuses any other, so nothing asks here.
-  if (await relayedOn(ctx.host)) return undefined;
+  if ((await modeOf(ctx.host)) === "host") return undefined;
   const why: string[] = [];
   const sent = await ctx.ran(EMAIL_SEND);
   if (sent >= SEND_CAP) why.push(`this run has sent ${sent} emails`);
@@ -614,8 +614,11 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
       try {
         if (!opens(host)) return forModel(`${name}: the email tools run on the runner, which this run is not on.`, { isError: true });
         // A server that sends through its host (email-hook.ts), read at each call: email_send goes to the host, and the
-        // tools that need a mailbox have none.
-        if (await relayedOn(host)) {
+        // tools that need a mailbox have none. Where it can't be read, nothing goes: a send that may be the host's to
+        // check never goes over the account instead.
+        const mode = await modeOf(host);
+        if (mode === "unknown") return forModel(`${name}: ${MODE_UNREAD}`, { isError: true });
+        if (mode === "host") {
           if (name !== EMAIL_SEND) return forModel(`${name}: ${RELAYED_NO_MAILBOX}.`, { isError: true });
           return await relayedSend(host, (isObject(args) ? args : {}) as Record<string, unknown>, api.callId);
         }
@@ -638,7 +641,7 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
  *  kind of server, read once at bind from the account's row (no connection; the password is never used); a template
  *  eval's fake account says the kind it plays. */
 export async function bindEmail(name: string, host: ToolHost): Promise<ToolBinding> {
-  const relayed = await relayedOn(host);
+  const relayed = (await modeOf(host)) === "host";
   const kept = name === EMAIL_FILE && !relayed && !host.emailFake && opens(host) ? (host.sealKey ? await keptAccount(host.store!, host.sealKey) : await accountOf(host)) : undefined;
   const registration = emailTool(name, host, host.emailFake ? host.emailFake.kind : kept ? (isGmailAccount(kept) ? "gmail" : "folders") : undefined, relayed);
   const extension = defineExtension({ name: name.replaceAll("_", "-"), tools: [registration] });
@@ -646,14 +649,18 @@ export async function bindEmail(name: string, host: ToolHost): Promise<ToolBindi
   return { tools: [registration], extensions: [extension] };
 }
 
-/** Whether the server `host`'s run is on sends its mail through its host (learning-judge.ts emailRelayed): never for a
- *  template eval's run on its fake mailbox, nor a process with no store to read the server's row in. */
-async function relayedOn(host: ToolHost): Promise<boolean> {
-  if (host.emailFake || !host.store) return false;
-  // A run's own process reads no server row: its runner says (Held.emailRelayed).
+/** Why an email tool does nothing when where the server sends its mail can't be read. */
+const MODE_UNREAD = "whether this server sends mail through its host could not be read, so nothing was done; try again shortly";
+
+/** Where the server `host`'s run is on sends its mail (learning-judge.ts emailModeOf): its account for a template eval's
+ *  run on its fake mailbox, and for a process with no store to read the server's row in; `unknown` where the row, or the
+ *  runner asked for it, can't be read. */
+async function modeOf(host: ToolHost): Promise<EmailMode> {
+  if (host.emailFake || !host.store) return "account";
+  // A run's own process reads no server row: its runner says (Held.emailMode).
   const runner = held();
-  if (runner && !host.sealKey) return runner.emailRelayed().catch(() => false);
-  return emailRelayed(host.store.settings).catch(() => false);
+  if (runner && !host.sealKey) return runner.emailMode().catch(() => "unknown" as const);
+  return emailModeOf(host.store.settings);
 }
 
 /** email_send on a server that sends through its host: the call put to the email hook's host (email-hook.ts), through

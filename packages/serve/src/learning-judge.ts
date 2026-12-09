@@ -446,11 +446,14 @@ export const runToolCheck = (check: ToolCheck, run: { readonly agentId: string; 
  *  email hook (or a row that can't be read), is unjudged, and an unjudged send did not go. */
 export type EmailSend = (question: EmailSendQuestion, eventId: string) => Promise<HostVerdict>;
 
-/** Whether the server on this store sends its runs' mail through an email hook, by its row read now: false where it has
- *  none, the row is from before it, or the row can't be read. */
-export async function emailRelayed(settings: Pick<Settings, "get">): Promise<boolean> {
-  const row = await readLearningJudge(settings);
-  return row !== undefined && row !== "unreadable" && row.email === true;
+/** Where the server on this store sends its runs' mail, by its row read now: `host`, through its email hook; `account`,
+ *  over its own account (no hook, or a row from before it); `unknown`, the row can't be read, which sends nothing: a
+ *  send that may be the host's to check never goes another way. */
+export type EmailMode = "host" | "account" | "unknown";
+export async function emailModeOf(settings: Pick<Settings, "get">): Promise<EmailMode> {
+  const row = await readLearningJudge(settings).catch(() => "unreadable" as const);
+  if (row === "unreadable") return "unknown";
+  return row?.email === true ? "host" : "account";
 }
 
 /** The send a run's email_send on `data` makes, by the server's row read at each send: the server's email hook's host,

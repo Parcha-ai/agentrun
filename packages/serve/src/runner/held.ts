@@ -14,7 +14,7 @@ import type { LiveHandover } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
-import type { HostVerdict } from "../learning-judge.js";
+import type { EmailMode, HostVerdict } from "../learning-judge.js";
 import type { SavedCalendar } from "../calendar/address.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
@@ -181,9 +181,9 @@ export interface Held {
    *  runner, which names the run and its agent itself: its event id `<run id>:<call_id>`. The run's process holds no
    *  secret to sign it with. Unjudged for a run whose revision grants no email_send. */
   emailSend(send: HeldEmailSend): Promise<HostVerdict>;
-  /** Whether the server sends its runs' mail through its email hook (learning-judge.ts emailRelayed), by its row as the
-   *  runner reads it: the run's process reads no server row itself. */
-  emailRelayed(): Promise<boolean>;
+  /** Where the server sends its runs' mail (learning-judge.ts emailModeOf), by its row as the runner reads it: the run's
+   *  process reads no server row itself. */
+  emailMode(): Promise<EmailMode>;
   /** The server's calendar, opened, for a run whose revision grants calendar_events; else none. */
   calendar(): Promise<SavedCalendar | undefined>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */

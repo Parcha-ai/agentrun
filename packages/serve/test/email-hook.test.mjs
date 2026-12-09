@@ -107,6 +107,25 @@ test("with the hook, the mailbox tools are unavailable, saying why, and email_se
   assert.deepEqual(shown.filter((one) => one.available).map((one) => one.name), ["email_send", "web_fetch"]);
 });
 
+test("where the server sends its mail is read at each call, and a row that can't be read sends nothing, never over the account", async () => {
+  const { emailModeOf } = await import("../dist/learning-judge.js");
+  const { bindEmail } = await import("../dist/email/tools.js");
+  const row = (value) => ({ get: async () => value });
+  assert.equal(await emailModeOf(row({ v: 1, judged: false, relay: true, email: true })), "host");
+  assert.equal(await emailModeOf(row({ v: 1, judged: false, relay: true })), "account");
+  assert.equal(await emailModeOf(row(undefined)), "account");
+  const broken = { get: async () => { throw new Error("the store is down"); } };
+  assert.equal(await emailModeOf(broken), "unknown");
+  // A run on such a server: email_send answers that nothing was done, and no account is opened for it.
+  let opened = 0;
+  const host = { where: { ref: { id: "run_1" }, root: "/nowhere", work: "/nowhere" }, env: {}, install: () => {}, sealKey: randomBytes(32), store: { settings: broken, sealedKeys: { get: async () => (opened += 1, undefined) }, runs: { get: async () => undefined } }, redact: (text) => text };
+  const { tools: [send] } = await bindEmail("email_send", host);
+  const answered = await send.execute({ to: ["ana@example.com"], subject: "Hi", text: "Hello." }, { callId: "call_1" });
+  assert.equal(answered.isError, true);
+  assert.match(JSON.stringify(answered.output), /could not be read, so nothing was done/);
+  assert.equal(opened, 0, "no account was opened");
+});
+
 // Through the server ------------------------------------------------------------------------------------------------
 
 /** A server with an email hook whose host answers each try with `reply(res, sent, n)`, on the faux email model, email_send
