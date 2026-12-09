@@ -2123,6 +2123,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
         // can keep the slot.
         let traced: ReturnType<typeof tracePosts> | undefined;
+        // How the claim's trace ends where its process did not end it (its spans end with the claim): by how the claim
+        // ended, as the in-process loops end theirs (adapter-loop.ts traced, loop-trace.ts). A claim handed back
+        // (interrupted: a drain, a lost claim, a death under the turn's budget) and any end but a failure end it with no
+        // error; a failed end with its code; a throw (the run's process gone with no end, or dead past its budget) as a
+        // run error.
+        let traceFailed: string | undefined = "run-error";
+        const settled = (end: LoopEnd): LoopEnd => {
+          traceFailed = end.state === "failed" ? end.error.code : undefined;
+          return end;
+        };
         // Whether this runner keeps content on its traces (otel/content.ts): the process is told, never handed the variable.
         let content = false;
         try {
@@ -2146,7 +2156,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
           await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           mark("runner.scratch", at);
-          if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return { state: "interrupted" };
+          if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return settled({ state: "interrupted" });
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
           // server's alone), then given to the slot with its folders. Its Archil claim and workspace open are steps of their
           // own inside it (heldFor: claim.archil, workspace.open).
@@ -2163,7 +2173,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), "--", ...argv];
           }
           // Nothing is awaited from here to the spawn: a claim still held now is held when its process starts.
-          if (startLetGo(loopDeps.signal, claim.runId, "its process was spawned", log)) return { state: "interrupted" };
+          if (startLetGo(loopDeps.signal, claim.runId, "its process was spawned", log)) return settled({ state: "interrupted" });
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
@@ -2302,9 +2312,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             const end = (await Promise.race([ended, died])) as LoopEnd;
             // Its process lived to its loop's end: its deaths on this runner start over, but where its claim was cut.
             if (end.state !== "interrupted") deaths.lived(claim.runId);
-            return end;
+            return settled(end);
           } catch (error) {
-            if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
+            if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return settled({ state: "interrupted" });
             // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
             if (endedFor !== undefined) throw new PlatformEnded(endedFor);
             const gone = error instanceof ChannelClosed || (error as { died?: boolean }).died === true;
@@ -2327,7 +2337,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               const count = turnCount(claim.deaths, deaths.died(claim.runId));
               if (count <= deaths.resumes) {
                 log(`run ${claim.runId}: its process died (${deathWords(death)}): handed back to resume from its journal (resume ${count} of ${deaths.resumes})`);
-                return { state: "interrupted", died: death.kind, ...(stopDeath(death) ? { byStop: true } : {}) };
+                return settled({ state: "interrupted", died: death.kind, ...(stopDeath(death) ? { byStop: true } : {}) });
               }
               log(`run ${claim.runId}: its process died (${deathWords(death)}), the turn's death ${count}, past its ${deaths.resumes} resumes: the run ends`);
               if (death.kind === "oom-kill") throw new PlatformEnded(OOM_KILLED);
@@ -2355,8 +2365,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         } finally {
           ready();
           viewer?.close();
-          // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op).
-          await traced?.end("run-error");
+          // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op), by how
+          // the claim ended (traceFailed).
+          await traced?.end(traceFailed);
           await heldSide.projectEnd?.();
           const reaped = await end(slot, tops).catch((error: unknown) => {
             log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
