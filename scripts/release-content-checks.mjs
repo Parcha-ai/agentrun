@@ -23,11 +23,13 @@ const vendorCitations = [
     .map(file => ({ path: `packages/computer/${file}`, url: northflankPublic })),
 ];
 
-// These files exist to prove variable references stay visible. The exact path, family and line digest make any
-// change to the reviewed fixture a new finding instead of exempting a directory or kind of test.
+// These files exist to exercise an exact credential shape. The exact path, family and line digest make any change
+// to the reviewed fixture a new finding instead of exempting a directory or kind of test.
 const credentialFixtures = new Map([
   [['packages/serve/test/fixtures/scrub-negatives/code.txt', 'url-credential', '166d8142c81e0804fe2666ee6a2631a3371970be9c7e29d69b8725d7a79837bc'].join('\0'), 'Variable-reference negative fixture.'],
   [['packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt', 'url-credential', '11cb880c4fa3d2789683b04d0571c7f579eb9f9a628dd8e9d9a248fcf124e3ef'].join('\0'), 'Variable-reference negative fixture.'],
+  [['packages/serve/test/fixtures/composio-webhook-vector.json', 'webhook-secret', 'dc2b62c03b762e1c8834d4cd411e3d41e3c346109595852f1eff8ef3c5cbb531'].join('\0'), 'Fixed webhook signature vector.'],
+  [['packages/serve/test/fixtures/scrub-negatives/GRAY.md', 'slack-token', 'a7214123672297ed0abe76c53410f934eec32df96258e33badbefc541dd0477e'].join('\0'), 'Gray credential-shape fixture.'],
 ]);
 
 export function scanSourceContent(path, content, families = CREDENTIAL_FAMILIES) {
