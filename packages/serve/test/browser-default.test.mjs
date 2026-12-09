@@ -11,7 +11,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { specFor, toolNames } from "./runner-spec-support.mjs";
-import { agent, answerFlow, follow, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
+import { agent, answerFlow, builtConsole, call, cookieOf, follow, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
 
 const { BY_DEFAULT, defaultTools, runRevision, runTools } = await import("../dist/default-tools.js");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
@@ -25,6 +25,8 @@ const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pat
 const BB = { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" };
 const KEYS = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "AGENTRUN_SEAL_KEY", "FAUX_BROWSER_LOG"];
 const RUNNER = { mode: "runner" };
+const JSON_HEADERS = { "content-type": "application/json" };
+const OWNER_PASSWORD = ["not-a-secret", "owner"].join("-");
 const SANDBOX = { mode: "sandbox", box: "docker" };
 /** An agent with a shell and a file reader that says nothing of the browser. */
 const PLAIN = { kind: "agentic", body: { instructions: "Answer.", tools: ["bash", "read"] } };
@@ -147,7 +149,10 @@ test("through the API: an existing agent that names no browser gets it at its ne
 
 test("through the API: with no browser key the run starts all the same, without it, and its record says why", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, KEYS);
-  const { api, store } = await serve(t, { fauxBrowser: FAUX_BROWSER });
+  // A run's browser route takes the owner's password sign-in: a server with accounts, its owner set up.
+  const { api, store, port } = await serve(t, { accounts: true, openSetup: true, console: await builtConsole(t), fauxBrowser: FAUX_BROWSER });
+  const made = await call(port, { method: "POST", path: "/v2/setup", headers: { ...JSON_HEADERS, origin: `http://127.0.0.1:${port}` }, body: { password: OWNER_PASSWORD } });
+  assert.equal(made.status, 201, made.text);
   assert.equal((await api("POST", "/agents", agent("plain", { instructions: "Answer.", tools: ["read"] }))).status, 201);
   const started = await api("POST", "/agents/plain/runs", { input: { content: "Say hello." } });
   assert.equal(started.status, 202, `no 409 for a tool the agent never asked for: ${JSON.stringify(started.body)}`);
@@ -158,9 +163,9 @@ test("through the API: with no browser key the run starts all the same, without 
   assert.deepEqual(body.tools_left_out.map((one) => one.tool), ["browser"]);
   assert.match(body.tools_left_out[0].why, NO_KEY);
   // The served route, GET /runs/{id}/browser, says why in its start's words.
-  const browser = await api("GET", `/runs/${started.body.run_id}/browser`);
-  assert.equal(browser.status, 200, JSON.stringify(browser.body));
-  assert.deepEqual(browser.body, { state: "off", reason: body.tools_left_out[0].why }, "the run's browser says why it has none");
+  const browser = await call(port, { path: `/v2/runs/${started.body.run_id}/browser`, headers: { cookie: cookieOf(made) } });
+  assert.equal(browser.status, 200, browser.text);
+  assert.deepEqual(browser.json, { state: "off", reason: body.tools_left_out[0].why }, "the run's browser says why it has none");
 });
 
 // ---- the run spec on each harness -----------------------------------------------------------------------------------
