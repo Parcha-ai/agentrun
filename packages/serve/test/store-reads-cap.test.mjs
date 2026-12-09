@@ -79,14 +79,30 @@ test("a current cap-refused marker costs nothing without refusal words", async (
   assert.equal(await spentOverStore(store, "run-refused", context), 0, "the marker, not the words, says nothing was sent");
 });
 
-test("an unmarked refusal from an older run still uses the legacy words decoder", async (t) => {
+test("an older crash-cut request followed by an unmarked refusal stays unknown live and after purge", async (t) => {
   const { store } = await storeOn(t);
   await agentWithRevision(store);
   await store.runs.create({ id: "run-legacy", agentId: "agent-1", revisionId: "rev-1" });
-  const journal = store.journal(await store.claim("run-legacy", "runner-a", { leaseMs: 60_000 }));
+  const claim = await store.claim("run-legacy", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
   await commitWrites(journal, [
     { type: "conversation", value: { id: ROOT } },
-    { type: "entry", value: { id: 2, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: the next model request was not sent. It could cost up to $1.000000, and with $0.001000 spent the run would pass its cap of $1: the run is out of budget.", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [], usage: { cost: { total: 0.001 } }, timestamp: 0 }] } },
+    { type: "entry", value: { id: 4, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 5, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: the next model request was not sent. It could cost up to $1.000000, and with $0.001000 spent the run would pass its cap of $1: the run is out of budget.", content: [], usage: { cost: { total: 0 } }, timestamp: 0 }] } },
   ], context);
-  assert.equal(await spentOverStore(store, "run-legacy", context), 0, "the released unmarked row stays compatible");
+  assert.equal(await spentOverStore(store, "run-legacy", context), null, "the refusal answers no request, so the crash cut stays unknown");
+  await store.runs.update(claim, { state: "ended", costUsd: null });
+  await purgeRun({
+    store,
+    madeFrom: async () => [],
+    forgetCopies: async () => {},
+    forgetRun: async () => {},
+    kept: async (runId) => ({ meters: null, spend: await spendOverStore(store, runId, context), learning: null }),
+    turnOver: async () => false,
+    waitMs: 0,
+    pollMs: 1,
+  }, "run-legacy");
+  assert.equal(await spentOverStore(store, "run-legacy", context), null, "the purge tombstone keeps the unknown spend");
 });
