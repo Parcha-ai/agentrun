@@ -73,9 +73,13 @@ cat > report-agent.json <<'EOF'
   }
 }}
 EOF
-agentrun agents create --body @report-agent.json
-agentrun agents get morning-report
+agentrun agents create --body @report-agent.json > agent-made.json
+AGENT_ID=$(node -p 'require("./agent-made.json").agent_id')
+agentrun agents get "$AGENT_ID"
 ```
+
+Use the `agent_id` the create answered, here `$AGENT_ID`, in every later path and in the trigger's target: on AgentRun
+Cloud the stored id can differ from the `id` you picked (it carries the workspace).
 
 Add `harness`, `model` and `computer` as the person chose them. Each entry of `tools` is a grant string:
 
@@ -95,6 +99,12 @@ allowed by default. `email_send` and every MCP tool ask a person by default: set
 (`"mcp:<server>/<action>": {"permission": "allow"}`), or set `"approvals": "never"`, which lets every tool that
 would ask run. Neither lifts `email_send`'s own checks in step 6.
 
+On AgentRun Cloud, an agent created without `approvals` is saved with `"approvals": "never"`, because a hosted run has
+no one watching it: every tool that would ask runs. Tell the person so. Under `never` a tool's own `ask` in
+`tool_settings` runs too; only a `deny` holds. For a person to be asked about some tools, create the agent with
+`"approvals": "ask"`, set those tools to `{"permission": "ask"}` (an MCP tool and `email_send` ask already), and set
+every other tool it needs on a schedule to allow.
+
 `agentrun agents get` answers the saved agent: check its `tools`, each with its permission, and its `output_schema`.
 
 ## 3. Connect the toolkit's account
@@ -110,8 +120,12 @@ agentrun api GET '/connections?toolkit=slack&wait=25'
 ```
 
 The link's answer is `{toolkit, state, console_url?, attempt_id?, expires_at?}`. `state` `connected` means there is
-nothing to do. Otherwise it is `pending`: give the person `console_url`. They sign in once if they need to, then
-accept the provider's consent screen, and that is all. The link works for 30 minutes (`expires_at`).
+nothing to do. Otherwise it is `pending`: give `console_url` to the owner of the API key you hold, the only person it
+works for, signed in to the console as themselves. They sign in once if they need to, then accept the provider's consent
+screen, and that is all. Have them open it exactly once, and never open it yourself: each opening makes a new hand-off
+to the provider and ends the one before, so a second tab or a preview leaves the first consent screen dead. That
+hand-off can also end before the link's own `expires_at` (30 minutes): when the person reports a dead page, ask for a
+new link rather than reopening the old one.
 
 Then read the connections with the second command. `wait` (0 to 25 seconds) holds the answer while the app is still
 `pending`; read again until the toolkit's `state` is no longer `pending`:
@@ -137,10 +151,10 @@ when the account is not connected yet the save gives them Composio's connect lin
 Ask the person for their time zone; don't assume one.
 
 ```sh
-cat > report-trigger.json <<'EOF'
+cat > report-trigger.json <<EOF
 {"name": "Morning report", "enabled": false,
  "source": {"kind": "schedule", "cron": "0 7 * * *", "timezone": "America/New_York"},
- "target": {"kind": "start_run", "agent_id": "morning-report", "input": {"content": "Make this morning's report."}}}
+ "target": {"kind": "start_run", "agent_id": "$AGENT_ID", "input": {"content": "Make this morning's report."}}}
 EOF
 agentrun triggers create --body @report-trigger.json
 ```
