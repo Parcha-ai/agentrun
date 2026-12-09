@@ -1491,7 +1491,7 @@ export async function computerForClaim(
   const bookOwedTime = (wait: boolean): Promise<void> => {
     const compute = deps.compute;
     if (!compute) return Promise.resolve();
-    owedBooking = owedBooking.then(() => bookOwed({ env: compute.env, ledger: compute.ledger, intervals: store.computerIntervals, runId: launch.runId, wait, ...(deps.log ? { log: deps.log } : {}) }));
+    owedBooking = owedBooking.then(() => bookOwed({ ledger: compute.ledger, intervals: store.computerIntervals, runId: launch.runId, wait, ...(deps.log ? { log: deps.log } : {}) }));
     return owedBooking;
   };
   if (launch.epoch > 1) void bookOwedTime(true);

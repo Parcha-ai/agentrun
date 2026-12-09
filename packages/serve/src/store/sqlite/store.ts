@@ -24,7 +24,7 @@ import {
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
-  type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
+  type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
@@ -395,10 +395,27 @@ const intervalOf = (r: ComputerIntervalRecord): ComputerIntervalRow => ({
   runId: r.run_id, provider: r.provider, providerId: r.provider_id, kind: r.kind, gpuType: r.gpu_type, gpuCount: orNull(r.gpu_count), cpus: orNull(r.cpus),
   memoryMb: orNull(r.memory_mb), diskGb: orNull(r.disk_gb), startedAt: Number(r.started_at), kept: Number(r.kept) === 1, endedAt: orNull(r.ended_at), bookedMs: Number(r.booked_ms),
 });
-type ComputerOwedRecord = { provider: string; provider_id: string; from_ms: number; to_ms: number; run_id: string; gpu_type: string | null; gpu_count: number | null; cpus: number | null; memory_mb: number | null; disk_gb: number | null };
+type ComputerOwedRecord = { provider: string; provider_id: string; from_ms: number; to_ms: number; priced: string; run_id: string };
+const OWED_RESOURCES = new Set(["vcpu", "memory", "gpu", "disk"]);
+/** An owed stretch's stored prices, each resource checked; null where they can't be read as such. */
+function owedPricesOf(text: string): OwedPrice[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const out: OwedPrice[] = [];
+  for (const one of parsed) {
+    const { resource, gpuType, perSecond, rate } = (one ?? {}) as Record<string, unknown>;
+    if (typeof resource !== "string" || !OWED_RESOURCES.has(resource) || !(gpuType === null || typeof gpuType === "string") || typeof perSecond !== "number" || !Number.isFinite(perSecond) || perSecond < 0 || typeof rate !== "number" || !Number.isFinite(rate) || rate < 0) return null;
+    out.push({ resource: resource as OwedPrice["resource"], gpuType, perSecond, rate });
+  }
+  return out;
+}
 const owedOf = (r: ComputerOwedRecord): ComputerOwedRow => ({
-  runId: r.run_id, provider: r.provider, providerId: r.provider_id, from: Number(r.from_ms), to: Number(r.to_ms),
-  figures: { cpus: orNull(r.cpus), memoryMb: orNull(r.memory_mb), gpuType: r.gpu_type, gpuCount: orNull(r.gpu_count), diskGb: orNull(r.disk_gb) },
+  runId: r.run_id, provider: r.provider, providerId: r.provider_id, from: Number(r.from_ms), to: Number(r.to_ms), priced: owedPricesOf(r.priced),
 });
 const ledgerRowOf = (r: ComputerLedgerRecord): ComputerLedgerRow => ({ provider: r.provider, sessionId: r.session_id, labels: JSON.parse(r.labels), detail: JSON.parse(r.detail), updatedAt: r.updated_at });
 type ImportedTemplateRecord = { id: string; source: string; sha: string; publisher: string; files: string; imported_at: number; workspace: string | null };
@@ -473,6 +490,9 @@ export const SQLITE_RUNNER_NEEDS: readonly { readonly table: string; readonly co
   // Every claim reads the name its run's web_fetch reads are counted under (Runs.fetchScope): its workspace, else the
   // fetch group its start named. The server adds the column at its start.
   { table: "runs", columns: ["fetch_group"], why: "keep the fetch group each run's start named (runs.fetch_group)" },
+  // A claim keeps a stretch its run's ledger refused owed on its computer (computer_owed), for the run's next claim to book.
+  // The server makes the table at its start.
+  { table: "computer_owed", columns: ["priced"], why: "keep the computer time a lost claim's ledger refused owed for the run's next claim (computer_owed)" },
 ];
 
 /** What a runner of this build waits for on a file of this version (SQLITE_RUNNER_NEEDS' first missing column's `why`),
@@ -671,6 +691,12 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     if (!(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('runs')")).some((column) => column.name === "fetch_group")) {
       if (role === "runner") throw new StoreAwaitsServer("keep the fetch group each run's start named (runs.fetch_group)");
       await connection.write([{ sql: RUNS_FETCH_GROUP }], { full: true });
+    }
+    // Nor the computer time a lost claim's ledger refused (schema.ts COMPUTER_OWED): the server makes the table. A runner
+    // keeps such time owed there (ComputerIntervals.owe), so it waits for that server rather than drop it.
+    if (!(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('computer_owed')")).some((column) => column.name === "priced")) {
+      if (role === "runner") throw new StoreAwaitsServer("keep the computer time a lost claim's ledger refused owed for the run's next claim (computer_owed)");
+      await connection.write([{ sql: COMPUTER_OWED }], { full: true });
     }
     // An earlier build of version 13 kept each runner's relay in a table of its own (runner_relays), which the server's
     // open below drops for runners (schema.ts RUNNERS). A runner says it is there, and where its relay answers, through
@@ -2996,17 +3022,21 @@ class SqliteStore implements Store {
       },
       forRun: async (runId) =>
         (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id = ? ORDER BY started_at, provider, provider_id", runId)).map(intervalOf),
-      owe: async (provider, providerId, from, to) => {
-        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return;
-        // Only for a computer with a row: one with none (made before intervals were kept) is owed by no run.
-        await db.write([{
-          sql: "INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms) SELECT provider, provider_id, ?, ? FROM computer_intervals WHERE provider = ? AND provider_id = ? ON CONFLICT (provider, provider_id, from_ms) DO NOTHING",
-          params: [from, to, provider, providerId],
+      owe: async (provider, providerId, from, to, priced) => {
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return false;
+        // Only for a computer with a row (one made before intervals were kept is owed by no run), and only while its run
+        // has not ended: no claim of an ended run books anything again, so a stretch kept then would be owed for good.
+        // The same stretch again keeps the one kept first.
+        const [kept] = await db.write([{
+          sql: `INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms, priced) SELECT i.provider, i.provider_id, ?, ?, ? FROM computer_intervals i JOIN runs r ON r.id = i.run_id WHERE i.provider = ? AND i.provider_id = ? AND r.state NOT IN (${FINAL_SQL}) ON CONFLICT (provider, provider_id, from_ms) DO NOTHING`,
+          params: [from, to, JSON.stringify(priced), provider, providerId],
         }]);
+        if ((kept?.changes ?? 0) > 0) return true;
+        return (await db.get<{ one: number }>("SELECT 1 AS one FROM computer_owed WHERE provider = ? AND provider_id = ? AND from_ms = ?", provider, providerId, from)) !== undefined;
       },
       owedForRun: async (runId) =>
         (await db.all<ComputerOwedRecord>(
-          "SELECT o.provider, o.provider_id, o.from_ms, o.to_ms, i.run_id, i.gpu_type, i.gpu_count, i.cpus, i.memory_mb, i.disk_gb FROM computer_owed o JOIN computer_intervals i ON i.provider = o.provider AND i.provider_id = o.provider_id WHERE i.run_id = ? ORDER BY o.provider, o.provider_id, o.from_ms",
+          "SELECT o.provider, o.provider_id, o.from_ms, o.to_ms, o.priced, i.run_id FROM computer_owed o JOIN computer_intervals i ON i.provider = o.provider AND i.provider_id = o.provider_id WHERE i.run_id = ? ORDER BY o.provider, o.provider_id, o.from_ms",
           runId,
         )).map(owedOf),
       paidOwed: async (provider, providerId, from) =>

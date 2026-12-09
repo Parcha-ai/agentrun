@@ -14,7 +14,8 @@
 import type { ComputerProvider, ComputerResources, ComputerSpec } from "@parcha/agentrun-computer";
 import type { ComputeFigures } from "../compute-cost.js";
 import { errLine } from "../line-out.js";
-import type { ComputerIntervals } from "../store/index.js";
+import { logLine } from "../print.js";
+import type { ComputerIntervals, OwedPrice } from "../store/index.js";
 
 /** The store as these writes need it: its intervals, where it keeps them (a test's store or an older caller's may not). */
 export type IntervalsStore = { readonly computerIntervals?: ComputerIntervals };
@@ -29,9 +30,9 @@ export interface IntervalWrites {
   ended(provider: string, providerId: string): Promise<void>;
   /** A claim booked `ms` more of its time on the run's ledger (compute-cost.ts). */
   booked(provider: string, providerId: string, ms: number): Promise<void>;
-  /** A claim held it from `from` to `to` and the run's ledger refused to book that time: owed to the run's next claim
-   *  (compute-cost.ts bookOwed). */
-  owed(provider: string, providerId: string, from: number, to: number): Promise<void>;
+  /** A claim held it from `from` to `to`, its resources priced as `priced`, and the run's ledger refused to book that
+   *  time: owed to the run's next claim (compute-cost.ts bookOwed), unless the run has ended, which is said on the log. */
+  owed(provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]): Promise<void>;
 }
 
 /** The default log: the runner's stderr, as its other lines (line-out.ts errLine: off the event loop to a file). */
@@ -74,7 +75,11 @@ export function intervalWrites(store: IntervalsStore | undefined, log: (line: st
     // A store with no booked writes (an older test's) keeps none.
     booked: (provider, providerId, ms) => safely(`${provider} ${providerId}'s booked time`, async (to) => void (await to.booked?.(provider, providerId, ms))),
     // A store with no owed writes (an older test's) keeps none.
-    owed: (provider, providerId, from, until) => safely(`${provider} ${providerId}'s owed time`, async (to) => void (await to.owe?.(provider, providerId, from, until))),
+    owed: (provider, providerId, from, until, priced) =>
+      safely(`${provider} ${providerId}'s owed time`, async (to) => {
+        if (!to.owe || (await to.owe(provider, providerId, from, until, priced))) return;
+        log(logLine("compute_spend_unbooked", { said: `${(until - from) / 1000} s of ${provider} ${providerId}'s time was not kept owed: its run has ended, and no claim of it books anything again` }));
+      }),
   };
 }
 

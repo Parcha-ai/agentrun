@@ -290,13 +290,15 @@ export const COMPUTER_INTERVALS_ADDED: Readonly<Record<string, string>> = {
 export const COMPUTER_INTERVALS_RUN = "CREATE INDEX IF NOT EXISTS computer_intervals_run ON computer_intervals (run_id, started_at)";
 /** Each stretch of a computer's time a claim of its run held and its run's ledger refused to book (the claim lost the run:
  *  its epoch is no longer the run's), from `from_ms` to `to_ms` on the runner's clock, as the claim's steps named it
- *  (compute-cost.ts book): owed, for the run's next claim to book with those refs (bookOwed), which then deletes it and
- *  adds its time to the computer's booked_ms. Made at a server open where missing, as COMPUTER_INTERVALS is. */
+ *  (compute-cost.ts book), with `priced` (JSON: each resource it booked, its figure a second and its rate, as that claim
+ *  priced them): owed, for the run's next claim to book with those refs and those prices (bookOwed), which then deletes it
+ *  and adds its time to the computer's booked_ms. Made at a server open where missing, as COMPUTER_INTERVALS is. */
 export const COMPUTER_OWED = `CREATE TABLE IF NOT EXISTS computer_owed (
     provider TEXT NOT NULL,
     provider_id TEXT NOT NULL,
     from_ms INTEGER NOT NULL,
     to_ms INTEGER NOT NULL CHECK (to_ms > from_ms),
+    priced TEXT NOT NULL,
     PRIMARY KEY (provider, provider_id, from_ms)
   ) STRICT`;
 

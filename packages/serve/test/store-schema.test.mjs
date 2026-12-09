@@ -244,24 +244,26 @@ test("computer_intervals is STRICT (SQLite), keyed by provider and its id, and o
 
 test("computer_owed is STRICT (SQLite), keyed by its computer and the stretch's start, refuses a stretch that is none, and outlives the store that wrote it", async (t) => {
   const { store, file } = await storeOn(t);
+  await queued(store);
   await store.computerIntervals.opened({ runId: "run-1", provider: "e2b", providerId: "sbx-a", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0 });
-  await store.computerIntervals.owe("e2b", "sbx-a", T0, T0 + 300_000);
-  await store.computerIntervals.owe("e2b", "sbx-a", T0, T0 + 300_000);
-  await store.computerIntervals.owe("e2b", "sbx-none", T0, T0 + 300_000);
+  const priced = [{ resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.00001 }];
+  assert.equal(await store.computerIntervals.owe("e2b", "sbx-a", T0, T0 + 300_000, priced), true);
+  assert.equal(await store.computerIntervals.owe("e2b", "sbx-a", T0, T0 + 300_000, priced), true, "the same stretch again: kept once");
+  assert.equal(await store.computerIntervals.owe("e2b", "sbx-none", T0, T0 + 300_000, priced), false, "a computer with no row");
   await store.flush();
   await store.close();
   const db = await raw(file);
   try {
     if (db.kind === "sqlite") assert.match((await db.get("SELECT sql FROM sqlite_schema WHERE name = 'computer_owed'")).sql, /\)\s*STRICT$/);
-    await assert.rejects(db.run(`INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms) VALUES ('e2b', 'sbx-a', ${T0}, ${T0 + 1})`), /UNIQUE|duplicate key/);
-    await assert.rejects(db.run(`INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms) VALUES ('e2b', 'sbx-a', ${T0 + 5}, ${T0 + 5})`), /CHECK|check constraint/);
+    await assert.rejects(db.run(`INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms, priced) VALUES ('e2b', 'sbx-a', ${T0}, ${T0 + 1}, '[]')`), /UNIQUE|duplicate key/);
+    await assert.rejects(db.run(`INSERT INTO computer_owed (provider, provider_id, from_ms, to_ms, priced) VALUES ('e2b', 'sbx-a', ${T0 + 5}, ${T0 + 5}, '[]')`), /CHECK|check constraint/);
   } finally {
     await db.close();
   }
   const again = await storeOn(t, { file });
   assert.deepEqual(
-    (await again.store.computerIntervals.owedForRun("run-1")).map((row) => [row.provider, row.providerId, row.from, row.to, row.figures.cpus]),
-    [["e2b", "sbx-a", T0, T0 + 300_000, 2]],
+    (await again.store.computerIntervals.owedForRun("run-1")).map((row) => [row.provider, row.providerId, row.from, row.to, row.priced]),
+    [["e2b", "sbx-a", T0, T0 + 300_000, [{ resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.00001 }]]],
     "one stretch, once, for a computer with a row; none for one without",
   );
   assert.equal(await again.store.computerIntervals.paidOwed("e2b", "sbx-a", T0), true);

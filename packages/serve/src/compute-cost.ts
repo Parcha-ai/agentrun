@@ -35,7 +35,7 @@ import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
 import { logLine } from "./print.js";
-import type { ComputerIntervals } from "./store/store.js";
+import type { ComputerIntervals, OwedPrice } from "./store/store.js";
 
 /** Each computer step that is owed, by name: booked and held past the cap's rule (kernel/cap port.ts), for money its
  *  provider is owed once the computer is made. The one place this file sets owed (owed-pin.test.mjs pins the list and
@@ -158,16 +158,22 @@ async function bookStretch(paid: PaidBooking, provider: string, providerId: stri
 /** What the store keeps owed of a run's computers' time (store ComputerIntervals: owe, owedForRun, paidOwed). */
 export type OwedIntervals = Pick<ComputerIntervals, "owedForRun" | "paidOwed">;
 
+/** A priced resource as an owed stretch keeps it: its unit's figure a second and its rate, nothing read again later. */
+const owedPriceOf = (one: Priced): OwedPrice => ({ resource: one.resource, gpuType: one.gpuType, perSecond: one.perSecond ?? 0, rate: one.rate });
+/** An owed stretch's resources priced as the claim that held it priced them. */
+const pricedFromOwed = (owed: readonly OwedPrice[]): Priced[] => owed.map((one) => ({ resource: one.resource, gpuType: one.gpuType, perSecond: one.perSecond, rate: one.rate, usdPerSecond: one.rate * one.perSecond }));
+
 /**
  * The time run `runId`'s computers are owed (a claim held it and its ledger refused it: compute-cost book, the claim
  * having lost the run), booked on `ledger` by this claim, once its cap can judge: each stretch as the claim that held it
- * named it (bookStretch, its refs), so what of it the run's ledger already holds opens no step, and the rest is booked
+ * named and priced it (bookStretch, its refs, its stored prices), so what of it the run's ledger already holds opens no
+ * step, and the rest is booked
  * owed (its provider is owed it: no cap refuses it). A stretch every step of which landed goes from the store, its time
  * added to its computer's booked time; one refused again stays owed for the run's next claim. Never throws: a failure is
  * said on `log`. `wait` false: a cap that can't judge yet books nothing now.
  */
-export async function bookOwed(options: { readonly env: NodeJS.ProcessEnv; readonly ledger: ComputeLedger; readonly intervals?: OwedIntervals; readonly runId: string; readonly log?: (line: string) => void; readonly wait?: boolean }): Promise<void> {
-  const { env, ledger, intervals, runId, wait = true } = options;
+export async function bookOwed(options: { readonly ledger: ComputeLedger; readonly intervals?: OwedIntervals; readonly runId: string; readonly log?: (line: string) => void; readonly wait?: boolean }): Promise<void> {
+  const { ledger, intervals, runId, wait = true } = options;
   const log = options.log ?? ((line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`));
   const paid = ledger.paid;
   // A store that keeps no owed time (an older test's) owes none.
@@ -181,8 +187,13 @@ export async function bookOwed(options: { readonly env: NodeJS.ProcessEnv; reado
     }
     for (const stretch of await intervals.owedForRun(runId)) {
       const ms = stretch.to - stretch.from;
-      const priced = pricedOf(stretch.provider, stretch.figures, env);
-      if (!(await bookStretch(paid, stretch.provider, stretch.providerId, priced, stretch.from, ms, log, runId))) continue;
+      // At the prices the claim that held it booked it at, never this runner's settings: a price set since, or one this
+      // runner lacks, changes nothing of time already run. Prices that can't be read leave the stretch owed, said.
+      if (stretch.priced === null) {
+        log(logLine("compute_owed_unbooked", { run: runId, said: `${ms / 1000} s of ${stretch.provider} ${stretch.providerId}'s time an earlier claim held stays owed: its prices could not be read` }));
+        continue;
+      }
+      if (!(await bookStretch(paid, stretch.provider, stretch.providerId, pricedFromOwed(stretch.priced), stretch.from, ms, log, runId))) continue;
       if (await intervals.paidOwed(stretch.provider, stretch.providerId, stretch.from)) {
         log(logLine("compute_owed_booked", { run: runId, said: `${ms / 1000} s of ${stretch.provider} ${stretch.providerId}'s time an earlier claim held was booked on the run's ledger` }));
       }
@@ -233,8 +244,9 @@ export type ComputeMeterOptions = {
   readonly ledger: ComputeLedger;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
   readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
-  /** Told each stretch the ledger refused, from `from` to `to` (owed on its computer, for the run's next claim). */
-  readonly owed?: (provider: string, providerId: string, from: number, to: number) => Promise<void>;
+  /** Told each stretch the ledger refused, from `from` to `to`, with its resources as they were priced (owed on its
+   *  computer, for the run's next claim to book at those prices). */
+  readonly owed?: (provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]) => Promise<void>;
   readonly now?: () => number;
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
@@ -297,7 +309,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     if (ms === 0 || one.priced.length === 0) return;
     const paid = ledger.paid;
     if (paid && !(await bookStretch(paid, one.provider, one.providerId, one.priced, from, ms, log, options.runId))) {
-      await options.owed?.(one.provider, one.providerId, from, from + ms).catch(() => undefined);
+      await options.owed?.(one.provider, one.providerId, from, from + ms, one.priced.map(owedPriceOf)).catch(() => undefined);
       return;
     }
     await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);

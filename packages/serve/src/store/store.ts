@@ -1901,10 +1901,11 @@ export interface ComputerIntervals {
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** The run's computers, by when each was made. */
   forRun(runId: string): Promise<ComputerIntervalRow[]>;
-  /** A claim held the computer from `from` to `to` (ms, the runner's clock, as its ledger steps named the stretch) and its
-   *  run's ledger refused to book it: kept owed (once per stretch) for the run's next claim. A computer with no row, or
-   *  bounds that are no stretch, are left as they are. */
-  owe(provider: string, providerId: string, from: number, to: number): Promise<void>;
+  /** A claim held the computer from `from` to `to` (ms, the runner's clock, as its ledger steps named the stretch), its
+   *  resources priced as `priced`, and its run's ledger refused to book it: kept owed (once per stretch) for the run's next
+   *  claim, while the run has not ended. False, with nothing written, where it is not kept: the run has ended (no claim
+   *  of it books anything again), the computer has no row, or the bounds are no stretch. */
+  owe(provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]): Promise<boolean>;
   /** Every stretch the run's computers are owed, by computer and from when, each with what its computer was made with. */
   owedForRun(runId: string): Promise<ComputerOwedRow[]>;
   /** The stretch of the computer from `from` was booked: it goes, its time added to the computer's booked time, in one
@@ -1912,15 +1913,24 @@ export interface ComputerIntervals {
   paidOwed(provider: string, providerId: string, from: number): Promise<boolean>;
 }
 
-/** A stretch of a computer's time a claim held and its run's ledger refused to book (ComputerIntervals.owe). */
+/** One resource of an owed stretch as the claim that held it priced it (compute-cost.ts Priced): its unit's figure a second
+ *  and its rate. */
+export interface OwedPrice {
+  readonly resource: "vcpu" | "memory" | "gpu" | "disk";
+  readonly gpuType: string | null;
+  readonly perSecond: number;
+  readonly rate: number;
+}
+
+/** A stretch of a computer's time a claim held and its run's ledger refused to book (ComputerIntervals.owe). `priced`:
+ *  its resources as that claim priced them, or null where the stored ones can't be read. */
 export interface ComputerOwedRow {
   readonly runId: string;
   readonly provider: string;
   readonly providerId: string;
   readonly from: number;
   readonly to: number;
-  /** What the computer was made with, as its interval keeps it. */
-  readonly figures: Pick<ComputerIntervalRow, "cpus" | "memoryMb" | "gpuType" | "gpuCount" | "diskGb">;
+  readonly priced: readonly OwedPrice[] | null;
 }
 
 /** The labels of the sessions a provider runs with none of its own (a phone provider's), so its list, an attach by

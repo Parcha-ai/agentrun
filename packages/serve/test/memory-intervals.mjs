@@ -34,18 +34,20 @@ export function memoryIntervals({ fail = false } = {}) {
       return [...rows.values()].filter((row) => row.runId === runId).sort((a, b) => a.startedAt - b.startedAt).map((row) => ({ ...row }));
     },
     owed,
-    async owe(provider, providerId, from, to) {
+    async owe(provider, providerId, from, to, priced) {
       refuse();
       const row = rows.get(key(provider, providerId));
       const at = `${key(provider, providerId)}\u0000${from}`;
-      if (row && Number.isSafeInteger(from) && Number.isSafeInteger(to) && to > from && !owed.has(at)) owed.set(at, { provider, providerId, from, to });
+      if (!row || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return false;
+      if (!owed.has(at)) owed.set(at, { provider, providerId, from, to, priced: priced.map((one) => ({ ...one })) });
+      return true;
     },
     async owedForRun(runId) {
       return [...owed.values()]
         .map((one) => ({ one, row: rows.get(key(one.provider, one.providerId)) }))
         .filter(({ row }) => row?.runId === runId)
         .sort((a, b) => (a.one.providerId < b.one.providerId ? -1 : a.one.providerId > b.one.providerId ? 1 : a.one.from - b.one.from))
-        .map(({ one, row }) => ({ runId, ...one, figures: { cpus: row.cpus, memoryMb: row.memoryMb, gpuType: row.gpuType, gpuCount: row.gpuCount, diskGb: row.diskGb } }));
+        .map(({ one }) => ({ runId, ...one }));
     },
     async paidOwed(provider, providerId, from) {
       refuse();

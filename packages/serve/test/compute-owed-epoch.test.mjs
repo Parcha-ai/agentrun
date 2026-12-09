@@ -5,7 +5,7 @@
 // for time no run was charged. On SQLite, and on Postgres where AGENTRUN_TEST_PG_URL names one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { storeOn } from "./store-helpers.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
 
 const { bookOwed, computeMeter } = await import("../dist/compute-cost.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
@@ -67,6 +67,7 @@ async function until(check, what) {
 
 async function computerOf(t) {
   const { store } = await storeOn(t);
+  await queued(store);
   await store.computerIntervals.opened({ runId: "run-1", provider: "daytona", providerId: "sb-1", kind: "linux", ...FIGURES, startedAt: T0 });
   return store;
 }
@@ -95,7 +96,7 @@ test("a stretch a lost claim's ledger refused is kept as owed on its computer, a
 
   // Epoch 2: the run's next claim books what is owed on its own ledger, with the refs the lost claim's steps had.
   const next = ledgerOf();
-  await bookOwed({ env: PRICES, ledger: next.ledger, intervals: store.computerIntervals, runId: "run-1", log: (line) => lines.push(line) });
+  await bookOwed({ ledger: next.ledger, intervals: store.computerIntervals, runId: "run-1", log: (line) => lines.push(line) });
   assert.deepEqual(next.admitted.map((one) => one.ref).sort(), [ref("memory", T0, T0 + STRETCH_MS), ref("vcpu", T0, T0 + STRETCH_MS)]);
   assert.ok(next.admitted.every((one) => one.owed === true && one.tool === "compute"), "owed compute steps: its provider is owed them, so no cap refuses them");
   const vcpu = next.settled.find((one) => one.id === next.admitted.find((step) => step.tag === "vcpu").id);
@@ -105,7 +106,7 @@ test("a stretch a lost claim's ledger refused is kept as owed on its computer, a
 
   // Asked again (a later claim, a retry): nothing is owed, nothing booked twice.
   const again = ledgerOf();
-  await bookOwed({ env: PRICES, ledger: again.ledger, intervals: store.computerIntervals, runId: "run-1" });
+  await bookOwed({ ledger: again.ledger, intervals: store.computerIntervals, runId: "run-1" });
   assert.deepEqual(again.admitted, []);
   assert.equal((await rowOf(store)).bookedMs, STRETCH_MS);
 });
@@ -123,7 +124,7 @@ test("an owed stretch part of which the run's ledger booked before the claim was
 
   // The vCPU step of that stretch landed before the claim was lost; the memory step did not.
   const next = ledgerOf({ booked: [ref("vcpu", T0, T0 + STRETCH_MS)] });
-  await bookOwed({ env: PRICES, ledger: next.ledger, intervals: store.computerIntervals, runId: "run-1" });
+  await bookOwed({ ledger: next.ledger, intervals: store.computerIntervals, runId: "run-1" });
   assert.deepEqual(next.admitted.map((one) => one.tag), ["memory"], "the vCPU step's ref is the run's already: no step for it");
   assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
   assert.equal((await rowOf(store)).bookedMs, STRETCH_MS);
@@ -139,12 +140,12 @@ test("an owed stretch the next claim's ledger refuses too stays owed for the cla
   await until(async () => (await store.computerIntervals.owedForRun("run-1")).length === 1, "the refused stretch kept owed");
 
   // That claim was lost as well.
-  await bookOwed({ env: PRICES, ledger: ledgerOf({ fenced: true }).ledger, intervals: store.computerIntervals, runId: "run-1" });
+  await bookOwed({ ledger: ledgerOf({ fenced: true }).ledger, intervals: store.computerIntervals, runId: "run-1" });
   assert.equal((await store.computerIntervals.owedForRun("run-1")).length, 1, "still owed");
   assert.equal((await rowOf(store)).bookedMs, 0);
 
   const third = ledgerOf();
-  await bookOwed({ env: PRICES, ledger: third.ledger, intervals: store.computerIntervals, runId: "run-1" });
+  await bookOwed({ ledger: third.ledger, intervals: store.computerIntervals, runId: "run-1" });
   assert.equal(third.admitted.length, 2);
   assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
 });
@@ -161,4 +162,38 @@ test("a stretch the run's ledger booked is never owed", async (t) => {
   assert.equal(ok.admitted.filter((one) => one.ref !== undefined).length, 2);
   assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
   assert.equal((await rowOf(store)).bookedMs, STRETCH_MS);
+});
+
+
+test("an owed stretch is booked at the prices the claim that held it booked it at, whatever the next runner's settings say", async (t) => {
+  const store = await computerOf(t);
+  const clock = { at: T0 };
+  const one = meterOn(store, ledgerOf({ fenced: true }).ledger, clock, []);
+  one.meter.start("daytona", "sb-1", FIGURES);
+  clock.at += STRETCH_MS;
+  one.tick();
+  await until(async () => (await store.computerIntervals.owedForRun("run-1")).length === 1, "the refused stretch kept owed");
+  assert.deepEqual((await store.computerIntervals.owedForRun("run-1"))[0].priced, [
+    { resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.00001 },
+    { resource: "memory", gpuType: null, perSecond: 4, rate: 0.000005 },
+  ], "each resource kept with the figure and rate it was priced at");
+
+  // The next claim's runner has no price set for Daytona at all: the stretch is still booked, at the first claim's prices.
+  const next = ledgerOf();
+  await bookOwed({ ledger: next.ledger, intervals: store.computerIntervals, runId: "run-1" });
+  const usd = Object.fromEntries(next.admitted.map((step) => [step.tag, next.settled.find((one) => one.id === step.id).usd]));
+  assert.ok(Math.abs(usd.vcpu - 2 * 300 * 0.00001) < 1e-12 && Math.abs(usd.memory - 4 * 300 * 0.000005) < 1e-12, JSON.stringify(usd));
+  assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
+});
+
+test("a stretch refused after its run has ended is not kept owed, and says so: no claim of an ended run books anything again", async (t) => {
+  const store = await computerOf(t);
+  // The run ended, as its claim ends it.
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "failed" });
+  const lines = [];
+  const written = intervalWrites(store, (line) => lines.push(line), () => T0);
+  await written.owed("daytona", "sb-1", T0, T0 + STRETCH_MS, [{ resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.00001 }]);
+  assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
+  assert.ok(lines.some((line) => line.includes("compute_spend_unbooked") && line.includes("was not kept owed: its run has ended")), lines.join("\n"));
 });
