@@ -617,7 +617,12 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
         // tools that need a mailbox have none. Where it can't be read, nothing goes: a send that may be the host's to
         // check never goes over the account instead.
         const mode = await modeOf(host);
-        if (mode === "unknown") return forModel(`${name}: ${MODE_UNREAD}`, { isError: true });
+        if (mode === "unknown") {
+          // A send that did not go ends the run, as one the host could not be reached for does (relayedSend).
+          const words = `${name}: ${MODE_UNREAD}`;
+          if (name === EMAIL_SEND) await stopRun(words, "platform");
+          return forModel(words, { isError: true });
+        }
         if (mode === "host") {
           if (name !== EMAIL_SEND) return forModel(`${name}: ${RELAYED_NO_MAILBOX}.`, { isError: true });
           return await relayedSend(host, (isObject(args) ? args : {}) as Record<string, unknown>, api.callId);
