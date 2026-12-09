@@ -99,8 +99,9 @@ allowed by default. `email_send` and every MCP tool ask a person by default: set
 (`"mcp:<server>/<action>": {"permission": "allow"}`), or set `"approvals": "never"`, which lets every tool that
 would ask run. Neither lifts `email_send`'s own checks in step 6.
 
-On AgentRun Cloud, an agent created without `approvals` is saved with `"approvals": "never"`, because a hosted run has
-no one watching it: every tool that would ask runs. Tell the person so. Under `never` a tool's own `ask` in
+On AgentRun Cloud, a create or an edit that leaves `approvals` out and sets no tool's permission to `ask` saves the
+agent with `"approvals": "never"`, because a hosted run has no one watching it: every tool that would ask runs. The
+answer's `definition.approvals` says which it got; tell the person. Under `never` a tool's own `ask` in
 `tool_settings` runs too; only a `deny` holds. For a person to be asked about some tools, create the agent with
 `"approvals": "ask"`, set those tools to `{"permission": "ask"}` (an MCP tool and `email_send` ask already), and set
 every other tool it needs on a schedule to allow.
