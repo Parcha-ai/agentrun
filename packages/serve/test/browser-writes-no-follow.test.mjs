@@ -133,8 +133,9 @@ test("browser_upload: a box that keeps swapping the folder for a link out while 
   const { work, outside, filed } = await rig(t);
   const files = uploadsFrom(filed, 1024, mime);
   await mkdir(join(work, "in"));
-  // The run's own file of the same name, so a pick inside the folder answers its bytes, never the server's.
-  const script = 'w=$1; o=$2; while :; do rm -rf "$w/in"; ln -s "$o" "$w/in"; rm -f "$w/in"; mkdir -p "$w/in"; printf mine > "$w/in/secret.txt"; done';
+  // The run's own file of the same name, so a pick inside the folder answers its bytes, never the server's. It is put in
+  // place whole (written beside, then renamed in), so a pick never meets it half-written.
+  const script = 'w=$1; o=$2; while :; do rm -rf "$w/in"; ln -s "$o" "$w/in"; rm -f "$w/in"; mkdir -p "$w/in"; printf mine > "$w/.mine"; mv "$w/.mine" "$w/in/secret.txt"; done';
   const { stop } = boxLoop(script, ["flip", work, outside]);
   t.after(stop);
   const handed = [];
