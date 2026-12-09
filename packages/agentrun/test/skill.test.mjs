@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { removeAtEnd, server } from "./support.mjs";
 
@@ -512,7 +512,7 @@ test("shared creation read pins exact installed bytes without credentials, survi
   assert.equal(read("agentrun-create", "--revision", "../outside").status, 2);
   assert.equal(read("../../private").status, 2);
   assert.equal(read("agentrun-create", "--revision", "0".repeat(64)).status, 1);
-  for (const name of ["generative-ai", "gtm", "coding", "research", "personal-automation"]) {
+  for (const name of ["coding", "media", "gtm", "productivity", "more"]) {
     const found = read(`agentrun-create-${name}`, "--revision", pinned.bundle_sha256);
     assert.equal(found.status, 0, found.stderr);
     const module = JSON.parse(found.stdout);
@@ -549,6 +549,42 @@ test("shared creation read pins exact installed bytes without credentials, survi
   const resumed = read("agentrun-create", "--revision", pinned.bundle_sha256);
   assert.equal(resumed.status, 0, resumed.stderr);
   assert.deepEqual(JSON.parse(resumed.stdout), pinned);
+
+  // A retained task keeps its original module paths and bytes when the installed release changes category names.
+  const aliases = { "generative-ai": "media", research: "more", "personal-automation": "productivity" };
+  const previousNames = ["generative-ai", "gtm", "coding", "research", "personal-automation"];
+  const previousPaths = ["SKILL.md", "references/build-host.md", "references/coding-agent.md", "references/local-server.md",
+    ...previousNames.map(name => `use-cases/agentrun-create-${name}/SKILL.md`)].sort();
+  const previousBytes = Object.fromEntries(previousPaths.map(path => [path, Buffer.from(`Retained task guidance for ${path}\n`)]));
+  const previousFiles = Object.fromEntries(previousPaths.map(path => [path, createHash("sha256").update(previousBytes[path]).digest("hex")]));
+  const previous = { name: "agentrun-create", version: "1.2.5", sha256: createHash("sha256").update(JSON.stringify(previousFiles)).digest("hex"), files: previousFiles };
+  const previousRelease = join(dirname(pinned.release), previous.sha256);
+  for (const path of previousPaths) {
+    mkdirSync(dirname(join(previousRelease, path)), { recursive: true });
+    writeFileSync(join(previousRelease, path), previousBytes[path]);
+  }
+  writeFileSync(join(previousRelease, "manifest.json"), JSON.stringify(previous));
+  for (const category of [null, ...previousNames]) {
+    const name = category ? `agentrun-create-${category}` : "agentrun-create";
+    const relative = category ? `use-cases/${name}/SKILL.md` : "SKILL.md";
+    const result = read(name, "--revision", previous.sha256);
+    assert.equal(result.status, 0, result.stderr);
+    const answer = JSON.parse(result.stdout);
+    assert.equal(answer.name, name);
+    assert.equal(answer.bundle_sha256, previous.sha256);
+    assert.equal(answer.path, join(previousRelease, relative));
+    assert.deepEqual(readFileSync(answer.path), previousBytes[relative]);
+  }
+  for (const [oldName, currentName] of Object.entries(aliases)) {
+    const result = read(`agentrun-create-${oldName}`, "--revision", pinned.bundle_sha256);
+    assert.equal(result.status, 0, result.stderr);
+    const answer = JSON.parse(result.stdout);
+    const relative = `use-cases/agentrun-create-${currentName}/SKILL.md`;
+    assert.equal(answer.name, `agentrun-create-${currentName}`);
+    assert.equal(answer.path, join(pinned.release, relative));
+    assert.equal(answer.sha256, manifest.files[relative]);
+    assert.equal(answer.bundle_sha256, pinned.bundle_sha256);
+  }
 
   chmodSync(pinned.path, 0o644);
   writeFileSync(pinned.path, "changed after review");

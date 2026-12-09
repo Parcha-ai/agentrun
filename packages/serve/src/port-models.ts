@@ -126,7 +126,7 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number):
     stream: (model, context, options) => own.stream(model, context, withSession(options)),
     streamSimple: (model, context, options) => {
       const refusal = roomRefusal(model, context, options);
-      return refusal === undefined ? own.streamSimple(model, context, withSession(options)) : unsent(model, refusal);
+      return refusal === undefined ? own.streamSimple(model, context, withSession(options)) : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
     },
   };
 }
@@ -149,11 +149,27 @@ export function roomRefusal(model: Pick<Model<Api>, "id" | "contextWindow" | "ma
   return `Not sent: the input fills ${model.id}'s context window of ${count(model.contextWindow)} tokens: it leaves ${count(room)} token${room === 1 ? "" : "s"} for the answer, under the least of ${count(least)}, so the request exceeds the context window. Send a shorter input or pick a model with a larger window.`;
 }
 
-/** A request not sent: its answer, at once, an error in `words` with no usage, as pi-ai ends a request that failed. */
-function unsent(model: Model<Api>, words: string): AssistantMessageEventStream {
+/** The mark on the answer of a request roomRefusal kept from being sent: the journal keeps it with the answer, and the
+ *  runner reads it (refusedForItsWindow) to end the run's turn as a limit of its own (failure-cause.ts `limit`), never its
+ *  model provider's error, since no provider was asked. */
+export const CONTEXT_WINDOW_REFUSAL = "context_window";
+
+/** Whether the newest error answer among `entries` (a conversation's journal) is a request roomRefusal kept from being
+ *  sent, by its mark (CONTEXT_WINDOW_REFUSAL), never its words. */
+export function refusedForItsWindow(entries: readonly { kind?: string; model?: readonly unknown[] }[]): boolean {
+  const answer = entries
+    .filter((entry) => entry.kind === "pi.assistant")
+    .map((entry) => entry.model?.[0] as { stopReason?: unknown; refusal?: unknown } | undefined)
+    .findLast((message) => message?.stopReason === "error");
+  return answer?.refusal === CONTEXT_WINDOW_REFUSAL;
+}
+
+/** A request not sent: its answer, at once, an error in `words` with no usage, as pi-ai ends a request that failed, with
+ *  `refusal` as its mark when one is given. */
+function unsent(model: Model<Api>, words: string, refusal?: string): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  const error = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: words, timestamp: Date.now(), usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } } } as unknown as AssistantMessage;
+  const error = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: words, ...(refusal ? { refusal } : {}), timestamp: Date.now(), usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } } } as unknown as AssistantMessage;
   stream.push({ type: "error", reason: "error", error } as never);
   stream.end(error);
   return stream;

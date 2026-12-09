@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CACHE_MS, DIRECT_PRICING, offerOf, FAL_CATALOG, FAL_FEATURED, FAL_MEDIA_CATEGORIES, falCatalogModels, falModelOptions, forgetFalCatalog, GATEWAY_PRICING, NO_ROUTE, offeredOf, PAGE } from "../dist/fal-catalog.js";
+import { CACHE_MS, DIRECT_PRICING, offerOf, FAL_CATALOG, FAL_FEATURED, FAL_MEDIA_CATEGORIES, falCatalogModels, falModelOptions, forgetFalCatalog, GATEWAY_PRICING, GATEWAY_UNLISTED, NO_ROUTE, offeredOf, PAGE } from "../dist/fal-catalog.js";
 import { falStartWords } from "../dist/fal-gateway.js";
 import { falMeter, falPricedBy, falRateDecided, falTable } from "../dist/fal-price.js";
 import { falModelIdIssue } from "../dist/fal-gateway-models.js";
@@ -137,11 +137,12 @@ test("on the gateway, the listing is the operator's price list alone: sorted by 
   assert.equal(fal.asked.length, 0);
 });
 
-test("on the gateway with no prices that read, no model and the server's start line as the note; never an error", async () => {
-  for (const env of [GATEWAY, { ...GATEWAY, AGENT_FAL_PRICES: "[]" }, { ...GATEWAY, AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0}' }]) {
+test("on the gateway with no prices that read, no model and the server's start line as the note (none set: why); never an error", async () => {
+  for (const env of [{ ...GATEWAY, AGENT_FAL_PRICES: "[]" }, { ...GATEWAY, AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0}' }]) {
     const answer = await falModelOptions(query(), env, { fetch: faked().fetch });
     assert.deepEqual(answer, { route: "gateway", pricing: GATEWAY_PRICING, models: [], note: falStartWords(env).line }, JSON.stringify(env));
   }
+  assert.deepEqual(await falModelOptions(query(), GATEWAY, { fetch: faked().fetch }), { route: "gateway", pricing: GATEWAY_PRICING, models: [], note: GATEWAY_UNLISTED });
 });
 
 test("on the gateway, category and cursor are refused in words: the operator's list has neither", async () => {

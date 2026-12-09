@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "1.2.5"
+  version: "2.1.1"
 ---
 
 # Guided agent creation
@@ -15,7 +15,7 @@ Read the adapter for the actual host: [AgentRun Build](references/build-host.md)
 
 Partner claims are an optional hosted extension. Local and self-hosted servers use the same questions and configuration review without offers, funding, hosted plans or claim endpoints. A public address, a remote computer or a model gateway does not make a server hosted. Require the selected server's positive hosted capability and a successful authenticated onboarding catalog before promoting credit offers or offering claims; use the adapter's checks. A failed discovery is not evidence of eligibility or a reason to change servers.
 
-Preserve the caller's continuation intent. A request to create a new agent follows the whole workflow. A **credit-only handoff** is supported only by a hosted server with claims. Use the already chosen agent's reviewed definition, harness, model, computer and tools, explicitly confirm that plan and handle the relevant browser claims. Do not propose a replacement agent or start another build. Return to the caller's deployment flow after the claim step; do not choose **Continue in Build** for a credit-only handoff. On local or self-hosted servers, explain that partner claims are unavailable there and return to the caller without creating anything.
+Preserve the caller's continuation intent. A request to create a new agent follows the whole workflow. A **credit-only handoff** is supported only by a hosted server with claims. Use the already chosen agent's reviewed definition, harness, model, computer and tools, explicitly confirm that plan and handle the relevant browser claims. Do not propose a replacement agent or start another build. Return to the caller's deployment flow after the claim step; do not choose **Continue building** for a credit-only handoff. On local or self-hosted servers, explain that partner claims are unavailable there and return to the caller without creating anything.
 
 ## Guide the choices
 
@@ -37,28 +37,30 @@ Apply the same presentation to custom ideas once their actual proposed providers
 
 ### Ask only for missing decisions
 
-1. **Agent use case.** Read the selected server's capabilities and available templates; read offer status only when hosted claims are supported. If the person has not chosen a direction, ask what they want an agent to accomplish: generative AI, GTM, coding, research, or personal automation. Offer the most relevant choices for their brief plus a custom answer. A supplied use case is already an answer. On the hosted path, include the live relevant offer lines with these choices. Partner offers support examples; they do not determine the goal or unlock credits.
+1. **Agent use case.** Read the selected server's capabilities and available templates; read offer status only when hosted claims are supported. If the person has not chosen a direction, ask what they want an agent to accomplish. Use the hosted catalog's current categories and labels; otherwise offer Coding, Media, GTM, Productivity, or More for anything else. Offer the most relevant choices for their brief plus a custom answer. A supplied use case is already an answer. On the hosted path, include the verified relevant offer lines with these choices. Partner offers support examples; they do not determine the goal or unlock credits.
 2. **Suggested or custom agent.** If the intended result is still open, offer two relevant, currently supported examples and “Describe my own agent,” with one sentence about each result and its verified relevant hosted offer lines. A custom goal has the same eligibility rules as a suggestion. Preserve the chosen template identity when using one.
 3. **Useful specifics.** Ask focused follow-ups about the input, desired result, audience and limits that are still missing. For example: “A daily digest, a weekly report, or on demand?”; “Summarize findings, suggest changes, or make approved changes?”; “Which repository, document, or topic should it use?” Accept free text. Stop after sufficient detail; do not ask about choices already provided.
 4. **Access and boundaries.** Explain the relevant connection or tool access. Use the platform's connection flow; never ask for API keys or passwords in chat. Keep read-only versus action-taking scope explicit. A plan does not grant tool access, authorize a paid run, or replace endpoint consent.
 
 Load the selected use-case skill from this task's same verified release before offering its examples or follow-up questions. Use the table below, or the hosted catalog's `skill_name` and `starter_ids`; the host adapter supplies the loader. If its instructions are already supplied, continue with them. Load only the selected module into the conversation, while retaining the shared workflow pin. Example IDs are candidates, not promises that every server supplies them: inspect the actual template and its required tools before offering it. If none fit, guide a supported custom agent. Each module guides its own useful questions; this shared workflow owns review, confirmation and continuation.
 
-| Use case | Shared skill |
-| --- | --- |
-| Generative AI agents | `agentrun-create-generative-ai` |
-| GTM agents | `agentrun-create-gtm` |
-| Coding agents | `agentrun-create-coding` |
-| Research agents | `agentrun-create-research` |
-| Personal automation agents | `agentrun-create-personal-automation` |
+| Category | Its use cases | Shared skill |
+| --- | --- | --- |
+| Coding | Code review, Debug | `agentrun-create-coding` |
+| Media | Image, Video, Audio | `agentrun-create-media` |
+| GTM | Enrichment, Market research, Company brief | `agentrun-create-gtm` |
+| Productivity | One list of examples | `agentrun-create-productivity` |
+| More | Everything else | `agentrun-create-more` |
 
-An existing conversation or older client can supply `model`, `sandbox`, `media`, or `data`. Keep that expressed constraint and use its supplied example IDs; do not ask the person to repeat it or replace the task's pinned instructions. Use-case selection itself is never confirmation or eligibility evidence. Keep scheduling, private data access and external actions as explicit decisions; an on-demand example does not promise an active automation.
+The hosted catalog's category IDs, labels, `skill_name` and `starter_ids` take precedence over the native defaults above. Its `use_cases`, when supplied, lists the offered use cases in order; offer only those. When it omits that field, derive supported examples from its `starter_ids` and actual template metadata. Keep the original category ID in host tool calls. A catalog can name `generative-ai`, `research` or `personal-automation`; the adapter resolves those to the corresponding pinned Media, More or Productivity module without replacing the person's goal or the server's examples.
+
+An existing conversation or older client can supply `model`, `sandbox`, or `data`. Keep that expressed constraint and use its supplied example IDs; do not ask the person to repeat it or replace the task's pinned instructions. Use-case selection itself is never confirmation or eligibility evidence. Keep scheduling, private data access and external actions as explicit decisions; an on-demand example does not promise an active automation.
 
 ## Prepare and confirm the plan
 
 Prepare the selected goal, instructions, template or custom configuration, harness, model, computer and exact tools through the applicable adapter. Local and self-hosted creation reviews a native template dry-run or the exact native definition to save; it needs no hosted plan ID. Hosted Build prepares a server-owned plan and revision. Use actual catalog identities and supported defaults. Resolve missing access and disclose any runnable-state blockers.
 
-Show the exact configuration in plain language: the title and description, what it will do, its inputs and outputs, harness, model and compute, access and action limits, any triggers and any missing setup. Include relevant offers only on the supported hosted path. Ask for an explicit choice between **Confirm this plan** and **Change the plan** through the host's supported confirmation surface. This answer refers to the exact reviewed configuration (and returned revision for hosted plans). Choosing a category, selecting an example or asking for credits is not this confirmation.
+Show the exact configuration in plain language: the title and description, what it will do, its inputs and outputs, harness, model and compute, access and action limits, any triggers and any missing setup. Include relevant offers only on the supported hosted path. Ask for an explicit choice through the host's supported confirmation surface. Use the actual host action. **Confirm this plan** confirms the exact reviewed configuration (and returned revision for hosted plans), unlocks eligible hosted offers and does not authorize creation; wait for the person to choose the host's continuation action before building. A host that explicitly offers **Confirm and build** can combine those two permissions for a new agent; do not ask for a second continuation after that choice. Offer **Change the plan** in either case. A credit-only handoff uses confirmation only and never starts a build. Choosing a category, selecting an example or asking for credits is not this confirmation.
 
 Wait while an answer is pending. Never confirm on the person's behalf or interpret silence as acceptance. A material change needs a new review and confirmation. Reread stale revisions before continuing; after an ambiguous write, use the adapter's read and idempotency support instead of blindly repeating it.
 
@@ -72,6 +74,6 @@ The person follows the link and completes the normal claim controls and any phon
 
 ## Create and report
 
-When the person chooses to continue, use the adapter to save the exact reviewed configuration. Hosted Build uses the confirmed plan ID and revision; local and self-hosted creation uses the reviewed native template or definition. Preserve instructions, harness, model, computer and tools, and honor ordinary connection and permission checks. Creating an agent, activating a trigger and starting a run are distinct decisions; do not create a template's enabled triggers without including that effect in the user's explicit confirmation.
+After **Confirm and build**, use the adapter to save the exact reviewed configuration at once; do not ask the person to continue again. A plan confirmed without build authorization is continued only when the person chooses the host's build or deployment continuation. Claiming is optional and never required to start an already authorized build. Hosted Build uses the confirmed plan ID and revision; local and self-hosted creation uses the reviewed native template or definition. Preserve instructions, harness, model, computer and tools, and honor ordinary connection and permission checks. Creating an agent, activating a trigger and starting a run are distinct decisions; do not create a template's enabled triggers without including that effect in the user's explicit confirmation.
 
 Read the saved agent and report its actual title, description, harness, model, compute, real console link and draft/activation state, with unresolved setup. Distinguish a reviewed configuration, confirmed plan or pending build from a created and runnable agent. Keep the same workflow pin through these steps; begin a new task explicitly before adopting a newer release.

@@ -22,6 +22,15 @@ test('the VM account `user` is not a machine path, and a name that only starts w
   }
 });
 
+test('`.` and `..` under home or Users are no user name (a path-traversal input names no one\'s home); a home folder past them still is', () => {
+  for (const text of [path('home', '..', 'etc'), path('home', '.', 'x'), path('Users', '..', 'etc'), path('Users', '.', 'x'), ['C:', 'Users', '..', 'x'].join('\\'), ['C:', 'Users', '.', 'x'].join('\\')]) {
+    assert.equal(MACHINE_PATH.test(text), false, text);
+  }
+  for (const text of [path('home', 'alice', 'x'), path('home', '..', 'home', 'dana', 'x'), path('home', '...', 'x'), path('home', '..x', 'y'), path('Users', 'alice', 'x')]) {
+    assert.ok(MACHINE_PATH.test(text), text);
+  }
+});
+
 test('macOS\'s shared folder, an API route template and a passwd line are not', () => {
   for (const text of [path('Users', 'Shared', 'agentrun', 'labels.json'), ['C:', 'Users', 'Shared', 'x'].join('\\'), `/agents/{agent_id}${path('home', 'files', '{path}')}`, `pda:x:1500:1500::${path('home', 'pda:')}bin/bash`]) {
     assert.equal(MACHINE_PATH.test(text), false, text);

@@ -214,6 +214,22 @@ export function watchedRoute<R extends { readonly provider: ModelRoute["provider
 /** Whether pi-ai sends `target`'s requests to OpenRouter (pi-ai's own test, utils/openrouter-cost.js isOpenRouterModel). */
 const piOnOpenRouter = (target: PiModel): boolean => target.provider === "openrouter" || onOpenRouter(target.baseUrl ?? "");
 
+/** The OpenRouter vendors whose models reason in plain text that OpenRouter takes back in an assistant turn's
+ *  `reasoning` field and puts in the model's prompt. Measured 2026-12-08 on particle-1 (one provider, Particle AI):
+ *  an earlier turn's reasoning sent back that way raised the prompt from 261 to 736 tokens, and a code written only in
+ *  it was recalled in 3 of 3 answers, 0 of 3 without it, with a tools-as-text result turn after it. A vendor whose
+ *  reasoning OpenRouter signs or encrypts (Anthropic's, OpenAI's, Gemini's, xAI's) needs its `reasoning_details`
+ *  unmodified, which the translation no longer holds once the run's redactor has read the text: it is handed none. */
+const OPENROUTER_PLAIN_REASONING: ReadonlySet<string> = new Set(["particle-ai"]);
+
+/** The assistant-message field `target`'s earlier reasoning goes back in on the translation (pi-ai's
+ *  `thinkingSignature` names it), else undefined: the translation drops it. Particle's own API reads
+ *  `reasoning_content`; OpenRouter, for a vendor OPENROUTER_PLAIN_REASONING names, `reasoning`. */
+function reasoningFieldOf(target: PiModel): "reasoning_content" | "reasoning" | undefined {
+  if (target.provider === "particle") return "reasoning_content";
+  return piOnOpenRouter(target) && OPENROUTER_PLAIN_REASONING.has(target.id.split("/")[0] ?? "") ? "reasoning" : undefined;
+}
+
 /** How much of an answer's text the error tap keeps: its end, where a stream's error event is. */
 const TAP_WINDOW = 64 * 1024;
 
@@ -956,14 +972,16 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
   const named = new Map<string, string>();
   const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const messages: unknown[] = [];
+  const reasoningField = reasoningFieldOf(target);
   for (const message of body.messages ?? []) {
     const blocks: MessagesBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     if (message.role === "assistant") {
       const content = blocks.flatMap((block): Part[] => {
         if (block.type === "text") return [{ type: "text", text: block.text ?? "" }];
-        // Retain Particle's native reasoning alongside the assistant tool call on continuation. The Messages
-        // hop has already redacted this text; restore only the field name, never a foreign provider's signature.
-        if (target.provider === "particle" && block.type === "thinking") return [{ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: "reasoning_content" }];
+        // Retain the native reasoning alongside the assistant tool call on continuation, where the provider reads it
+        // back (reasoningFieldOf). The Messages hop has already redacted this text; restore only the field name, never
+        // a foreign provider's signature.
+        if (reasoningField && block.type === "thinking") return [{ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: reasoningField }];
         if (block.type === "tool_use") {
           named.set(block.id ?? "", block.name ?? "");
           return [{ type: "toolCall", id: providerId(block.id ?? ""), name: block.name ?? "", arguments: (block.input ?? {}) as object }];

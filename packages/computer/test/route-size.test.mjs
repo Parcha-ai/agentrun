@@ -108,7 +108,9 @@ test("Daytona's sizes: its default 1 CPU / 1 GB, and its three sized snapshots, 
 	assert.deepEqual(route({ type: "daytona-medium", cpus: 1 }, [daytona]).picks[0].size, { via: "configuration", name: "daytona-medium", cpus: 2, memoryGb: 4, diskGb: 8 }, "a type by name: its own size, never the default's");
 	assert.equal(reasons(route({ image: "daytona-small", cpus: 2 }, [daytona]).skipped).daytona, 'Daytona\'s sandbox image "daytona-small" is its "daytona-small" type, which is not the size asked: that is "daytona-medium"');
 	assert.equal(reasons(route({ type: "daytona-small", cpus: 2 }, [daytona]).skipped).daytona, 'Daytona\'s sandbox type "daytona-small" is not the size asked: that is "daytona-medium"');
-	assert.equal(reasons(route({ image: "nope" }, [daytona]).skipped).daytona, 'Daytona has no sandbox image "nope": its sandbox images are daytona-small, daytona-medium, daytona-large');
+	// Another name is the caller's own snapshot (needs.image): routed with no type of Daytona's pinned.
+	const own = route({ image: "nope" }, [daytona]);
+	assert.deepEqual([own.picks.map((pick) => pick.provider), own.picks[0].setting, own.skipped], [["daytona"], undefined, []]);
 	assert.match(reasons(route({ cpus: 8 }, [daytona]).skipped).daytona, /^Daytona gives no computer of 8 CPUs or more: its sizes are daytona-small \(1 CPUs, 1 GB, 3 GB disk\); daytona-medium/);
 });
 
@@ -137,9 +139,12 @@ test("the catalog shows GPUs too: Daytona's with what comes with each, Modal's s
 	assert.deepEqual(route({ gpu: { type: "T4", count: 1 }, cpus: 4, memoryGb: 16 }, [modalEntry]).picks[0].size, { via: "range", cpus: 4, memoryGb: 16 });
 });
 
-test("the shipped catalogs (size catalog 12-07): each well formed; Modal a range for both kinds; the unhonored ones unsized", () => {
+test("the shipped catalogs (size catalog 12-07): each well formed; Modal a range for both kinds, its default the size its create gives with none asked; the unhonored ones unsized", async () => {
 	const modalRange = { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } };
-	assert.deepEqual(by.modal.sizes, { sandbox: { range: modalRange }, desktop: { range: modalRange } });
+	const { DEFAULT_CPUS, DEFAULT_MEMORY_MB } = await import("../dist/drift.js");
+	const modalDefault = { name: "default", cpus: DEFAULT_CPUS, memoryGb: DEFAULT_MEMORY_MB / 1024 };
+	assert.deepEqual(by.modal.sizes, { sandbox: { range: modalRange, default: modalDefault }, desktop: { range: modalRange, default: modalDefault } }, "modal.ts create sizes a computer asked none at DEFAULT_CPUS and DEFAULT_MEMORY_MB");
+	assert.deepEqual(sizeFit({ cpus: 2, memoryGb: 4 }, providerSizes(by.modal, "sandbox"), "Modal"), { fit: { via: "range", cpus: 2, memoryGb: 4 } }, "an ask the range holds is sized as asked, never the default");
 	assert.deepEqual(sizeFit({ cpus: 8, memoryGb: 16 }, providerSizes(by.modal, "sandbox"), "Modal"), { fit: { via: "range", cpus: 8, memoryGb: 16 } });
 	assert.deepEqual(sizeFit({ cpus: 4, memoryGb: 8 }, providerSizes(by.modal, "desktop"), "Modal"), { fit: { via: "range", cpus: 4, memoryGb: 8 } });
 	for (const id of ["e2b", "boxd", "freestyle", "morph", "sprites", "docker"]) {

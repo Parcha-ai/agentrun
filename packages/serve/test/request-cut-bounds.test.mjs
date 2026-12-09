@@ -100,9 +100,10 @@ test("a clean image's decodings are read as binary: a few short runs of text at 
   assert.ok(chars < 4096, `${chars} characters read from the image's decodings`);
 });
 
-test("with a held value of the shortest length (8 characters), a clean 4.9 MiB image is read for its 8-byte runs and sent as it came, at most twice the cost of a long value's cut and a second", { timeout: 120_000 }, () => {
+test("with a held value of the shortest length (8 characters), a clean 4.9 MiB image is read for its 8-byte runs and sent as it came, at most four times the cost of a long value's cut and a second", { timeout: 120_000 }, () => {
   // The floor of a binary read is the shortest held form: ~110,000 characters of 8-byte runs from a 5 MiB image's 4
-  // alignments, far under the read budget, about a second of matching; an image is never withheld for it.
+  // alignments, far under the read budget, about half a second of matching; an image is never withheld for it. A long value's
+  // cut reads almost none of them (about a quarter of a second in all), so the short one's costs about three times it.
   const data = randomBytes(Math.round(4.9 * 1024 * 1024)).toString("base64");
   const reads = decodedReads(data, undefined, 8);
   assert.ok(reads !== undefined, "under the read budget");
@@ -116,7 +117,7 @@ test("with a held value of the shortest length (8 characters), a clean 4.9 MiB i
   const long = timed(C);
   const short = timed("ns-a1b2c");
   assert.ok(long.sent === data && short.sent === data, "the image is sent as it came");
-  assert.ok(short.ms < 2 * long.ms + 1000, `cut in ${Math.round(short.ms)} ms (a long value's: ${Math.round(long.ms)} ms)`);
+  assert.ok(short.ms < 4 * long.ms + 1000, `cut in ${Math.round(short.ms)} ms (a long value's: ${Math.round(long.ms)} ms)`);
 });
 
 /** `text` cut once: what is sent, how long the cut took and how far it raised the process's peak memory. */

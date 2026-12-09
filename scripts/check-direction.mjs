@@ -87,7 +87,7 @@ export const EXCEPTIONS = [
   ['apps/console/vite.config.ts', 'packages/web', 2, ...CONSOLE_SOURCE],
   ['apps/console/vite.config.ts', 'packages/workflow-ui', 1, ...CONSOLE_VIEWS],
   ['packages/agentrun/package.json', 'packages/serve', 1, ...LAUNCHER_SERVER],
-  ['packages/agentrun/lib/start.mjs', 'packages/serve', 1, ...LAUNCHER_SERVER],
+  ['packages/agentrun/lib/serve-package.mjs', 'packages/serve', 1, ...LAUNCHER_SERVER],
 ];
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'vendor', 'fixtures', 'test', 'tests', '__tests__', 'coverage']);

@@ -64,11 +64,14 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
  *    and Composio's triggers stay refused;
  *  - the launch hook's host (the backend in front of this server) releases a firing it took and will start no run for
  *    (releaseTriggerFiring, triggers.ts release), so its trigger's room frees at once; with no launch hook the route is
- *    the route's own 422. */
+ *    the route's own 422;
+ *  - the backend that charges for its users' fal jobs on its own fal key asks the price of each (quoteFalJob, fal-quote.ts):
+ *    serve's pricer at the fal price it read, with its own token alone (never in a workspace: WORKSPACE_ROUTES leaves it
+ *    out), stores nothing and holds no fal key. */
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "createRun", "createInlineRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
-  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile",
+  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
   "getRun", "getRunUsage", "getRunTrace", "listRuns", "listAllRuns", "getTimeline",
@@ -78,11 +81,19 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
-  "listComposioToolkits", "listComposioTools",
+  "listComposioToolkits", "listComposioTools", "quoteFalJob",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
   "getWrapped",
 ]);
+
+/** The routes a connected agent learns through: an SDK agent's run (startSdkRun) and a connected CLI's prompt window
+ *  (startCliLearningRun), each compiled after it on the server's own model route, tied to no run's key. */
+const CONNECTED_LEARNING_ROUTES = ["startSdkRun", "startCliLearningRun"];
+
+/** Whether a server serves connected learning (capabilities.learning_model.kinds.connected.served): any server but an
+ *  API-only (`apiOnly`) one, which serves it only where it serves one of those routes. */
+export const servesConnectedLearning = (apiOnly: boolean): boolean => !apiOnly || CONNECTED_LEARNING_ROUTES.some((name) => API_ONLY_ROUTES.has(name));
 
 /** The trigger sources an API-only server with the launch hook turns on and fires. A schedule and a feed fire on its own
  *  clock, and its apply makes them; a webhook, made with POST /triggers in a workspace alone (apiOnlyTriggerSkipped),
@@ -270,7 +281,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
-  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "listComputers", "listRunningComputers",
+  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",

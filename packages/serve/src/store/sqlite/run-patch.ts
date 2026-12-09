@@ -7,10 +7,12 @@ import { CENSUS_UNSCANNED, endedReason, Fenced, RUNNER_STALE_MS, type AlsoRow, t
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
+import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
+import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
 /** A WHERE condition on `runs`: the run is no built-in learning run (one a kept learning names, queued with it), which no
  *  list of runs names. */
@@ -106,25 +108,24 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (ending) await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", claim.runId);
   for (const each of also) {
     switch (each.table) {
-      case "channel_posts": {
-        const post = each.row;
+      case "channel_posts":
+        await enqueueChannelPostForRun(tx, claim.runId, each.row, now);
+        break;
+      case "channel_told":
+        await recordChannelTold(tx, each.row.channel, claim.runId, each.row.marker, now);
+        break;
+      // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
+      // keeps the first). A compile spend it keeps pending (learn/ledger.ts lookBackSettledOf) is stamped with this end's
+      // epoch (the row's as this patch left it): it settles from this end's cost alone, never a later end's.
+      case "learning_proposals": {
+        const proposal = each.row.proposal as Record<string, unknown> | null | undefined;
+        const kept = proposal && typeof proposal === "object" && proposal.look_back_pending === true ? { ...proposal, look_back_epoch: Number(row.epoch) } : proposal;
         await tx.run(
-          "INSERT INTO channel_posts (id, channel, conversation, run_id, wait, moment, body, next_at, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-          post.id, post.channel, post.conversation ?? null, claim.runId, post.wait ?? null, post.moment, JSON.stringify(post.body ?? null), post.nextAt ?? now, now,
+          "INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, created_at) SELECT id, ?, agent_id, ?, ?, ? FROM runs WHERE id = ? ON CONFLICT (run_id, round) DO NOTHING",
+          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(kept ?? null), now, claim.runId,
         );
         break;
       }
-      case "channel_told":
-        await tx.run("INSERT INTO channel_told (channel, run_id, marker, at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", each.row.channel, claim.runId, each.row.marker, now);
-        break;
-      // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
-      // keeps the first).
-      case "learning_proposals":
-        await tx.run(
-          "INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, created_at) SELECT id, ?, agent_id, ?, ?, ? FROM runs WHERE id = ? ON CONFLICT (run_id, round) DO NOTHING",
-          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(each.row.proposal ?? null), now, claim.runId,
-        );
-        break;
     }
   }
   const run = runOf(row);
@@ -132,6 +133,13 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // every round its learning kept, this patch's included: an end, a later end after a follow-up and a patch of an ended
   // run's metrics each write them whole again.
   if (isFinalRunState(run.state)) await recordLedger(tx, run, now);
+  // An end written with its cost or metrics unknown for want of an answer: its repair's mark, pending, in this same commit
+  // (RunPatch.endRepair), at the ended row's epoch. A mark an earlier end of the run left is replaced.
+  if (ending && patch.endRepair) {
+    const { runner, cost, metrics, forMs } = patch.endRepair;
+    const mark = JSON.stringify(pendingEndRepairMark(run.epoch, runner, cost, metrics, now, now + forMs));
+    await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, NULL, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", endRepairKey(claim.runId), mark, now);
+  }
   return run;
 }
 
@@ -145,7 +153,10 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
   // a check's replay is its revision's check (on the key its launch names) whatever its end named; a run whose end named
   // no path is the agent's when its launch does not learn (learn/ledger.ts runEndOfLaunch).
   const body = (await readLaunch(tx, run.id).catch(() => undefined))?.body;
-  const { row, spend, settled } = record(runEndOfLaunch(run, rounds, body));
+  const { row, spend, settled, lookBack } = record(runEndOfLaunch(run, rounds, body));
+  // The newest round's compile spend its step left pending, settled by the run's cost at this end: kept on the round now,
+  // so a later end of the run (whose cost is no longer this round's) reads the figure, never the pending mark.
+  if (lookBack) await tx.run("UPDATE learning_proposals SET proposal = ? WHERE run_id = ? AND round = ?", JSON.stringify(lookBack.proposal), run.id, lookBack.round);
   // A job its round kept unknown (a request not metered yet when it answered) that the run's cost settles now: said once,
   // when no row of the run held a job's figure before (its end's, or the heal of an unknown cost after it). A write of it
   // again (a later end, a pass of the server's open) holds one already and says nothing.

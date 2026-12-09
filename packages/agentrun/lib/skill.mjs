@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SERVE_PACKAGE } from "./serve-package.mjs";
 
 const NAME = "agentrun-cli";
 const SOURCE = fileURLToPath(new URL(`../skills/${NAME}`, import.meta.url));
@@ -97,10 +98,13 @@ export const SKILL_INSTALL = {
 
 const CREATION = "agentrun-create";
 const SHA = /^[a-f0-9]{64}$/;
-const USE_CASES = ["generative-ai", "gtm", "coding", "research", "personal-automation"];
+const USE_CASES = ["coding", "media", "gtm", "productivity", "more"];
+const LEGACY_USE_CASES = ["generative-ai", "gtm", "coding", "research", "personal-automation"];
+const USE_CASE_ALIASES = { "generative-ai": "media", research: "more", "personal-automation": "productivity" };
 const CREATION_FILES = ["SKILL.md", "references/build-host.md", "references/coding-agent.md", "references/local-server.md", ...USE_CASES.map(name => `use-cases/${CREATION}-${name}/SKILL.md`)].sort();
+const LEGACY_CREATION_FILES = ["SKILL.md", "references/build-host.md", "references/coding-agent.md", "references/local-server.md", ...LEGACY_USE_CASES.map(name => `use-cases/${CREATION}-${name}/SKILL.md`)].sort();
 const digest = value => createHash("sha256").update(value).digest("hex");
-const creationSource = () => join(dirname(createRequire(import.meta.url).resolve("@parcha/agentrun-serve/package.json")), "skills", CREATION);
+const creationSource = () => join(dirname(createRequire(import.meta.url).resolve(`${SERVE_PACKAGE}/package.json`)), "skills", CREATION);
 
 /** Every file read is regular and lies below this release without following a link. */
 function regularFile(root, relative) {
@@ -120,7 +124,7 @@ function verifiedCreation(root, expected) {
   const manifest = JSON.parse(bytes.toString("utf8"));
   if (manifest.name !== CREATION || typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+$/.test(manifest.version) || !manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)) throw new Error("The creation skill manifest is invalid.");
   const paths = Object.keys(manifest.files).sort();
-  if (JSON.stringify(paths) !== JSON.stringify(CREATION_FILES)) throw new Error("The creation skill manifest has an unsupported file inventory.");
+  if (JSON.stringify(paths) !== JSON.stringify(CREATION_FILES) && !(expected && JSON.stringify(paths) === JSON.stringify(LEGACY_CREATION_FILES))) throw new Error("The creation skill manifest has an unsupported file inventory.");
   const hashes = Object.fromEntries(paths.map(path => [path, manifest.files[path]]));
   if (!Object.values(hashes).every(value => typeof value === "string" && SHA.test(value)) || !SHA.test(manifest.sha256) || digest(JSON.stringify(hashes)) !== manifest.sha256 || (expected && manifest.sha256 !== expected)) throw new Error("The creation skill manifest does not match its revision.");
   const files = new Map([["manifest.json", bytes]]);
@@ -168,16 +172,23 @@ export const SKILL_READ = {
   pathParams: [],
   summary: "Read a pinned shared creation skill from the installed package, without a server request",
   help: [
-    ["--name NAME", "agentrun-create or agentrun-create-<generative-ai|gtm|coding|research|personal-automation>"],
+    ["--name NAME", "agentrun-create or agentrun-create-<coding|media|gtm|productivity|more>"],
     ["--revision SHA", "reuse this retained common workflow revision for the task; never update it implicitly"],
     ["", "prints the common bundle version, file/bundle hashes and immutable path; keep its release for the task"],
   ],
   options: { name: { type: "string" }, revision: { type: "string" } },
   async run({ values, io, cli }) {
-    const name = values.name;
-    if (name !== CREATION && !USE_CASES.some(value => name === `${CREATION}-${value}`)) throw cli.fail(2, "--name must name the shared creation skill or one of its five use cases.");
+    let name = values.name;
+    if (name !== CREATION && ![...USE_CASES, ...LEGACY_USE_CASES].some(value => name === `${CREATION}-${value}`)) throw cli.fail(2, "--name must name the shared creation skill or one of its five use cases.");
     const { manifest, release } = pinCreation(values, cli);
-    const relative = name === CREATION ? "SKILL.md" : `use-cases/${name}/SKILL.md`;
+    let relative = name === CREATION ? "SKILL.md" : `use-cases/${name}/SKILL.md`;
+    if (!Object.hasOwn(manifest.files, relative)) {
+      const category = name.slice(CREATION.length + 1);
+      const alias = USE_CASE_ALIASES[category] ?? Object.entries(USE_CASE_ALIASES).find(([, current]) => current === category)?.[0];
+      name = `${CREATION}-${alias}`;
+      relative = `use-cases/${name}/SKILL.md`;
+      if (!alias || !Object.hasOwn(manifest.files, relative)) throw cli.fail(1, "That use-case skill is not in this pinned release.");
+    }
     io.stdout.write(`${JSON.stringify({ name, version: manifest.version, sha256: name === CREATION ? manifest.sha256 : manifest.files[relative], bundle_sha256: manifest.sha256, release, path: join(release, relative) })}\n`);
     return 0;
   },

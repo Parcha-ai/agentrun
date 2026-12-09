@@ -161,7 +161,7 @@ export function credentialInQuery(url: string | URL): string | undefined {
 }
 
 /** An MCP server's URL as every read shows it: its origin, and "/…" for a path or query, which is held as a secret (a
- *  provider may put a key in either: Zapier's /mcp/<key>/sse, a ?token= no list names). The whole URL is used only to call
+ *  provider may put a key in either: Zapier's /mcp/<key>/sse, or a token query no list names). The whole URL is used only to call
  *  the server. A body that sends this back unchanged for a saved server means its saved URL (savedOrGiven). */
 export function shownUrl(url: string): string {
   const parsed = URL.parse(url);

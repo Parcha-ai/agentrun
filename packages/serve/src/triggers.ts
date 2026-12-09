@@ -39,6 +39,7 @@ import { isTerminalStatus } from "./run-status.js";
 import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
+import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
@@ -121,7 +122,6 @@ function checkOf(text: string | undefined): { at: string; ok: boolean; message: 
   }
 }
 /** Why a message_run trigger turned itself off: the run it messages is gone. */
-const RUN_DELETED = "its run was deleted";
 /** How long a trigger keeps a conversation after its last event, and the most it keeps (its latest): past either, the
  *  conversation is forgotten, and its next event that opens starts a new run. */
 export const CONVERSATION_KEPT_MS = 30 * 86_400_000;
@@ -149,9 +149,12 @@ function talkOf(attrs: unknown): EventConversation | undefined {
  *  - opening: its opener is still due, or handed to the launch hook's host, which may still start its run;
  *  - open: its run neither failed nor was cancelled (a completed one is followed up). */
 export type ConversationState = "none" | "opening" | "open";
-export function conversationState(row: ConversationRow | undefined, opener: FiringRow | undefined, runStatus: string | null | undefined, now: number): ConversationState {
+export function conversationState(row: ConversationRow | undefined, opener: Pick<FiringRow, "state"> | undefined, runStatus: string | null | undefined, now: number): ConversationState {
   if (!row || now - row.lastAt > CONVERSATION_KEPT_MS) return "none";
-  if (row.opener !== null) return opener?.status === "due" || (opener && tookWithNoRun(opener) && opener.startBy! >= now) ? "opening" : "none";
+  if (row.opener !== null) {
+    const state = opener?.state;
+    return state?.kind === "due" || (state?.kind === "awaiting_host_start" && state.startBy >= now) ? "opening" : "none";
+  }
   return row.runId !== null && typeof runStatus === "string" && !CONVERSATION_ENDED.has(runStatus) ? "open" : "none";
 }
 
@@ -405,9 +408,6 @@ const reasonOf = (disabled: unknown): unknown => (isObject(disabled) ? disabled.
 const errorOf = (error: unknown) => ({ code: error instanceof ApiError || error instanceof HookFailed ? error.code : "internal", message: String((error as Error)?.message ?? error) });
 /** What a failed firing's reason says of its try: a launch hook's failure and its cause; nothing for the rest. */
 const failedReason = (error: unknown): string | undefined => (error instanceof HookFailed ? error.message : undefined);
-/** A firing its launch hook's host took (a 2xx) with no run yet: sent with no run, and a startBy, which only such a
- *  firing has. startBy is kept in the retry_at column: no column of its own, no migration. */
-const tookWithNoRun = (firing: FiringRow): boolean => firing.status === "sent" && firing.runId === null && firing.startBy !== null;
 /** Whether firing `firing` is one its launch hook's host released (Triggers.release). */
 const released = (firing: FiringRow): boolean => firing.status === "failed" && firing.error?.code === HOST_RELEASED;
 /** A 422 not_due on `field` (a release's `firing_id`, a host start's `trigger_firing.firing_id`) in `message`'s words,
@@ -1018,8 +1018,9 @@ export class Triggers {
       for (const trigger of due) if (!unreadable.includes(trigger)) await this.advance(trigger, now);
       // One its host's start is writing is that start's until it ends, as in arm (startHold arms again if it wrote no run).
       for (const firing of await this.store.triggers.pending()) {
-        if (firing.status === "failed") await this.notifyFailed(firing.triggerId, firing.key);
-        else if (firing.waitsOn === null && !this.driving.has(firing.key) && !this.starting.has(firing.key) && (firing.retryAt === null || firing.retryAt <= now)) void this.inTurn(firing.triggerId, firing.key);
+        const { state } = firing;
+        if (state.kind === "failed") await this.notifyFailed(firing.triggerId, firing.key);
+        else if (state.kind === "due" && state.waitsOn === null && !this.driving.has(firing.key) && !this.starting.has(firing.key) && (state.retryAt === null || state.retryAt <= now)) void this.inTurn(firing.triggerId, firing.key);
       }
       const waiting = await this.store.triggers.waiting(now);
       this.waiting = waiting.length > 0;
@@ -1703,16 +1704,17 @@ export class Triggers {
     if (!trigger) throw firingRefused("not_found", `There is no trigger ${triggerId}.`, "trigger_firing.trigger_id");
     const firing = await this.store.triggers.firing(triggerId, key);
     if (!firing) throw firingRefused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
-    const delivered = (f: FiringRow | undefined) => f?.status === "sent" && f.runId === runId && f.startBy === null;
+    const delivered = (f: FiringRow | undefined) => f?.state.kind === "delivered" && f.state.runId === runId;
     if (delivered(firing)) return { key, replayed: true };
     // A firing the host took (sent) was handed as its conversation's message, so it keeps that conversation even if the
     // owner turned conversations off since; a due one is handed by the source as it is now, as drive hands it.
     const talking = firing.status === "sent" || this.adapter(trigger.source).conversation?.(trigger.source);
     const conversation = trigger.target.kind === "start_run" && talking ? talkOf(firing.attrs)?.key : undefined;
-    const row = firing.status === "due" && conversation !== undefined ? await this.store.triggers.conversation(triggerId, conversation) : undefined;
-    const handedTo = firing.status === "sent"
-      ? firing.startBy !== null && this.clock.now() <= firing.startBy ? firing.runId : null
-      : firing.status !== "due" ? null : trigger.target.kind === "message_run" ? trigger.target.run_id : row?.opener === null ? row.runId : null;
+    const { state } = firing;
+    const row = state.kind === "due" && conversation !== undefined ? await this.store.triggers.conversation(triggerId, conversation) : undefined;
+    const handedTo = state.kind === "awaiting_host_delivery"
+      ? this.clock.now() <= state.startBy ? state.runId : null
+      : state.kind !== "due" ? null : trigger.target.kind === "message_run" ? trigger.target.run_id : row?.opener === null ? row.runId : null;
     const what = `Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}`;
     if (handedTo !== runId) throw notDue("trigger_firing.firing_id", `${what}: a message is delivered for a firing only when the launch hook handed it for run ${runId}, and within ${LAUNCH_HOOK_LATE_START_MS / 60_000} minutes of its host's answer.`);
     let skipped: string | undefined;
@@ -1738,7 +1740,7 @@ export class Triggers {
    *  conversation's event skipped in the words of `why`, a message_run's firing failed. Only while it is as it was read:
    *  still due, or still sent with the startBy read (another delivery of it, written meanwhile, cleared that). */
   private async undelivered(triggerId: string, firing: FiringRow, runId: string, conversation: string | undefined, why: string | Error): Promise<void> {
-    const from = firing.status === "sent" && firing.startBy !== null ? { from: firing.status, startByWas: firing.startBy } : { from: firing.status };
+    const from = { from: firing.status, ...("startBy" in firing.state ? { startByWas: firing.state.startBy } : {}) };
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, ...from });
     else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, from);
   }
@@ -1816,12 +1818,13 @@ export class Triggers {
     // (handMessage) and delivered with MessageCreate: it starts no run while due (being handed, on its retry, waiting).
     // Once sent it names its run, and is refused below as any settled firing.
     if (firing.status === "due" && (await this.messageEvent(trigger, firing))) return ranOr(`Firing ${key} is an event of a conversation it does not open: a message to the conversation's run, handed to the host as kind "message" and delivered with POST /runs/{run_id}/messages and trigger_firing. It starts no run.`);
-    if (tookWithNoRun(firing)) {
-      if (now > firing.startBy!) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(firing.startBy!)}).`);
-      if (firing.startBy! >= now + START_WINDOW_MS) return { firing, ...this.startHold(trigger.id, key) };
+    const { state } = firing;
+    if (state.kind === "awaiting_host_start") {
+      if (now > state.startBy) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(state.startBy)}).`);
+      if (state.startBy >= now + START_WINDOW_MS) return { firing, ...this.startHold(trigger.id, key) };
       const to = now + START_WINDOW_MS;
       const pushed = await this.store.triggers.settle(trigger.id, key, { status: "sent", reason: firing.reason, keepAttrs: true, startBy: to, from: "sent", holdsAt: now });
-      return pushed && { firing: pushed.firing, pushed: { from: firing.startBy!, to }, ...this.startHold(trigger.id, key) };
+      return pushed && { firing: pushed.firing, pushed: { from: state.startBy, to }, ...this.startHold(trigger.id, key) };
     }
     if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${minutes} minutes of its answer.`);
     // Another firing's run, or another hand or start on this server, may have taken its trigger's room since it was handed.
@@ -1838,7 +1841,7 @@ export class Triggers {
    *  it here. */
   async handedRan(triggerId: string, key: string, runId: string): Promise<boolean> {
     const firing = await this.store.triggers.firing(triggerId, key);
-    if (!firing || !(firing.status === "due" ? firing.runId === null : tookWithNoRun(firing))) return false;
+    if (!firing || !(firing.state.kind === "due" ? firing.runId === null : firing.state.kind === "awaiting_host_start")) return false;
     return this.started(triggerId, key, runId, { from: firing.status, noRun: true });
   }
 
@@ -1903,11 +1906,12 @@ export class Triggers {
     const firing = await this.store.triggers.firing(triggerId, key);
     if (!firing) throw new ApiError("not_found", `Trigger ${triggerId} has no firing ${key}.`);
     if (released(firing)) return { firing };
-    const ran = firing.status === "started" ? firing.runId : firing.status === "due" || tookWithNoRun(firing) ? (await this.deps.runOf(key))?.run_id : undefined;
+    const { state } = firing;
+    const ran = state.kind === "started" ? state.runId : state.kind === "due" || state.kind === "awaiting_host_start" ? (await this.deps.runOf(key))?.run_id : undefined;
     if (ran) return { ran };
     if (firing.status === "due") throw notDue("firing_id", `Firing ${key} is not released: it has not been handed to the launch hook's host yet.`);
-    if (!tookWithNoRun(firing)) throw notDue("firing_id", `Firing ${key} is not released: it is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}, not a firing the launch hook's host took with no run.`);
-    return { startBy: firing.startBy! };
+    if (state.kind !== "awaiting_host_start") throw notDue("firing_id", `Firing ${key} is not released: it is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}, not a firing the launch hook's host took with no run.`);
+    return { startBy: state.startBy };
   }
 
   /** A release refused for firing `key` because its run `runId` started: in words, and in `details` (RUN_STARTED and the
@@ -2032,11 +2036,12 @@ export class Triggers {
     try {
       soonest = (await this.store.triggers.soonest()) ?? Infinity;
       for (const f of await this.store.triggers.pending()) {
-        if (f.status === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
+        const { state } = f;
+        if (state.kind === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
         // A due firing not being driven: at its next try; one with none (its last write did not land, so it holds no retry
         // time) after the table's first wait, never left with no time to drive it. A waiting one is the poll's.
         // One its host's start is writing is that start's until it ends (startHold arms again then).
-        else if (!this.driving.has(f.key) && !this.starting.has(f.key) && f.waitsOn === null) soonest = Math.min(soonest, f.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
+        else if (state.kind === "due" && !this.driving.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, state.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
       }
     } catch {
       soonest = this.clock.now() + BACKOFF_MS[0];

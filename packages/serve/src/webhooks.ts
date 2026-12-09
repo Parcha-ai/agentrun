@@ -12,19 +12,28 @@
 // channel_told (channel WEBHOOK_CHANNEL). A run's moment is queued with its told row in one transaction, once, by whichever
 // server sees it; a start queues each end the store holds that the ledger does not (catchUp). A write the store refuses
 // is told to the caller (`unsaved`), which tells it again.
+//
+// The operator may set the webhook where the server starts instead (webhookFromEnv): AGENTRUN_WEBHOOK_URL with
+// AGENTRUN_WEBHOOK_SECRET, a whsec_ secret the operator makes. That URL and secret are then the webhook, held in this
+// process alone, and every message is signed with that secret. A read says so (`signing: "env"`, its secret's `source`
+// env) and never shows the secret; a PUT, a rotation and a removal are refused (409 key_set_by_server) to the token and
+// the console alike: the webhook is changed where the server starts. A webhook a PUT saved before stays in the store as
+// it was, unread, and is the webhook again once the server starts without the variables. A 410 turns the environment's
+// webhook off until the server starts again.
 import { createHash, randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
 import { ApiError, type ErrorCode, invalid } from "./errors.js";
 import { SERVER_SCOPE, sealedSettingsOverStore, type SealedSettingsOverStore, type SettingsSpec } from "./sealed-settings-store.js";
-import { answerOf, signedRequest } from "./standard-webhooks.js";
+import { answerOf, keyBytes, MIN_KEY_BYTES, SECRET_PREFIX, signedRequest } from "./standard-webhooks.js";
 import type { ChannelAttemptRow, ChannelPostRow, Store } from "./store/index.js";
 import { webhookSecretMeta } from "./trigger-secrets-shown.js";
 import type { TriggerFailed } from "./triggers.js";
 import { restartToAllow, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import { isObject, unknownFields } from "./validate.js";
 import { BODY_FIELDS } from "./body-fields.js";
+import type { ChannelOutcome } from "./store/store.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
@@ -50,6 +59,44 @@ const END_NOTICE_WINDOW_MS = 24 * 3_600_000;
 /** How many attempts the log keeps, and with them the messages they tried, for a redelivery. */
 export const ATTEMPTS_KEPT = 50;
 const MAX_URL = 2048;
+/** The webhook the operator sets where the server starts: its URL, and its whsec_ signing secret, held by the launcher
+ *  as every secret is (by name). Both, or neither. */
+export const WEBHOOK_URL_ENV = "AGENTRUN_WEBHOOK_URL";
+export const WEBHOOK_SECRET_ENV = "AGENTRUN_WEBHOOK_SECRET";
+/** The scope the environment's secret stands under in a Config: no sealed setting has it. */
+const ENV_SCOPE = "env";
+/** The environment's webhook: its URL and its signing secret. */
+export type EnvWebhook = { url: string; secret: string };
+/** Why a write of the environment's webhook is refused: it is changed where the server starts. */
+const SET_BY_ENV = `This server is started with ${WEBHOOK_URL_ENV} and ${WEBHOOK_SECRET_ENV}: its webhook is changed where the server is started, not here.`;
+/** The store setting that holds when this server first used the environment's webhook at its URL: `{ url, since }`.
+ *  A restart with the same URL keeps that time as the webhook's `updated_at`, so an end a runner wrote while the server
+ *  was down is still due (due). Never the secret. */
+const ENV_SINCE_SETTING = "webhook-out:env";
+/** What a send to the environment's webhook a 410 turned off says: only a start puts it on again. */
+const envOffWith = (reason: string) => `the webhook is off (${reason}): it is set where the server starts (${WEBHOOK_URL_ENV}), so start the server again to turn it back on`;
+/** Plain http is for the server's own machine alone (127.0.0.0/8, ::1, localhost), as the launch hook's is. */
+const loopbackHost = (hostname: string): boolean => hostname === "localhost" || hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(hostname);
+
+/** The webhook `given` sets (the URL from the environment, the secret as the server holds its own), or undefined when
+ *  neither is set. Throws, in words that never hold the secret, when one is set without the other, the URL is not an
+ *  https address of at most MAX_URL characters (http only to loopback) or holds a user or password, or the secret is not
+ *  a `whsec_` secret of MIN_KEY_BYTES or more. */
+export function webhookFromEnv(given: { url?: string | undefined; secret?: string | undefined }): EnvWebhook | undefined {
+  const url = given.url?.trim() || undefined;
+  const secret = given.secret?.trim() || undefined;
+  if (!url && !secret) return undefined;
+  if (!secret) throw new Error(`${WEBHOOK_URL_ENV} is set without ${WEBHOOK_SECRET_ENV}: the webhook signs every message it sends. Set both, or neither.`);
+  if (!url) throw new Error(`${WEBHOOK_SECRET_ENV} is set without ${WEBHOOK_URL_ENV}: the webhook needs its receiver's URL. Set both, or neither.`);
+  const parsed = url.length <= MAX_URL ? URL.parse(url) : null;
+  if (!parsed) throw new Error(`${WEBHOOK_URL_ENV} is not a URL of at most ${MAX_URL} characters: give the receiver's https address.`);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error(`${WEBHOOK_URL_ENV} is an http or https address, not ${parsed.protocol}`);
+  if (parsed.protocol === "http:" && !loopbackHost(parsed.hostname)) throw new Error(`${WEBHOOK_URL_ENV} is http to ${parsed.hostname}: a webhook off this machine is https. Plain http is for 127.0.0.0/8, ::1 or localhost alone.`);
+  if (parsed.username || parsed.password) throw new Error(`${WEBHOOK_URL_ENV} holds no user or password: the receiver checks the signature.`);
+  if (!secret.startsWith(SECRET_PREFIX)) throw new Error(`${WEBHOOK_SECRET_ENV} is a Standard Webhooks secret: ${SECRET_PREFIX} and its key in base64.`);
+  if (keyBytes(secret) < MIN_KEY_BYTES) throw new Error(`${WEBHOOK_SECRET_ENV}'s key is shorter than ${MIN_KEY_BYTES} bytes: make one of 32 random bytes.`);
+  return { url: parsed.href, secret };
+}
 /** The secret's one field in trigger_settings: minted here, never given. */
 const SECRET_FIELD = "secret";
 /** Where its secret is kept in trigger_settings (adapter WEBHOOK_CHANNEL): the server's one scope, one minted field. */
@@ -100,7 +147,7 @@ export function shownUrl(url: string): string {
  *  address a name resolves to (the system resolver by default); `storeRetryMs`, the wait before a try the store failed is
  *  tried again (STORE_RETRY_MS by default); `timeoutMs`, the bound on one try (TIMEOUT_MS by default), under the claim a
  *  try holds its message by (CLAIM_MS), so no try outlives its claim. */
-export type WebhooksOptions = { retryMs?: readonly number[]; privateTargets?: boolean; lookup?: (host: string) => Promise<string[]>; storeRetryMs?: number; timeoutMs?: number };
+export type WebhooksOptions = { retryMs?: readonly number[]; privateTargets?: boolean; lookup?: (host: string) => Promise<string[]>; storeRetryMs?: number; timeoutMs?: number; fromEnv?: EnvWebhook };
 /** How soon a try the store failed (its read or its claim threw) is tried again. */
 const STORE_RETRY_MS = 5_000;
 /** The least wait before a queued message whose claim was refused is tried again. */
@@ -130,8 +177,9 @@ type Config = { url: string; secret_at: string; secret_scope: string; updated_at
  *  end is no longer due. */
 type Noticed = { ended?: string; waits?: string[] };
 export type Attempt = { webhook_id: string; type: MessageType; at: string; status_code: number | null; latency_ms: number; error: string | null; retry_at: string | null; redelivery: boolean };
-/** Whether the secret signs here: sealed, or not, for a seal key it does not open under (or damaged). */
-type Signing = "sealed" | "unreadable";
+/** Whether the secret signs here: sealed, or not, for a seal key it does not open under (or damaged); or the secret the
+ *  server was started with (env). */
+type Signing = "sealed" | "unreadable" | "env";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -216,6 +264,8 @@ export class Webhooks {
   private readonly lookup: (host: string) => Promise<string[]>;
   private readonly storeRetryMs: number;
   private readonly timeoutMs: number;
+  /** The webhook the server was started with (webhookFromEnv): the webhook while it is set, never written to the store. */
+  private readonly fromEnv?: EnvWebhook;
 
   /** `key` is the server's seal key; `say` takes a log line's fields. */
   constructor(
@@ -234,6 +284,18 @@ export class Webhooks {
     this.storeRetryMs = options.storeRetryMs ?? STORE_RETRY_MS;
     this.privateTargets = options.privateTargets ?? false;
     this.lookup = options.lookup ?? (async (host) => (await dns.lookup(host, { all: true })).map((a) => a.address));
+    if (options.fromEnv) this.fromEnv = options.fromEnv;
+  }
+
+  /** Whether the webhook is the one the server was started with: a PUT, a rotation and a removal are refused. */
+  setByEnv(): boolean {
+    return this.fromEnv !== undefined;
+  }
+
+  /** Refuses a write of the webhook while the server was started with one (409 key_set_by_server), naming the variables
+   *  and never their values. */
+  refuseIfSetByEnv(): void {
+    if (this.fromEnv) throw new ApiError("key_set_by_server", SET_BY_ENV, { details: { fields: [WEBHOOK_URL_ENV, WEBHOOK_SECRET_ENV] } });
   }
 
   /** Reads the saved secrets alone (signingSecrets), writing nothing and sending nothing: a share host's start, which
@@ -246,12 +308,19 @@ export class Webhooks {
    *  at its next try's time; a test send is tried once, so one left queued failed. Awaited once at start. */
   async load(): Promise<void> {
     await this.secrets.load();
-    const kept = await this.store.settings.get(this.outbound.setting);
-    this.config = isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
-    // A secret no setting names (one made by a PUT whose setting never landed, or the one a later PUT replaced and could not
-    // remove) signs nothing: it goes, retired, still cut from what runs say.
-    for (const scope of this.secrets.scopes()) {
-      if (scope !== this.config?.secret_scope) await this.secrets.remove(scope).catch((error: Error) => this.say({ condition: "secret_unremoved", error: error.message, level: "error" }));
+    if (this.fromEnv) {
+      // The environment's webhook: the saved one (its setting and its secret) is left as it was, unread. Its cutoff is
+      // when this server first used it at this URL, kept across restarts, so a restart loses no end written meanwhile.
+      const since = await this.envSince(this.fromEnv.url);
+      this.config = { url: this.fromEnv.url, secret_at: since, secret_scope: ENV_SCOPE, updated_at: since };
+    } else {
+      const kept = await this.store.settings.get(this.outbound.setting);
+      this.config = isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
+      // A secret no setting names (one made by a PUT whose setting never landed, or the one a later PUT replaced and could
+      // not remove) signs nothing: it goes, retired, still cut from what runs say.
+      for (const scope of this.secrets.scopes()) {
+        if (scope !== this.config?.secret_scope) await this.secrets.remove(scope).catch((error: Error) => this.say({ condition: "secret_unremoved", error: error.message, level: "error" }));
+      }
     }
     for (const row of await this.store.channels.told(this.outbound.channel)) {
       const noticed = this.notices.get(row.runId) ?? {};
@@ -267,6 +336,21 @@ export class Webhooks {
     }
   }
 
+  /** When this server first used the environment's webhook at `url`: the time the store keeps for that URL, else now,
+   *  kept for the next start. A store that does not read or keep it gives now, and the start goes on. */
+  private async envSince(url: string): Promise<string> {
+    const now = new Date().toISOString();
+    try {
+      const kept = await this.store.settings.get(ENV_SINCE_SETTING);
+      if (isObject(kept) && kept.url === url && typeof kept.since === "string" && Number.isFinite(Date.parse(kept.since))) return kept.since;
+      await this.store.settings.put(ENV_SINCE_SETTING, { url, since: now });
+      await this.store.flush();
+    } catch (error) {
+      this.say({ condition: "webhook_env_since_unkept", error: (error as Error).message, level: "warn" });
+    }
+    return now;
+  }
+
   /** Where the page is, for each notice's link to its run. */
   attach(base: string): void {
     this.base = base.replace(/\/+$/, "");
@@ -275,7 +359,7 @@ export class Webhooks {
   /** The secret, and each one this webhook held before (removed by a DELETE, or replaced: kept retired in the store), for
    *  the server's list of its own secrets (server-secrets.ts): a run that echoes an old one is cut all the same. */
   signingSecrets(): string[] {
-    return this.secrets.values();
+    return this.fromEnv ? [...this.secrets.values(), this.fromEnv.secret] : this.secrets.values();
   }
 
   /** GET: the URL, whether the secret signs here, and why the webhook is off, if it is; its secret's metadata, never the
@@ -283,7 +367,8 @@ export class Webhooks {
   view() {
     const config = this.config;
     if (!config) return { configured: false as const, secret: webhookSecretMeta(false, null) };
-    return { configured: true as const, url: shownUrl(config.url), signing: this.signing(), secret: webhookSecretMeta(true, config.secret_at), disabled: config.disabled ?? null, updated_at: config.updated_at };
+    const secret = this.fromEnv ? webhookSecretMeta(true, null, "env") : webhookSecretMeta(true, config.secret_at);
+    return { configured: true as const, url: shownUrl(config.url), signing: this.signing(), secret, disabled: config.disabled ?? null, updated_at: config.updated_at };
   }
 
   /** PUT: the URL, and the webhook on again. The first makes the secret and answers it, once, and so does one that changes
@@ -291,6 +376,7 @@ export class Webhooks {
    *  receiver. One that keeps the URL keeps the secret. A URL on a private network or this machine is refused (unless the
    *  operator allows it), by name or by any address its name resolves to; each try checks again (tryOnce). */
   async save(body: Record<string, unknown>): Promise<{ created: boolean; view: ReturnType<Webhooks["view"]>; secret?: string }> {
+    this.refuseIfSetByEnv();
     const issues = unknownFields(body, BODY_FIELDS.saveWebhook);
     const url = typeof body.url === "string" && body.url.length <= MAX_URL ? URL.parse(body.url) : null;
     if (body.url === undefined) issues.push({ field: "url", reason: "missing", message: "url is the http or https address to POST each message to" });
@@ -332,6 +418,7 @@ export class Webhooks {
    *  does, the new secret is sealed under a scope of its own before the setting that names it is written, and a write
    *  that fails leaves the old secret signing, after a restart too. */
   rotate(): Promise<{ view: ReturnType<Webhooks["view"]>; secret: string }> {
+    this.refuseIfSetByEnv();
     return this.change(async () => {
       const was = this.config;
       if (!was) throw new ApiError("not_found", "no webhook is set: PUT /v2/settings/webhook sets one");
@@ -358,6 +445,7 @@ export class Webhooks {
    *  every secret of the webhook, on every DELETE (none once gone), so a removal of a secret that failed is finished by
    *  the next DELETE, and whatever fails, nothing of the removed webhook is left to send, to it or to a later one. */
   remove(): Promise<void> {
+    this.refuseIfSetByEnv();
     return this.change(async () => {
       if (this.config) {
         this.removing = true;
@@ -587,11 +675,14 @@ export class Webhooks {
   }
 
   private signing(): Signing {
+    if (this.fromEnv) return "env";
     return this.signingSecret() !== undefined ? "sealed" : "unreadable";
   }
 
-  /** The secret the webhook's setting names, opened here; undefined when none is set, or it does not open here. */
+  /** The secret the webhook's setting names, opened here (the environment's, for the environment's webhook); undefined
+   *  when none is set, or it does not open here. */
   private signingSecret(config: Config | undefined = this.config): string | undefined {
+    if (config && this.fromEnv && config.secret_scope === ENV_SCOPE) return this.fromEnv.secret;
     return config ? this.secrets.get(config.secret_scope, this.outbound.field) : undefined;
   }
 
@@ -601,6 +692,11 @@ export class Webhooks {
 
   /** The setting written, then held here: a write the store refuses throws, and what was held stays held. */
   protected async write(config: Config): Promise<void> {
+    // The environment's webhook is never written: a 410 turns it off in this process, until the server starts again.
+    if (this.fromEnv) {
+      this.config = config;
+      return;
+    }
     await this.store.settings.put(this.outbound.setting, config);
     // Durable before the PUT (or the 410 that turns it off) answers, as the store's other confirmed writes are.
     await this.store.flush();
@@ -767,7 +863,7 @@ export class Webhooks {
     // off, and the 410 is then a failure like any other.
     const standing = this.config;
     const gone = goneBy !== undefined && config !== undefined && standing !== undefined && standing.url === config.url && standing.updated_at === config.updated_at && !standing.disabled;
-    let to: { state: ChannelPostRow["state"]; attempts?: number; nextAt?: number; reason?: string | null } | undefined;
+    let to: ChannelOutcome | undefined;
     let delay: number | undefined;
     if (attempts === undefined) {
       if (!failure) to = { state: "sent", reason: null };
@@ -809,7 +905,7 @@ export class Webhooks {
    *  stands, whatever the message's state, since it is the receiver's answer. The 410 is checked again against the webhook
    *  as it stands now: one whose write landed late (resettle), after a PUT set another URL or a DELETE removed it, was the
    *  old URL's, and turns nothing off. */
-  private async afterSettle(id: string, written: boolean, to: { state: ChannelPostRow["state"]; nextAt?: number } | undefined, delay: number | undefined, attempt: Attempt, attempts: number | undefined, failure: string | undefined, gone: Gone | undefined, standing: Config | undefined): Promise<void> {
+  private async afterSettle(id: string, written: boolean, to: ChannelOutcome | undefined, delay: number | undefined, attempt: Attempt, attempts: number | undefined, failure: string | undefined, gone: Gone | undefined, standing: Config | undefined): Promise<void> {
     if (!written) {
       attempt.retry_at = null;
       if (to) this.say({ condition: "attempt_superseded", webhook_id: id, state: to.state });
@@ -890,7 +986,7 @@ export class Webhooks {
   private need(): Config {
     const config = this.config;
     if (!config) throw new ApiError("not_found", this.outbound.words.unset);
-    if (config.disabled) throw new ApiError(this.outbound.offCode, this.outbound.words.offWith(config.disabled.reason));
+    if (config.disabled) throw new ApiError(this.outbound.offCode, this.fromEnv ? envOffWith(config.disabled.reason) : this.outbound.words.offWith(config.disabled.reason));
     return config;
   }
 }

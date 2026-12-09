@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { CREDENTIAL_FAMILIES, couldHoldCredential, credentialMatches } from './credential-shapes.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -9,13 +10,6 @@ const forbidden = [
   ['machine_path', MACHINE_PATH],
   // No leading host group: it made the scan quadratic on a long run of host characters, and only the match's presence is used.
   ['internal_domain', /(?:code\.run|northflank\.com|ts\.net)\b/i],
-  ['private_key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
-  ['provider_secret', /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/],
-  ['aws_access_key', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
-  ['credential_url', /https?:\/\/[^\s/:]+:[^\s/@]+@/],
-  ['bearer_secret', /\bBearer\s+[A-Za-z0-9._-]{24,}/],
-  ['literal_credential', /(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?\s*[=:]\s*['"][^'"\n]{8,}['"]/i],
 ];
 // Northflank's domain counts as an internal domain: an address under it names a hosted deployment. Northflank is also a
 // computer vendor, so each {path, url} pair below is reviewed in its file alone: the provider scorecard cites
@@ -29,7 +23,17 @@ const vendorCitations = [
     .map(file => ({ path: `packages/computer/${file}`, url: northflankPublic })),
 ];
 
-export function scanSourceContent(path, content) {
+// These files exist to exercise an exact credential shape. The exact path, family and line digest make any change
+// to the reviewed fixture a new finding instead of exempting a directory or kind of test.
+const credentialFixtures = new Map([
+  [['packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt', 'google-api-key', '6e77b41df2a619bdc87e832397387c1b794c540f92f0ab4e946a882b8daed384'].join('\0'), 'Known-shape boundary negative fixture.'],
+  [['packages/serve/test/fixtures/scrub-negatives/code.txt', 'url-credential', '166d8142c81e0804fe2666ee6a2631a3371970be9c7e29d69b8725d7a79837bc'].join('\0'), 'Variable-reference negative fixture.'],
+  [['packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt', 'url-credential', '11cb880c4fa3d2789683b04d0571c7f579eb9f9a628dd8e9d9a248fcf124e3ef'].join('\0'), 'Variable-reference negative fixture.'],
+  [['packages/serve/test/fixtures/composio-webhook-vector.json', 'webhook-secret', 'dc2b62c03b762e1c8834d4cd411e3d41e3c346109595852f1eff8ef3c5cbb531'].join('\0'), 'Fixed webhook signature vector.'],
+  [['packages/serve/test/fixtures/scrub-negatives/GRAY.md', 'slack-token', 'a7214123672297ed0abe76c53410f934eec32df96258e33badbefc541dd0477e'].join('\0'), 'Gray credential-shape fixture.'],
+]);
+
+export function scanSourceContent(path, content, families = CREDENTIAL_FAMILIES) {
   const findings = [], reviewed = [];
   const lines = content.split('\n');
   for (let index = 0; index < lines.length; index++) {
@@ -40,13 +44,27 @@ export function scanSourceContent(path, content) {
       const matches = new Set([...line.matchAll(expression), ...(decoded === line ? [] : decoded.matchAll(expression))].map(match => match[0]));
       for (const matched of matches) {
         const proof = { path, line: index + 1, rule, lineSha256: sha256(line) };
-        // Public examples/tests may use explicit fake credentials, never plausible secrets.
-        const fakeCredential = rule === 'literal_credential' && /^(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?\s*[=:]\s*['"](?:fake-test-key|fake|test-key|example|your-key|YOUR_[A-Z_]+|not-a-secret)['"]$/i.test(matched);
         const citations = vendorCitations.filter(pair => pair.path === path);
         const docsCitation = rule === 'internal_domain' && citations.length > 0 &&
           ![line, decoded].some(text => citations.reduce((rest, pair) => rest.replaceAll(pair.url, ''), text).toLowerCase().includes(matched.toLowerCase()));
-        if (fakeCredential) reviewed.push({ ...proof, reason: 'Explicit fake/example credential literal.' });
-        else if (docsCitation) reviewed.push({ ...proof, reason: 'public vendor documentation citation' });
+        if (docsCitation) reviewed.push({ ...proof, reason: 'public vendor documentation citation' });
+        else findings.push(proof);
+      }
+    }
+    const seen = new Set();
+    for (const text of decoded === line ? [line] : [line, decoded]) {
+      if (!couldHoldCredential(text)) continue;
+      for (const match of credentialMatches(text, families, 'source')) {
+        const matched = text.slice(match.start, match.end);
+        const key = `${match.id}\0${matched}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const proof = { path, line: index + 1, rule: match.id, lineSha256: sha256(line) };
+        const reviewedFixture = credentialFixtures.get(`${path}\0${match.id}\0${proof.lineSha256}`);
+        // Public examples/tests may use explicit fake credentials, never plausible secrets.
+        const fakeCredential = match.id === 'quoted-credential-assignment' && /^(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?\s*[=:]\s*['"](?:fake-test-key|fake|test-key|example|your-key|YOUR_[A-Z_]+|not-a-secret)['"]$/i.test(matched);
+        if (reviewedFixture) reviewed.push({ ...proof, reason: reviewedFixture });
+        else if (fakeCredential) reviewed.push({ ...proof, reason: 'Explicit fake/example credential literal.' });
         else findings.push(proof);
       }
     }
@@ -58,14 +76,11 @@ const forbid = [
   // The one machine-path rule, shared with export-source.mjs (machine-path.mjs says what it takes and what it leaves).
   ['machine-specific path', MACHINE_PATH],
   ['private service endpoint', /https?:\/\/(?:localhost\b|127\.\d+\.\d+\.\d+\b|10\.\d+\.\d+\.\d+\b|192\.168\.\d+\.\d+\b|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b|169\.254\.\d+\.\d+\b|[a-z0-9.-]+\.(?:internal|local|localhost)\b)/i],
-  ['embedded credential value', /\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*["'][A-Za-z0-9_./+=-]{24,}["']/i],
-  ['private key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
-  ['GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
-  ['provider secret', /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/],
-  ['credential URL', /https?:\/\/[^\s/:]+:[^\s/@]+@/],
 ];
 
-export function assertArchiveContent(scanned, name) {
+export function assertArchiveContent(scanned, name, families = CREDENTIAL_FAMILIES) {
   const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
   for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${name}; content omitted`);
+  const family = credentialMatches(scanned, families, 'archive')[0] ?? (scannedDecoded === scanned ? undefined : credentialMatches(scannedDecoded, families, 'archive')[0]);
+  assert.ok(!family, `${family?.id} found in ${name}; content omitted`);
 }

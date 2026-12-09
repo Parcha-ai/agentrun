@@ -1,16 +1,16 @@
 {
   "name": "agentrun-create",
-  "version": "1.2.5",
-  "sha256": "7dec08198de88bfca669f8dff0ca9ae558aed020afd7954642dd65bc513fb48b",
+  "version": "2.1.1",
+  "sha256": "b6ba61d93a3d62738d514ff0594e9826f5947939d3d2f93ea8559605c2a8b1ac",
   "files": {
-    "SKILL.md": "97842a6c25b374c8116490ae3fb98ae05ac8b61327f8aa140cbcf6dc8f4ebd4c",
-    "references/build-host.md": "ba0296618f4c0c056b8476c7f67645008c2dc591a9066c14c46e1182c5e5db38",
-    "references/coding-agent.md": "a5558e75ddcbf9c74265ed36c7c86a2dd86fe901cc42c4efc6c8597e76a656cc",
-    "references/local-server.md": "28001f2d75e787c6d4934b145e41d4d8895e277a857af55f43a2b3dcfab2d82d",
-    "use-cases/agentrun-create-coding/SKILL.md": "e38763283b4811a2b724043befbb5a36d550bf66c1b06f5b0ecce6cae8a1d1cb",
-    "use-cases/agentrun-create-generative-ai/SKILL.md": "7fae88075c522d202e94843aa671cee5cdfbacead52e87ab1ebe786ea4b3d2ea",
-    "use-cases/agentrun-create-gtm/SKILL.md": "ba0b2272f6c534c982f060598b933c81695acfd27c8c378eeb0ae9be9b487682",
-    "use-cases/agentrun-create-personal-automation/SKILL.md": "20d5302f8a680a45eccf70c9bde7011cd11ec5b098a5f7c9f3d66fe0a2110f10",
-    "use-cases/agentrun-create-research/SKILL.md": "7f725794ff96c2b270984806f9bceb96d77b6db5569e9b68d4dcb4f329d8e1bc"
+    "SKILL.md": "987a3d838526d6f7ae944f3fef1f58ba2768ce5d7f821540a58f4e2052eb1b36",
+    "references/build-host.md": "ab6f57033bd76fa0353ba6e2718f2bda068d4302354a42f3d50ebc6b962817a8",
+    "references/coding-agent.md": "6ac14ab7cfed5e38215e8587a5b30e431da81d39e5f5ee3703fda220dbae791f",
+    "references/local-server.md": "f0f959f34b4bf9140864049ae8fab830a8c0ada87a06b77c5c85c4fc7e55100b",
+    "use-cases/agentrun-create-coding/SKILL.md": "0885b4eadc2e797d31b429785d5b0a4f5b9c9f5946a25aef1e9671afb34be11b",
+    "use-cases/agentrun-create-gtm/SKILL.md": "40135fa5aa42760d3abf365ac7e3bb31197dddbbec37a144b195e3d0506fc420",
+    "use-cases/agentrun-create-media/SKILL.md": "8a04ab9d846f6a0a924fccddee38e7f3c494c148351b65529fe20dfea14306c8",
+    "use-cases/agentrun-create-more/SKILL.md": "114e7a85b93bddbe3b240b26b624f956e5b331e96bcfd0817420928fb65b003b",
+    "use-cases/agentrun-create-productivity/SKILL.md": "9cf68e53d9bc998fb0e2081c403bb110760fa711150653bc8d7a639d0768477b"
   }
 }

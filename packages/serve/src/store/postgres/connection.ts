@@ -104,6 +104,28 @@ const ROLLBACK_ANSWER_MS = 2_000;
  *  connection gone silent has failed before the next tick, which renews on a fresh connection instead of being skipped
  *  (STORE_CONNECT_TIMEOUT_MS). As long as fits: a renewMany of many claims on a loaded database still lands. */
 export const LEASE_DEADLINE_MS = 8_000;
+/** How far past its time a wall-clock bound may fire and still be on time (wallBound): a timer on a loop that is not held
+ *  fires within a few ms. */
+const LATE_FIRE_MS = 100;
+
+/** Calls `expire` once `ms` of wall time have passed, as a plain timer does; but a timer that fires late (this process's
+ *  event loop held past its time) expires one turn of I/O later, so an answer that came while the loop was held is read
+ *  first. Node runs due timers before it reads its sockets: without the turn, an answer the database sent in time would
+ *  be thrown away for the hold, and a renew it took called failed. */
+export function wallBound(ms: number, expire: () => void): { clear(): void } {
+  const due = performance.now() + ms;
+  let turn: NodeJS.Immediate | undefined;
+  const wall = setTimeout(() => {
+    if (performance.now() - due > LATE_FIRE_MS) turn = setImmediate(expire);
+    else expire();
+  }, ms);
+  return {
+    clear: () => {
+      clearTimeout(wall);
+      if (turn !== undefined) clearImmediate(turn);
+    },
+  };
+}
 /** How long the database lets a transaction sit idle, past its own deadline, before ending its session: a client that
  *  vanished mid-transaction (a partition: no FIN reached the database) holds its row locks no longer than this. */
 const IDLE_IN_TRANSACTION_SLACK_MS = 5_000;
@@ -122,16 +144,33 @@ export class Unanswered extends Error {
   }
 }
 
-/** `query`'s answer, or Unanswered past `ms`. */
-async function answered<T>(query: Promise<T>, ms: number, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
+/** The least wall-clock ceiling on a statement's or commit's answer bounded by the time this process could run
+ *  (answerCeiling): above a 10 s hold of the event loop, so a commit sent near its deadline, bounded by
+ *  COMMIT_FLOOR_MS alone, is not refused for one. */
+export const ANSWER_CEILING_MS = 12_000;
+
+/** The wall-clock ceiling on an answer bounded by `ms` of the time this process could run: GETTING_CEILING times `ms`,
+ *  never under ANSWER_CEILING_MS. */
+const answerCeiling = (ms: number): number => Math.max(ms * GETTING_CEILING, ANSWER_CEILING_MS);
+
+/** `query`'s answer, or Unanswered past `ms`. With `ceilingMs`, `ms` is of the time this process could run, and the
+ *  bound also ends at `ceilingMs` of wall-clock time (gettingDeadline): an answer that came while other work held the
+ *  event loop was waiting in the socket, and a timer due during the hold would fire before it is read. Without it, `ms`
+ *  is the wall clock's (a lease's commit, the owner lock's asks, a rollback nothing waits on). */
+export async function answered<T>(query: Promise<T>, ms: number, what: string, ceilingMs?: number): Promise<T> {
+  let timer: { clear(): void } | undefined;
   query.catch(() => undefined);
   try {
     return await Promise.race([query, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Unanswered(what, ms)), ms);
+      const expire = () => reject(new Unanswered(what, ms));
+      if (ceilingMs !== undefined) timer = gettingDeadline(ms, expire, ceilingMs);
+      else {
+        const wall = setTimeout(expire, ms);
+        timer = { clear: () => clearTimeout(wall) };
+      }
     })]);
   } finally {
-    clearTimeout(timer);
+    timer?.clear();
   }
 }
 
@@ -202,10 +241,10 @@ const OWNER_ASK_MS = 5_000;
  *  wall time, above the longest hold seen in prod (8.4 s, 12-04). */
 export const GETTING_CEILING = 3;
 
-/** The bound on getting a connection: `expire` once `ms` of the time this process could run have passed
- *  (runnableDeadline), or GETTING_CEILING times `ms` of wall-clock time, whichever comes first; once. `clear()` stops
- *  both. */
-function gettingDeadline(ms: number, expire: () => void): { clear(): void } {
+/** The bound on getting a connection (and on an answer, `answered`): `expire` once `ms` of the time this process could
+ *  run have passed (runnableDeadline), or `ceilingMs` of wall-clock time (GETTING_CEILING times `ms` by default),
+ *  whichever comes first; once. `clear()` stops both. */
+function gettingDeadline(ms: number, expire: () => void, ceilingMs = ms * GETTING_CEILING): { clear(): void } {
   let done = false;
   const once = () => {
     if (done) return;
@@ -214,7 +253,7 @@ function gettingDeadline(ms: number, expire: () => void): { clear(): void } {
     expire();
   };
   const runnable = runnableDeadline(ms, once);
-  const ceiling = setTimeout(once, ms * GETTING_CEILING);
+  const ceiling = setTimeout(once, ceilingMs);
   const clear = () => {
     runnable.clear();
     clearTimeout(ceiling);
@@ -745,7 +784,9 @@ export class PgConnection implements StoreConnection {
 
   /** One statement on its own (autocommit) on a client of the pool, bounded past both a transaction's deadline and the
    *  busy wait (lock_timeout), so a statement waiting on a lock gets the database's StoreBusy first: unanswered past it,
-   *  its client is let go (destroyed) and the call is Unanswered. */
+   *  its client is let go (destroyed) and the call is Unanswered. The bound is of the time this process could run, as a
+   *  transaction's deadline is, under a wall-clock ceiling (answered): a statement answered while other work held the
+   *  event loop is read once the hold ends. */
   #single(statement: Statement, pool: pg.Pool = this.#pool): Promise<StatementResult> {
     return this.#call(async () => {
       let client: pg.PoolClient;
@@ -755,13 +796,60 @@ export class PgConnection implements StoreConnection {
         throw typed(error);
       }
       try {
-        const result = await answered(step(client, statement, (index) => this.#columnsOf(index, client)), Math.max(DEFAULT_TRANSACTION_DEADLINE_MS, this.#busyTimeoutMs) + 2_000, "a statement");
+        const bound = Math.max(DEFAULT_TRANSACTION_DEADLINE_MS, this.#busyTimeoutMs) + 2_000;
+        const result = await answered(step(client, statement, (index) => this.#columnsOf(index, client)), bound, "a statement", answerCeiling(bound));
         client.release();
         return result;
       } catch (error) {
         // A statement's own failure leaves its client fine; a silent one is destroyed.
         client.release(error instanceof Unanswered ? error : undefined);
         throw error;
+      }
+    });
+  }
+
+  /** `statements`, each on its own (autocommit), in order, on the lease connection (TransactionOptions.lease's), all of
+   *  them bounded by the wall clock from the call (`deadlineMs`, at most LEASE_DEADLINE_MS): a claim renew in one round
+   *  trip for each chunk of claims. Once sent, a statement lands in the database whatever this process does next, so a
+   *  hold of the event loop after it costs it nothing while its answer came within the bound (wallBound reads an arrived
+   *  answer before it expires). Past the bound it is StoreDeadline and the client is let go (destroyed); whether the
+   *  statement in flight landed is then unknown, and the caller takes the whole call as not renewed. */
+  async leaseAll<T extends object>(statements: readonly { readonly sql: string; readonly params: readonly SqliteValue[] }[], deadlineMs: number = LEASE_DEADLINE_MS): Promise<T[][]> {
+    const ms = Math.min(deadlineMs, LEASE_DEADLINE_MS);
+    return this.#call(async () => {
+      let expired = false;
+      let bound: { clear(): void } | undefined;
+      const deadline = new Promise<never>((_, reject) => {
+        bound = wallBound(ms, () => {
+          expired = true;
+          reject(new StoreDeadline(ms));
+        });
+      });
+      deadline.catch(() => undefined);
+      try {
+        const connecting = this.#leasePool.connect();
+        let client: pg.PoolClient;
+        try {
+          client = await Promise.race([connecting, deadline]);
+        } catch (error) {
+          if (expired) connecting.then((unused) => unused.release(), () => undefined);
+          throw error instanceof StoreDeadline ? error : typed(error);
+        }
+        try {
+          const answers: T[][] = [];
+          for (const { sql, params } of statements) {
+            const result = await Promise.race([step(client, { sql, params: [...params] }, (index) => this.#columnsOf(index, client)), deadline]);
+            answers.push(result.rows as T[]);
+          }
+          client.release();
+          return answers;
+        } catch (error) {
+          // A statement's own failure leaves its client fine; one past the bound may be silent, and is destroyed.
+          client.release(expired ? (error as Error) : undefined);
+          throw error;
+        }
+      } finally {
+        bound?.clear();
       }
     });
   }
@@ -945,8 +1033,8 @@ export class PgConnection implements StoreConnection {
       const deadline = new Promise<never>((_, reject) => {
         const expire = () => reject(new StoreDeadline(deadlineMs));
         if (fromCall) {
-          const wall = setTimeout(expire, ms);
-          timer = { clear: () => clearTimeout(wall), held: () => 0 };
+          const wall = wallBound(ms, expire);
+          timer = { clear: () => wall.clear(), held: () => 0 };
         } else timer = runnableDeadline(ms, expire);
       });
       deadline.catch(() => undefined);
@@ -1007,8 +1095,12 @@ export class PgConnection implements StoreConnection {
         // Behind the statements sent with Tx.later and not yet answered (pipelined: one round trip for them and it). In a
         // transaction block a statement that failed aborts it, and the COMMIT behind it answers ROLLBACK: nothing landed,
         // and the transaction rejects with that statement's own error.
+        // Bounded as its transaction's deadline is: of the time this process could run from its begin, under a wall-clock
+        // ceiling (answered), so a hold of the event loop after the COMMIT is sent is never counted against it (the answer
+        // waits in the socket while the loop is held); of the wall clock's from its call.
         const commitMs = Math.max(COMMIT_FLOOR_MS, deadlineAt + (timer?.held() ?? 0) - performance.now());
-        const commit = answered(client.query("COMMIT"), commitMs, "its commit");
+        const ceilingMs = fromCall ? undefined : answerCeiling(commitMs);
+        const commit = answered(client.query("COMMIT"), commitMs, "its commit", ceilingMs);
         commit.catch(() => undefined);
         // Answered in order, so the statements ahead of the COMMIT have their answers once it has (their settling may lag
         // by a few ticks, so it is still waited for). A COMMIT that fails first (unanswered within its bound, a connection
@@ -1018,7 +1110,7 @@ export class PgConnection implements StoreConnection {
         // past it the client is let go (Unanswered), never waited on with nothing left to end the wait.
         if (laters.size > 0) {
           const settled = Promise.allSettled([...laters]);
-          await Promise.race([settled, commit.then(() => answered(settled, commitMs, "a statement sent before its commit"), () => undefined)]);
+          await Promise.race([settled, commit.then(() => answered(settled, commitMs, "a statement sent before its commit", ceilingMs), () => undefined)]);
         }
         const committed = await commit;
         if (broken) throw broken;
