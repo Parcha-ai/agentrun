@@ -29,7 +29,16 @@ agentrun api GET '/tools/catalog?source=composio&q=slack'
 
 `source` takes a comma list of `builtin`, `monid`, `fal` and `composio`, and `q` searches; `limit` (1 to 100) and
 `cursor` page through it. A Composio entry says whether the person's own account is `connected`, and points at the
-connect route of step 3 when it is not. A Monid entry may carry its price; the others carry none, and say why.
+connect route of step 3 when it is not. A Monid endpoint and a fal model carry their price where one is published; the
+others carry none, and say why. A fal model's entry grants `fal`, and its `setting` names where its model id goes
+(`tool_settings.fal.models`).
+
+To find a fal model by name, search the catalogue with `source=fal&q=<words>`, or, on any server,
+`agentrun local list-fal-models --q '<words>'` (`--category` narrows it, such as `text-to-image`), which lists the
+models this server can price. A run can search too: the `fal` tool's `{ "search": "<words>" }` call lists the same
+models, makes no job and charges nothing. Search before you tell the person a model is not available. On the model
+gateway, as on AgentRun Cloud, a run's `fal` tool makes a job of any model a search finds; on a server's own fal key,
+only the models the agent's `tool_settings.fal.models` names.
 
 Each source has its own state under `sources`. A source still loading, or one that could not be read, carries
 `retry_after_s`: read the catalogue again after that many seconds, not sooner, before you conclude a tool is missing.
@@ -89,8 +98,10 @@ Cloud the stored id can differ from the `id` you picked (it carries the workspac
 Add `harness`, `model` and `computer` as the person chose them. Each entry of `tools` is a grant string:
 
 - a built-in tool by its name in `capabilities.tools`. `codemode`, `tools_search` and `tools_call` are not granted: they
-  are host tools every run gets unless Settings, Tools denies them, and each tool call a script makes through them is
-  checked and billed exactly as a direct call;
+  are host tools Settings, Tools allows or denies, and each tool call made through them is checked and billed exactly
+  as a direct call. A run is not always offered them, and that is no setting to fix: `tools_search` and `tools_call`
+  only once its catalogue tools (MCP, Monid) pass 20, and never on Claude Code, which searches its MCP tools itself;
+  `codemode` on every run but a Codex one on a model whose own code mode Codex runs;
 - fal as `fal`, with the model ids it may use in `tool_settings.fal.models`;
 - a Monid endpoint as `monid:<provider>/<endpoint>`, or a provider's every endpoint as `monid:<provider>/*`;
 - a Composio action on AgentRun Cloud as `mcp:composio-agentrun-<toolkit>/<ACTION>`, or a toolkit's every action as
