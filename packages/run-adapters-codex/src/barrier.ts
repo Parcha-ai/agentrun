@@ -18,7 +18,8 @@ export type Look = () => Promise<boolean | undefined>;
 
 /**
  * Look until `look` says yes or no, or `waitMs` has passed, or `signal` is aborted. True: the line came. The first look
- * always runs, so a bound of 0 still finds a line that is already there.
+ * always runs, so a bound of 0 still finds a line that is already there. An abort ends the pause it lands in, and no
+ * look runs after it: a stopped drive is never asked to sync again, and its barrier never admits a call.
  */
 export async function untilLogged(look: Look, waitMs: number, signal?: AbortSignal): Promise<boolean> {
   const end = Date.now() + Math.max(0, waitMs);
@@ -27,6 +28,20 @@ export async function untilLogged(look: Look, waitMs: number, signal?: AbortSign
     if (seen !== undefined) return seen;
     const left = end - Date.now();
     if (left <= 0 || signal?.aborted) return false;
-    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(pause, left)));
+    await pauseFor(Math.min(pause, left), signal);
+    if (signal?.aborted) return false;
   }
+}
+
+/** Wait `ms`, or until `signal` is aborted, whichever comes first. */
+function pauseFor(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }

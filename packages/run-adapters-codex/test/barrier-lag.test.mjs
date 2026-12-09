@@ -71,3 +71,17 @@ test('the barrier looks until the line comes, stops at once on a no, and decline
   assert.equal(await untilLogged(async () => { looks += 1; return undefined; }, 5_000, stop.signal), false);
   assert.equal(looks, 1, 'an aborted drive stops looking');
 });
+
+test('a drive stopped while the barrier pauses is not looked at again, so its barrier admits nothing', async () => {
+  const stop = new AbortController();
+  let looks = 0;
+  const look = async () => {
+    looks += 1;
+    if (looks > 1) return true;
+    // Stopped while the barrier pauses before its next look, which would find the line.
+    setTimeout(() => stop.abort(), 5);
+    return undefined;
+  };
+  assert.equal(await untilLogged(look, 5_000, stop.signal), false);
+  assert.equal(looks, 1, 'no look after the stop');
+});
