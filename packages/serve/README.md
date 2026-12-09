@@ -3450,7 +3450,8 @@ An agent is granted [monid](https://monid.ai)'s data endpoints on one key, `MONI
 lists for the provider, at most 50). Each grant is read against monid's listing when the agent is saved, and pinned on
 that revision with the endpoint's description, its input schema (`pathParams`, `queryParams`, `body`) and its price; a
 provider or endpoint monid does not list, or a grant saved with no monid key, is refused at the save in words. An
-endpoint monid prices by usage (per result, per unit, metered, or a matrix or tier with a usage part) is pinned too,
+endpoint monid prices by usage (every price but a flat per-call one: per result, per unit, metered, a per-unit matrix
+or a tiered price) is pinned too,
 named or from a wildcard, and the save's `warnings` name each one (`reason` `priced_by_usage`): "monid:<provider>/<endpoint>
 is priced by usage: monid can't cap what it charges, so a call can cost more than its estimate and more than the run's
 cap allows." What one such call costs is known only after it has run, and monid's `maxCost` checks only its estimate,
@@ -3471,19 +3472,30 @@ its own name or its provider's wildcard in tool settings.
 Each run is paid per call from the monid workspace's wallet, and is sent once, never retried. An async provider's
 run is read until it ends, about two minutes at most, and asked to stop at monid when the run stops or it outlasts that.
 A refusal comes back as `{error, status?}` in words: the wallet too low (402), a workspace control such as its budget
-(`BLOCKED`), `FAILED`, `TIMED_OUT`, the provider's own error (not charged). The model reads each answer as JSON cut at
+(`BLOCKED`), `FAILED`, `TIMED_OUT`, the provider's own error (not charged). A provider's error is said in its own
+words, as monid passes them through: a lone message as it is, any other body (a string, an `error` beside a `detail`,
+a nested object) as compact JSON, so the field it wants reaches the model; cut of the monid key and of anything shaped
+like a secret, and shown to 1,000 characters. A gateway's web page in place of an answer never reaches the model: a
+provider's 504 page reads "the provider's gateway timed out (504); retry later" (not charged), and monid's own reads
+"monid's gateway timed out (504): the run may have gone ahead at monid, and is not sent again" (its charge unknown,
+counted at its hold). An async run whose reads keep failing (no answer, a 429 or a 5xx) for 30 s is asked to stop then,
+not waited on to the two minutes; a stop monid does not take (a 409) reads the run once more, and one that has ended
+answers as it ended, its output and cost. The model reads each answer as JSON cut at
 60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. An answer carries what monid
 charged (`cost`, in dollars), and that charge is the run's spend: booked once in the run's own records as a tool cost
 (`agentrun.tool_cost`: `tool` the endpoint's name, `charged_by` `"monid"`, `usd`), shown in its timeline on a line of its
 own (`Tool cost: monid charged $0.0260 for monid:apollo/people/match`) and summed into its cost, the total its
 [spend cap](#spend-cap) reads, and `/usage` grouped by meter shows it as its own meter, `tools`, apart from `tokens`.
-Each run is marked in the run's records before it is sent, held at its pinned price (a per-call price; the dearest
-variant of a matrix; a tiered price's default and every tier), and its approval card shows that hold; its charge
-settles the mark. It is sent with that hold as monid's `maxCost`, so an endpoint monid prices higher now than when the
-agent was saved is refused by monid unrun and uncharged, never booked past its hold. Once the cap lets it go, its
-price is read again from monid (an inspect, which monid does not charge). One monid has moved to usage pricing since
-the save is still held and sent at its pinned price, so monid runs it only at an estimate within it; its charge can
-pass it (below). A call of an endpoint pinned as priced by usage is held at monid's estimate for the call's own input
+Each run is marked in the run's records before it is sent, a fixed-price endpoint's (a per-call price, its flat fee
+included) at its pinned price, and its approval card shows that hold; its charge settles the mark. Once the cap lets it
+go, its price is read again from monid (an inspect, which monid does not charge), and it is sent with monid's price now
+as `maxCost`, so monid refuses it unrun if it estimates it higher, and it is never booked past its hold: one monid
+prices lower now is sent at the lower price, and one monid prices above its pin is refused unsent and uncharged,
+"<name> was not sent: monid now prices it at $X a call, above the $Y it was pinned at when the agent was saved. A
+call is never sent above its pin." An edit carries a grant's pin, so it does not take the new price. One monid has
+moved to usage pricing since the save, and a per-unit matrix or
+tiered price an older save pinned as a fixed price, gives its mark back unsent and goes as an endpoint pinned as priced
+by usage does, below: held at monid's estimate for its input, never at the stale pin. A call of an endpoint pinned as priced by usage is held at monid's estimate for the call's own input
 instead. Its approval card reads "Priced by usage: monid estimates the cost when the call runs, and can charge more."
 (`pending.price` `"priced by usage"`), and monid is sent nothing while the call waits. Once the call may run (after
 the person's allow, or at once when it needs no ask), the call is first sent with `maxCost` 0, which monid refuses unrun
