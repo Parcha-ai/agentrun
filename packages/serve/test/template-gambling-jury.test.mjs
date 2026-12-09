@@ -1,5 +1,7 @@
 // gambling-jury, a bundled decision-workflow package: its agreement band, each vote chosen.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { scratch, serve, withEnv } from "./support.mjs";
@@ -34,4 +36,19 @@ test("gambling-jury: jurors who agree decide alone, a split jury goes to a perso
   const wide = await server.api("POST", "/templates/gambling-jury/apply", { parameters: { max_spread: 0.7, yes_at: 0.5 } });
   assert.equal(wide.status, 201, JSON.stringify(wide.body));
   assert.deepEqual(decision(await decided(wide.body.agent_id, "jury-split")).slice(0, 2), ["gambling", "the jurors agree it is gambling (mean 0.57)"]);
+});
+
+// The verdict code on its own, at the template's default band: a juror whose answer carries no probability (a refusal
+// escalates at its own node before this; this is any other answer with no noul) sends the case to a person, the reason
+// naming every juror's vote and the missing one as none.
+test("gambling-jury's verdict: a juror with no probability goes to a person, the reason naming each vote", () => {
+  const doc = JSON.parse(readFileSync(join(TEMPLATES_DIR, "gambling-jury", "jury.workflow.json"), "utf8"));
+  const code = doc.root.steps[1].code.replace("${parameters.max_spread}", "0.35").replace("${parameters.yes_at}", "0.7").replace("${parameters.no_below}", "0.3");
+  const verdict = new Function(`return (${code})`)();
+  const noul = (p) => ({ answers: { is_gambling: { type: "noul", noul: p } } });
+  const state = { vote_jev$answers: noul(0.2), vote_pplx$answers: noul(0.3), vote_liquid$answers: { answers: { is_gambling: { type: "refusal" } } }, vote_clef$answers: noul(0.25) };
+  const out = verdict(state);
+  assert.equal(out.action, "human_review");
+  assert.equal(out.why, "1 juror(s) gave no probability (jev 0.20, pplx_decider 0.30, liquid_d1 none, cloudflare_clef 0.25)");
+  assert.deepEqual(out.votes.map((v) => [v.juror, v.p]), [["jev", 0.2], ["pplx_decider", 0.3], ["liquid_d1", null], ["cloudflare_clef", 0.25]]);
 });
