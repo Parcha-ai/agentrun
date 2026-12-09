@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 cpSync(join(root, "src", "openapi"), join(root, "dist", "openapi"), { recursive: true });
 cpSync(join(root, "src", "llms.txt"), join(root, "dist", "llms.txt"));
-// The handoff skill travels with the server so a coding agent reads instructions for this exact build.
-cpSync(join(root, "skills", "agentrun-serve"), join(root, "dist", "skills", "agentrun-serve"), { recursive: true });
+// Handoff and creation skills travel with the server so a coding agent reads this exact build.
+cpSync(join(root, "skills"), join(root, "dist", "skills"), { recursive: true });
 // The old learning folder's script (src/learn/legacy/learning.sh): a run's purge still scrubs that folder.
 cpSync(join(root, "src", "learn", "legacy", "learning.sh"), join(root, "dist", "learn", "legacy", "learning.sh"));
 // The store's Postgres migrations (store/postgres/migrate.ts reads them beside itself).

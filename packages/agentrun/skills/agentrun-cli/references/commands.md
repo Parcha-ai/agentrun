@@ -405,6 +405,16 @@ Route: `GET /computers/held`.
 
 - `--name STRING` (string): Only the computers whose start gave this name.
 
+### `agentrun computers port ID`
+
+Open a port of a held computer through its provider's tunnel.
+
+Route: `POST /computers/held/{id}/ports`.
+
+- `--port INTEGER` (integer, required): The port a program on the computer listens on.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun computers providers`
 
 The providers a held computer of a kind would be tried on, best first, and why each other is skipped.
@@ -1721,13 +1731,23 @@ Route: `DELETE <host>/r/v2/shares/{id}, on the share host the URL is on`.
 
 ### `agentrun skill install`
 
-Install this CLI's skill (agentrun-cli) for Claude Code and Codex, or into a skills directory.
+Install agentrun-cli or the shared agentrun-create workflow for a coding agent.
 
 Route: none, it runs on this machine.
 
-- `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/agentrun-cli
-- `--codex` (boolean, this CLI's own): into ~/.agents/skills/agentrun-cli, the shared skills folder Codex reads (Cursor too)
-- `--dir DIR` (string, this CLI's own): into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)
+- `--name NAME` (string, this CLI's own): agentrun-cli (default) or agentrun-create, including its five use-case skills
+- `--claude` (boolean, this CLI's own): into Claude Code's skills: ~/.claude/skills/NAME
+- `--codex` (boolean, this CLI's own): into ~/.agents/skills/NAME, the shared skills folder Codex reads (Cursor too)
+- `--dir DIR` (string, this CLI's own): into DIR/NAME (a project's .claude/skills or .agents/skills, say)
+
+### `agentrun skill read`
+
+Read a pinned shared creation skill from the installed package, without a server request.
+
+Route: none, it runs on this machine.
+
+- `--name NAME` (string, this CLI's own): agentrun-create or agentrun-create-<coding|media|gtm|productivity|more>
+- `--revision SHA` (string, this CLI's own): reuse this retained common workflow revision for the task; never update it implicitly
 
 ## slack
 

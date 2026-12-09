@@ -48,8 +48,9 @@ export function tableNow() {
 }
 
 /** The runner's claim-time computer: a capacity refusal for each provider in `full` (nothing made), else a fake desktop
- *  over a scratch folder, counted, its release seen. `opened` counts the computers made, by provider. */
-export function claimSeam(root, { full = [] } = {}) {
+ *  over a scratch folder, counted, its release seen. `opened` counts the computers made, by provider. `port`, when
+ *  given, is the claim's port (ClaimComputer.port: its provider's tunnel), as a provider's computer has it. */
+export function claimSeam(root, { full = [], port } = {}) {
   const seam = { opened: {}, released: [], boxes: [] };
   seam.computerForClaim = async (launch, store) => {
     const revision = await store.agents.revision(launch.revisionId);
@@ -58,7 +59,7 @@ export function claimSeam(root, { full = [] } = {}) {
     const box = fakeComputer(root, { exec: ({ argv }) => ({ exitCode: 0, stdout: Buffer.from(`ran ${argv.join(" ")}\n`), stderr: new Uint8Array(0), timedOut: false, truncated: false }) });
     seam.boxes.push(box);
     seam.opened[setting.provider] = (seam.opened[setting.provider] ?? 0) + 1;
-    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, release: async () => void seam.released.push(launch.runId) };
+    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, ...(port ? { port } : {}), release: async () => void seam.released.push(launch.runId) };
   };
   return seam;
 }

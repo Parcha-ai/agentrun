@@ -175,3 +175,56 @@ test('agent learning and default readiness refresh when the matching model key i
   assert.equal(refused.status, 409);
   assert.equal((await server.store.runs.list({ agentId: id })).length, 1, 'readiness reads, retries and refused SDK starts do not create additional runs');
 });
+
+/** Every model variable a test's server could read: none is set unless a case sets it. */
+const MODEL_VARS = async () => ['AGENT_MODEL', 'AGENT_MODEL_FAST', 'AGENT_MODEL_STRONG', 'AGENT_MODEL_BASE_URL', 'AGENT_MODEL_API_KEY', 'AGENT_MODEL_GATEWAY_IDS', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', ...(await import('../dist/model.js')).MODEL_KEYS.map(key => key.field)];
+/** A model gateway on loopback that nothing listens on (readiness asks it nothing), with no key of the server's own. */
+const KEYLESS_GATEWAY = { AGENT_MODEL_BASE_URL: 'http://127.0.0.1:9', AGENT_MODEL: 'openai/gpt-6.1-sol' };
+/** A learning kind's facts, without its words. */
+const factsOf = kind => ({ served: kind?.served, ready: kind?.ready, needs: kind?.needs, model_key: kind?.model_key });
+/** GET /capabilities' learning_model on a server started under `env` with `options`. */
+async function learningModelServed(t, env, options = {}) {
+  const { serve, withEnv } = await import('./support.mjs');
+  withEnv(t, env, await MODEL_VARS());
+  const server = await serve(t, { faux: undefined, harnesses: false, runner: false, ...options });
+  const caps = await server.api('GET', '/capabilities');
+  assert.equal(caps.status, 200, JSON.stringify(caps.body));
+  return caps.body.learning_model;
+}
+
+test('an API-only server whose runs bring their own model key says its managed agents learn, on each run\'s own key, and that it serves no connected learning', async t => {
+  const learning = await learningModelServed(t, KEYLESS_GATEWAY, { apiOnly: true });
+  assert.deepEqual([learning.location, learning.ready, learning.needs], ['server', true, null], `managed agents are the only ones that learn here, and they do: ${JSON.stringify(learning)}`);
+  assert.match(learning.reason, /each run's own model key/, 'it says whose key learning spends');
+  assert.deepEqual(factsOf(learning.kinds?.managed), { served: true, ready: true, needs: null, model_key: 'run' }, JSON.stringify(learning));
+  assert.equal(learning.kinds.managed.model, learning.model);
+  assert.deepEqual(factsOf(learning.kinds.connected), { served: false, ready: false, needs: 'key', model_key: null }, 'a connected agent\'s learning would need a server key, and this server serves none of its routes');
+  assert.match(learning.kinds.connected.reason, /not served here/);
+  assert.match(learning.kinds.connected.reason, /server's own model key/);
+  // Every caller of an API-only server reads words made from these facts: no remedy, variable or address of its setup.
+  assert.doesNotMatch(JSON.stringify(learning), /Settings →|AGENT_MODEL|127\.0\.0\.1|gateway key/);
+});
+
+test('a full server with no model key of its own still says connected learning needs one, and that its managed agents learn on each run\'s own key', async t => {
+  const learning = await learningModelServed(t, KEYLESS_GATEWAY);
+  assert.deepEqual([learning.location, learning.ready, learning.needs], ['server', false, 'key'], `its top-level answer is connected learning's, as before: ${JSON.stringify(learning)}`);
+  assert.match(learning.reason, /tied to no run, so it cannot use a run's own key/, 'the operator reads the remedy, as before');
+  assert.deepEqual(factsOf(learning.kinds?.connected), { served: true, ready: false, needs: 'key', model_key: null }, JSON.stringify(learning));
+  assert.equal(learning.kinds.connected.reason, learning.reason);
+  assert.deepEqual(factsOf(learning.kinds.managed), { served: true, ready: true, needs: null, model_key: 'run' }, JSON.stringify(learning));
+  assert.match(learning.kinds.managed.reason, /^Compiles, checks and audits on each run's own model key/);
+});
+
+test('a server that holds a model key answers learning as before, full or API-only, each kind on the server\'s key', async t => {
+  const keyed = { ...KEYLESS_GATEWAY, AGENT_MODEL_API_KEY: 'fake-test-key' };
+  for (const [name, options] of [['full', {}], ['API-only', { apiOnly: true }]]) {
+    await t.test(name, async tt => {
+      const { kinds, ...learning } = await learningModelServed(tt, keyed, options);
+      assert.deepEqual({ ...learning, model: typeof learning.model }, { location: 'server', ready: true, model: 'string', needs: null, reason: null }, name);
+      for (const kind of ['managed', 'connected']) {
+        assert.deepEqual(factsOf(kinds?.[kind]), { served: kind === 'managed' || name === 'full', ready: true, needs: null, model_key: 'server' }, `${name} ${kind}: ${JSON.stringify(kinds)}`);
+        assert.equal(kinds[kind].model, learning.model);
+      }
+    });
+  }
+});

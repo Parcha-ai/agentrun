@@ -17,7 +17,7 @@
 // `resume --last`, which starts a new one when the session has none). A pane this starts opens a new one, as `codex` on
 // this machine does; `--new` opens one beside the others, several at once, in the agent's one workspace and sandbox;
 // `agentrun codex resume` picks an earlier one.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
@@ -142,6 +142,44 @@ export function leaveRoom(out, args, sock, ownHome) {
   return { wipe: () => out.write("\x1b8\x1b[J") };
 }
 
+/** What a Codex a signal ended leaves on the terminal, undone: Codex 0.172 puts nothing back on SIGTERM, SIGHUP or SIGINT.
+ *  Its keyboard flags popped on its own screen (each screen keeps its own), that screen left, any flags pushed before it
+ *  popped, the cursor shown, mouse, focus and bracketed paste reports off, colors reset. */
+const SCREEN_BACK = "\x1b[<u\x1b[?1049l\x1b[<u\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[0m";
+
+/** The terminal as the TUI found it, where stdin is one: its tty mode (`stty -g`). `restore()` after a Codex a signal ended:
+ *  the mode back (Codex leaves it raw, which runs each later line into the next) and SCREEN_BACK written to `out`.
+ *  Undefined off a terminal. `run`: spawnSync, or a stand-in. */
+export function keptTerminal(out, stdin = process.stdin, run = spawnSync) {
+  if (stdin?.isTTY !== true) return undefined;
+  const read = run("stty", ["-g"], { stdio: ["inherit", "pipe", "ignore"], encoding: "utf8" });
+  const mode = read?.status === 0 ? String(read.stdout).trim() : "";
+  return {
+    restore() {
+      if (mode) run("stty", [mode], { stdio: ["inherit", "ignore", "ignore"] });
+      out.write(SCREEN_BACK);
+    },
+  };
+}
+
+/** How long the CLI reads a run the server closed the session of for its end, for its status's words alone. */
+const END_READ_MS = 2_000;
+
+/** The server's close of a session for its run's end, a person's stop or cancel (serve's codex-front.ts RUN_ENDED): the
+ *  TUI has nothing to attach to again, though the run may read ended only once its runner has let its sandbox go. */
+const RUN_ENDED = { code: 1000, reason: "the run ended" };
+
+/** A reader of the server's side of a connection (from its 101 on) that calls `onEnd()` at a close frame for the run's
+ *  end (RUN_ENDED). Bytes that are not WebSocket end the reading, and nothing is said. */
+export function runEndTap(onEnd) {
+  return textMessages(() => {}, {
+    handshake: true,
+    wanted: () => false,
+    lost: () => {},
+    onClose: (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason && onEnd(),
+  });
+}
+
 /** The largest WebSocket message the thread tap reads (a resume's answer carries the thread's turns). */
 const TAP_MAX = 32 * 1024 * 1024;
 /** Requests whose answer is the thread the TUI then shows (codex app-server): a new one, an earlier one, a fork. */
@@ -149,10 +187,11 @@ const THREAD_METHODS = new Set(["thread/start", "thread/resume", "thread/fork"])
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The text messages of one direction of a WebSocket, however its bytes are cut: `onText` for each whole one that
- *  `wanted()` asked for as it began. After an HTTP handshake first when `handshake` (the server's side, from its 101).
+ *  `wanted()` asked for as it began, and `onClose(code, reason)` for a close frame. After an HTTP handshake first when
+ *  `handshake` (the server's side, from its 101).
  *  Binary, control and unwanted frames are passed over without being kept. A wanted message past TAP_MAX, or bytes that
  *  are not WebSocket, end the reading and call `lost()`. Never throws. */
-function textMessages(onText, { handshake = false, wanted = () => true, lost }) {
+function textMessages(onText, { handshake = false, wanted = () => true, lost, onClose }) {
   let list = [];
   let have = 0;
   let need = 0;
@@ -222,8 +261,9 @@ function textMessages(onText, { handshake = false, wanted = () => true, lost }) 
         const key = masked ? buf.subarray(keyAt, keyAt + 4) : undefined;
         let payload = buf.subarray(at, at + length);
         buf = buf.subarray(at + length);
+        if (key && op <= 8) payload = Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]));
+        if (op === 8 && onClose) onClose(payload.length >= 2 ? payload.readUInt16BE(0) : 1005, payload.subarray(2).toString("utf8"));
         if (op >= 8) continue;
-        if (key) payload = Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]));
         parts.push(payload);
         size += payload.length;
         if (fin) {
@@ -273,8 +313,8 @@ export function threadTap() {
 }
 
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What passes through is
- *  read by `tap` (threadTap), never changed. */
-function relay(sock, base, path, token, tap) {
+ *  read by `tap` (threadTap) and, from the server, for the run's end (runEndTap: `onEnd`), never changed. */
+function relay(sock, base, path, token, tap, onEnd) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -293,6 +333,7 @@ function relay(sock, base, path, token, tap) {
         const read = tap.connection();
         if (rest.length) read.client(rest);
         remote.on("data", read.server);
+        remote.on("data", runEndTap(onEnd));
         local.on("data", read.client);
         remote.pipe(local);
         local.pipe(remote);
@@ -378,7 +419,11 @@ export const CODEX = {
     const dir = mkdtempSync(join(cache, "codex-"));
     const sock = join(dir, "codex.sock");
     const tap = threadTap();
-    const server = await relay(sock, base, path, target.token, tap);
+    // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why. At the server's close for it
+    // (RUN_ENDED), at once, its status read after; or at a read of the run that finds it ended.
+    let ended;
+    let end = () => {};
+    const server = await relay(sock, base, path, target.token, tap, () => end());
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -392,28 +437,36 @@ export const CODEX = {
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
     const room = leaveRoom(io.stdout, args, sock, env.AGENTRUN_CODEX_HOME !== undefined);
+    // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
+    const terminal = keptTerminal(io.stdout);
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args, joined, values.new === true))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why.
-    let ended;
-    const watch = setInterval(async () => {
-      const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
-      if (!read?.answer || !ENDED.has(read.answer.status) || ended) return;
-      ended = read.answer.status;
+    end = (status) => {
+      if (ended) return;
+      ended = { status };
       codex.kill("SIGTERM");
+    };
+    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
+    const watch = setInterval(async () => {
+      const read = await readRun();
+      if (read?.answer && ENDED.has(read.answer.status)) end(read.answer.status);
     }, WATCH_MS);
-    const code = await new Promise((resolve) => {
-      codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve(1)));
-      codex.once("exit", (exit) => resolve(exit ?? 1));
+    const { code, signal } = await new Promise((resolve) => {
+      codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve({ code: 1 })));
+      codex.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
     });
     clearInterval(watch);
     process.off("SIGINT", ignore);
     server.close();
     rmSync(dir, { recursive: true, force: true });
+    if (signal) terminal?.restore();
     if (ended) {
+      // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
+      // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
+      const status = ended.status ?? (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.status;
       if (capLine) io.stderr.write(`${capLine}\n`);
-      io.stderr.write(`agentrun codex: run ${runId} ended (${ended}): its Codex session with it\n`);
+      io.stderr.write(`agentrun codex: run ${runId} ended${ENDED.has(status) ? ` (${status})` : ""}: its Codex session with it\n`);
       return 0;
     }
     // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with

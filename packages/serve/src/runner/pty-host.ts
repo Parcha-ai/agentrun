@@ -259,6 +259,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     const masked = opts.mask?.();
     proc.onData((written) => {
       const data = masked ? masked(written) : written;
+      // All of it held or taken by the mask (the jail's head, a value not yet whole): nothing drawn yet.
+      if (!data) return;
       const at = Date.now();
       if (t.inputAt !== undefined) {
         const ms = at - t.inputAt;

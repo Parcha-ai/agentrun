@@ -110,14 +110,14 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
   const made = [];
-  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}) })]));
+  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}), ...(port ? { port } : {}) })]));
   record.revoked = 0;
   const revokeMount = async () => void (record.revoked += 1);
   const workspace = localWorkspace(root);
@@ -662,6 +662,35 @@ test("where a computer reaches: none made with none, the list made with a list, 
     const answer = await run();
     assert.deepEqual(record.created[0].network, network, `${what}: made with it`);
     assert.deepEqual(answer.reach, reach, `${what}: reaches ${JSON.stringify(answer.reach)}`);
+    await answer.release();
+  }
+});
+
+// A port of a computer with no network would send its programs' answers out of a computer that may reach nowhere: the
+// claim refuses it before its provider is asked, in words naming the setting, on every provider (Modal's own tunnel
+// refuses one too, Daytona's opens it). A computer that reaches anywhere at all opens one through its provider.
+test("a computer made with no network opens no port: refused before its provider is asked, naming AGENTRUN_BOX_ALLOW; one made with a network opens it", async () => {
+  const DESKTOP_GROUPS = ["screen", "input.pointer", "input.keys"];
+  for (const [what, networks, boxAllow, opens] of [
+    ["a desktop whose provider makes none alone", ["none"], undefined, false],
+    ["a desktop under none", ["none", "open", "allow"], "none", false],
+    ["a desktop under an allow list", ["none", "open", "allow"], ["pypi.org"], true],
+    ["a desktop made open", ["none", "open", "allow"], undefined, true],
+  ]) {
+    const asked = [];
+    const port = async (ref, number) => (asked.push(number), { ok: true, value: { url: "https://8000-box.edge.test", auth: { type: "provider_token", header: "x-fake-token", value: "port-token-not-a-secret" } } });
+    const { run } = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "ek-test" }, groups: DESKTOP_GROUPS, networks, ...(boxAllow ? { boxAllow } : {}), spec: computerSpecOf({}), port });
+    const answer = await run();
+    const opened = await answer.port(8000);
+    if (opens) {
+      assert.equal(opened.ok, true, `${what}: ${JSON.stringify(opened)}`);
+      assert.deepEqual(asked, [8000], `${what}: its provider asked`);
+    } else {
+      assert.equal(opened.ok, false, what);
+      assert.equal(opened.error.code, "denied", `${what}: ${JSON.stringify(opened.error)}`);
+      assert.match(opened.error.message, /no network.*AGENTRUN_BOX_ALLOW/s, what);
+      assert.deepEqual(asked, [], `${what}: its provider never asked`);
+    }
     await answer.release();
   }
 });
