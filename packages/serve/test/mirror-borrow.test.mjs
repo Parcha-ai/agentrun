@@ -31,7 +31,7 @@ async function scratch(t) {
 async function setup(t, dir) {
   const gh = join(dir, "gh");
   const pull = pullRepo(gh, "acme/private");
-  git(pull.bare, "config", "http.receivepack", "true");
+  for (const [key, value] of [["http.receivepack", "true"], ["uploadpack.allowFilter", "true"], ["uploadpack.allowAnySHA1InWant", "true"]]) git(pull.bare, "config", key, value);
   const token = `ghs_${"B".repeat(36)}`;
   const authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
   const server = await gitHttp(t, gh, { authorization });
@@ -62,7 +62,7 @@ async function setup(t, dir) {
   };
 }
 
-test("a clone borrows from the workspace's mirror: alternates at /ws/<key>/objects, the mirror's default branch, no token, the whole history, and a remote named mirror", { timeout: 120_000 }, async (t) => {
+test("a clone borrows from the workspace's mirror: alternates at /ws/<key>/objects, the mirror's default branch, no token, the whole history", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const s = await setup(t, dir);
   const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
@@ -81,7 +81,6 @@ test("a clone borrows from the workspace's mirror: alternates at /ws/<key>/objec
   assert.equal(git(folder, "rev-parse", "HEAD"), s.pull.base);
   assert.equal(git(folder, "rev-list", "--count", "HEAD"), "5", "the whole history");
   assert.throws(() => git(folder, "config", "--get", "remote.origin.promisor"), "no partial clone: no promisor remote");
-  assert.equal(git(folder, "remote", "get-url", "mirror"), `${s.disk}/repos/acme/private.git`);
   git(folder, "fsck", "--connectivity-only", "--no-dangling");
 });
 
@@ -129,6 +128,20 @@ test("a push from a borrowing workspace carries the borrowed objects through the
   }
   writeFileSync(join(folder, ".git/objects/info/alternates"), "/ws/repos/acme/private.git@3/objects\n");
   assert.equal(await borrowedMirror(workspace, "acme/private"), "repos/acme/private.git@3");
+});
+
+test("a push copied out to this machine (the pane's sandbox holds the folder) from a borrowing workspace fetches what it lacks from origin with the push's token: a branch with no commit of its own, HEAD a borrowed commit", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  const workspace = s.open("agents/a/workspace");
+  assert.equal((await cloneAgentRepo({ ...s.access, workspace, repo: "acme/private", mirror: kept.current })).cloned, true);
+  const folder = join(s.disk, "agents/a/workspace");
+  git(folder, "checkout", "-q", "-b", "feature-y");
+  writeFileSync(join(folder, ".git/objects/info/alternates"), "/ws/repos/acme/private.git/objects\n");
+  const pushed = await pushBranch({ ...s.access, workspace, repo: "acme/private", where: "copy" });
+  assert.equal(pushed.ok, true, pushed.text);
+  assert.equal(git(s.pull.bare, "rev-parse", "refs/heads/feature-y"), s.pull.base, "the borrowed HEAD, pushed");
 });
 
 test(`past ${MIRROR_GROWTH} times its size when made, a keep makes the next generation; an old one a pane borrows from is kept and the pane keeps working; once none does, it is removed`, { timeout: 180_000 }, async (t) => {
