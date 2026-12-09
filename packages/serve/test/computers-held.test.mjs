@@ -1182,6 +1182,18 @@ test("a volume being deleted is marked first: a start naming it meanwhile is 409
   assert.equal(await routes.walks.get("computers.volume.shared"), undefined, "the row went with the volume");
 });
 
+test("a start whose volumes are reserved part way (one free, one being deleted) is volume_busy and releases what it took: the free one deletes at once", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP] }, deleteVolume: async (provider, name) => (deleted.push(name), { deleted: true }) });
+  const at = new Date().toISOString();
+  await routes.walks.putIfAbsent("computers.volume.free-a", { name: "free-a", provider: "modal", created_at: at });
+  await routes.walks.putIfAbsent("computers.volume.gone-b", { name: "gone-b", provider: "modal", created_at: at, deleting: Date.now() });
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/a": "free-a", "/b": "gone-b" } } } }), (error) => (assert.equal(error.code, "volume_busy"), assert.match(error.message, /gone-b is being deleted/), true));
+  assert.deepEqual(routes.bodies, [], "no run made");
+  assert.deepEqual((await routes.route("deleteComputerVolume", { id: "free-a" })).body, { name: "free-a", provider: "modal", deleted: true }, "free-a holds no mark of that start");
+  assert.deepEqual(deleted, ["free-a"]);
+});
+
 test("a delete while a start naming the volume is on its way (its run not made yet) is 409 volume_busy, nothing deleted", async () => {
   const deleted = [];
   let during;

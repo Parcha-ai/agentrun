@@ -1320,8 +1320,6 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
     candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];
   }
-  const naming = deps.now().getTime();
-  if (ask.needs.volumes !== undefined) await keepVolumes(deps, ask.needs.volumes, candidates[0]!.provider, naming);
   const first = uuidv7();
   const plan = candidates.map((one) => one.provider);
   const sizeAsk = sizeAskOf(ask.needs);
@@ -1339,7 +1337,11 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
   const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(ask.needs.gpu === undefined ? {} : { gpu: ask.needs.gpu }) };
   let created: Answered;
+  const naming = deps.now().getTime();
   try {
+    // The volumes reserved for this start (keepVolumes' marks), then its first create: whatever fails, every mark it
+    // put is cleared (settleVolumes clears this stamp's alone), a reservation that stopped part way included.
+    if (ask.needs.volumes !== undefined) await keepVolumes(deps, ask.needs.volumes, candidates[0]!.provider, naming);
     created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: agentlessOf(labels), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   } finally {
     // Its run made (or not): it mounts the volumes from now on as a computer not ended, which a delete reads.
