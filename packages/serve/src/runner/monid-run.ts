@@ -297,6 +297,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     argumentsOf: (name) => mcp?.argumentsOf(name),
     schemaOf: (name) => mcp?.schemaOf?.(name) ?? monid.schemaOf?.(name),
     effectOf: (name) => mcp?.effectOf(name),
+    annotationsOf: (name) => mcp?.annotationsOf?.(name),
     priceOf: (name) => mcp?.priceOf(name) ?? monid.priceOf(name),
     fresh: async () => (await mcp?.fresh()) ?? [],
     settleOpen: async () => mcp?.settleOpen(),

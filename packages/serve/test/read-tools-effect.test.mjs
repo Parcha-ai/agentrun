@@ -1,13 +1,14 @@
 // Serve tells the workflow engine which built-in call tools only read (read-tools.ts builtInEffect, handed to the DSL as
 // WorkflowDeps.effectOf): web_fetch, web_search, pdf_pages and llm. A read a sibling's failure cuts is abandoned, never an
-// effect of unknown outcome, so the run's failure does not say its siblings' effects are uncertain. Every other tool,
-// and an MCP tool, stays a write: cut in flight, it is still counted uncertain.
+// effect of unknown outcome, so the run's failure does not say its siblings' effects are uncertain. Every other tool
+// stays a write: cut in flight, it is still counted uncertain. In a learned workflow an MCP tool reads only when the run's
+// own pin lists it readOnlyHint and not destructiveHint (learn/replay-calls.ts toolClassOf); else it is a write too.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { TOOLS } from "../dist/tools.js";
-import { READ_TOOLS as REPLAY_READS } from "../dist/learn/replay-calls.js";
+import { pinAnnotations, READ_TOOLS as REPLAY_READS } from "../dist/learn/replay-calls.js";
 import { runLearned } from "../dist/learned-workflow.js";
 import { flowAgent, follow, scratch, serve } from "./support.mjs";
 
@@ -67,8 +68,9 @@ const heldFlow = (held) => ({ name: "held", description: "Two branches", workflo
 }) });
 
 /** runLearned on heldFlow(`held`): the held call settles only 200 ms after its signal is aborted (an adapter that does
- *  not stop at once, as a served call that writes its node log first); the failing call throws once the held one began. */
-async function learnedCut(held) {
+ *  not stop at once, as a served call that writes its node log first); the failing call throws once the held one began.
+ *  `pin`: the run's MCP pin, whose listing of `mcp:fake/hold` is the annotations its learned workflow reads. */
+async function learnedCut(held, pin) {
   let began;
   const inFlight = new Promise((resolve) => { began = resolve; });
   const hold = (signal) => (began(), new Promise((_resolve, reject) => signal.addEventListener("abort", () => setTimeout(() => reject(signal.reason), 200), { once: true })));
@@ -82,6 +84,7 @@ async function learnedCut(held) {
     workflows: [], granted: ["llm"], env: {}, work: "/nonexistent", complete,
     models: { getModel: () => undefined, getModels: () => [] }, modelOf: () => undefined,
     policy: () => "allow", denyFrom: () => "default", mcpTools: new Map([["mcp:fake/hold", "mcp__fake__hold"]]),
+    ...(pin ? { mcpAnnotations: pinAnnotations(pin) } : {}),
   };
   return runLearned(run, heldFlow(held), {}, undefined, undefined, [], nested);
 }
@@ -93,8 +96,27 @@ test("a learned workflow whose branch fails while a sibling llm call is in fligh
   assert.doesNotMatch(out.text, UNCERTAIN, out.text);
 });
 
-test("the control: an MCP call in flight when its sibling fails is a write, still uncertain", async () => {
+test("the control: an MCP call in flight when its sibling fails, with no pin to read, is a write, still uncertain", async () => {
   const out = await learnedCut("mcp:fake/hold");
   assert.equal(out.ended, "failed", JSON.stringify(out));
   assert.match(out.text, /1 sibling effect is uncertain/, out.text);
+});
+
+/** A run's MCP pin of server `fake` listing `hold` with `annotations` (none: listed with none). */
+const pinOf = (annotations) => ({ fake: { url: "http://127.0.0.1:1/mcp", tools: [{ name: "hold", inputSchema: { type: "object" }, ...(annotations ? { annotations } : {}) }] } });
+
+test("an MCP call its run's pin lists readOnlyHint, in flight when its sibling fails, is an abandoned read: not uncertain", async () => {
+  const out = await learnedCut("mcp:fake/hold", pinOf({ readOnlyHint: true }));
+  assert.equal(out.ended, "failed", JSON.stringify(out));
+  assert.match(out.text, /the provider refused the request/, out.text);
+  assert.doesNotMatch(out.text, UNCERTAIN, out.text);
+});
+
+test("the controls: an MCP call its pin lists unmarked, read-only and destructive, or not at all is a write, still uncertain", async () => {
+  const other = { fake: { url: "http://127.0.0.1:1/mcp", tools: [{ name: "other", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] } };
+  for (const [what, pin] of [["unmarked", pinOf(undefined)], ["empty annotations", pinOf({})], ["read-only and destructive", pinOf({ readOnlyHint: true, destructiveHint: true })], ["not pinned", other]]) {
+    const out = await learnedCut("mcp:fake/hold", pin);
+    assert.equal(out.ended, "failed", `${what}: ${JSON.stringify(out)}`);
+    assert.match(out.text, /1 sibling effect is uncertain/, `${what}: ${out.text}`);
+  }
 });

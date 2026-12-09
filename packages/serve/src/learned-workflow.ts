@@ -45,7 +45,6 @@ import { ARGS_PREVIEW_BYTES, deniedText, type SettingFrom } from "./tool-gate.js
 import type { DenyFrom } from "./refusal-words.js";
 import { allows, CALL_TOOLS, learnedDraftTools, toolOf, workflowTools } from "./tools.js";
 import { isMcpName } from "./tool-names.js";
-import { builtInEffect } from "./read-tools.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
@@ -53,7 +52,7 @@ import type { DecisionProvider } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
-import { type ReplayCalls, SKIPPED_WRITE, toolWord, unmarkedWords } from "./learn/replay-calls.js";
+import { type ReplayCalls, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "./learn/replay-calls.js";
 import { WORKFLOW_FIRST_CALL, workflowDigest } from "./runner/workflow-first.js";
 
 /** What a learned_workflow call's approval card says of its MCP actions' arguments: a `{name}` in one is filled in as
@@ -245,6 +244,9 @@ export type LearnedWorkflowRun = {
    *  the name the session's tools hold it by. A call node may name one of these; it runs as a call nested in the
    *  workflow's (`nestedOf`). */
   mcpTools?: ReadonlyMap<string, string>;
+  /** A pinned MCP tool's annotations as the run's own pin holds them (ClaimMcp.annotationsOf), by catalog name: what its
+   *  call node is classed read or write by (toolClassOf). None: every MCP node is a write. */
+  mcpAnnotations?: (tool: string) => Readonly<Record<string, unknown>> | undefined;
   /** The session's tools as calls nested in the learned_workflow call of this id (NestedCalls, the harness's for a tool
    *  that `nests`): an MCP node runs as one, asked at the gate as its own tool with the arguments the workflow resolved
    *  (its deny, its argument pins, its ask: one the approved card named passes, any other parks for a person), recorded
@@ -575,8 +577,11 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   };
   try {
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
-    // A built-in that only reads (read-tools.ts) is abandoned when cut; an MCP tool is a write here for now.
-    const effectOf = (node: { tool?: unknown }) => builtInEffect(node.tool);
+    // A call node that only reads is abandoned when cut, never an effect of unknown outcome (toolClassOf): a built-in by
+    // READ_TOOLS, an MCP tool only when its listing says readOnlyHint and not destructiveHint; unmarked is a write. The
+    // trust is the operator's: the listing of the server they connected, as the run's own pin holds it, never a later
+    // listing and never anything the workflow document says.
+    const effectOf = (node: { tool?: unknown }) => (typeof node.tool === "string" && toolClassOf(node.tool, run.mcpAnnotations) === "read" ? "read" : "write");
     const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, effectOf, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
     const skipped = skippedWords();
     if (skipped) return skipped;
