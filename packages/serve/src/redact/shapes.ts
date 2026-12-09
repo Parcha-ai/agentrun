@@ -98,7 +98,7 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   // Patterns already enforced on main stay byte-for-byte at that boundary; clean new families use their format scanner.
   { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label", release: { source: /https?:\/\/[^\s/:]+:[^\s/@]+@/, archive: /https?:\/\/[^\s/:]+:[^\s/@]+@/, console: /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>/:@]+:[^\s"'`<>/@]+@/i } },
   { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true, release: { source: /\bBearer\s+[A-Za-z0-9._-]{24,}/, archive: FORMAT, console: FORMAT } },
-  { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label", release: { source: { off: "source fixtures and documentation" }, archive: { off: "shipped test sentinel and fixtures" }, console: FORMAT } },
+  { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label", release: { source: FORMAT, archive: FORMAT, console: FORMAT } },
 
   { kind: "format", id: "huggingface-token", name: "Hugging Face token", prefixes: ["hf_"], scan: "credential", tail: /^[A-Za-z0-9]{30,64}/, look: 64, body: "alnum", display: true, sharePatternName: "HF_TOKEN" },
   { kind: "format", id: "digitalocean-token", name: "DigitalOcean token", prefixes: ["dop_v1_", "doo_v1_", "dor_v1_"], scan: "credential", tail: /^[a-f0-9]{64}/, look: 64, display: true, sharePatternName: "DIGITALOCEAN_TOKEN" },

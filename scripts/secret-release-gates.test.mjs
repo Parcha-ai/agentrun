@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { assertNoCredential } from "../apps/console/credential-gate.mjs";
 import { CREDENTIAL_FAMILIES, credentialMatches } from "./credential-shapes.mjs";
@@ -54,8 +55,8 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["jwt", "google-api-key", "slack-token", "webhook-secret", "url-password", "url-credential", "slack-app-token"]),
-  archive: new Set(["url-password", "url-credential"]),
+  source: new Set(["jwt", "google-api-key", "slack-token", "webhook-secret", "url-password", "slack-app-token"]),
+  archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
 
@@ -120,6 +121,19 @@ test("release credential gates accept ordinary text", () => {
   assert.deepEqual(scanSourceContent("packages/example/src/index.js", text).findings, []);
   assert.doesNotThrow(() => assertArchiveContent(text, "package/dist/index.js"));
   assert.doesNotThrow(() => assertNoCredential(text, "assets/example.js"));
+});
+
+test("source credential fixtures are reviewed by exact path, family and line", () => {
+  for (const path of [
+    "packages/serve/test/fixtures/scrub-negatives/code.txt",
+    "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt",
+  ]) {
+    const content = readFileSync(path, "utf8");
+    const scanned = scanSourceContent(path, content);
+    assert.ok(scanned.reviewed.some(({ rule, reason }) => rule === "url-credential" && reason === "Variable-reference negative fixture."), path);
+    const changed = scanSourceContent(path, content.replace("SERPAPI_API_KEY", "SERPAPI_API_KEY_CHANGED").replace("SEARCH_API_KEY", "SEARCH_API_KEY_CHANGED"));
+    assert.ok(changed.findings.some(({ rule }) => rule === "url-credential"), `${path}: a changed line is a finding`);
+  }
 });
 
 test("console minification does not turn an ordinary password label into a credential", () => {
