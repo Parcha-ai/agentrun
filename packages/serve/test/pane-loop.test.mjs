@@ -725,6 +725,7 @@ test("a Claude Code pane on the same loop: its CLI started by a person's termina
     const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
     const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
     const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    assert.fail("forced failure after the terminal attached");
     input(Buffer.from([0x1d]));
     assert.equal((await done).left, "escape");
     return found;
