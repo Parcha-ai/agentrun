@@ -190,6 +190,57 @@ for (const [model, overrides] of [
   });
 }
 
+test("the pinned Claude Code on an OpenRouter-named model runs it as that model: its header names it, it asks at that model's default effort, and every request carries the route's id, none refused", { skip, timeout: 240_000 }, async (t) => {
+  const ROUTED = "anthropic/claude-opus-5.5";
+  const base = scratch(t, "claude-pane-routed");
+  const model = await fakeAnthropic({ reply: () => ({ text: "PONG-ROUTED" }) });
+  t.after(() => model.close());
+  const booked = [];
+  const lines = [];
+  const handed = [];
+  const root = scratch(t, "claude-routed-box");
+  const computer = realProcesses(fakeComputer(root), root);
+  // The proxy refuses the key from any process but the terminals' CLIs, as in the test below.
+  enforcePeers(t);
+  const session = await startClaudeAttach({
+    runId: "run-claude-routed",
+    makeBox: async () => ({ client: computer.client, release: async () => undefined }),
+    home: join(base, "claude-home"),
+    cwd: join(base, "pane-workspace"),
+    dir: join(base, "private"),
+    route: { provider: { api: "anthropic-messages", origin: model.url, credential: () => "provider-key", auth: "x-api-key" }, model: ROUTED },
+    hooks: { beforeRequest: async (request) => (booked.push(request.model), {}), afterRequest: async () => undefined },
+    hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
+    binary: cli,
+    path: process.env.PATH,
+    outputTokens: 8_000,
+    ...(JAIL ? { jail: JAIL } : {}),
+    log: (line) => lines.push(line),
+  });
+  t.after(() => session.stop());
+  let written = "";
+  let input;
+  const term = { columns: 120, rows: 40, start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (written += Buffer.from(bytes).toString("utf8")) };
+  const over = Promise.withResolvers();
+  t.after(() => over.resolve("test over"));
+  runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
+  await until(() => /accept edits on/.test(written), "Claude Code's prompt", 60_000);
+  const plain = () => written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  assert.match(plain(), /Opus 5\.5 · /, "its header names Opus 5.5");
+  assert.doesNotMatch(plain(), /Opus 5 · /, "never Opus 5");
+  for (const ch of "Say pong") input(Buffer.from(ch, "utf8"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  input(Buffer.from("\r", "utf8"));
+  await until(() => written.includes("PONG-ROUTED"), "the answer on the screen", 120_000);
+  const sent = model.messages();
+  assert.ok(sent.length > 0 && sent.every((r) => r.body.model === ROUTED && r.status === 200), JSON.stringify(sent.map((r) => [r.body.model, r.status, r.refused])));
+  const effortOf = (r) => r.body.output_config?.effort ?? r.body.effort;
+  const answer = sent.filter((r) => r.tools.length > 0).at(-1);
+  assert.equal(effortOf(answer), "medium", "Opus 5.5's default effort, not Opus 5's high");
+  assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
+  assert.ok(booked.length > 0 && booked.every((m) => m === ROUTED), `every request booked on the route's model: ${JSON.stringify(booked)}`);
+});
+
 test("the conversation a new terminal goes on with: the newest that grew on this claim, else the journal's last", async (t) => {
   const dir = scratch(t, "claude-latest");
   const since = Date.now() - 60_000;
