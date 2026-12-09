@@ -44,16 +44,20 @@ const COMMAND_MS = 30_000;
 /**
  * One element's box once it is scrolled into view, in CSS pixels from the top page's viewport corner, or how many a
  * selector matches. An element in a same-origin iframe (an id from the snapshot) gets each enclosing frame's
- * content-box offset added, and the viewport is the top page's, as the screenshot's clip is.
+ * content-box offset added, and the viewport is the top page's, as the screenshot's clip is. `page` is the top document's
+ * whole size and its device pixels per CSS pixel, by which a full page over the size budget is captured as tiles (this
+ * driver captures a pageClip beyond the viewport: images.ts captureParams).
  */
 const LOCATE_JS = `function(selector){
   let top = (this && this.ownerDocument ? this.ownerDocument : document).defaultView;
   while (top.frameElement) top = top.parent;
   const viewport = { width: top.innerWidth, height: top.innerHeight };
+  const root = top.document.documentElement, body = top.document.body;
+  const page = { width: Math.max(root ? root.scrollWidth : 0, body ? body.scrollWidth : 0), height: Math.max(root ? root.scrollHeight : 0, body ? body.scrollHeight : 0), scale: top.devicePixelRatio || 1 };
   const found = selector === null ? null : selector === undefined ? this : document.querySelectorAll(selector);
-  if (found === null) return { viewport };
+  if (found === null) return { viewport, page };
   const list = found instanceof NodeList ? [...found] : [found.nodeType === 1 ? found : found.parentElement];
-  if (list.length !== 1 || !list[0]) return { viewport, matches: list.filter(Boolean).length };
+  if (list.length !== 1 || !list[0]) return { viewport, page, matches: list.filter(Boolean).length };
   list[0].scrollIntoView({ block: 'center', inline: 'center' });
   const r = list[0].getBoundingClientRect();
   let x = r.x, y = r.y;
@@ -62,7 +66,7 @@ const LOCATE_JS = `function(selector){
     x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
   }
-  return { viewport, matches: 1, box: { x, y, width: r.width, height: r.height } };
+  return { viewport, page, matches: 1, box: { x, y, width: r.width, height: r.height } };
 }`;
 
 type Tab = { targetId: string; url: string; openerId?: string };
