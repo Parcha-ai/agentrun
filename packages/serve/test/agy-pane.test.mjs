@@ -400,7 +400,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // agy's own command line: the terminal's process, or under the network-only jail, what the jail runs after its `--`.
   const argsOf = (pid) => {
     const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
-    return session.isolation.network?.held ? args.slice(args.indexOf("--") + 1) : args;
+    return args[1] === "pane" ? args.slice(args.indexOf("--") + 1) : args;
   };
   const first = session.host.terminals()[0];
   assert.deepEqual(argsOf(first.pid).slice(1, 5), ["--agent", "pane", "--model", `${MODEL}-high`]);
@@ -442,9 +442,12 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     hand: { put: async (handover) => (reHanded.push(handover), true), drop: async () => undefined },
     binary,
     path: process.env.PATH,
+    // The same jail as the claim before it: on the fresh runner, agy is held as it was.
+    ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   t.after(() => woken.stop());
+  assert.deepEqual(woken.isolation.network, session.isolation.network, "held, or open, as at the claim before");
   const back = person();
   const wake = runPtyPane({ url: `ws://127.0.0.1:${reHanded[0].port}`, token: reHanded[0].token, terminal: back, WebSocketImpl: WebSocket, pingMs: 200 });
   await shownClean(back, "the conversation shown after the redeploy");
