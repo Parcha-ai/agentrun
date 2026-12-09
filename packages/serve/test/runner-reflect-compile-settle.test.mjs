@@ -45,10 +45,12 @@ function hookWith({ reads, compile = NEW, settleMs }) {
   return { run: async () => (await hook(input)).also.find((row) => row.table === "learning_proposals").row.proposal, calls };
 }
 
-/** What the run's ledger gives for its one kept round `proposal` at its row's cost `costUsd` (`atMost`: a bound): its
- *  compile spend row's $, and its figures. */
+/** What the run's ledger gives for its one kept round `proposal` at its row's cost `costUsd` (`atMost`: a bound), at the
+ *  end that kept it (its pending spend stamped with that end's epoch, as the end's commit stamps it): its compile spend
+ *  row's $, and its figures. */
 const ledgerOf = (proposal, costUsd, atMost = null) => {
-  const { row, spend } = record({ id: "run-1", agentId: "agent-1", startedAt: 0, costUsd, costAtMostUsd: atMost, metrics: { path: "agent" }, rounds: [{ round: 1, proposal }] });
+  const stamped = proposal.look_back_pending ? { ...proposal, look_back_epoch: 2 } : proposal;
+  const { row, spend } = record({ id: "run-1", agentId: "agent-1", startedAt: 0, costUsd, costAtMostUsd: atMost, metrics: { path: "agent" }, epoch: 2, rounds: [{ round: 1, proposal: stamped }] });
   const compiles = spend.filter((one) => one.kind === "compile");
   const compile = compiles.length === 0 ? 0 : compiles.some((one) => one.usd === null) ? null : compiles.reduce((sum, one) => sum + one.usd, 0);
   const figures = figuresOf(row, { compile, shadow: 0, share: 0 });
@@ -144,4 +146,19 @@ test("on the store: a pending compile spend settles at the end that knows the ru
   const rounds = await spendOf("r-end");
   assert.equal(rounds.length, 2, JSON.stringify(rounds));
   assert.ok(near(rounds[0], COMPILE) && near(rounds[1], 0.5), `round 1's spend stays its own: ${JSON.stringify(rounds)}`);
+
+  // A round still pending at its own end (its cost unknown), then a follow-up whose end keeps no round of its own (its
+  // step kept nothing) at a later, known cost: that cost holds the follow-up's spend, never the round's compile, so the
+  // round stays unknown.
+  const open = await end("r-follow", { costUsd: null }, [pending(1, JOB)]);
+  assert.deepEqual(await spendOf("r-follow"), [null]);
+  const again = await store.runs.reopen("r-follow", { kind: "steer", body: { text: "more" } });
+  const held = await store.claim("r-follow", "runner-a", { leaseMs: 60_000 });
+  await store.take(held, again.id);
+  clock.now += 1_000;
+  await store.runs.update(held, { state: "ended", costUsd: 9, metrics: { path: "agent" } });
+  const later = await store.runs.get("r-follow");
+  assert.ok(later.epoch !== open.epoch, "a later end");
+  assert.deepEqual(await spendOf("r-follow"), [null], "a later end's cost never settles an earlier round's compile");
+  assert.equal((await kept("r-follow")).look_back_pending, true);
 });

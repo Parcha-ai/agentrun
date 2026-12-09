@@ -115,13 +115,17 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
         await recordChannelTold(tx, each.row.channel, claim.runId, each.row.marker, now);
         break;
       // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
-      // keeps the first).
-      case "learning_proposals":
+      // keeps the first). A compile spend it keeps pending (learn/ledger.ts lookBackSettledOf) is stamped with this end's
+      // epoch (the row's as this patch left it): it settles from this end's cost alone, never a later end's.
+      case "learning_proposals": {
+        const proposal = each.row.proposal as Record<string, unknown> | null | undefined;
+        const kept = proposal && typeof proposal === "object" && proposal.look_back_pending === true ? { ...proposal, look_back_epoch: Number(row.epoch) } : proposal;
         await tx.run(
           "INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, created_at) SELECT id, ?, agent_id, ?, ?, ? FROM runs WHERE id = ? ON CONFLICT (run_id, round) DO NOTHING",
-          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(each.row.proposal ?? null), now, claim.runId,
+          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(kept ?? null), now, claim.runId,
         );
         break;
+      }
     }
   }
   const run = runOf(row);

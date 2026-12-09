@@ -66,6 +66,8 @@ export type RunEnd = {
   readonly costAtMostUsd: number | null;
   readonly metrics: unknown;
   readonly rounds: readonly { readonly round: number; readonly proposal: unknown }[];
+  /** The run row's epoch as it ended: which end its cost is (a round's pending compile spend settles only at its own). */
+  readonly epoch?: number;
   readonly auditOf?: string | null;
   readonly learns?: boolean;
   readonly replay?: LaunchReplay;
@@ -97,11 +99,12 @@ const learnsOfLaunch = (body: unknown): boolean => objectOf(body).learning !== u
 /** The RunEnd of ended run `run`, its kept `rounds` and its stored launch body (`body`, undefined with none): what every
  *  reader of an end records, one rule (store/sqlite/run-patch.ts recordLedger, which writes the ledger; store-reads/
  *  learning.ts runEndOf, which reads a run at another figure or with no row yet). */
-export const runEndOfLaunch = (run: Pick<RunEnd, "id" | "agentId" | "startedAt" | "costUsd" | "costAtMostUsd" | "metrics">, rounds: RunEnd["rounds"], body: unknown): RunEnd => {
+export const runEndOfLaunch = (run: Pick<RunEnd, "id" | "agentId" | "startedAt" | "costUsd" | "costAtMostUsd" | "metrics" | "epoch">, rounds: RunEnd["rounds"], body: unknown): RunEnd => {
   const auditOf = auditOfLaunch(run.id, body);
   const replay = replayOfLaunch(body);
   return {
     id: run.id, agentId: run.agentId, startedAt: run.startedAt, costUsd: run.costUsd, costAtMostUsd: run.costAtMostUsd, metrics: run.metrics, rounds,
+    ...(run.epoch !== undefined ? { epoch: Number(run.epoch) } : {}),
     learns: learnsOfLaunch(body), ...(auditOf === undefined ? {} : { auditOf }), ...(replay ? { replay } : {}),
   };
 };
@@ -157,13 +160,17 @@ export function settledOf(answered: Answered, rowUsd: number | null): Answered {
  *  step's wait, runner/reflect-hook.ts) once the run's cost at that round's end (`rowUsd`) is known: that cost less the
  *  job's, as the step reads it, the round kept with it settled and the mark gone. Undefined when there is nothing to settle
  *  or no known figure yet (a cost unknown or only a bound stays unknown, never $0). Only the round its row's cost ends
- *  (the run's newest): an earlier round's end cost is no longer the row's. */
-export function lookBackSettledOf(proposal: unknown, rowUsd: number | null): Record<string, unknown> | undefined {
+ *  (the run's newest), and only at the end that kept it (`epoch`, the ended row's, as its end's commit stamped it on the
+ *  round: `look_back_epoch`): a later end that kept no round of its own (a follow-up whose step kept nothing) is another
+ *  cost, whose follow-up spend is never the round's compile. */
+export function lookBackSettledOf(proposal: unknown, rowUsd: number | null, epoch: number | undefined): Record<string, unknown> | undefined {
   const kept = objectOf(proposal);
   const job = kept.job_cost_usd;
   if (kept.look_back_pending !== true || kept.look_back_usd !== null || typeof job !== "number" || rowUsd === null) return undefined;
+  if (epoch === undefined || kept.look_back_epoch === undefined || Number(kept.look_back_epoch) !== epoch) return undefined;
   const settled: Record<string, unknown> = { ...kept, look_back_usd: Math.max(0, Math.round((rowUsd - job) * 1e9) / 1e9) };
   delete settled.look_back_pending;
+  delete settled.look_back_epoch;
   return settled;
 }
 
@@ -207,7 +214,7 @@ export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settle
   const rowUsd = cost === "known" ? end.costUsd : null;
   const sorted = [...end.rounds].sort((a, b) => a.round - b.round);
   const newest = sorted.at(-1);
-  const settledBack = newest && lookBackSettledOf(newest.proposal, rowUsd);
+  const settledBack = newest && lookBackSettledOf(newest.proposal, rowUsd, end.epoch);
   const lookBack = newest && settledBack ? { round: newest.round, proposal: settledBack } : undefined;
   const rounds = lookBack ? [...sorted.slice(0, -1), lookBack] : sorted;
   const looked = lookedOf(rounds.map((one) => one.proposal), rowUsd);
