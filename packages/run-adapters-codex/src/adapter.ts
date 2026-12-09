@@ -21,7 +21,7 @@ import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentC
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
-import { type CodeModeHostJail, codeModeHostJailOf, hostJailFor, replaceableBy, replaceableCodexWords } from "./host-jail.js";
+import { type CodeModeHostJail, codeModeHostJailOf, hostJailFor, replaceableCodexWords, walkBeyond } from "./host-jail.js";
 import { codexTarget, findCodex } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
@@ -183,15 +183,21 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // Under required, a Codex the run user could change is never run, not even for the pin check's --version below: run as
   // this process, a file swapped after its check would be the run user's code run as the server. Refused here, in
   // words, whatever the model, before anything runs. Off keeps the check's order as it was.
+  let binary = options.binary;
   if (!options.standIn && hostJail.mode === "required") {
     // A Codex that isn't there runs nothing either: verifyCodex says it is not installed.
     const found = options.binary ?? findCodex();
-    const reach = found && existsSync(found.path) ? replaceableBy(found.path) : undefined;
-    if (found && reach) throw new Error(`agentrun-harness-codex: ${replaceableCodexWords(found.path, reach)}`);
+    if (found && existsSync(found.path)) {
+      const walked = walkBeyond(found.path);
+      if ("why" in walked) throw new Error(`agentrun-harness-codex: ${replaceableCodexWords(found.path, walked.why)}`);
+      // Hashed, run for its version and started by the real path the walk ends at: never a name a link could point
+      // elsewhere by then.
+      binary = { ...found, path: walked.real };
+    }
   }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(options.binary).path;
+  const checked = options.standIn ? undefined : verifyCodex(binary).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it

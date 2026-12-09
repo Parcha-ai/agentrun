@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -19,7 +19,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, hostJailFor, hostWrapperOf, installHostWrapper, replaceableBy } from '../dist/host-jail.js';
+import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostJailFor, hostWrapperOf, installHostWrapper, replaceableBy, walkBeyond } from '../dist/host-jail.js';
 import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary, verifyCodexBinaryAsync } from '../dist/verify.js';
 import { CODE_MODE_HOST_WRAPPER_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
@@ -32,7 +32,7 @@ let n = 0;
 
 test('the wrapper is its pin, byte for byte, and passes the jail the flags its Go tests run the host probe with', () => {
   assert.equal(sha(CODE_MODE_HOST_WRAPPER), CODE_MODE_HOST_WRAPPER_SHA256);
-  assert.ok(CODE_MODE_HOST_WRAPPER.includes(` exec --parent "$PPID" ${HOST_JAIL_FLAGS.join(' ')} --read "$host" -- "$host" --listen grpc+stdio:// ;;`), CODE_MODE_HOST_WRAPPER);
+  assert.ok(CODE_MODE_HOST_WRAPPER.includes(` exec --parent "$PPID" ${HOST_JAIL_FLAGS.join(' ')} --read "$${HOST_PATH_ENV}" -- "$${HOST_PATH_ENV}" --listen grpc+stdio:// ;;`), CODE_MODE_HOST_WRAPPER);
   const goTest = readFileSync(fileURLToPath(new URL('../../serve/runas/jail/host_test.go', import.meta.url)), 'utf8');
   const goFlags = /var hostFlags = \[\]string\{([^}]*)\}/.exec(goTest)?.[1];
   assert.ok(goFlags, 'host_test.go names hostFlags');
@@ -73,22 +73,41 @@ function fakeJail() {
 }
 
 /** The wrapper at `path` run as Codex runs it (or with `args`), told `told` (undefined: nothing). */
-function runWrapper(path, told, args = ['--listen', 'grpc+stdio://']) {
-  const env = { PATH: '/usr/bin:/bin', ...(told !== undefined ? { [HOST_JAIL_ENV]: told } : {}) };
+function runWrapper(path, told, args = ['--listen', 'grpc+stdio://'], more = {}) {
+  const env = { PATH: '/usr/bin:/bin', ...(told !== undefined ? { [HOST_JAIL_ENV]: told } : {}), ...more };
   const r = spawnSync(path, args, { env, encoding: 'utf8' });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
-test('the wrapper runs the real host beside it under the jail it is told, as its pid\'s caller, with the host\'s flags and nothing else', () => {
+test('the wrapper runs the host it is told, by the real path the adapter checked, under the jail it is told, as its pid\'s caller, with the host\'s flags and nothing else', () => {
   const p = fakePackage();
   const jail = fakeJail();
-  const r = runWrapper(p.wrapper, jail);
+  const r = runWrapper(p.wrapper, jail, undefined, { [HOST_PATH_ENV]: p.host });
   assert.equal(r.code, 0, r.err);
   const argv = r.out.trim().split('\n');
   assert.equal(argv[0], 'jail');
   assert.deepEqual(argv.slice(1, 3), ['exec', '--parent']);
   assert.match(argv[3], /^\d+$/);
   assert.deepEqual(argv.slice(4), [...HOST_JAIL_FLAGS, '--read', p.host, '--', p.host, '--listen', 'grpc+stdio://']);
+});
+
+// The wrapper never resolves a name itself: it execs the path the adapter's walk ended at, whatever the file beside it
+// is by then. Told another path, it runs that one, never the one beside it; told none, or a relative one, nothing.
+test('the wrapper execs the host path it is told, never a name it finds beside itself; told no host path, it runs nothing', () => {
+  const p = fakePackage();
+  const jail = fakeJail();
+  const elsewhere = join(dirname(p.host), 'checked-host');
+  copyFileSync(p.host, elsewhere);
+  const told = runWrapper(p.wrapper, jail, undefined, { [HOST_PATH_ENV]: elsewhere });
+  assert.equal(told.code, 0, told.err);
+  assert.deepEqual(told.out.trim().split('\n').slice(-6), ['--read', elsewhere, '--', elsewhere, '--listen', 'grpc+stdio://']);
+  assert.ok(!told.out.includes(p.host + '\n'), `the host beside it is never named: ${told.out}`);
+  for (const more of [{}, { [HOST_PATH_ENV]: '' }, { [HOST_PATH_ENV]: 'bin/codex-code-mode-host' }]) {
+    const r = runWrapper(p.wrapper, jail, undefined, more);
+    assert.equal(r.code, 126, `${JSON.stringify(more)}: ${JSON.stringify(r)}`);
+    assert.equal(r.out, '', `${JSON.stringify(more)}: it ran something: ${r.out}`);
+    assert.match(r.err, new RegExp(`${HOST_PATH_ENV} names no host; nothing ran`));
+  }
 });
 
 test('told "off", the wrapper runs the real host as Codex would; told nothing, anything else, or with other arguments, it runs nothing', () => {
@@ -312,9 +331,18 @@ test('replaceableBy: a file of the run user\'s, or in a folder of its, can be ch
   writeFileSync(mine, 'x');
   assert.match(replaceableBy(mine, uid), /is the run user's \(uid \d+\)$/);
   assert.equal(replaceableBy('relative/path', uid), 'relative/path is not an absolute path');
-  assert.match(replaceableBy(join(ROOT, 'gone'), uid), /can't be read: ENOENT$/);
+  assert.equal(replaceableBy('/no-such-agentrun-file', uid), "/no-such-agentrun-file can't be read: ENOENT");
   assert.equal(replaceableBy('/bin/sh', 0), 'the run user is root, which can change any file');
   if (uid !== 0) assert.equal(replaceableBy('/bin/sh', uid), undefined, 'root\'s /bin/sh, through its link, in root\'s folders');
+  // The walk goes link by link (a folder link mid-path, as /bin is on a merged /usr; a relative target, as sh's) and ends
+  // at the real path, every link on the way among its entries.
+  const walked = walkBeyond('/bin/sh', uid);
+  assert.equal(walked.real, realpathSync('/bin/sh'), JSON.stringify(walked));
+  for (const entry of ['/bin', '/bin/sh'].map((path) => realpathSync(dirname(path)) === dirname(path) ? path : join(realpathSync(dirname(path)), path.split('/').at(-1)))) assert.ok(walked.entries.includes(entry), `${entry} in ${JSON.stringify(walked.entries)}`);
+  // A link of the run user's to root's /bin/sh is refused, naming the link.
+  const relay = join(ROOT, 'relay-sh');
+  symlinkSync('/bin/sh', relay);
+  assert.match(replaceableBy(relay, uid), /is the run user's \(uid \d+\)/);
 });
 
 // CI's runas job lays out, as root, a folder anyone may write (0777) and a sticky one (1777), each with a file of

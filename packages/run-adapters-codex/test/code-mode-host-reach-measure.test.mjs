@@ -94,15 +94,28 @@ function codexWithHost() {
   return { path: join(dir, 'codex'), real, afterCheck, envNames };
 }
 
-/** The process running the real host at `real`: the one whose executable it is. */
+/** The process running the real host at `real`: the one whose executable it is, under this test's own process. */
 function hostPid(real) {
+  const ppid = (pid) => {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+  };
+  // Only a process under this test's own: its session's Codex's host, never another file's session's at the same time.
+  const ours = (pid) => {
+    try {
+      for (let at = pid, hops = 0; at > 1 && hops < 64; hops++, at = ppid(at)) if (at === process.pid) return true;
+    } catch {}
+    return false;
+  };
+  const found = [];
   for (const entry of readdirSync('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
     try {
-      if (readlinkSync(`/proc/${entry}/exe`) === real) return Number(entry);
+      if (readlinkSync(`/proc/${entry}/exe`) === real && ours(Number(entry))) found.push(Number(entry));
     } catch {}
   }
-  throw new Error(`no process runs ${real}`);
+  if (found.length !== 1) throw new Error(`${found.length} processes of this test run ${real}`);
+  return found[0];
 }
 
 /** The script: each attempt in turn, what it returned (`ok: …`) or threw (`threw: …`), word for word up to 300 chars. */

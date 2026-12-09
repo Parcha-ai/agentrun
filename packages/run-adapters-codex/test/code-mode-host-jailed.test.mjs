@@ -50,12 +50,20 @@ function jailedPackage() {
   return trusted;
 }
 
-/** The process whose executable is `real`. */
-function pidOf(real) {
-  for (const entry of readdirSync('/proc')) {
-    if (/^\d+$/.test(entry) && link(`/proc/${entry}/exe`) === real) return Number(entry);
+/** Whether `pid` descends from this test's own process: its session's Codex, and the host that Codex started. */
+function ours(pid) {
+  for (let at = pid, hops = 0; at > 1 && hops < 64; hops++) {
+    if (at === process.pid) return true;
+    at = statOf(at).ppid;
   }
-  return undefined;
+  return false;
+}
+
+/** The process whose executable is `real` among this test's own (its session's Codex's host): another file's session
+ *  running the same host at the same time is never taken for it. Undefined unless there is exactly one. */
+function pidOf(real) {
+  const found = readdirSync('/proc').filter((entry) => /^\d+$/.test(entry) && link(`/proc/${entry}/exe`) === real).map(Number).filter(ours);
+  return found.length === 1 ? found[0] : undefined;
 }
 
 /** pid (comm) state ppid pgrp session tty_nr, from /proc/<pid>/stat. */

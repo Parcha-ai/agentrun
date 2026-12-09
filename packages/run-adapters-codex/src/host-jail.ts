@@ -12,8 +12,8 @@
 // refused in words, and nothing runs). The adapter tells the wrapper which in Codex's environment
 // (AGENTRUN_CODE_MODE_HOST_JAIL); the wrapper refuses to run anything when it is told neither. Written for AgentRun.
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, sep } from "node:path";
 
 /** Serve's script-jail setting, which the host's jail follows, the jail's binary it names, and the jail's path in the image. */
 export const SCRIPT_JAIL_ENV = "AGENTRUN_SCRIPT_JAIL";
@@ -21,6 +21,8 @@ export const SCRIPT_JAIL_PATH_ENV = "AGENTRUN_SCRIPT_JAIL_PATH";
 export const SCRIPT_JAIL_BINARY = "/usr/local/bin/agentrun-jail";
 /** What the adapter tells the wrapper, in Codex's environment: the jail's absolute path, or "off". */
 export const HOST_JAIL_ENV = "AGENTRUN_CODE_MODE_HOST_JAIL";
+/** With the jail, the real host's path as the adapter checked it: the wrapper execs that, never a name. */
+export const HOST_PATH_ENV = "AGENTRUN_CODE_MODE_HOST_PATH";
 
 /** The host's jail as the setting says: off, required (with the jail's binary), or a value that is neither. */
 export type CodeModeHostJail = { readonly mode: "off" } | { readonly mode: "required"; readonly binary: string } | { readonly mode: "misset"; readonly value: string };
@@ -56,14 +58,16 @@ export const CODE_MODE_HOST_WRAPPER = `#!/bin/sh
 # codex-code-mode-host, jailed: written by @parcha/agentrun-harness-codex where Codex looks for its code-mode host
 # first, and checked against CODE_MODE_HOST_WRAPPER_SHA256 before Codex runs. It runs the package's real host
 # (bin/${HOST}, checked against CODE_MODE_HOST_SHA256) under the jail ${HOST_JAIL_ENV} names, which the
-# adapter sets: an absolute path runs it jailed; "off" runs it as Codex would; anything else runs nothing.
+# adapter sets: an absolute path runs it jailed; "off" runs it as Codex would; anything else runs nothing. Jailed,
+# both are the real paths the adapter checked (the jail's, and the host's in ${HOST_PATH_ENV}), never a name a link
+# could point elsewhere by the time they run.
 fail() { echo "${HOST} (jailed): $1; nothing ran" >&2; exit 126; }
 [ "$#" -eq 2 ] && [ "$1" = --listen ] && [ "$2" = grpc+stdio:// ] || fail "Codex passed arguments this wrapper does not know"
 case $0 in /*/codex-resources/${HOST}) ;; *) fail "it was not started by its absolute path" ;; esac
-host=\${0%/codex-resources/${HOST}}/bin/${HOST}
 case \${${HOST_JAIL_ENV}-} in
-off) exec "$host" --listen grpc+stdio:// ;;
-/*) exec "$${HOST_JAIL_ENV}" exec --parent "$PPID" ${HOST_JAIL_FLAGS.join(" ")} --read "$host" -- "$host" --listen grpc+stdio:// ;;
+off) exec "\${0%/codex-resources/${HOST}}/bin/${HOST}" --listen grpc+stdio:// ;;
+/*) case \${${HOST_PATH_ENV}-} in /*) ;; *) fail "${HOST_PATH_ENV} names no host" ;; esac
+  exec "$${HOST_JAIL_ENV}" exec --parent "$PPID" ${HOST_JAIL_FLAGS.join(" ")} --read "$${HOST_PATH_ENV}" -- "$${HOST_PATH_ENV}" --listen grpc+stdio:// ;;
 *) fail "${HOST_JAIL_ENV} names no jail" ;;
 esac
 `;
@@ -119,41 +123,76 @@ export function installHostWrapper(exe: string): string {
   return at.wrapper;
 }
 
-/** Why the run user (`uid`, this process's: Codex and its host run as it) could change the file at `path`, or put
- *  another in its place, or undefined when it can't. The wrapper, the real host, Codex and the jail are checked by
- *  their bytes before a session opens, and run after: a run user that could change one could swap it between the two,
- *  and Codex would start a host no jail holds. So each must be: not the run user's (an owner can make it writable); not
- *  writable by it; and in folders, every one up to /, that are not the run user's either and that it can't write (a
- *  folder it writes lets it rename the file away and put another there), unless the folder is sticky and the entry is
- *  not the run user's. Both the path as given and its real path are checked, every link on the way. Root can change
- *  any file. */
-export function replaceableBy(path: string, uid: number = process.getuid?.() ?? -1): string | undefined {
-  if (uid === 0) return "the run user is root, which can change any file";
-  if (!isAbsolute(path)) return `${path} is not an absolute path`;
-  let real: string;
-  try {
-    real = realpathSync(path);
-  } catch (error) {
-    return `${path} can't be read: ${(error as NodeJS.ErrnoException).code}`;
-  }
-  for (const each of new Set([resolve(path), real])) {
-    const parts = each.split(sep).filter(Boolean);
-    for (let i = 0; i <= parts.length; i++) {
-      const at = sep + parts.slice(0, i).join(sep);
-      let entry;
-      try {
-        entry = lstatSync(at);
-      } catch (error) {
-        return `${at} can't be read: ${(error as NodeJS.ErrnoException).code}`;
-      }
-      if (entry.uid === uid) return `${at} is the run user's (uid ${uid})`;
-      if (i === 0) continue;
-      const folder = dirname(at);
-      if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})`;
+/** Links a walk follows before it gives up, as the kernel's own limit (MAXSYMLINKS). */
+const MAX_LINKS = 40;
+
+/** The walk of `path` to the file it names, link by link, as the kernel resolves it at exec: every folder entry on every
+ *  hop lstat'd, a link's target (absolute, or relative to the folder that holds the link) spliced in before the rest of
+ *  the path, so a link anywhere (a folder link mid-path, a link to a link) is seen and checked as an entry of its own.
+ *  Each entry must be beyond the run user's (`uid`'s) reach: not its own (an owner can make it writable or retarget a
+ *  link), and in a folder it can't write (a folder it writes lets it rename the entry away and put another, or another
+ *  link, there), unless the folder is sticky and the entry is not its own. The file at the end must not be writable by
+ *  it either. Returns the real path the walk ends at and the entries it went through, or why the run user could change
+ *  what `path` runs, naming the entry. Root can change any file. */
+export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1): { real: string; entries: string[] } | { why: string } {
+  if (uid === 0) return { why: "the run user is root, which can change any file" };
+  if (!isAbsolute(path)) return { why: `${path} is not an absolute path` };
+  const entries: string[] = [sep];
+  const reach = (at: string, link: boolean): string | undefined => {
+    let entry;
+    try {
+      entry = lstatSync(at);
+    } catch (error) {
+      return `${at} can't be read: ${(error as NodeJS.ErrnoException).code}`;
     }
-    if (writable(each)) return `${each} is writable by the run user (uid ${uid})`;
+    const what = link ? `, a link on the way to ${path}` : "";
+    if (entry.uid === uid) return `${at} is the run user's (uid ${uid})${what}`;
+    if (at === sep) return undefined;
+    const folder = dirname(at);
+    if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})${link ? `, and holds ${at}${what}` : ""}`;
+    return undefined;
+  };
+  const root = reach(sep, false);
+  if (root) return { why: root };
+  let at: string = sep;
+  let rest = path.split(sep).filter(Boolean);
+  let links = 0;
+  while (rest.length) {
+    const name = rest.shift()!;
+    if (name === ".") continue;
+    if (name === "..") {
+      at = dirname(at);
+      continue;
+    }
+    const next = at === sep ? `${sep}${name}` : `${at}${sep}${name}`;
+    let link = false;
+    try {
+      link = lstatSync(next).isSymbolicLink();
+    } catch {}
+    const why = reach(next, link);
+    if (why) return { why };
+    entries.push(next);
+    if (!link) {
+      at = next;
+      continue;
+    }
+    if (++links > MAX_LINKS) return { why: `${path} goes through more than ${MAX_LINKS} links` };
+    const target = readlinkSync(next);
+    rest = [...target.split(sep).filter(Boolean), ...rest];
+    if (isAbsolute(target)) at = sep;
   }
-  return undefined;
+  if (writable(at)) return { why: `${at} is writable by the run user (uid ${uid})` };
+  return { real: at, entries };
+}
+
+/** Why the run user (`uid`, this process's: Codex and its host run as it) could change the file at `path`, or put
+ *  another in its place, or retarget a link on the way to it; undefined when it can't. The wrapper, the real host,
+ *  Codex and the jail are checked by their bytes before a session opens, and run after: a run user that could change
+ *  one could swap it between the two, and Codex would start a host no jail holds. walkBeyond says what each entry on
+ *  the way must be. */
+export function replaceableBy(path: string, uid: number = process.getuid?.() ?? -1): string | undefined {
+  const walked = walkBeyond(path, uid);
+  return "why" in walked ? walked.why : undefined;
 }
 
 /** Whether this process may write `path` (access(2), as the kernel decides it for this process's user). */
@@ -199,11 +238,13 @@ export function hostJailFor(codex: string, jail: CodeModeHostJail, codeMode: boo
   const binary = jail.binary;
   const why = !binary.startsWith("/") ? `${SCRIPT_JAIL_PATH_ENV} ${JSON.stringify(binary.slice(0, 120))} is not an absolute path` : !isFile(binary) ? `no jail at ${binary}` : !at ? `Codex at ${exe} is in no package's layout, where its host's wrapper goes` : !wrapped ? `its wrapper is not at ${at.wrapper}` : undefined;
   if (why) return codeMode ? { refused: unjailedHostWords(why) } : { env: wrapped ? { [HOST_JAIL_ENV]: "unset" } : {}, unjailed: false };
-  if (codeMode) {
-    for (const [what, path] of [["Codex", codex], ["its host's wrapper", at!.wrapper], ["its real host", at!.host], ["the jail", binary]] as const) {
-      const reach = replaceableBy(path, uid);
-      if (reach) return { refused: unjailedHostWords(`the run user could change ${what} after its check: ${reach}`) };
-    }
+  if (!codeMode) return { env: { [HOST_JAIL_ENV]: binary }, unjailed: false };
+  // Each walked link by link (walkBeyond); the wrapper is told the jail and the host by the real paths the walks end at.
+  const real: string[] = [];
+  for (const [what, path] of [["Codex", codex], ["its host's wrapper", at!.wrapper], ["its real host", at!.host], ["the jail", binary]] as const) {
+    const walked = walkBeyond(path, uid);
+    if ("why" in walked) return { refused: unjailedHostWords(`the run user could change ${what} after its check: ${walked.why}`) };
+    real.push(walked.real);
   }
-  return { env: { [HOST_JAIL_ENV]: binary }, unjailed: false };
+  return { env: { [HOST_JAIL_ENV]: real[3]!, [HOST_PATH_ENV]: real[2]! }, unjailed: false };
 }

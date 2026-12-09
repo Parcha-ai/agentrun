@@ -755,7 +755,11 @@ jobs:
           sudo touch /agentrun-trust-rows/open/file /agentrun-trust-rows/sticky/file /agentrun-trust-rows/world-writable
           sudo chmod 0777 /agentrun-trust-rows/open && sudo chmod 1777 /agentrun-trust-rows/sticky && sudo chmod 0666 /agentrun-trust-rows/world-writable
           ls -la /agentrun-codex /agentrun-codex/pkg/bin /agentrun-codex/pkg/codex-resources
-          node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex /agentrun-codex/agentrun-jail /agentrun-trust-rows /agentrun-codex/pkg-unwrapped/bin/codex
+          node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex /agentrun-codex/agentrun-jail /agentrun-trust-rows /agentrun-codex/pkg-unwrapped/bin/codex /agentrun-chain/jail-root-relative /agentrun-chain/codex-folder/agentrun-jail
+          # The same check refuses a jail reached through a link of the run user's, mid-chain.
+          for relay in /agentrun-chain/jail-via-relay /agentrun-chain/jail-via-relay-folder; do
+            if node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex "$relay"; then echo "the layout check took $relay, a jail through a link of the run user's" >&2; exit 1; fi
+          done
       - name: The Codex adapter's tests with its code-mode host jailed (packages/run-adapters-codex, AGENTRUN_SCRIPT_JAIL=required)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/run-adapters-codex
@@ -773,7 +777,7 @@ jobs:
         # runner's flags: none reaches the adapter or changes what it refuses.
         timeout-minutes: 15
         run: |
-          node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows "$AGENTRUN_CODEX_UNWRAPPED"
+          node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows "$AGENTRUN_CODEX_UNWRAPPED" /agentrun-chain/jail-root-relative /agentrun-chain/codex-folder/agentrun-jail
           node --test --test-concurrency=4 --test-force-exit --test-timeout=300000 'test/*.test.mjs'
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
