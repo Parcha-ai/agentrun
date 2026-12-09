@@ -7,6 +7,7 @@ import { until } from "./runner-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const { openStore } = await import("../dist/store/open.js");
+const { LoopWatch } = await import("../dist/liveness.js");
 const { fixedOperationsOf, requestSpans, templatesOf, UNTRACED_OPERATIONS } = await import("../dist/otel/request-spans.js");
 
 const KEY = ["dummy", "span", "key", "0000"].join("");
@@ -47,13 +48,20 @@ after(() => sentry.close());
 
 test("a server alone traces each API request it answers: one server span per request, named by its route's template, a 5xx an error, a probe none", { timeout: 90_000 }, async (t) => {
   withEnv(t, { SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-server" }, OTEL_NAMES);
+  let now = 0;
+  const loopWatch = new LoopWatch({ now: () => now });
   // The server's own store, whose run read throws for one id: a fault no ApiError answers, a 500.
   const broken = async (options) => {
     const real = await openStore(options);
     const runs = new Proxy(real.runs, {
       get(target, key) {
         const inner = Reflect.get(target, key);
-        if (key === "get") return (id, ...rest) => (id === "run-boom" ? Promise.reject(new Error("the store broke reading run-boom")) : inner.call(target, id, ...rest));
+        if (key === "get") return (id, ...rest) => {
+          if (id !== "run-boom") return inner.call(target, id, ...rest);
+          now = 3_000;
+          loopWatch.tick();
+          return Promise.reject(new Error("the store broke reading run-boom"));
+        };
         return typeof inner === "function" ? inner.bind(target) : inner;
       },
     });
@@ -65,7 +73,7 @@ test("a server alone traces each API request it answers: one server span per req
       },
     });
   };
-  const server = await serve(t, { runner: false, openStore: broken });
+  const server = await serve(t, { runner: false, openStore: broken, loopWatch });
   // Tracing loads in the background at the server's start: a request before it has loaded makes no span.
   await until(async () => {
     assert.equal((await server.api("GET", "/agents")).status, 200);
