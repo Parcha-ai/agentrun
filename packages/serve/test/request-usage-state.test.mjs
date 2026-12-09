@@ -7,16 +7,20 @@ const open = { kind: "open" };
 const ended = { kind: "ended", price: { kind: "bounded", usd: 0.02 } };
 
 test("the latest request has one state and every named state accepts every row event", () => {
-  const states = [idle, open, ended];
-  const events = [
-    [{ kind: "start" }, "open"],
-    [{ kind: "end", price: { kind: "exact", usd: 0.01 } }, "ended"],
-    [{ kind: "answer" }, "idle"],
+  const states = [
+    [idle, ["open", "ended", "idle"]],
+    [open, ["open", "ended", "open"]],
+    [ended, ["open", "ended", "idle"]],
   ];
-  for (const state of states) {
-    for (const [event, next] of events) assert.equal(moveRequestUsage(state, event).kind, next, `${state.kind} + ${event.kind}`);
+  const events = [
+    { kind: "start" },
+    { kind: "end", price: { kind: "exact", usd: 0.01 } },
+    { kind: "answer" },
+  ];
+  for (const [state, expected] of states) {
+    for (const [at, event] of events.entries()) assert.equal(moveRequestUsage(state, event).kind, expected[at], `${state.kind} + ${event.kind}`);
   }
-  assert.deepEqual(moveRequestUsage(open, events[1][0]), { kind: "ended", price: { kind: "exact", usd: 0.01 } });
+  assert.deepEqual(moveRequestUsage(open, events[1]), { kind: "ended", price: { kind: "exact", usd: 0.01 } });
 });
 
 test("the request reducer refuses unnamed states and events", () => {
