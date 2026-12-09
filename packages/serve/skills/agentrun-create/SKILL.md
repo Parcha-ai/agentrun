@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "1.2.3"
+  version: "1.2.4"
 ---
 
 # Guided agent creation
@@ -62,7 +62,11 @@ Wait while an answer is pending. Never confirm on the person's behalf or interpr
 
 ## Hosted claims, when supported
 
-Skip this section entirely for local and self-hosted servers. On a supported hosted server, the server derives qualifying partners from the actual configuration. A provider label or fallback model is not proof of eligibility, and one partner's credits do not pay another partner's charges. After the server reports the exact plan as confirmed, show its returned browser continuation and eligible offers. The person uses the normal claim controls and completes any phone or card verification. Do not enter verification details, submit a claim, add funds or start paid work on their behalf. Reread offer status before saying credits were granted. Availability, lifetime limits and verification remain authoritative; plan confirmation unlocks eligible offers but does not guarantee a grant.
+Skip this section entirely for local and self-hosted servers. On a supported hosted server, the server derives qualifying partners from the actual configuration. A provider label or fallback model is not proof of eligibility, and one partner's credits do not pay another partner's charges.
+
+After the server reports the exact plan as confirmed, read current offer status and match the plan's returned offer IDs. For each eligible, unclaimed offer, show its provider, live USD amount and returned `claim_url` as a direct claim link. When the server supplies a confirmed plan's combined `claim_url`, it can open those relevant offers together. Use URLs exactly as returned: never construct a claim URL from an ID, substitute a generic `confirm_url`, or label a review page as a direct claim. Do not present claimed, unavailable, over-cap or unknown offers as new credits to claim. If an older server returns no direct claim URL, label its returned `confirm_url` clearly as **Review plan and available credits** and explain that the server has not supplied a direct claim link; do not promise that a claim is available.
+
+The person follows the link and completes the normal claim controls and any phone or card verification. Do not enter verification details, submit a claim, add funds or start paid work on their behalf. Reread offer status before saying credits were granted. Availability, lifetime limits and verification remain authoritative; plan confirmation unlocks eligible offers but does not guarantee a grant.
 
 ## Create and report
 
