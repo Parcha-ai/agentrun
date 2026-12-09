@@ -166,10 +166,13 @@ test("past MIRROR_PACKS packs, a keep rolls the small ones together and loses no
   git(work, "push", "-q", "origin", "HEAD:refs/heads/tmp");
   await keep();
   git(s.pull.bare, "branch", "-D", "tmp");
+  // The later history leaves the orphan out: main moves on from where it was before it.
+  git(work, "reset", "-q", "--hard", "HEAD~1");
   let last;
   for (let i = 0; i <= MIRROR_PACKS; i++) {
     git(work, "commit", "-q", "--allow-empty", "-m", `later ${i}`);
-    git(work, "push", "-q", "origin", "HEAD:refs/heads/main", "--force");
+    git(work, "push", "-q", "origin", "HEAD:refs/heads/main");
+    if (i === MIRROR_PACKS - 1) assert.equal(git(s.folder, "for-each-ref", "--contains", orphan), "", "no ref of the mirror reaches the orphan before the repack");
     last = await keep();
   }
   assert.ok(last.packs <= MIRROR_PACKS, `rolled together: ${last.packs} packs`);

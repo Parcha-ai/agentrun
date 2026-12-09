@@ -99,7 +99,9 @@ export async function keepRepoMirror(options: Omit<AgentRepoOptions, "repo"> & {
     if (options.revoke) await options.revoke(got.token).catch(() => {});
   }
   const out = Buffer.from(result.stdout).toString("utf8").trim();
-  if (result.timedOut) return { ok: false, why: `the fetch took more than ${Math.round(timeoutMs / 1000)} s, so no ref was updated (the next pane's fetch starts over)` };
+  // Cut wherever it was: a fetch cut short updates no ref (the next keep removes its half-written pack), while one cut in
+  // its repack has updated them already. Either way no object is lost.
+  if (result.timedOut) return { ok: false, why: `the keep took more than ${Math.round(timeoutMs / 1000)} s and was cut: the mirror may be fetched in part or not at all, and the next pane's keep goes on from there` };
   if (result.code !== 0) {
     const step = result.code === 10 ? "its folder or config could not be written" : result.code === 11 ? `${web}/${repo} could not be fetched` : result.code === 12 ? "its HEAD could not be set" : result.code === 13 ? `${web}/${repo} named no default branch` : result.code === 14 ? `${mirrorKey(repo)} holds ${out.replace(/^foreign /, "")}, which is no mirror of the server's, so it was left as it is` : `git ended with ${result.code ?? result.signal}`;
     const said = tail(result.stderr, got.secrets);
