@@ -461,6 +461,8 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
 export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer> {
   const given = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as { model?: unknown; input?: unknown; request_id?: unknown };
   const model = typeof given.model === "string" ? clip(given.model, 300) : "";
+  // The schema requires no model, since a search names none: a call that names neither is refused in words.
+  if (given.model === undefined) return { ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." };
   const idIssue = falModelIdIssue(given.model);
   if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
   const list = listed(deps.models);
