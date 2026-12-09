@@ -115,13 +115,17 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
         await recordChannelTold(tx, each.row.channel, claim.runId, each.row.marker, now);
         break;
       // The run's kept learning of one round, of the run's own agent; kept once a round (an end replayed after a crash
-      // keeps the first).
-      case "learning_proposals":
+      // keeps the first). A compile spend it keeps pending (learn/ledger.ts lookBackSettledOf) is stamped with this end's
+      // epoch (the row's as this patch left it): it settles from this end's cost alone, never a later end's.
+      case "learning_proposals": {
+        const proposal = each.row.proposal as Record<string, unknown> | null | undefined;
+        const kept = proposal && typeof proposal === "object" && proposal.look_back_pending === true ? { ...proposal, look_back_epoch: Number(row.epoch) } : proposal;
         await tx.run(
           "INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, created_at) SELECT id, ?, agent_id, ?, ?, ? FROM runs WHERE id = ? ON CONFLICT (run_id, round) DO NOTHING",
-          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(each.row.proposal ?? null), now, claim.runId,
+          each.row.round ?? 1, JSON.stringify(each.row.turn ?? null), JSON.stringify(kept ?? null), now, claim.runId,
         );
         break;
+      }
     }
   }
   const run = runOf(row);
@@ -149,7 +153,10 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
   // a check's replay is its revision's check (on the key its launch names) whatever its end named; a run whose end named
   // no path is the agent's when its launch does not learn (learn/ledger.ts runEndOfLaunch).
   const body = (await readLaunch(tx, run.id).catch(() => undefined))?.body;
-  const { row, spend, settled } = record(runEndOfLaunch(run, rounds, body));
+  const { row, spend, settled, lookBack } = record(runEndOfLaunch(run, rounds, body));
+  // The newest round's compile spend its step left pending, settled by the run's cost at this end: kept on the round now,
+  // so a later end of the run (whose cost is no longer this round's) reads the figure, never the pending mark.
+  if (lookBack) await tx.run("UPDATE learning_proposals SET proposal = ? WHERE run_id = ? AND round = ?", JSON.stringify(lookBack.proposal), run.id, lookBack.round);
   // A job its round kept unknown (a request not metered yet when it answered) that the run's cost settles now: said once,
   // when no row of the run held a job's figure before (its end's, or the heal of an unknown cost after it). A write of it
   // again (a later end, a pass of the server's open) holds one already and says nothing.

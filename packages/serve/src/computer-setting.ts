@@ -1,5 +1,5 @@
 // An agent's computer, its one setting for where its tools run (Settings → Computers): `computer: { kind, provider?,
-// image?, gpu?, persistent?, surface?, exec?, record?, needs? }` on its revision. kind is none, sandbox, desktop, phone or browser;
+// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes? }` on its revision. kind is none, sandbox, desktop, phone or browser;
 // provider names one of the computer providers (the computer package's kind registry), and is absent for none; image
 // names one the provider offers for the kind, and absent is the kind's default; a sandbox's gpu is { type, count };
 // persistent: true keeps the agent's own computer between its runs, where the configuration declares persistence. A
@@ -9,10 +9,11 @@
 // setting's view, one to one where it can say it: {mode: "runner"} is {kind: "none"}, and {mode: "sandbox", box: X} is
 // {kind: "sandbox", provider: X}. Writing either sets both. A desktop, phone or browser computer leaves the run's folder
 // on the runner, so its place reads runner.
-import { type CallerImage, configurationOf, imageSpecIssues, isImageSpec, PROVIDERS, serves } from "@parcha/agentrun-computer";
+import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isImageSpec, PROVIDERS, serves, WORK } from "@parcha/agentrun-computer";
 import { needsIssues } from "./computer-needs.js";
 import { recorderMissing } from "./computer-record.js";
 import type { InputIssue } from "./errors.js";
+import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -35,7 +36,7 @@ export type ComputerSurface = (typeof COMPUTER_SURFACES)[number];
  *  desktop or a phone may say its surface, and `exec: false`: the agent gets no shell and starts no program on it. */
 export type ComputerSetting =
   | { readonly kind: "none" }
-  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: CallerImage; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[] }
+  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: CallerImage; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[]; readonly volumes?: Readonly<Record<string, string>> }
   | { readonly kind: "desktop"; readonly provider: string; readonly image?: string; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
   | { readonly kind: "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
   | { readonly kind: "browser"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly record?: boolean };
@@ -114,6 +115,13 @@ const OPTIONAL: Readonly<Record<string, { readonly kinds?: readonly ComputerKind
   needs: {
     kinds: ["sandbox"],
     check: needsIssues,
+  },
+  // Named volumes of the provider's account, by the absolute path each is mounted at: made where missing, kept after
+  // the computer (the computer package's checkVolumes: the paths and names it takes, each name MAX_ASKED_NAME characters
+  // at most, volume-owner.ts). Whether the provider mounts them is the claim's check (resolve-computer.ts).
+  volumes: {
+    kinds: ["sandbox"],
+    check: (value, field) => checkVolumes(value, { volumes: { via: "" } }, WORK, MAX_ASKED_NAME).map(({ message }) => ({ field, reason: "invalid", message })),
   },
 };
 

@@ -120,10 +120,10 @@ const PANE_CLI: Record<NonNullable<Run["pane"]>, { name: string; command: string
   agy: { name: "agy", command: "agentrun agy" },
 };
 
-/** What an empty timeline says on a pane run that has not ended: between its person's turns (working, idle) nothing is
- *  starting, so no spinner; mid-turn, its steps arrive as the runner mirrors the CLI's transcript (agy's, its
- *  conversation stores), every few seconds. */
-export function paneTimelineEmpty(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
+/** What a pane run's timeline says while the run has not ended, empty or below its last step: between its person's turns
+ *  (working, idle) nothing is starting or working, so no spinner; mid-turn, its steps arrive as the runner mirrors the
+ *  CLI's transcript (agy's, its conversation stores), every few seconds. */
+export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
   const cli = run.pane ? PANE_CLI[run.pane] : undefined;
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;
   const note = `Steps appear here a few seconds after ${cli.name} takes them.`;
@@ -364,7 +364,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {tab === "report" && view.final && !run.result?.final_answer?.trim() && !run.result?.output && !rows.some((r) => r.kind === "final_answer" && r.text?.trim()) && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} empty={paneTimelineEmpty(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
@@ -378,7 +378,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       </div>}
       {native && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">Native sessions cannot receive steering or follow-up messages. <a href={`#/playground?agent=${encodeURIComponent(run.agent_id)}`} className="underline underline-offset-2">Start a new native run</a> for another task.</p>}
       {cli && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{cliRunLabel(cli.runtime)} runs in your CLI. Continue, interrupt or retry the task in that original session. AgentRun records completed prompt windows and checked learning.</p>}
-      {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a {pane.name} session. Send it messages in {pane.name}: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
+      {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
       {view.canMessage && (

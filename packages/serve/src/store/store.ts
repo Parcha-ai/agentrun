@@ -922,11 +922,19 @@ export interface Firing {
 }
 
 export type FiringStatus = "due" | "started" | "sent" | "skipped" | "failed" | "missed" | "ignored";
+/** The stored status and clock slot distinguish a due retry, either host window, and a delivery receipt. */
+export type FiringState =
+  | { readonly kind: "due"; readonly retryAt: number | null; readonly waitsOn: string | null }
+  | { readonly kind: "awaiting_host_start"; readonly startBy: number }
+  | { readonly kind: "awaiting_host_delivery"; readonly startBy: number; readonly runId: string }
+  | { readonly kind: "delivered"; readonly runId: string | null }
+  | { readonly kind: "started"; readonly runId: string | null }
+  | { readonly kind: "skipped" | "failed" | "missed" | "ignored" };
 /** A trigger's firing as its row keeps it. `shown`: in the trigger's history (the newest HISTORY_KEPT); false, kept only
  *  for its key's day. `retryAt`: a due firing's next try; `waitsOn`: what a due firing waits behind for its trigger's
  *  room, a run's id, or a firing's key while the trigger has no run yet (triggers.ts busy).
- *  `startBy`: a firing its launch hook's host took with no run (sent), the time until which the host may still start
- *  its run (triggers.ts handedStart); null on any other. `hooked`: what the launch hook told the host of the firing's
+ *  `startBy`: a sent firing's deadline for the host to start a run or deliver to its recipient. The typed state keeps
+ *  each window apart from a retry, including after it expires. `hooked`: what the launch hook told the host of the firing's
  *  run, written at its first hand (Triggers.hooked) and lowered by any later hand that told less: the lowest cap the
  *  host was told, which that run never passes; null for a firing never handed (or handed by a build that kept none). */
 export interface FiringRow {
@@ -934,6 +942,7 @@ export interface FiringRow {
   readonly key: string;
   readonly by: string;
   readonly nominalAt: number;
+  readonly state: FiringState;
   readonly status: FiringStatus;
   readonly at: number;
   readonly runId: string | null;
@@ -1773,14 +1782,21 @@ export interface SettingRow {
 export const agentComputerRecordKey = (agentId: string): string => `agent_computer:${agentId}`;
 export const agentComputerHoldKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
 
+export type AgentComputerRecordChange =
+  | { readonly kind: "publish"; readonly value: unknown }
+  | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
+  | { readonly kind: "remove"; readonly expected: string };
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
-  /** Publish only while the agent's hold has these exact bytes. This is the sole computer record writer outside
-   *  forget and reconcile. */
-  moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
+  /** Exact stored JSON of an agent's computer record, for its compare-and-set. */
+  agentComputerRecordText(agentId: string): Promise<string | undefined>;
+  /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
+   *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
+  moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
