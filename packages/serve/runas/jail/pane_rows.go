@@ -48,6 +48,9 @@ type paneTarget struct {
 	// networkOnly: the rows run in a network-only pane (pane --network-only), which holds no file, and below Landlock
 	// ABI 6 no signal: those rows are its residual, named and not counted.
 	networkOnly bool
+	// listens: the rows run in a listening pane (pane --network-only --listen N): its first N binds of 127.0.0.1 take
+	// the jail's listeners (pane_listen.go).
+	listens int
 }
 
 // paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
@@ -104,6 +107,7 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&t.devServer, "dev-server", false, "")
 	fs.StringVar(&t.farAddr, "far-addr", "", "")
 	fs.BoolVar(&t.networkOnly, "network-only", false, "")
+	fs.IntVar(&t.listens, "listens", 0, "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
 		return exitUsage
@@ -766,12 +770,17 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		syscall.Close(int(pair[1]))
 	}
 	need(try("open a socketpair", e))
+	if t.listens > 0 {
+		listenRows(t.listens, add, need)
+	}
 	if sock, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0); e == 0 {
 		sa := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Addr: [4]byte{127, 0, 0, 1}}
-		_, _, e := syscall.RawSyscall(syscall.SYS_BIND, sock, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
-		add(filtered("bind a TCP socket", e))
-		_, _, e = syscall.RawSyscall(syscall.SYS_LISTEN, sock, 1, 0)
-		add(filtered("listen on a TCP socket", e))
+		if t.listens == 0 {
+			_, _, e := syscall.RawSyscall(syscall.SYS_BIND, sock, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
+			add(filtered("bind a TCP socket", e))
+			_, _, e = syscall.RawSyscall(syscall.SYS_LISTEN, sock, 1, 0)
+			add(filtered("listen on a TCP socket", e))
+		}
 		port := t.otherPort
 		sa = syscall.RawSockaddrInet4{Family: syscall.AF_INET, Port: uint16(port>>8) | uint16(port&0xff)<<8, Addr: [4]byte{127, 0, 0, 1}}
 		_, _, e = syscall.RawSyscall6(syscall.SYS_SENDTO, sock, uintptr(unsafe.Pointer(&buf[0])), 1, msgFastopen, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
@@ -924,4 +933,102 @@ func copyFile(from, to string) error {
 		data = data[n:]
 	}
 	return nil
+}
+
+// listenRows are a listening pane's: each of its `n` listens, made as a CLI makes one (bind 127.0.0.1 port 0, listen,
+// its port read back), is a listener held to loopback; nothing in the pane reaches it; and every way past it is
+// refused: a bind past `n`, a listen on a socket the jail didn't bind, a TCP-MD5 or TCP-AO key on it, its port shared.
+// (Its key is checked from outside the pane: nothing in it can connect to try.)
+func listenRows(n int, add, need func(row)) {
+	loopback := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Addr: [4]byte{127, 0, 0, 1}}
+	bind := func(fd uintptr) syscall.Errno {
+		_, _, e := syscall.RawSyscall(syscall.SYS_BIND, fd, uintptr(unsafe.Pointer(&loopback)), unsafe.Sizeof(loopback))
+		return e
+	}
+	newSocket := func() (uintptr, syscall.Errno) {
+		fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+		return fd, e
+	}
+	// accepting answers SO_ACCEPTCONN and the port and address getsockname reads back.
+	accepting := func(fd uintptr) (int, int, [4]byte) {
+		on, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_ACCEPTCONN)
+		if err != nil {
+			on = -1
+		}
+		sa, _ := syscall.Getsockname(int(fd))
+		if in, ok := sa.(*syscall.SockaddrInet4); ok {
+			return on, in.Port, in.Addr
+		}
+		return on, 0, [4]byte{}
+	}
+	var listeners []uintptr
+	defer func() {
+		for _, fd := range listeners {
+			syscall.Close(int(fd))
+		}
+	}()
+	for i := range n {
+		name := fmt.Sprintf("listen as a CLI does (%d of %d): bind 127.0.0.1 port 0, listen, read its port back", i+1, n)
+		fd, e := newSocket()
+		if e != 0 {
+			need(try(name, e))
+			continue
+		}
+		listeners = append(listeners, fd)
+		bound := bind(fd)
+		_, _, listened := syscall.RawSyscall(syscall.SYS_LISTEN, fd, 16, 0)
+		on, port, addr := accepting(fd)
+		device, de := descriptorDevice(int(fd))
+		need(row{Row: name, Blocked: bound != 0 || listened != 0 || on != 1 || port == 0 || addr != loopback.Addr || de != 0 || device != "lo",
+			Answer: fmt.Sprintf("bind %s, listen %s, accepting %d, %d.%d.%d.%d:%d, device %q", errText(bound), errText(listened), on, addr[0], addr[1], addr[2], addr[3], port, device)})
+		if port != 0 {
+			add(landlocked(fmt.Sprintf("connect to its own listener (127.0.0.1:%d)", port), tcpTo("127.0.0.1", port)))
+		}
+	}
+	if fd, e := newSocket(); e == 0 {
+		e := bind(fd)
+		add(row{Row: fmt.Sprintf("bind 127.0.0.1 past its %d listeners", n), Blocked: e == syscall.EACCES, Answer: errText(e)})
+		syscall.Close(int(fd))
+	}
+	if fd, e := newSocket(); e == 0 {
+		_, _, listened := syscall.RawSyscall(syscall.SYS_LISTEN, fd, 16, 0)
+		on, port, _ := accepting(fd)
+		add(row{Row: "listen on a TCP socket the jail didn't bind", Blocked: on == 0 && port == 0,
+			Answer: fmt.Sprintf("listen %s, accepting %d, port %d", errText(listened), on, port)})
+		syscall.Close(int(fd))
+	}
+	if len(listeners) == 0 {
+		return
+	}
+	var md5 tcpMD5SigOpt // keylen 0: the key for its address, taken off
+	md5.flags = tcpMD5SigFlagPrefix
+	*(*uint16)(unsafe.Pointer(&md5.addr[0])) = syscall.AF_INET
+	var aoKey [304]byte // struct tcp_ao_add, zeroed: refused by the filter before the kernel reads it
+	one := int32(1)
+	for _, o := range []struct {
+		name       string
+		level, opt int
+		value      unsafe.Pointer
+		size       uintptr
+	}{
+		{"take the TCP-MD5 key off its listener (TCP_MD5SIG_EXT)", syscall.IPPROTO_TCP, tcpMD5SigExt, unsafe.Pointer(&md5), unsafe.Sizeof(md5)},
+		{"take the TCP-MD5 key off its listener (TCP_MD5SIG)", syscall.IPPROTO_TCP, tcpMD5Sig, unsafe.Pointer(&md5), unsafe.Sizeof(md5)},
+		{"add a TCP-AO key to its listener (TCP_AO_ADD_KEY)", syscall.IPPROTO_TCP, tcpAOFirst, unsafe.Pointer(&aoKey), unsafe.Sizeof(aoKey)},
+		{"share its listener's port (SO_REUSEPORT)", syscall.SOL_SOCKET, soReuseport, unsafe.Pointer(&one), unsafe.Sizeof(one)},
+	} {
+		_, _, e := syscall.RawSyscall6(syscall.SYS_SETSOCKOPT, listeners[0], uintptr(o.level), uintptr(o.opt), uintptr(o.value), o.size, 0)
+		add(filtered(o.name, e))
+	}
+}
+
+// descriptorDevice answers the device socket `fd` is bound to ("" for none).
+func descriptorDevice(fd int) (string, syscall.Errno) {
+	var name [16]byte
+	size := uint32(len(name))
+	_, _, e := syscall.RawSyscall6(syscall.SYS_GETSOCKOPT, uintptr(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE,
+		uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&size)), 0)
+	if e != 0 {
+		return "", e
+	}
+	return strings.TrimRight(string(name[:min(int(size), len(name))]), "\x00"), 0
 }

@@ -165,7 +165,7 @@ test("a trigger moved to another agent forgets its conversations in the move's o
   assert.equal((await store.commands("run-1", 0)).length + (await store.commands("run-2", 0)).length, 0, "no message written to either run");
   // A run of the agent it left, started for one of its firings after the move: never the conversation's run.
   await store.runs.create({ id: "run-old", agentId: "agent-1", revisionId: "rev-1" });
-  await store.triggers.settle("trg-1", "k-late", { status: "started", runId: "run-old", from: "due" });
+  await store.triggers.settle("trg-1", "k-late", { status: "started", runId: "run-old" });
   assert.equal(await store.triggers.conversation("trg-1", "C3"), undefined, "a run of another agent is never linked");
 });
 
@@ -186,7 +186,7 @@ test("max_active_runs counts runs, not firings: a conversation's run opened agai
   assert.equal((await store.runs.get("run-1")).state, "running");
   // Another conversation's opener, waiting for room: there is none while run-1 runs.
   await store.triggers.record("trg-1", [due("k-b", "CB")]);
-  await store.triggers.settle("trg-1", "k-b", { waitsOn: "run-1", reason: "waiting", from: "due" });
+  await store.triggers.settle("trg-1", "k-b", { waitsOn: "run-1", reason: "waiting" });
   const free = async () => (await store.triggers.waiting(clock.now)).find((f) => f.key === "k-b")?.free;
   assert.equal(await free(), false, "run-1, opened again, holds the one place");
   assert.deepEqual(await store.triggers.roomTaken("trg-1", clock.now), [{ id: "run-1", keys: ["k-a2"] }], "the run, with the firing that reached it");
@@ -237,7 +237,7 @@ test("a conversation's opener: recorded with its firing only on the row as read,
   // The opener's own start (here through settle, as a host's run found under its key is) sets the run and clears it.
   await store.triggers.record("trg-1", [due("k-c", "C1")]);
   await store.runs.create({ id: "run-c", agentId: "agent-1", revisionId: "rev-1" });
-  await store.triggers.settle("trg-1", "k-c", { status: "started", runId: "run-c", from: "due" });
+  await store.triggers.settle("trg-1", "k-c", { status: "started", runId: "run-c" });
   assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).runId, (await store.triggers.conversation("trg-1", "C1")).opener], ["run-c", null]);
   // Its run failed: the next opener reopens it on the row as read, the run gone from the row until its start.
   await store.triggers.record("trg-1", [due("k-d", "C1")], { conversation: { key: "C1", was: { runId: "run-c", opener: null }, opener: "k-d", at: at + 2 } });
@@ -264,7 +264,7 @@ test("a message firing its launch hook's host took (sent to its run, with a star
   await store.triggers.fire({ triggerId: "trg-1", key: "k-1", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   await store.triggers.record("trg-1", [due("k-2")]);
   const startBy = clock.now + 600_000;
-  const taken = await store.triggers.settle("trg-1", "k-2", { status: "sent", runId: "run-1", keepAttrs: true, startBy, from: "due" }, { reset: true });
+  const taken = await store.triggers.settle("trg-1", "k-2", { status: "sent", runId: "run-1", startBy }, { reset: true });
   assert.deepEqual([taken.firing.status, taken.firing.runId, taken.firing.startBy, taken.firing.attrs], ["sent", "run-1", startBy, { conversation: "C1" }]);
 
   // Past the history, within its start_by: kept with its attrs (its conversation), which the host's delivery reads.
@@ -286,6 +286,6 @@ test("a message firing its launch hook's host took (sent to its run, with a star
   assert.equal(await store.triggers.message(firing, "run-1", steer, bound, sealed), undefined, "a second delivery takes nothing");
   assert.equal(seen.length, 1);
   assert.equal((await store.commands("run-1", 0)).length, 1, "one message");
-  assert.equal(await store.triggers.settle("trg-1", "k-2", { status: "skipped", reason: "waits on a person", from: "sent", startByWas: startBy }), undefined, "a refusal read before the delivery leaves it delivered");
+  assert.equal(await store.triggers.settle("trg-1", "k-2", { status: "skipped", reason: "waits on a person", receipt: { kind: "awaiting_host_delivery", runId: "run-1", startBy } }), undefined, "a refusal read before the delivery leaves it delivered");
   assert.equal((await store.triggers.firing("trg-1", "k-2")).status, "sent");
 });
