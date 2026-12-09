@@ -1533,7 +1533,7 @@ test("through the API: a browser call counts once among the run's paid tool call
   withEnv(t, KEYS, ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "FAUX_BROWSER_PROVIDER"]);
   const { api, store } = await serve(t, { faux: new URL("./fixtures/faux-browse-many.mjs", import.meta.url).pathname, fauxBrowser: new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname });
   assert.equal((await api("POST", "/agents", agent("browse", { tools: ["browser"] }))).status, 201);
-  for (const [times, said] of [[1, "1 paid tool call"], [2, "2 paid tool calls"]]) {
+  for (const [times, said] of [[1, "1 metered tool call"], [2, "2 metered tool calls"]]) {
     const started = await api("POST", "/agents/browse/runs", { input: { content: `Browse the example page ${times} times.` } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const { rows } = await follow(api, started.body.run_id, ["completed"], { deadlineMs: Infinity });
@@ -1565,7 +1565,7 @@ test("a run that mixes browser and monid charges, as serve books them, reads fro
     answer([{ type: "text", text: "Done." }], 7), browser(0.0016, "b2", true),
   ], { settled: true });
   assert.equal(costOf(rows), 0.0448, "$0.04 of requests and $0.0048 of charges");
-  assert.equal(rows.at(-1).summary, "Cost so far: $0.0448 over 4 model requests and 3 paid tool calls", "b1, monid and b2: three calls, the release under b2 adding a charge, never a call");
+  assert.equal(rows.at(-1).summary, "Cost so far: $0.0448 over 4 model requests and 3 metered tool calls", "b1, monid and b2: three calls, the release under b2 adding a charge, never a call");
   assert.equal(pico(toolCostOf(rows)), 0.0048);
   assert.equal(pico(toolCostOf(rows, "browser")), 0.0018, "the browser's rows: /usage's browser_time");
   assert.equal(pico(toolCostOf(rows, "browser", true)), 0.003, "every other tool's: /usage's tools");

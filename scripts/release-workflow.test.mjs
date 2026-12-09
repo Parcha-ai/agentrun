@@ -181,7 +181,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke box image image-release chart chart-public');
+  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public', 'box is watched, not waited for');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {

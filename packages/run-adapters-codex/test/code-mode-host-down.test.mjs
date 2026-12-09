@@ -413,6 +413,16 @@ describe('live', { concurrency: true }, () => {
       assert.deepEqual(r.ran, ['x']);
       assert.match(r.told[0] ?? '', /^Script completed\n/);
     });
+    // A coding agent's script that reads a repository's files through its tools all at once. Codex 0.164.0's host died
+    // under a few hundred such calls in flight (from 256: "early eof", exit 0, "closed its stdout"), so every run that
+    // wrote one failed; 0.174.0's host runs 3,000.
+    test('control: a script with 512 nested calls in flight at once runs them all', { skip, timeout: 120_000 }, async () => {
+      const script = 'const r = await Promise.all(Array.from({ length: 512 }, (_, i) => tools.lookup({ q: `f${i}` }))); text(String(r.length));';
+      const r = await turn({ model: 'gpt-6-sol', script, run: real() });
+      completed(r);
+      assert.equal(r.ran.length, 512);
+      assert.match(r.told[0] ?? '', /^Script completed\n[\s\S]*\n512$/);
+    });
     test('control: a script that throws is the script\'s own failure ("Script failed", the header the binary builds at run time)', { skip, timeout: 120_000 }, async () => {
       const r = await turn({ model: 'gpt-6-sol', script: 'throw new Error("the script\'s own failure");', run: real() });
       completed(r);

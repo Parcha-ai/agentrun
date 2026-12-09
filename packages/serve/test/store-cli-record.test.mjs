@@ -329,7 +329,7 @@ test("a claude-agent run's paid MCP charge renders a Tool cost row under its cal
   // unknown, the paid call's charge the part known.
   const usage = rows.filter((x) => x.kind === "usage");
   assert.equal(usage.length, 1);
-  assert.deepEqual([usage[0].usage, usage[0].summary], [{ usd: null, requests: 0, so_far_usd: 0.05, unpriced: 1 }, "Cost so far: unknown, its model's requests were not metered and 1 paid tool call"]);
+  assert.deepEqual([usage[0].usage, usage[0].summary], [{ usd: null, requests: 0, so_far_usd: 0.05, unpriced: 1 }, "Cost so far: unknown, its model's requests were not metered and 1 metered tool call"]);
 });
 
 test("an ended CLI run that left a request unanswered serves its Timeline cost unknown, with the known part: never a known total", async (t) => {
