@@ -49,13 +49,19 @@ test("GET /computers/providers ranks as computers_providers does: the same answe
   assert.equal(desktop.status, 200, JSON.stringify(desktop.body));
   assert.equal(desktop.headers.get("cache-control"), "no-store");
   assert.deepEqual(desktop.body.picks.map((one) => one.provider), ["faux-dial", "faux-desktop"]);
-  assert.deepEqual(desktop.body, await mcp({ kind: "desktop" }), "the tool's answer is the route's");
+  // The tool's answer is the route's, but for the providers with no keys here: one unconfigured list in place of their rows.
+  const asTool = (routed, unconfigured) => ({ ...routed, skipped: routed.skipped.filter((one) => !unconfigured.includes(one.provider)), unconfigured });
+  const tooled = await mcp({ kind: "desktop" });
+  assert.deepEqual(asTool(desktop.body, tooled.unconfigured), tooled, "the tool's answer is the route's");
   const cheap = await server.api("GET", "/computers/providers?kind=desktop&prefer=cheap");
   assert.deepEqual(cheap.body.picks.map((one) => one.provider), ["faux-desktop", "faux-dial"]);
-  assert.deepEqual(cheap.body, await mcp({ kind: "desktop", prefer: "cheap" }));
+  const cheapTool = await mcp({ kind: "desktop", prefer: "cheap" });
+  assert.deepEqual(asTool(cheap.body, cheapTool.unconfigured), cheapTool);
   const every = await server.api("GET", "/computers/providers");
   assert.deepEqual(every.body.kinds.map((one) => one.kind), ["sandbox", "desktop", "phone"]);
-  assert.deepEqual(every.body, await mcp({}));
+  const everyTool = await mcp({});
+  assert.deepEqual(everyTool.kinds[0].unconfigured, ["faux-sandbox"], "faux-sandbox has no key here");
+  assert.deepEqual({ kinds: every.body.kinds.map((one, i) => asTool(one, everyTool.kinds[i].unconfigured)) }, everyTool);
 
   for (const [query, field] of [["kind=browser", "kind"], ["prefer=slow", "prefer"], ["gpu_type=H100", "gpu_count"], ["gpu_type=H100&gpu_count=0", "gpu_count"], ["isolation=firecracker", "isolation"], ["image=", "image"]]) {
     const refused = await server.api("GET", `/computers/providers?${query}`);
