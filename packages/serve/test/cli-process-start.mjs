@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, readlink } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { keyShaped } from "../dist/secret-name.js";
+import { isMain } from "../../../scripts/is-main.mjs";
 
 const pair = (entry) => {
   const at = entry.indexOf("=");
@@ -99,7 +100,7 @@ export async function recordCliProcessStart(row, start) {
   await appendFile(path, `${JSON.stringify({ row, start })}\n`, { mode: 0o600 });
 }
 
-if (import.meta.main) {
+if (isMain(import.meta)) {
   const [expected, actual] = process.argv.slice(2);
   if (!expected || !actual) throw new Error("usage: node test/cli-process-start.mjs <expected.jsonl> <actual.jsonl>");
   assertCliProcessStartParity(await readCliProcessStarts(expected), await readCliProcessStarts(actual));
