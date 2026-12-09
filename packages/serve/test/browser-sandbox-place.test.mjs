@@ -13,7 +13,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { dockerHost } from "./docker-host-fake.mjs";
-import { follow, journalOf, scratch, serve, withEnv } from "./support.mjs";
+import { follow, journalOf, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
@@ -113,6 +113,8 @@ test("an agent whose place is the Docker box saves with bash and the browser, an
  *  claim makes no computer here (no box), so bash is not among them; the launch's place is the one given all the same. */
 async function specTools(t, harness, place) {
   const dir = await scratch(t);
+  // Claude Code and Codex as their first-use installs lay them, from this checkout's own packages: no install runs.
+  await linkHarnesses(dir);
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   for (const [name, value] of Object.entries(BROWSERBASE)) await putSealedKey(server, SEAL_KEY, name, value);
@@ -130,8 +132,9 @@ async function specTools(t, harness, place) {
     return response;
   } };
   const origin = scriptedOrigin([{ say: "done" }], requests);
-  const deps = { env: { ...(harness === "codex" ? { OPENAI_API_KEY: "not-a-secret" } : { [FAUX_ENV]: PROBE, ANTHROPIC_API_KEY: "not-a-secret" }), [FAUX_BROWSER_ENV]: FAUX_BROWSER }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
-  const build = (given, run, claim) => harness === "pi" ? adapterRunSpecFromLaunch(given, run, deps, claim) : cliRunSpecFromLaunch(given, run, deps, claim).then((spec) => (got(spec.session.tools.map((tool) => tool.name)), spec));
+  const deps = { env: { ...(harness === "codex" ? { OPENAI_API_KEY: "not-a-secret" } : { [FAUX_ENV]: PROBE, ANTHROPIC_API_KEY: "not-a-secret" }), [FAUX_BROWSER_ENV]: FAUX_BROWSER }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }),
+    installSettled: async () => "installed" };
+  const build = (given, run, claim) => harness === "pi" ? adapterRunSpecFromLaunch(given, run, deps, claim) : cliRunSpecFromLaunch(given, run, deps, claim).then((spec) => (got(spec.session.tools.map((tool) => tool.name)), spec), (error) => (got(Promise.reject(error)), Promise.reject(error)));
   const runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => build(given, run, claim)) : undefined) }),
