@@ -10,6 +10,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const { createLister, listerTimesOf, LISTER_IDLE_MS, LISTING_MIN_MS, PASS_MS } = await import("../dist/run-listing.js");
+const { LISTING_HELD, LISTING_KEYED } = await import("../dist/store/schema.js");
+const { listingOverStore } = await import("../dist/store-view.js");
 /** The settings row naming what each agent's held listings read (run-listing.ts FOLDERS_SETTING). */
 const FOLDERS_SETTING = "run_listing_folders";
 
@@ -227,6 +229,89 @@ async function heldRuns(store, count) {
     await store.runs.update(claim, { state: "ended" }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] });
   }
 }
+
+function watchingRelist(store, relist) {
+  const runs = { ...store.runs, relist: (options) => relist(options, store.runs.relist) };
+  return new Proxy(store, { get: (target, key) => key === "runs" ? runs : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key) });
+}
+
+test("an observed learning change is retried when the first relist fails", async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  let status = "pending";
+  let attempts = 0;
+  const d = deps({ statuses: async () => statusesAt(status) });
+  const watched = watchingRelist(store, async (options, relist) => {
+    if (options.agentId === "agent-1" && status === "active" && ++attempts === 1) throw new Error("the relist did not land");
+    return relist(options);
+  });
+  const errors = [];
+  const lister = createLister(watched, () => d, { idleMs: Infinity, log: (_line, error) => errors.push(error.message) });
+  t.after(() => lister.stop());
+  await lister.settled();
+  status = "active";
+  await lister.settled();
+  assert.deepEqual(errors, ["the relist did not land"]);
+  await lister.settled();
+  const [{ behind, listing }] = await store.runs.listings(["held-0"]);
+  assert.equal(behind, false);
+  const fresh = await listingOverStore(store, "held-0", d);
+  assert.equal(JSON.stringify(listing.item), JSON.stringify(fresh.item), "the next successful pass serves the new learning");
+  assert.equal(attempts, 2);
+});
+
+test("one hundred queued learning changes for the same agent make one relist", async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const seen = [];
+  const watched = watchingRelist(store, async (options, relist) => {
+    seen.push(options);
+    if (options.flags === LISTING_KEYED) {
+      entered.resolve();
+      await release.promise;
+    }
+    return relist(options);
+  });
+  const lister = createLister(watched, () => deps(), { idleMs: Infinity });
+  t.after(() => lister.stop());
+  const blocked = lister.keysChanged();
+  await entered.promise;
+  const burst = Array.from({ length: 100 }, () => lister.learningChanged("agent-1"));
+  release.resolve();
+  await Promise.all([blocked, ...burst]);
+  assert.deepEqual(seen, [{ flags: LISTING_KEYED }, { flags: LISTING_HELD, agentId: "agent-1" }]);
+});
+
+test("a list can build a held run while the invalidation writer is stuck", { timeout: 15_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await heldRuns(store, 1);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const d = deps({ statuses: async () => statusesAt("pending") });
+  const watched = watchingRelist(store, async (options, relist) => {
+    if (options.flags === LISTING_HELD && options.agentId === undefined) {
+      entered.resolve();
+      await release.promise;
+    }
+    return relist(options);
+  });
+  const lister = createLister(watched, () => d, { idleMs: Infinity });
+  t.after(() => lister.stop());
+  const pass = lister.settled();
+  await entered.promise;
+  const deadline = AbortSignal.timeout(4_000);
+  const expired = new Promise((_, reject) => deadline.addEventListener("abort", () => reject(new Error("the request waited for the blocked relist")), { once: true }));
+  try {
+    const mark = await store.runs.listMark("held-0");
+    const { listing } = await Promise.race([lister.build("held-0", mark, d), expired]);
+    assert.match(listing.item.learning.detail, /Waiting for your OK/);
+  } finally {
+    release.resolve();
+    await pass;
+  }
+});
 
 /** A server's start over `store`: a new lister, settled. What it said it marked, and the listings it wrote. */
 async function start(t, store, d) {
