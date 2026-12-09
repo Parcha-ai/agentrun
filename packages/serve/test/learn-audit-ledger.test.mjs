@@ -471,10 +471,13 @@ test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose h
     if (failing && kind === "promotion" && JSON.stringify(out).includes('"audit":{"window"')) throw new Error("the promotion write failed");
     return out;
   });
-  for (const id of wrong) assert.equal((await w.start(id, `Question for ${id}`)).metrics?.path, "workflow", `${id} served`);
+  for (const id of wrong.slice(0, 2)) assert.equal((await w.start(id, `Question for ${id}`)).metrics?.path, "workflow", `${id} served`);
+  // The third disagreeing row is committed by its shadow's watcher, which tries again until it is written, or by the next
+  // claim, whichever comes first; the hold it makes is never written either way. (Two disagreements make no hold write.)
   failing = true;
-  // This claim commits the third disagreeing row; the hold it makes is never written.
+  assert.equal((await w.start(wrong[2], `Question for ${wrong[2]}`)).metrics?.path, "workflow", `${wrong[2]} served`);
   const lost = await w.start(quiet[0], `Question for ${quiet[0]}`);
+  await until(async () => (await w.audits()).filter((row) => row.agreed === false).length === 3, "the third disagreeing row committed");
   failing = false;
   assert.equal(lost.metrics?.path, "workflow", "still served: its hold was lost");
   const rows = await w.audits();
