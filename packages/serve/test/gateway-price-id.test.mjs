@@ -82,7 +82,9 @@ test("a capped pi run on the gateway's gpt-6-1-sol completes, priced at the cata
   assert.equal(run.status, "completed", JSON.stringify(run.error ?? run.pending));
   const posts = gw.requests.filter((r) => r.method === "POST");
   assert.deepEqual([...new Set(posts.map((r) => r.body?.model))], ["gpt-6-1-sol"], "the id on the wire is the host's");
-  const each = (USAGE.input * CATALOG_PRICE.input + USAGE.output * CATALOG_PRICE.output) / 1e6;
+  // The faux gateway reports no cache writes, so its uncached input is booked at the cache-write rate, as the gateway
+  // bills it (model.ts gatewayBilledCost).
+  const each = (USAGE.input * CATALOG_PRICE.cacheWrite + USAGE.output * CATALOG_PRICE.output) / 1e6;
   assert.deepEqual(rows.findLast((r) => r.kind === "usage")?.usage, { usd: Math.round(posts.length * each * 1e6) / 1e6, requests: posts.length });
 });
 

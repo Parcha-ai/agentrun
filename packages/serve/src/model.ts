@@ -867,10 +867,10 @@ type PricedUsage = Parameters<typeof import("@earendil-works/pi-ai").calculateCo
 export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
   if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
   const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
-  const base = written(cost);
+  const own = written(cost);
   const tiers = cost.tiers?.map(written);
-  if (base === cost && (tiers ?? []).every((tier, i) => tier === cost.tiers![i])) return cost;
-  return { ...base, ...(tiers ? { tiers } : {}) };
+  if (own === cost && (tiers ?? []).every((tier, i) => tier === cost.tiers![i])) return cost;
+  return { ...own, ...(tiers ? { tiers } : {}) };
 }
 type Rates = { readonly input: number; readonly cacheWrite?: number };
 
