@@ -39,7 +39,8 @@ export function moveRequestUsage(state: RequestUsageState, event: RequestUsageEv
   switch (event.kind) {
     case "start": return { kind: "open" };
     case "end": return { kind: "ended", price: event.price };
-    case "answer": return { kind: "idle" };
+    // Answers close the oldest marked request. A newer request may still be open.
+    case "answer": return state.kind === "open" ? state : { kind: "idle" };
     default:
       throw new Error(`unknown request usage event: ${String((event as { kind?: unknown }).kind)}`);
   }
