@@ -25,7 +25,7 @@ import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
-import { ROLLOUT } from "../runner/pane-rollout.js";
+import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
 import { forgetPaneTranscripts, withPaneTranscripts } from "./pane-transcript.js";
 
 /** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
@@ -242,9 +242,9 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
 export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records): Promise<TimelineEvent[]> {
   const records = given ?? (await journalRecords(store.readJournal(runId), context));
   const entries = inLogOrder(records.entries);
-  // A pane's run shows the conversation its CLI wrote, read from the transcript mirrored into its journal
-  // (pane-transcript.ts), among the journal's own rows; its cost is its booking's, as a CLI harness's is.
-  const pane = entries.some((entry) => entry.kind === ROLLOUT) ? await paneOf(store, runId) : undefined;
+  // A pane's run shows the conversation its CLI wrote, read from the transcript (or agy's stores) mirrored into its
+  // journal (pane-transcript.ts), among the journal's own rows; its cost is its booking's, as a CLI harness's is.
+  const pane = entries.some((entry) => entry.kind === ROLLOUT || entry.kind === PANE_STATE) ? await paneOf(store, runId) : undefined;
   const shown = pane === undefined ? entries : await withPaneTranscripts(store, runId, entries, pane);
   const cli = isCliRecord(shown);
   const reflect = reflectOf(records) as Reflect | undefined;
@@ -451,7 +451,8 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
   const calls = toolCallWords(paid.requests, notMetered);
   const summary = nativeAggregate
-    ? usageWords(options, spent, `native model request count unavailable${calls}`, "; ")
+    // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
+    ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")
     : unbooked
     ? usageWords(options, "unknown", `its model's requests were not metered${calls}`, ", ")
     : usageWords(options, spent, `${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`);

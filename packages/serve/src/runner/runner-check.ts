@@ -35,6 +35,8 @@ import { durationMs } from "../print.js";
 import { SchemaVersionUnknown, type Settings, type Store, StoreAwaitsServer } from "../store/store.js";
 import { notASealKey, SEAL_KEY_ENV, sealKeyOf } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
+import { EMAIL_HOOK_SECRET_ENV } from "../email-hook.js";
+import { WEBHOOK_SECRET_ENV } from "../webhooks.js";
 
 /** The store.settings key a server keeps the names of its run-facing environment under at each start: `{ v: 1, names }`. */
 export const RUN_ENV_KEY = "server.run_env";
@@ -43,7 +45,7 @@ export const STORE_URL_ENV = "AGENTRUN_STORE_URL";
 const POOL_SIZE_ENV = "AGENTRUN_STORE_POOL_SIZE";
 
 /** The server's own secrets: never a runner's (runner/main.ts RUNNER_ONLY keeps them from its runs, too). */
-const SERVER_ONLY: readonly string[] = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV];
+const SERVER_ONLY: readonly string[] = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", LAUNCH_HOOK_SECRET_ENV, EMAIL_HOOK_SECRET_ENV, WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV];
 /** Names that are neither the server's run-facing environment nor the runner's: its own store and key (checked on their
  *  own), the server's secrets, and a client's address of the server. */
 const NOT_RUN_FACING = new Set([...SERVER_ONLY, STORE_URL_ENV, SEAL_KEY_ENV, "AGENTRUN_BASE_URL"]);

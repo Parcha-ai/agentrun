@@ -365,6 +365,25 @@ test("create() of a GPU computer asks for the GPU snapshot and no resources, eph
 	}
 });
 
+test("a create Daytona answers 400 'Sandbox failed to start' made a sandbox, left in error (holding what it names) and read as gone: it is deleted by its name, and the create fails as vendor in Daytona's words", async () => {
+	// Daytona's words for one whose volume it could not mount (live 12-08).
+	const failed = "Sandbox failed to start: failed to mount S3 volume daytona-volume-v1 to /mnt/daytona-volume-v1: exit status 1";
+	const { rec, provider } = setup({
+		"GET /api/sandbox": { body: { items: [] } },
+		"POST /api/sandbox": { status: 400, body: { statusCode: 400, error: "Bad Request", message: failed } },
+	});
+	const made = await provider.create(SPEC, { requestId: "r-start" });
+	assert.equal(made.ok, false);
+	assert.equal(made.error.code, "vendor", made.error.message);
+	assert.match(made.error.message, /failed to mount S3 volume/);
+	const name = posted(rec).name;
+	assert.ok(rec.requests.some((r) => r.method === "DELETE" && r.path === `/api/sandbox/${name}`), `the sandbox it made is deleted by its name: ${JSON.stringify(rec.requests.map((r) => `${r.method} ${r.path}`))}`);
+	// Any other 400 made nothing: nothing deleted.
+	const other = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 400, body: { statusCode: 400, message: "snapshot not found" } } });
+	await other.provider.create(SPEC, { requestId: "r-400" });
+	assert.equal(other.rec.requests.filter((r) => r.method === "DELETE").length, 0);
+});
+
 test("a name Daytona already holds (409) is exists, and makes and deletes nothing", async () => {
 	const { rec, provider } = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 409, body: { statusCode: 409, message: "Sandbox with name computer-x already exists" } } });
 	const made = await provider.create(SPEC, { requestId: "r-409" });
@@ -849,6 +868,36 @@ test("exec reads the log stream's prefixed lines as stdout and stderr, drops an 
 	assert.deepEqual(ran.value, { exitCode: 3, stdout: "out 1\nout € 2\n", stderr: "err 1\n" });
 	assert.equal(live.seen.reads, 1, "one read, once the stream ended");
 	assert.equal(live.seen.deleted.length, 1, "the session is removed");
+});
+
+test("exec reads a daemon's long line from the toolbox's 1 KiB frames by joining its pieces once, at its end: never the whole line again at each frame", async () => {
+	const live = liveCommand();
+	const proc = await live.provider.host.exec(REF.id, ["computerd", "stdio"], { timeoutMs: 5_000 });
+	const read = [];
+	proc.stdout.on("data", (chunk) => read.push(chunk));
+	const ended = new Promise((done) => proc.stdout.once("end", done));
+	await live.opened;
+	// A line just under the 1 MiB limit, as computerd's answer to a files.read or a tar.pull.read comes: in frames of 1 KiB
+	// or less, as the toolbox reads the command's log (internal/util/log_reader.go).
+	const line = Buffer.concat([frame(1, ""), Buffer.alloc(1000 * 1024, 0x61), Buffer.from("\n")]);
+	const realConcat = Buffer.concat;
+	let joined = 0;
+	Buffer.concat = (list, length) => {
+		const out = realConcat(list, length);
+		joined += out.length;
+		return out;
+	};
+	try {
+		for (let at = 0; at < line.length; at += 1024) live.send(line.subarray(at, at + 1024));
+	} finally {
+		Buffer.concat = realConcat;
+	}
+	// Joined again at each frame, the line's bytes were copied about a thousand times over (half a GiB).
+	assert.ok(joined <= 2 * line.length, `${joined} bytes joined for a line of ${line.length}`);
+	live.end(0);
+	await ended;
+	assert.equal(await proc.wait(), 0);
+	assert.deepEqual(Buffer.concat(read), line.subarray(3), "the whole line, read once, its prefix taken off");
 });
 
 test("exec's stdin goes to Daytona in whole lines, since its input call ends each with a newline; end() sends what is left, and kill removes the session", async () => {

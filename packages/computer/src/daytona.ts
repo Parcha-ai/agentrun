@@ -5,7 +5,7 @@
 // itself in a toolbox session (README, Daytona on dial). The rest of the computer is the shared machine-host adapter's
 // (./hosted/provider.ts). Every Daytona fact used here is cited in the README's Daytona section.
 import { createHash, randomBytes } from "node:crypto";
-import { daytonaBake } from "./daytona-bake.js";
+import { daytonaBake, daytonaImageBuild, daytonaImageHeld } from "./daytona-bake.js";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
 import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuImages, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
@@ -19,7 +19,7 @@ import type { ProviderNote } from "./mount-archil.js";
 import { dialLaunch, shellLine } from "./hosted/scripts.js";
 import { dateOf, isWhole, sizeRefusals } from "./hosted/values.js";
 import { MAX_LINE_BYTES } from "./protocol.js";
-import { type ComputerResources, type ComputerSpec, checkGpu, type Refusal } from "./provider.js";
+import { type ComputerResources, type ComputerSpec, checkGpu, type PortOpen, type Refusal } from "./provider.js";
 import { type ComputerError, type ComputerErrorCode, ok, type Result, vendorFail } from "./result.js";
 
 /** The parts of a WebSocket the host uses: Node's global WebSocket, or a stand-in in tests. */
@@ -262,6 +262,9 @@ const headersOf = (key: string): Record<string, string> => ({ Authorization: `Be
 /** A sandbox's URL on the control plane, by id or name, and the sandboxes' own with neither. */
 const sandboxUrl = (api: Rest, idOrName = "", tail = ""): string => api.url(`/sandbox${idOrName === "" ? "" : `/${encodeURIComponent(idOrName)}`}${tail}`);
 
+/** Daytona's words for a create that made its sandbox and could not start it (its 400): one in error is left behind. */
+const STARTED_FAILED = /Sandbox failed to start/i;
+
 /** A sandbox by id or name; undefined when Daytona has none. */
 async function sandboxOf(api: Rest, idOrName: string, signal?: AbortSignal): Promise<Result<Sandbox | undefined>> {
 	const found = await api.json("GET", sandboxUrl(api, idOrName), { retry: true }, signal);
@@ -290,6 +293,10 @@ class DaytonaHost implements MachineHost {
 	readonly redial?: MachineHost["redial"];
 	/** connect exec alone: Daytona builds the image a computer starts from, the daemon in it, and keeps its warm pool. */
 	readonly bake?: MachineBake;
+	/** connect exec alone: a caller's image Daytona builds from a spec, as a snapshot (MachineHost.buildImage). */
+	readonly buildImage?: MachineHost["buildImage"];
+	/** With buildImage: whether the snapshot it built is still Daytona's (MachineHost.hasImage). */
+	readonly hasImage?: MachineHost["hasImage"];
 	/**
 	 * The session and command that run agentrun-dial, by sandbox id, from its create or its second start, and the attach
 	 * URL its line sets: what dialLog and dialExit read, and redial starts again. Let go of at its delete.
@@ -361,6 +368,9 @@ class DaytonaHost implements MachineHost {
 			// An image Daytona builds with the daemon in it (./daytona-bake.ts), and the warm pool on it: exec alone, as a dial
 			// machine's start is agentrun-dial's session command.
 			this.bake = daytonaBake({ rest: this.#rest, fetch: options.fetch, scope: options.scope, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause, warmPool: options.warmPool, onNote: options.onNote });
+			// A caller's image built from a spec: a snapshot named by its digest (./daytona-bake.ts daytonaImageBuild).
+			this.buildImage = daytonaImageBuild({ rest: this.#rest, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause });
+			this.hasImage = daytonaImageHeld({ rest: this.#rest, pause: options.pause });
 		} else {
 			this.dialLog = (id, ctx) => this.#dialLog(id, ctx);
 			this.dialExit = (id, ctx) => this.#dialExit(id, ctx);
@@ -443,6 +453,12 @@ class DaytonaHost implements MachineHost {
 			// GPU is the snapshot's, held by the adapter's GPU label.
 		};
 		const posted = await this.#rest.json("POST", sandboxUrl(this.#rest), { json: body, timeoutMs: ctx.timeoutMs, named: true });
+		if (!posted.ok && STARTED_FAILED.test(posted.error.message)) {
+			// Daytona made the sandbox and it failed to start: it stays, in error, holding what it names (a volume it mounts
+			// can't be deleted), and reads as gone (stateOf), so no sweep finds it. Deleted here, by name.
+			const removed = await this.#rest.call("DELETE", sandboxUrl(this.#rest, req.name), { retry: true, timeoutMs: ctx.timeoutMs });
+			throw new HostError("vendor", `${posted.error.message}${removed.ok ? "" : `; deleting the sandbox it left in error failed: ${removed.error.message}`}`);
+		}
 		const sb = orThrow(posted) as Sandbox | null;
 		const id = sb?.id;
 		if (typeof id !== "string" || id === "") throw new Error("POST /sandbox: no sandbox id in the answer");
@@ -579,6 +595,18 @@ class DaytonaHost implements MachineHost {
 			if (attempt < DELETE_ATTEMPTS) await sleep(DEFAULT_RETRY_MS);
 		}
 		throw new HostError(failure?.code ?? "vendor", failure?.message ?? `could not delete ${id}`);
+	}
+
+	/**
+	 * GET /sandbox/{id}/ports/{port}/preview-url: the port's preview link, its URL https alone, and its token, which
+	 * Daytona's proxy takes as x-daytona-preview-token: the sandbox is made not public (create), so a request without it
+	 * is refused (401). A sandbox made with its network blocked still takes requests through it (probed live 12-08).
+	 */
+	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
+		const answer = orThrow(await this.#rest.json("GET", sandboxUrl(this.#rest, id, `/ports/${port}/preview-url`), { retry: true, timeoutMs: ctx.timeoutMs }, ctx.signal)) as { url?: unknown; token?: unknown } | null;
+		const url = typeof answer?.url === "string" ? httpsBase(answer.url, `the preview URL Daytona gave for port ${port} of ${id}`) : undefined;
+		if (url === undefined || typeof answer?.token !== "string" || answer.token === "") throw new HostError("vendor", `Daytona's preview link for port ${port} of ${id} has no URL or no token`);
+		return { url, auth: { type: "provider_token", header: "x-daytona-preview-token", value: answer.token } };
 	}
 
 	/** The sandbox's toolbox, as an https URL: never another scheme, so the key is never sent in the clear. */
@@ -722,22 +750,40 @@ class DaytonaHost implements MachineHost {
 			command.ended = true;
 			command.wake();
 		};
-		let rest: Buffer = Buffer.alloc(0);
+		// The line not yet ended, as the pieces it came in: the toolbox sends its log in frames of 1 KiB or less, so a line
+		// of a daemon's answer (up to MAX_LINE_BYTES) comes in a thousand of them. Each frame's bytes alone are searched
+		// for its end, and a line's pieces joined once, at it: joining and searching the whole line at each frame took
+		// time quadratic in its length, on the runner's event loop, and a backlog of frames read at once held the loop
+		// (its claims' renewals with it) for seconds.
+		let pending: Buffer[] = [];
+		let pendingBytes = 0;
+		const emit = (line: Buffer) => {
+			if (line.subarray(0, 3).equals(ERR)) command.output.push({ stream: "stderr", text: line.subarray(3).toString("utf8") });
+			else {
+				const text = (line.subarray(0, 3).equals(OUT) ? line.subarray(3) : line).toString("utf8");
+				if (!ECHO.test(text.slice(0, 64))) command.output.push({ stream: "stdout", text });
+			}
+		};
 		const lines = (bytes: Buffer, last: boolean) => {
-			rest = rest.length === 0 ? bytes : Buffer.concat([rest, bytes]);
-			let at: number;
-			while ((at = rest.indexOf(0x0a)) >= 0 || (last && rest.length > 0)) {
-				const end = at >= 0 ? at + 1 : rest.length;
-				const line = rest.subarray(0, end);
-				rest = rest.subarray(end);
-				if (line.subarray(0, 3).equals(ERR)) command.output.push({ stream: "stderr", text: line.subarray(3).toString("utf8") });
-				else {
-					const text = (line.subarray(0, 3).equals(OUT) ? line.subarray(3) : line).toString("utf8");
-					if (!ECHO.test(text.slice(0, 64))) command.output.push({ stream: "stdout", text });
-				}
+			let start = 0;
+			for (let at = bytes.indexOf(0x0a); at >= 0; at = bytes.indexOf(0x0a, start)) {
+				const piece = bytes.subarray(start, at + 1);
+				emit(pending.length === 0 ? piece : Buffer.concat([...pending, piece], pendingBytes + piece.length));
+				pending = [];
+				pendingBytes = 0;
+				start = at + 1;
+			}
+			if (start < bytes.length) {
+				pending.push(bytes.subarray(start));
+				pendingBytes += bytes.length - start;
+			}
+			if (last && pending.length > 0) {
+				emit(Buffer.concat(pending, pendingBytes));
+				pending = [];
+				pendingBytes = 0;
 			}
 			command.wake();
-			if (rest.length > MAX_LINE_BYTES + 8) {
+			if (pendingBytes > MAX_LINE_BYTES + 8) {
 				ended(new Error("the process sent a line over the 1 MiB limit"));
 				socket.close(1000);
 			}

@@ -79,6 +79,8 @@
  *   `turn/start` is answered, as Codex does (it answers first);
  * - `FAKE_CODEX_LAG=1` writes a call's `function_call` line only after the
  *   drive answered it (Codex's rollout writer is asynchronous);
+ *   `FAKE_CODEX_LAG_MS` writes it that many ms after the call was asked, the
+ *   drive's answer or not (a rollout writer behind a slow disk);
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -406,6 +408,9 @@ async function runTurn(turnId, clientId, text) {
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
   const lag = process.env.FAKE_CODEX_LAG === '1';
+  const lagMs = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
+  /** The call's line now, or `lagMs` from now (the drive's answer to it does not wait for it). */
+  const lineOf = (callLine) => (lagMs > 0 ? void setTimeout(callLine, lagMs) : callLine());
   if (trimmed === 'die') {
     await sleep(thinkMs);
     process.kill(process.pid, 'SIGKILL');
@@ -448,7 +453,7 @@ async function runTurn(turnId, clientId, text) {
     const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const cmd = shell ? shell[1] : `apply_patch <<'PATCH'\n*** Add File: ${patch[1]}\n+${patch[2]}\n*** End Patch\nPATCH`;
     const callLine = () => write('response_item', { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd, login: true }), call_id: callId });
-    if (!lag) callLine();
+    if (!lag) lineOf(callLine);
     const item = shell
       ? { type: 'commandExecution', id: callId, command: `/bin/bash -lc '${cmd}'`, cwd: thread.cwd, status: 'inProgress', commandActions: [{ type: 'unknown', command: cmd }] }
       : { type: 'fileChange', id: callId, changes: [{ path: join(thread.cwd, patch[1]), kind: { type: 'add' }, diff: patch[2] }], status: 'inProgress' };
@@ -537,7 +542,7 @@ async function runTurn(turnId, clientId, text) {
       await say(turnId, `Calling ${tool}.`);
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       const callLine = () => write('response_item', { type: 'function_call', name: tool, arguments: JSON.stringify(args), call_id: callId });
-      if (!lag) callLine();
+      if (!lag) lineOf(callLine);
       notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
       const params = { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: args };
       // `twice`: the same call asked again at once, as a redelivery does; both are answered, and the tool answers one.

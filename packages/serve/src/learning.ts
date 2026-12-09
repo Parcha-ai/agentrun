@@ -51,8 +51,10 @@ export type Learning = {
   state: LearningState; reason: LearningReason | null; detail: string | null; at: string;
   problems?: Problem[]; merged?: string;
   /** Once its end-of-run step asked its compile turn: when its job's answer was final, and what the run had cost by then
-   *  (null when unknown); once that turn ended, what the turn itself cost (null when unknown). */
-  answered_at?: string; job_cost_usd?: number | null; look_back_usd?: number | null;
+   *  (null when unknown); once that turn ended, what the turn itself cost (null when unknown). `look_back_pending`: that
+   *  cost unknown only because a request of the run was still out when the step read it; the run's ledger settles it from
+   *  the run's cost at its end once known (learn/ledger.ts lookBackSettledOf). */
+  answered_at?: string; job_cost_usd?: number | null; look_back_usd?: number | null; look_back_pending?: true;
   /** A merge's workflow draft, by name and the path of its workflow.json; `pending` when it waits for a person's OK
    *  (`status: pending` in its README.md), and no run is given it until approved. */
   workflows?: LearnedFile[];

@@ -46,7 +46,7 @@ test('without its extension back, the older build\'s request in flight is not se
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'requests'), '');
   assert.equal(child('legacy', dir, { KILL_AT: 'mid-model' }).signal, 'SIGKILL');
-  const second = child('resume', dir, { LEGACY: 'none' });
+  const second = child('resume', dir);
   assert.equal(second.status, 0, second.stderr || `no end: ${JSON.stringify(second.rows)}`);
   assert.deepEqual(second.events, ['reached', 'open', 'request', 'end'], 'nothing of the node ran before the runner reached it');
   assert.deepEqual(second.end.record, { verdict: 'buy' });

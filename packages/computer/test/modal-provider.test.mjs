@@ -76,6 +76,12 @@ function recorder({ refuse = false, appMissing = false } = {}) {
 			}),
 		},
 		images: { fromRegistry: record("images.fromRegistry", (tag) => image(tag)), fromId: record("images.fromId", async (id) => image(id)) },
+		volumes: {
+			fromName: record("volumes.fromName", async (name) => ({ volumeId: `vo-${name}`, name })),
+			delete: record("volumes.delete", async (name) => {
+				if (name === "missing-one") throw Object.assign(new Error(`Volume '${name}' not found`), { name: "NotFoundError" });
+			}),
+		},
 		sandboxes: {
 			create: record("sandboxes.create", async () => {
 				throw new InvalidError("400: the image could not be pulled");
@@ -146,8 +152,10 @@ test("capabilities: a linux VM whose lifetime Modal enforces up to 24 hours, ini
 			unmounted: { why: "Archil's FUSE mount isn't proven on Modal's gVisor runtime (#2279)", yet: true },
 			fence: "userns-netns",
 		},
+		volumes: { via: "Modal Volumes (v2 for one made here)" },
 	});
 	assert.deepEqual(MODAL.capabilities[0].gpu, provider.capabilities().gpu, "the static configuration declares the same GPUs");
+	assert.deepEqual(MODAL.capabilities[0].volumes, provider.capabilities().volumes, "the static configuration declares the same volumes");
 	assert.deepEqual(provider.capabilities().mount, ["archil", "sync"]);
 	assert.deepEqual(kindRefusals(provider.capabilities()), []);
 	assert.equal(provider.extend, undefined, "no extend(): Modal's timeout cannot move");
@@ -338,7 +346,10 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	const tags = labelsIn(rec.params().tags);
 	assert.deepEqual(Object.keys(rec.params().tags), ["agentrun", "agentrun-0"], "the labels go to Modal packed");
 	assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["debian:bookworm-slim"]);
-	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work"]);
+	// ENTRYPOINT cleared: an image whose own entrypoint is a program (python, a vLLM server) would run the command as its
+	// arguments and end the sandbox (live 12-08: cgr.dev/chainguard/python, ENTRYPOINT /usr/bin/python, shut down at the
+	// daemon's upload).
+	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
 	const params = rec.params();
 	assert.equal(params.runtime, "vm");
 	assert.equal(params.gpu, undefined);
@@ -412,6 +423,67 @@ test("create of a GPU computer: Modal's GPU option, on its gVisor runtime", asyn
 		assert.equal(rec.params().runtime, "gvisor");
 		assert.equal(rec.params().gpu, given);
 	}
+});
+
+test("create with volumes: each named volume looked up with createIfMissing (v2 when made) and mounted at its path, on the VM runtime and with GPUs", async () => {
+	for (const gpu of [undefined, { type: "T4", count: 1 }]) {
+		const { provider, rec } = setup();
+		await create(provider, { ...SPEC, ...(gpu ? { gpu } : {}), volumes: { "/mnt/models": "agentrun-probe-vol-a", "/work/cache": "cache.v1" } });
+		const looked = rec.calls.filter(([name]) => name === "volumes.fromName").map(([, name, params]) => [name, params]);
+		assert.deepEqual(looked, [
+			["agentrun-probe-vol-a", { createIfMissing: true, version: 2 }],
+			["cache.v1", { createIfMissing: true, version: 2 }],
+		]);
+		assert.deepEqual(rec.params().volumes, { "/mnt/models": { volumeId: "vo-agentrun-probe-vol-a", name: "agentrun-probe-vol-a" }, "/work/cache": { volumeId: "vo-cache.v1", name: "cache.v1" } });
+	}
+	// On a caller's image too: its layer clears the image's ENTRYPOINT and changes nothing of the mounts.
+	{
+		const { provider, rec } = setup();
+		await create(provider, { ...SPEC, image: "python:3.12-slim", volumes: { "/mnt/models": "agentrun-probe-vol-a" } });
+		assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["python:3.12-slim"]);
+		assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
+		assert.deepEqual(rec.params().volumes, { "/mnt/models": { volumeId: "vo-agentrun-probe-vol-a", name: "agentrun-probe-vol-a" } });
+	}
+	const { provider, rec } = setup();
+	await create(provider);
+	assert.equal(rec.params().volumes, undefined, "no volumes asked, none mounted");
+	assert.equal(rec.calls.some(([name]) => name === "volumes.fromName"), false);
+});
+
+test("check(): volumes are absolute paths to names, refused in words before any SDK call", () => {
+	const { provider, rec } = setup();
+	assert.deepEqual(provider.check({ ...SPEC, volumes: { "/mnt/x": "agentrun-probe-vol-a", "/data": "b_2.c" } }), []);
+	for (const volumes of [
+		"agentrun-probe-vol-a",
+		{},
+		{ "mnt/x": "a" },
+		{ "/": "a" },
+		{ "/mnt/../etc": "a" },
+		{ "/mnt//x": "a" },
+		{ "/etc/x": "a" },
+		{ "/workspace": "a" },
+		{ "/work": "a" },
+		{ "/mnt/x": "-a" },
+		{ "/mnt/x": "a b" },
+		{ "/mnt/x": "a".repeat(64) },
+		{ "/mnt/x": "a", "/mnt/y": "a" },
+		{ "/mnt/x": "a", "/mnt/x/y": "b" },
+		Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`/mnt/v${i}`, `v${i}`])),
+	]) {
+		assert.deepEqual(provider.check({ ...SPEC, volumes }).map(({ field }) => field), ["volumes"], JSON.stringify(volumes));
+	}
+	assert.deepEqual(rec.calls, []);
+});
+
+test("deleteVolume deletes the account's volume by its name: ok, deleted true; one Modal has none of is ok, deleted false", async () => {
+	const { provider, rec } = setup();
+	assert.deepEqual(await provider.deleteVolume("agentrun-probe-vol-a"), { ok: true, value: { deleted: true } });
+	assert.deepEqual(await provider.deleteVolume("missing-one"), { ok: true, value: { deleted: false } });
+	assert.deepEqual(rec.calls.filter(([name]) => name === "volumes.delete").map(([, name]) => name), ["agentrun-probe-vol-a", "missing-one"]);
+	const bad = await provider.deleteVolume("-nope");
+	assert.equal(bad.ok, false);
+	assert.equal(bad.error.code, "invalid");
+	assert.equal(rec.calls.filter(([name]) => name === "volumes.delete").length, 2, "a name no volume can have is refused before any SDK call");
 });
 
 test("create opens an image Modal holds (im-...) by its id, never as a registry tag; an SDK with no images.fromId is refused in words", async () => {
@@ -1179,6 +1251,21 @@ test("connect dial: the sandbox's command is agentrun-dial with the boot env as 
 	assert.equal(plain.rec.params().env, undefined);
 	assert.ok(plain.rec.params().command[2].startsWith(`${ENTRYPOINT_MARK}\n`));
 	assert.equal(typeof plain.provider.host.exec, "function");
+});
+
+test("connect dial: no named volumes (a machine that dials runs nothing as root to make a mount the computer user's): none offered, and a spec naming one is refused in words that name modalConnect exec, before any SDK call", async () => {
+	const { provider, rec } = setup({ connect: "dial", dial: dialOf() });
+	assert.equal(provider.capabilities().volumes, undefined, "none offered on dial");
+	const refusals = provider.check({ ...SPEC, volumes: { "/mnt/models": "weights" } });
+	assert.deepEqual(refusals.map((one) => one.field), ["volumes"]);
+	assert.match(refusals[0].message, /Modal's machines here dial this server.*volumes.*modalConnect to exec/);
+	const made = await create(provider, { ...SPEC, volumes: { "/mnt/models": "weights" } });
+	assert.equal(made.error?.code, "refused", "its check's refusal");
+	assert.equal(rec.calls.some(([name]) => name === "sandboxes.create" || name === "volumes.fromName"), false, "nothing made");
+	assert.ok(setup().provider.capabilities().volumes, "on exec they are");
+	// Deleting one is the account's API alone: a volume made while this server was on exec still goes.
+	assert.deepEqual(await provider.deleteVolume("weights"), { ok: true, value: { deleted: true } });
+	assert.deepEqual(rec.calls.filter(([name]) => name === "volumes.delete").map(([, name]) => name), ["weights"]);
 });
 
 test("connect dial: init is agentrun-dial's child, no Archil mount (refused in words), GPUs still offered; no value but exec or dial", () => {

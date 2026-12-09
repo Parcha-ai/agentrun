@@ -21,7 +21,7 @@ import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewher
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
-import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
+import { type Agentless, heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -673,8 +673,9 @@ export interface StartOptions {
   readonly fetchGroup?: string;
   /** The run is a computer held with no agent (run-launch.ts hold.agent false): set only by POST /v2/computers/held's own
    *  create (computers-held.ts, in-process.ts AGENTLESS), never from a create body. It holds its computer (hold: true),
-   *  which holds no run's folder, its agent refused every start and message (computer-held.ts NO_AGENT). */
-  readonly agentless?: true;
+   *  which holds no run's folder, its agent refused every start and message (computer-held.ts NO_AGENT), and its lifetime
+   *  cap where it has one (Agentless.cap, kept as its launch's hold.cap). */
+  readonly agentless?: Agentless;
 }
 
 /** A no-op redactor, when the server gives none: no secret is cut (the switch wires the real shown for a learning run). */
@@ -1287,7 +1288,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(model ? { model } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).
-    ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
+    ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT, ...(agentless.cap ? { cap: agentless.cap } : {}) } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),
     ...(pane ? { pane } : {}),
   };

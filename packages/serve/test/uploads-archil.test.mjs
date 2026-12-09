@@ -15,7 +15,7 @@ import { archilPathProblem, archilUploads, DEFAULT_UPLOAD_RETENTION_MS, MARK_GRA
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { copyFilesInto, filesToCopy } from "../dist/uploads.js";
-import { archilWorkspace } from "../dist/workspace/index.js";
+import { archilWorkspace, runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -49,6 +49,38 @@ test("a file sent in one call is kept on the uploads disk at files/<id>/, its by
   assert.equal(await uploads.get(a.file_id), null);
   assert.ok(![...disk.files.keys()].some((key) => key.startsWith(`files/${a.file_id}/`)), "its folder is gone whole");
   await assert.rejects(uploads.remove(a.file_id), (error) => error instanceof ApiError && error.code === "not_found");
+});
+
+test("a file sent to a disk that makes no parent for a put: its folders are put first, its bytes are sent once, its record last, and its first run's mark is one put", async () => {
+  const { disk, uploads, send } = uploadsOn();
+  disk.parentless = true;
+  await send("first.txt", Buffer.from("first"));
+  const callsOf = async (work) => {
+    disk.calls.length = 0;
+    const file = await work();
+    return { file, calls: disk.calls.map(({ op, key, prefix }) => `${op} ${(key ?? prefix).replaceAll(file.file_id, "<id>")}`) };
+  };
+  const sent = await callsOf(() => send("b.txt", Buffer.from("b")));
+  assert.deepEqual(sent.calls, ["putObject files/<id>/", "putObject files/workspaces/unscoped/<id>", "putObject files/<id>/bytes", "putObject files/<id>/runs/", "putObject files/<id>/file.json"]);
+  const reserved = await callsOf(async () => (await uploads.reserve({ path: "c.txt", size_bytes: 1 })).file);
+  assert.deepEqual(reserved.calls, ["putObject files/<id>/", "putObject files/workspaces/unscoped/<id>", "putObject files/<id>/file.json", "putObject files/<id>/runs/"]);
+  const marked = await callsOf(async () => (await uploads.mark([sent.file.file_id], "run-a"), sent.file));
+  assert.deepEqual(marked.calls, ["putObject files/<id>/runs/run-a"]);
+  assert.deepEqual(await uploads.ids(), [reserved.file.file_id, sent.file.file_id, (await uploads.ids()).at(-1)], "the folders are no files of their own");
+});
+
+test("a file whose index name can't be written is refused once its folder's put has ended, and leaves nothing", async () => {
+  const { disk, send } = uploadsOn();
+  const put = disk.putObject.bind(disk);
+  disk.putObject = async (key, ...rest) => {
+    if (key.startsWith("files/workspaces/")) throw Object.assign(new Error("no"), { status: 403 });
+    // The folder's put ends well after the index name was refused.
+    await new Promise((done) => setTimeout(done, 20));
+    return put(key, ...rest);
+  };
+  await assert.rejects(send("a.txt", Buffer.from("a")));
+  await new Promise((done) => setTimeout(done, 40));
+  assert.deepEqual([...disk.files.keys(), ...disk.dirs].filter((key) => key !== "files"), [], "nothing of it is on the disk");
 });
 
 test("files sent in one millisecond still list newest first: each id sorts after the one before it", async (t) => {
@@ -148,7 +180,7 @@ test("a launch whose files the server placed says so, read back the same, and it
 
 /** archilUploads over a store in Mode 2 and the Archil fakes: the control plane, and one in-memory disk per id, each
  *  made through `wrap` (a test's proxy) when given. */
-async function mode2(t, { wrap = (disk) => disk, placeTimeoutMs } = {}) {
+async function mode2(t, { wrap = (disk) => disk, placeTimeoutMs, log } = {}) {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "uploads-archil-"));
   const store = await openSqliteStore({ dataDir: dir });
   t.after(async () => { await store.close(); await rm(dir, { recursive: true, force: true }); });
@@ -160,7 +192,7 @@ async function mode2(t, { wrap = (disk) => disk, placeTimeoutMs } = {}) {
   };
   const control = archilControlFetch({ region: "aws-us-east-1" });
   const env = { ARCHIL_API_KEY: FAKE_ARCHIL };
-  const files = archilUploads({ store, sealKey: undefined, env, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => wrap(diskOf(disk)) }, ...(placeTimeoutMs ? { placeTimeoutMs } : {}) });
+  const files = archilUploads({ store, sealKey: undefined, env, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => wrap(diskOf(disk)) }, ...(placeTimeoutMs ? { placeTimeoutMs } : {}), ...(log ? { log } : {}) });
   return { files, disks, store, env, control };
 }
 
@@ -212,6 +244,90 @@ test("a placement past its deadline answers then, and what it wrote is removed o
   release();
   for (let i = 0; i < 100 && runFiles().length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(runFiles(), [], "nothing the late copy wrote is left");
+});
+
+/** A Mode 2 placement on disks that make no parent for a put, as staging's Archil answers: the files made, the run's
+ *  disk's calls from the placing on, and the step lines said. */
+async function placing(t, paths, { wrap, before } = {}) {
+  const lines = [];
+  const { files, disks } = await mode2(t, { log: (line) => lines.push(line), ...(wrap ? { wrap } : {}) });
+  const uploads = await files.here(true);
+  const ids = [];
+  for (const path of paths) ids.push((await (await uploads.take(new URLSearchParams({ path }), "text/plain", [Buffer.from(path)])).commit()).file.file_id);
+  const launch = { input: { content: "x" }, title: "x", place: { mode: "runner" }, files: ids };
+  // The agent's first run makes its disk and its runs/ folder.
+  const first = await files.place("run-first", "agent-a", launch);
+  const disk = disks.get(first.launch.archilDisk.diskId);
+  for (const one of disks.values()) one.parentless = true;
+  const work = runKey("agent-a", "run-a");
+  // Every folder a file is in is there by its own name too, as a real disk has it.
+  for (const key of [...disk.files.keys(), ...disk.dirs]) for (let cut = key.indexOf("/"); cut !== -1; cut = key.indexOf("/", cut + 1)) disk.dirs.add(key.slice(0, cut));
+  before?.(disk, work);
+  lines.length = 0;
+  disk.calls.length = 0;
+  return { files, disk, work, lines, launch, place: () => files.place("run-a", "agent-a", launch) };
+}
+
+test("a start's files on a disk that makes no parent for a put: each folder is put once, from the top down, no write is refused, and its steps are said", async (t) => {
+  const { disk, work, lines, place } = await placing(t, ["a.txt", "docs/b.txt", "docs/deep/c.txt", "docs/d.txt"]);
+  const placed = await place();
+  assert.equal(placed.launch.filesPlaced, true);
+  const calls = disk.calls.map(({ op, key, prefix }) => `${op} ${key ?? prefix}`);
+  const run = work.slice(0, -"/work".length);
+  assert.deepEqual(calls.filter((call) => call.startsWith("putObject") && call.endsWith("/")), [run, work, `${work}/inputs`, `${work}/inputs/docs`, `${work}/inputs/docs/deep`].map((dir) => `putObject ${dir}/`), calls.join("\n"));
+  for (const path of ["a.txt", "docs/b.txt", "docs/deep/c.txt", "docs/d.txt"]) {
+    assert.equal(Buffer.from(disk.files.get(`${work}/inputs/${path}`)).toString("utf8"), path);
+    assert.equal(calls.filter((call) => call === `putObject ${work}/inputs/${path}`).length, 1, `${path} landed at its first put`);
+  }
+  assert.ok(!calls.some((call) => call.startsWith(`listPage ${work}/inputs/docs`)), "a folder the copy makes is not listed");
+  assert.deepEqual(lines.map((line) => / event=step run=run-a step=(\S+) ms=\d+/.exec(line)?.[1]), ["run.files.disk", "run.files.ready", "run.files.copy"], lines.join("\n"));
+  assert.match(lines[2], / count=4 waited=\d+$/);
+});
+
+test("a start whose run folder already holds files (a caller's run id used before) keeps them: its own get the next free names", async (t) => {
+  const { disk, work, place } = await placing(t, ["a.txt", "docs/b.txt"], {
+    before: (disk, work) => {
+      for (const dir of [work.slice(0, -"/work".length), work, `${work}/inputs`, `${work}/inputs/docs`]) disk.dirs.add(dir);
+      for (const path of ["a.txt", "docs/b.txt"]) disk.files.set(`${work}/inputs/${path}`, Buffer.from("there before"));
+    },
+  });
+  await place();
+  const read = (path) => Buffer.from(disk.files.get(`${work}/inputs/${path}`) ?? "").toString("utf8");
+  assert.deepEqual(["a.txt", "docs/b.txt", "a-2.txt", "docs/b-2.txt"].map(read), ["there before", "there before", "a.txt", "docs/b.txt"]);
+});
+
+test("a log that throws on a placing's steps is not the start's failure: the files are placed, and the undo is answered", async (t) => {
+  const { files, disks } = await mode2(t, { log: () => { throw new Error("the log is gone (a test's)"); } });
+  const uploads = await files.here(true);
+  const { file } = await (await uploads.take(new URLSearchParams({ path: "a.txt" }), "text/plain", [Buffer.from("a")])).commit();
+  const placed = await files.place("run-a", "agent-a", { input: { content: "x" }, title: "x", place: { mode: "runner" }, files: [file.file_id] });
+  const disk = disks.get(placed.launch.archilDisk.diskId);
+  assert.ok(disk.files.has(`${runKey("agent-a", "run-a")}/inputs/a.txt`));
+  await placed.undo();
+  assert.ok(!disk.files.has(`${runKey("agent-a", "run-a")}/inputs/a.txt`));
+});
+
+test("a start whose file marks can't be written is refused, with no file written, no step said and its folder removed", async (t) => {
+  let failing = false;
+  const puts = [];
+  const wrap = (disk) => new Proxy(disk, {
+    get(target, name) {
+      const value = Reflect.get(target, name, target);
+      if (name === "putObject") return async (key, bytes) => {
+        if (failing) puts.push(key);
+        if (failing && /^files\/[^/]+\/runs\//.test(key)) throw Object.assign(new Error("refused (a test's)"), { status: 403 });
+        return value.call(target, key, bytes);
+      };
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const { disk, work, lines, place } = await placing(t, ["a.txt"], { wrap });
+  failing = true;
+  await assert.rejects(place(), (error) => error instanceof ApiError && error.code === "upstream_failed");
+  assert.ok(!puts.includes(`${work}/inputs/a.txt`), puts.join("\n"));
+  assert.deepEqual(lines.filter((line) => / event=step /.test(line)), []);
+  const run = work.slice(0, -"/work".length);
+  assert.deepEqual([...disk.files.keys(), ...disk.dirs].filter((key) => key === run || key.startsWith(`${run}/`)), []);
 });
 
 test("a copy that fails waits for every file already started before it answers", async () => {

@@ -174,9 +174,24 @@ export function linkScript(cwd: string): string {
   return `{ [ -e ${shellWord(cwd)} ] || { mkdir -p ${shellWord(dirname(cwd))} && ln -s ${BOX_CWD} ${shellWord(cwd)}; }; } >/dev/null 2>&1; `;
 }
 
+/** An Anthropic model under another name: OpenRouter's "anthropic/claude-opus-5.5", or a dot for the minor version. */
+const ANTHROPIC_MODEL_NAME = /^(?:anthropic\/)?(claude-[a-z]+-\d+(?:\.\d+)?)$/;
+
+/** Claude Code's own id for `model`, mapped to it (its `modelOverrides` setting), when the pane's route names it otherwise.
+ *  The pinned CLI matches the id it is given against its own ids: "anthropic/claude-opus-5.5" stops at "claude-opus-5" (the
+ *  dot), so it shows Opus 5 and runs Opus 5's defaults (effort high, where 5.5's is medium). Mapped, it takes the model for
+ *  its own id and still sends the route's id, which the route prices and translates by. */
+export function claudeModelOverrides(model: string | undefined): Record<string, string> | undefined {
+  const named = model === undefined ? null : ANTHROPIC_MODEL_NAME.exec(model);
+  if (!named || model === undefined) return undefined;
+  const own = named[1]!.replaceAll(".", "-");
+  return own === model ? undefined : { [own]: model };
+}
+
 /** Claude Code's settings and state in its home: onboarding done, the working directory trusted, Bash and the pane's MCP
- *  tools allowed (each runs in the sandbox, or on the server), and nothing that would update or report. */
-export async function claudeHomeFiles(home: string, cwd: string, mcpNames: readonly string[]): Promise<void> {
+ *  tools allowed (each runs in the sandbox, or on the server), the model it is given known by its own id, and nothing that
+ *  would update or report. */
+export async function claudeHomeFiles(home: string, cwd: string, mcpNames: readonly string[], model?: string): Promise<void> {
   await mkdir(join(home, ".claude"), { recursive: true, mode: 0o700 });
   const state = {
     hasCompletedOnboarding: true,
@@ -197,7 +212,8 @@ export async function claudeHomeFiles(home: string, cwd: string, mcpNames: reado
     projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } },
   };
   await writeFile(join(home, ".claude.json"), JSON.stringify(state, null, 2), { mode: 0o600 });
-  const settings = { permissions: { allow: ["Bash", ...mcpNames.map((name) => `mcp__${name}`)], defaultMode: "acceptEdits" }, autoUpdates: false, includeCoAuthoredBy: false };
+  const overrides = claudeModelOverrides(model);
+  const settings = { permissions: { allow: ["Bash", ...mcpNames.map((name) => `mcp__${name}`)], defaultMode: "acceptEdits" }, autoUpdates: false, includeCoAuthoredBy: false, ...(overrides ? { modelOverrides: overrides } : {}) };
   await writeFile(join(home, ".claude", "settings.json"), JSON.stringify(settings, null, 2), { mode: 0o600 });
 }
 
@@ -255,7 +271,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
       return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp));
     },
     configure: async ({ bridge, sandbox, proxy }) => {
-      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)]);
+      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)], opts.route.model);
       const conversations = join(opts.home, claudeProjectFolder(opts.cwd));
       await mkdir(conversations, { recursive: true, mode: 0o700 });
       // The MCP config, the servers' tokens in it: a file of the private folder (0700), readable by this user alone.

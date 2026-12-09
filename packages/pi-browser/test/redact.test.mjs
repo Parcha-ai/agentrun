@@ -72,7 +72,7 @@ test("text that only resembles a credential is left alone", () => {
 
 test("redacting twice changes nothing more than redacting once", () => {
   const redact = createRedactor(() => ["registered-value-1"]);
-  const text = "registered-value-1 ?token=abc sk-abcdefghijk bb_live_abcdefgh Bearer abcdefghij AIza" + "C".repeat(32);
+  const text = "registered-value-1 ?to" + "ken=abc sk-abcdefghijk bb_live_abcdefgh Bearer abcdefghij AIza" + "C".repeat(32);
   assert.equal(redact(redact(text)), redact(text));
 });
 

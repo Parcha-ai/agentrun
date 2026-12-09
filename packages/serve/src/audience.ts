@@ -5,7 +5,7 @@
 //   owner     the owner running this server: its settings, keys, connections and the console's own reads
 //   machine   another program's protocol: the source connector, the SDK's and CLI learning's run reports, computers'
 //             drivers, webhooks a sender signs, OAuth and GitHub returns, the health and liveness probes
-//   operator  whoever runs a hosted deployment; no operation of this server's document is one
+//   operator  whoever runs a hosted deployment: its backend's own calls with the server's token (a fal job's price)
 // The clients and the CLI are generated for customer and owner operations, and for the machine operations they had
 // before the audiences were stamped (scripts/clients/resources.json machineKept), until a breaking release drops them.
 
@@ -34,7 +34,8 @@ const CUSTOMER = [
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
   "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
   // The held computers (computers-held.ts): a computer for an API user's code or coding agent.
-  "callHeldComputer", "execHeldComputer", "getHeldComputer", "getHeldComputerExec", "listComputerProviders", "listHeldComputers",
+  "callHeldComputer", "deleteComputerVolume", "execHeldComputer", "getHeldComputer", "getHeldComputerExec",
+  "listComputerProviders", "listComputerVolumes", "listHeldComputers", "openHeldComputerPort", "pushHeldComputer",
   "releaseHeldComputer", "startHeldComputer",
 ];
 
@@ -67,11 +68,17 @@ const MACHINE = [
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];
 
+const OPERATOR = [
+  // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
+  "quoteFalJob",
+];
+
 /** Each operation's audience, by operationId. */
 export const AUDIENCE: Readonly<Record<string, Audience>> = Object.freeze(Object.fromEntries([
   ...CUSTOMER.map((id) => [id, "customer"] as const),
   ...OWNER.map((id) => [id, "owner"] as const),
   ...MACHINE.map((id) => [id, "machine"] as const),
+  ...OPERATOR.map((id) => [id, "operator"] as const),
 ]));
 
 /** An operation's audience: the table's, and machine for each pushed source's hook (receiveHook_<source>), which its

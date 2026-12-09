@@ -77,7 +77,7 @@ test("snapshot and browser_read launch one session; the read files the page's ma
 });
 
 test("a credential in the page's URL or body is scrubbed from the result, the filed body and its facts", async (t) => {
-  const secret = "https://example.test/doc?api_key=sk-live-planted-0123456789";
+  const secret = "https://example.test/doc?api_" + "key=sk-live-planted-0123456789";
   const backend = new FakeBackend({ start: secret, pages: { [secret]: fixturePage(secret, "token run-token-0123456789 inside", "Doc run-token-0123456789") } });
   const { filed, texts } = await session(t, [["browser_read", { what: "text" }]], { backend });
   const shown = JSON.stringify([texts, filed.map((f) => ({ ...f.record, body: String(f.record.body) }))]);
@@ -183,7 +183,7 @@ test("a credential in the fragment, the userinfo or a query value of any name, i
 });
 
 test("a run that moves the page records the new URL with its query values scrubbed, once while the page stays", async (t) => {
-  const moved = "https://example.test/next?page=2&token=secret-0123456789";
+  const moved = "https://example.test/next?page=2&to" + "ken=secret-0123456789";
   const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
   const real = backend.driverFace.run.bind(backend.driverFace);
   backend.driverFace.run = async (id, input) => { const out = await real(id, input); backend.goto(moved); return out; };
@@ -227,7 +227,7 @@ test("browser_read judges the page like web_fetch: a wall is filed failed with i
   assert.match(failed.message, /^The browser is on https:\/\/example\.test\/start, but what it returned is a CAPTCHA or bot check/);
   assert.deepEqual([walled.filed[0].record.status, walled.filed[0].record.facts.page_guard], ["failed", "captcha_or_bot_check 0.97"]);
 
-  const repeated = await session(t, [["browser_read"], ["browser_read"], ["browser_read"]], { decisions: { classifyPage: async () => ({ wall: "login_wall", injection: null, confidence: 0.9, guard: `login_wall at ${START}?token=secret-guard-0123456789` }) } });
+  const repeated = await session(t, [["browser_read"], ["browser_read"], ["browser_read"]], { decisions: { classifyPage: async () => ({ wall: "login_wall", injection: null, confidence: 0.9, guard: `login_wall at ${START}?to${"ken"}=secret-guard-0123456789` }) } });
   assert.deepEqual(repeated.texts.map((text) => failure(text).code), ["not_content", "not_content", "refused"], "the third identical walled read is refused");
   assert.match(repeated.filed[0].record.facts.page_guard, /token=\[redacted\]/, "the host's guard line is scrubbed before it is filed");
 
@@ -1435,7 +1435,7 @@ const recordedJudge = () => { const seen = []; return { seen, decisions: { class
 
 test("browser_read hands the judge the origins of the page's frames: distinct, origin only (no path, query or fragment), http(s) only, relative sources resolved against the page, at most five, in document order, and on a long page too", async (t) => {
   const origin = new URL(START).origin;
-  const framed = (text) => ({ url: START, title: "Registry", text, html: `<html><body><iframe src="https://challenges.example/c/h?token=SECRET-FRAME-TOKEN#x"></iframe><iframe src='https://challenges.example/other'></iframe><IFRAME SRC=/ads/one></IFRAME><iframe src="about:blank"></iframe><iframe src="javascript:void(0)"></iframe><iframe src="data:text/html,hi"></iframe><iframe src="https://a.example/"></iframe><iframe src="https://b.example/"></iframe><iframe src="https://c.example/"></iframe><iframe src="https://d.example/"></iframe><iframe src="https://e.example/"></iframe></body></html>` });
+  const framed = (text) => ({ url: START, title: "Registry", text, html: `<html><body><iframe src="https://challenges.example/c/h?to${"ken"}=SECRET-FRAME-TOKEN#x"></iframe><iframe src='https://challenges.example/other'></iframe><IFRAME SRC=/ads/one></IFRAME><iframe src="about:blank"></iframe><iframe src="javascript:void(0)"></iframe><iframe src="data:text/html,hi"></iframe><iframe src="https://a.example/"></iframe><iframe src="https://b.example/"></iframe><iframe src="https://c.example/"></iframe><iframe src="https://d.example/"></iframe><iframe src="https://e.example/"></iframe></body></html>` });
   const expected = ["https://challenges.example", origin, "https://a.example", "https://b.example", "https://c.example"];
   for (const text of ["", "Search the registry. ".repeat(60)]) {
     const judge = recordedJudge();

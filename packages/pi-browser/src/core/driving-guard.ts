@@ -1,6 +1,7 @@
 import { BrowserFailureError, FenceRefusal, type BrowserDriver, type CustodyPort, type ToolOutput } from "./custody.js";
 import { drivingGates, epochOf, isHeld, isSettling, personDrivingFailure, PERSON_DRIVING, type DrivingGate, type DrivingGates } from "./driving.js";
 import { asPartial, browserFailure, classifyBrowserError, PARTIAL } from "./failures.js";
+import { ACTION } from "./moves.js";
 import type { ToolCall, ToolImpl } from "./tools.js";
 
 /** Told to the model's next call once a person has driven the session through the live view: the page can change without its URL changing. */
@@ -50,21 +51,45 @@ export const personTookFailure = (acted: boolean, batch?: { completed: number; o
 
 /** A run of several actions that failed at one after others ran: the failure it would have been, said to be partial, with
  *  how many ran (the facade's batch, once sent, never said which). */
-function partway(error: unknown, completed: number, of: number): unknown {
+function partway(error: unknown, completed: number, of: number, action: string | undefined): unknown {
   // A dropped connection stays the error it is, marked: the call's own handling lets its driver go (port.dropped), so the next
   // call reconnects, and says the run was partial.
   if (!(error instanceof BrowserFailureError) && error !== null && typeof error === "object" && classifyBrowserError(error, true, {}).code === "browser_unavailable") {
     return Object.assign(error, { [PARTIAL]: { completed, of } });
   }
-  const failure = error instanceof BrowserFailureError ? error.failure : classifyBrowserError(error, true, {});
+  const failure = error instanceof BrowserFailureError ? error.failure : classifyBrowserError(error, true, { action });
   return new BrowserFailureError(asPartial(failure, { completed, of }));
 }
 
+/** How often a running action looks for the person's take. */
+const TAKEN_LOOK_MS = 250;
+
 /** The driver as a model call holds it: each of its acts is refused once the gate's epoch has moved past the one the call entered at (the
  *  person took the browser, or a hold ended, since). A refusal is a FenceRefusal, so an action none of whose acts got through is known not sent. */
-function epochFenced<D extends BrowserDriver>(driver: D, gate: DrivingGate, epoch: number): D {
+function epochFenced<D extends BrowserDriver>(driver: D, gate: DrivingGate, epoch: number, call: ToolCall | undefined): D {
   let acted = false;
+  /** The person took the browser under a running action, and the action ended for it. */
+  let took = false;
   const moved = () => epochOf(gate) !== epoch;
+  /** One `run` of an actions-only driver, its signal also aborted once the person has taken the browser: a take goes live
+   *  when the call returns, so a wait that ran on would keep them from the browser. The epoch is looked at rather than
+   *  listened for: a take under a running call announces nothing until that call returns. */
+  const untilTaken = async (act: (input: object) => Promise<unknown>, input: object, batch?: { completed: number; of: number }): Promise<unknown> => {
+    const taken = new AbortController();
+    const look = setInterval(() => { if (moved()) taken.abort(); }, TAKEN_LOOK_MS);
+    const given = (input as { signal?: AbortSignal }).signal;
+    try {
+      return await act({ ...input, signal: given ? AbortSignal.any([given, taken.signal]) : taken.signal });
+    } catch (error) {
+      if (taken.signal.aborted && !given?.aborted && (error as { name?: unknown } | null)?.name === "AbortError") {
+        took = true;
+        throw new FenceRefusal(personTookFailure(true, batch));
+      }
+      throw error;
+    } finally {
+      clearInterval(look);
+    }
+  };
   return new Proxy(driver, {
     get(target, key) {
       const value = Reflect.get(target, key);
@@ -78,6 +103,7 @@ function epochFenced<D extends BrowserDriver>(driver: D, gate: DrivingGate, epoc
         const list = actions(args);
         if (!Array.isArray(list) || list.length < 2) {
           acted = true;
+          if (key === "run" && call?.actionsOnly) return untilTaken((input) => value.call(target, input), args[0] as object);
           return value.apply(target, args);
         }
         return (async () => {
@@ -99,9 +125,14 @@ function epochFenced<D extends BrowserDriver>(driver: D, gate: DrivingGate, epoc
               // same-page link). The person's take-over is still fenced before each one, above.
               // `rest`: how many follow, for a driver that stops the batch here (it moved to another tab) to say so.
               const rest = list.length - index - 1;
-              answer = (await value.call(target, { actions: [action], ...(index === 0 ? {} : { checked: true as const }), ...(rest ? { rest } : {}) })) as typeof answer;
+              const input = { actions: [action], ...(index === 0 ? {} : { checked: true as const }), ...(rest ? { rest } : {}) };
+              answer = (await (call?.actionsOnly
+                ? untilTaken((given) => value.call(target, given), { ...input, ...(call.signal ? { signal: call.signal } : {}) }, { completed, of: list.length })
+                : value.call(target, input))) as typeof answer;
             } catch (error) {
-              if (completed > 0) throw partway(error, completed, list.length);
+              // The person's take already says how many ran.
+              if (took) throw error;
+              if (completed > 0) throw partway(error, completed, list.length, call?.actionsOnly ? ACTION : undefined);
               throw error;
             }
             if (typeof answer === "string") {
@@ -182,7 +213,7 @@ export function drivingGuard<D extends BrowserDriver, A = unknown>(impl: ToolImp
       return notice === (attached.notice ?? "") ? attached : { ...attached, notice };
     };
     /** The session's driver as this call holds it: refused once the browser changes hands. */
-    const fenced = <S extends { tag: string; driver: D }>(attached: S): S => (held?.tag === attached.tag && typeof attached.driver === "object" && attached.driver !== null ? { ...attached, driver: epochFenced(attached.driver, held.gate, held.epoch) } : attached);
+    const fenced = <S extends { tag: string; driver: D }>(attached: S): S => (held?.tag === attached.tag && typeof attached.driver === "object" && attached.driver !== null ? { ...attached, driver: epochFenced(attached.driver, held.gate, held.epoch, call) } : attached);
     // Every other member runs on the real port (`this` is the port, so a class-based port's own state is written to it, not to a copy).
     const overrides: Record<string | symbol, unknown> = {
       session: async (signal?: AbortSignal) => { const attached = await port.session(signal); const entered = await enter(attached.tag); personDrove ||= entered.handled; return fenced(told(attached, entered)); },

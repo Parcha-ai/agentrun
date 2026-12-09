@@ -10,7 +10,7 @@ pattern is a lead to check, not a finding: prove it against the change. Built fr
 our reviewer's threads and the learned review notes, PRs #1-#2328. Keep it under 10 KB; split an area into its own
 file under `references/` and link it here when it grows.
 
-## Money: `packages/serve/src/{cap,budget,decision-cap}.ts`, `packages/serve/src/runner/{metrics,model-route}.ts`, `packages/run-adapters/src/**`
+## Money: `packages/serve/src/{cap,decision-cap}.ts`, `packages/serve/src/runner/{metrics,model-route}.ts`, `packages/run-adapters/src/**`
 
 - Unknown spend is `null` and stays unknown: `?? 0` on `spentUsd`/`bookedUsd` books it as $0 and lets a capped run go
   on (#2232 cap.ts, #1952 port.ts, admit.ts). A zero-dollar hold is still booked.
@@ -18,7 +18,7 @@ file under `references/` and link it here when it grows.
   a failed end-mark write books once (#1952). A hold saved before admission is not spend (#1861).
 - The DSL's `budget_usd` is the host's: no runner enforces it (by design).
 
-## Secrets: `packages/serve/src/{secrets,secret-cut,tool-keys}.ts`, `packages/serve/src/runner/{live-ticker,redact,store-secrets,claim-secrets}.ts`, `packages/serve/src/learn/secrets.ts`, `packages/run-adapters/src/host/proxy.ts`, `packages/pi-durable-agent/src/timeline/**`
+## Secrets: `packages/serve/src/{secrets,secret-cut,tool-keys}.ts`, `packages/serve/src/runner/{live-ticker,redact,store-secrets,claim-secrets}.ts`, `packages/serve/src/learn/secrets.ts`, `packages/run-adapters/src/host/proxy.ts`, `packages/serve/src/timeline/**`
 
 - Redact whole values before any cut: a 300-character error, a 2 KiB args preview, a first line (#1601, #2323). Titles
   and labels come from the redacted text (#1573); a verdict (failed/ok) comes from the raw one (#1573).
@@ -96,12 +96,6 @@ file under `references/` and link it here when it grows.
 - Lookups by a name use own properties: a question id like `constructor` breaks a plain `{}` (#1180, #1202).
 - Schema walks follow nested `anyOf` and `$ref` (#1115). Spend and its end mark go in one commit (#1177).
 - By design: `retry.on` retries on a listed class or code; `deniedGlobalReferences` is a fail-safe lint.
-
-## Hosts: `packages/pi-transport/**`, `packages/pi-durable-disk/**`, `packages/pi-durable-agent/**`
-
-- Without `/proc` (macOS) process cleanup still ends what it started (#335, #1644).
-- An `lstat` error other than ENOENT is a failure, not "missing" (#1344); byte budgets count metadata (#1343).
-- A recovery that changes `door.ts` changes `spec/receipts/Door.tla` (AGENTS.md).
 
 ## Scripts and CI: `scripts/**`, `.github/**`
 

@@ -13,7 +13,9 @@ import { OWN_VERSION } from "./own.mjs";
 import { chosenPublicUrl } from "./public-url.mjs";
 import { tailnetHint, tailnetNameOf } from "./tailscale.mjs";
 
-export const SERVE_PACKAGE = "@parcha/agentrun-serve";
+import { SERVE_PACKAGE } from "./serve-package.mjs";
+
+export { SERVE_PACKAGE };
 /** This command's package at its version, handed to the server it starts (AGENTRUN_NPX_PACKAGE), so the server's hints
  *  name this command. */
 export const OWN_SPEC = `@parcha/agentrun@${OWN_VERSION}`;

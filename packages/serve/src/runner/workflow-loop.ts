@@ -27,10 +27,10 @@ import { readWorkflowRun, reservedNamesNote, startWorkflowRevision, workflowCarr
 import { HOST_PHASE } from "../timeline/index.js";
 import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
-import { type Claim, type Command, type CommandOutcome, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type EndRepair, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
-import { END_PATCH_MS, END_PATCH_UNKNOWN, readAgain } from "./loop.js";
+import { END_PATCH_MS, END_PATCH_UNKNOWN, endRepairMs, readAgain } from "./loop.js";
 import { type CodeNodeEndCode, codeNodeEnd } from "./code-nodes-off.js";
 import { type SpecTrace, tracedAgent } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
@@ -413,9 +413,11 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   }
 
   /** The end's cost and metrics from the spec, bounded as the adapter loop's (END_PATCH_MS): late or failing, the end
-   *  says both are unknown (END_PATCH_UNKNOWN). */
-  const endPatchOf = async (spec: WorkflowRunSpec, data: EndData): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "metrics">> => {
+   *  says both are unknown (END_PATCH_UNKNOWN), and its runner reads the cost again after the end (end-repair.ts). The
+   *  spec's patch is its cost alone (workflow-spec.ts endPatchOf), so only the cost is read again. */
+  const endPatchOf = async (spec: WorkflowRunSpec, data: EndData): Promise<Pick<EndData, "costUsd" | "costUpperBound" | "metrics"> & { readonly repair?: EndRepair }> => {
     if (!spec.endPatch) return {};
+    const repair: EndRepair = { cost: true, metrics: false };
     const endPatch = spec.endPatch;
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), END_PATCH_MS)));
@@ -430,9 +432,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       });
       if (patch === "late") {
         console.warn(`[runner] ${runId}: its end's patch gave no answer within ${END_PATCH_MS / 1000} s; the end is written with its cost and metrics unknown`);
-        return END_PATCH_UNKNOWN;
+        return { ...END_PATCH_UNKNOWN, repair };
       }
-      if (patch === "failed") return END_PATCH_UNKNOWN;
+      if (patch === "failed") return { ...END_PATCH_UNKNOWN, repair };
       return patch ?? {};
     } finally {
       clearTimeout(timer);
@@ -609,7 +611,11 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const carry: Carry = stopReason?.kind === "command" && ended.state !== "stopped" ? stopEnd(stopReason.cancel) : ended;
     const { state, outcome, base } = endOf(carry);
     const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd, ...(patch.costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}) };
+    // An end written with its cost unknown for want of an answer: its runner reads it again (end-repair.ts), its repair's
+    // mark pending in the end's own commit (RunPatch.endRepair).
+    const repair = patch.repair && data.costUsd === null ? patch.repair : undefined;
     const runPatch: RunPatch = {
+      ...(repair && claimNow ? { endRepair: { runner: claimNow.runner, cost: repair.cost, metrics: repair.metrics, forMs: endRepairMs() } } : {}),
       state, summary: carry.summary,
       ...(outcome !== undefined ? { outcome } : {}),
       ...(data.costUsd !== undefined ? { costUsd: data.costUsd, costUpperBound: data.costUpperBound === true } : {}),
@@ -619,7 +625,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const take = [...(stopReason?.kind === "command" ? [stopReason.commandId] : []), ...pausing.splice(0).map((row) => row.id)];
     await append(journal, context, KINDS.end, data, { run: runPatch, ...(take.length > 0 ? { take } : {}) });
     await spec?.ended?.().catch(() => undefined);
-    return state === "failed" ? { state: "failed", error: { code: "workflow-failed", message: carry.summary } } : { state };
+    const endRepair = repair ? { endRepair: repair } : {};
+    return state === "failed" ? { state: "failed", error: { code: "workflow-failed", message: carry.summary }, ...endRepair } : { state, ...endRepair };
   }
 
   return {

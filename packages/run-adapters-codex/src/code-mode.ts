@@ -18,6 +18,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 // cycle with harness.ts: read repairOutput only inside functions, never at module top level (pinned by "code mode and the harness
 // load in either order and the repair reads repairOutput"). A host loads harness.js first, so at that point none of its const bindings is set.
 import { repairOutput } from "./harness.js";
+import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
 import { callKey, completedNested, execRecovery, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
@@ -37,8 +38,6 @@ export const SHOWN_STREAM = "codex.nested-shown";
  *  script that failed (recoveredFailed): `{ exec, failed }`, written before the answer is injected. That answer carries no status
  *  header for its rollout line to be read by, so the exec's end on the host's record, live or replayed after a later crash, reads this. */
 export const RECOVERED_END_STREAM = "codex.exec-recovered-end";
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 interface Journal {
   append(stream: string, record: unknown): void;
@@ -69,8 +68,8 @@ export interface CodeModeDeps {
   threadId(): string;
   /** The host's gate is on (CodexHarnessOptions.gate): every fresh nested call is tied to its script's line before it runs. */
   gated?: boolean;
-  /** How often the barrier looks again for a script's line, and what a declined call is told. */
-  tries: number;
+  /** How long the barrier looks for a script's line now (barrier.ts), and what a declined call is told. */
+  waitMs(): number;
   declined: string;
   /** The host's record of each `exec` (SessionIO.ownCalls): its row from its rollout lines, and each nested call it makes
    *  named under it before the call reaches the gate. */
@@ -295,22 +294,23 @@ export function codeMode(deps: CodeModeDeps) {
   /** A nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. False: a
    *  `never` call is declined, a replay-safe one runs untied. */
   const admit = async (callId: string, never: boolean): Promise<boolean> => {
-    for (let i = 0; ; i++) {
+    let ambiguous = false;
+    const look = async () => {
       await synced();
       const tie = tieNow();
       if (tie.kind === "ambiguous") {
         deps.log(never ? "codex: declined a nested call while two scripts are live" : "codex: a nested call runs untied: two scripts are live", { callId, live: tie.live });
+        ambiguous = true;
         return false;
       }
-      if (tie.kind === "tied") {
-        execOf.set(callId, tie.exec);
-        logged.add(callId);
-        await journal.flush();
-        return true;
-      }
-      if (i + 1 >= deps.tries) break;
-      await sleep(50 * 2 ** i);
-    }
+      if (tie.kind !== "tied") return undefined;
+      execOf.set(callId, tie.exec);
+      logged.add(callId);
+      await journal.flush();
+      return true;
+    };
+    if (await untilLogged(look, deps.waitMs(), machine.signal)) return true;
+    if (ambiguous) return false;
     deps.log(never ? "codex: declined a call whose function_call line is not in the log" : "codex: a nested call runs untied: its script's line is not in the log", { callId });
     return false;
   };

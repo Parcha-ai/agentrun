@@ -8,7 +8,9 @@
 // Files, pushes and waits go through the same protocol calls a server takes, under the computer's rules (a push makes
 // only files, directories and symlinks, never through a symlink; a stream keeps its last 8 MiB). A start under the same
 // idempotency key is the same computer; `limits.max_seconds` ends a computer at its cap (advance() moves the clock),
-// `ended_by` "cap"; a released computer refuses every call. `unsupported` plays an older server that refuses some of
+// `ended_by` "cap"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or
+// "cap") and run_status "cancelled", is listed a day after its end (as the server lists it), and refuses every call.
+// `unsupported` plays an older server that refuses some of
 // the contract's features, as NotSupportedYet.
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -25,6 +27,8 @@ type Json = Record<string, unknown>;
 export const RING_BYTES = 8 << 20;
 /** How many uploads (tar.push.begin, not yet ended) the computer keeps open at once. */
 export const MAX_PUSHES = 8;
+/** How long a computer let go is still listed after its end, as the server lists it: a day. */
+export const ENDED_LISTED_MS = 24 * 60 * 60_000;
 
 /** What a responder's command did; `hang` keeps it running until it is signalled, released, or capped. */
 export interface FakeResult {
@@ -138,6 +142,8 @@ class Machine {
   readonly processes = new Map<string, FakeProcess>();
   readonly pushes = new Map<string, { at: string; data: Buffer[] }>();
   uploads = 0;
+  /** When it ended, on the fake's clock (ms); undefined while it is held. */
+  endedAt: number | undefined;
   constructor(readonly id: string, readonly root: string, readonly info: Json, readonly born: number) {}
   path(path: string): string {
     return join(this.root, posix.resolve("/work", path));
@@ -312,11 +318,12 @@ class FakeBackend implements Backend {
     return { ...this.machine(id, "GET /computers/held/{id}", false).info };
   }
   async list(): Promise<Json[]> {
-    return [...this.machines.values()].map((one) => this.tick(one)).filter((one) => one.info.state !== "released").map((one) => ({ ...one.info }));
+    // As the server lists them: each held, and each let go in the last day (ENDED_LISTED_MS), on the fake's clock.
+    return [...this.machines.values()].map((one) => this.tick(one)).filter((one) => one.endedAt === undefined || this.now() - one.endedAt <= ENDED_LISTED_MS).map((one) => ({ ...one.info }));
   }
   async release(id: string): Promise<Json> {
     const machine = this.machine(id, "DELETE /computers/held/{id}", false);
-    this.end(machine, "released");
+    this.end(machine, "release");
     await Promise.all([...machine.processes.values()].map((one) => one.gone()));
     return { id, released: true, run_status: machine.info.run_status, ended_by: machine.info.ended_by };
   }
@@ -445,26 +452,27 @@ class FakeBackend implements Backend {
     const machine = this.machines.get(id);
     if (!machine) throw new AgentRunRefused(route, 404, "not_found", { code: "not_found", message: `no computer ${id}` });
     this.tick(machine);
-    if (live && machine.info.state === "released") throw new AgentRunRefused(route, 410, "gone", { code: "gone", message: `computer ${id} was released (${machine.info.ended_by})` });
+    if (live && machine.info.state === "ended") throw new AgentRunRefused(route, 410, "gone", { code: "gone", message: `computer ${id} was let go (${machine.info.ended_by})` });
     return machine;
   }
 
   tick(machine: Machine): Machine {
-    if (machine.info.state === "released") return machine;
+    if (machine.info.state === "ended") return machine;
     let alive = (this.now() - machine.born) / 1000;
     const cap = (machine.info.limits as { max_seconds?: number } | undefined)?.max_seconds;
     if (cap !== undefined && alive >= cap) {
       alive = cap;
-      this.end(machine, "cap");
+      this.end(machine, "cap", machine.born + cap * 1000);
     }
     machine.info.gpu_seconds = Math.floor(alive) * ((machine.info.gpu as { count: number } | null)?.count ?? 0);
     return machine;
   }
 
-  end(machine: Machine, why: string): void {
-    if (machine.info.state === "released") return;
+  end(machine: Machine, why: string, at: number = this.now()): void {
+    if (machine.info.state === "ended") return;
     for (const process of machine.processes.values()) process.stop();
-    Object.assign(machine.info, { state: "released", run_status: "canceled", ended_by: why });
+    machine.endedAt = at;
+    Object.assign(machine.info, { state: "ended", until: null, run_status: "cancelled", ended_by: why });
   }
 }
 
@@ -513,7 +521,7 @@ export class FakeComputers extends Computers {
   }
   /** The computers started and not released (by the launcher, or by their cap). */
   left(): string[] {
-    return [...this.#fake.machines.values()].filter((one) => this.#fake.tick(one).info.state !== "released").map((one) => one.id);
+    return [...this.#fake.machines.values()].filter((one) => this.#fake.tick(one).info.state !== "ended").map((one) => one.id);
   }
   close(): void {
     for (const machine of this.#fake.machines.values()) for (const process of machine.processes.values()) process.stop();

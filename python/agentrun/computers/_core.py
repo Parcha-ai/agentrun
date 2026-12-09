@@ -53,6 +53,19 @@ class NotSupportedYet(AgentRunError):
         self.reason = reason
 
 
+class ComputerEnded(AgentRunError):
+    """A computer a start was waiting on that had already ended when the start read it: its max_seconds passed between
+    reads, or a retry under the start's key found it let go. Never handed back as up. `ended_by` is why it went (its
+    read's: cap, release, cancel, idle, lost; None where the server does not say). Start another."""
+
+    kind: ClassVar[Kind] = "refused"
+
+    def __init__(self, id: str, ended_by: Optional[str]) -> None:
+        super().__init__(f"Computer {id} ended before its start was answered (ended_by {ended_by or 'unknown'}): start another.")
+        self.id = id
+        self.ended_by = ended_by
+
+
 class ComputerCallError(AgentRunError):
     """The computer refused a protocol call: `code` is its error code ("not_found", "denied", "exists", ...)."""
 
@@ -638,6 +651,10 @@ class Computers:
         try:
             while True:
                 info = self.backend.get(id)
+                # A computer that ended before this read (its cap between reads, a retry onto one let go) is none up.
+                if "run_status" in info and info.get("state") == "ended":
+                    ended_by = info.get("ended_by")
+                    raise ComputerEnded(str(info.get("id", id)), ended_by if isinstance(ended_by, str) else None)
                 if "run_status" in info:
                     if name is not None:
                         info.setdefault("name", name)
@@ -674,7 +691,8 @@ class Computers:
         return Computer(self, self.backend.get(id))
 
     def list(self, name: Optional[str] = None) -> List[Computer]:
-        """The computers held for you now; with `name`, those started under it."""
+        """The computers held for you now, and those let go in the last day (info["state"] "ended", info["ended_by"]);
+        with `name`, those started under it."""
         return [Computer(self, one) for one in self.backend.list() if name is None or one.get("name") == name]
 
     @staticmethod
