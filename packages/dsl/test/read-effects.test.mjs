@@ -63,14 +63,26 @@ test('shell and executor calls are writes whatever effectOf answers: the author\
 
 test('a read cut by its own deadline is a timeout its retry takes, and the late answer is evidence only', async () => {
   const workflow = { v: 2, name: 'slow', schemas: SCHEMAS, output: { schemaId: 'Any' }, root: call('pages', 'pdf_pages', { deadline_s: 0.05, retry: { attempts: 2, on: ['timeout'], backoff_s: 0 } }) };
-  let calls = 0;
-  const events = [];
-  const runEffect = async () => (++calls === 1 ? new Promise(() => {}) : { pages: 1 });
-  const out = await runWorkflow(workflow, {}, { runEffect, effectOf: readsOnly, onEvent: (event) => events.push(event) });
-  assert.equal(out.status, 'complete');
-  assert.equal(calls, 2, 'the timeout was retried');
-  const failed = events.find((event) => event.type === 'effect.failed');
-  assert.deepEqual([failed.detail.retry_class, failed.detail.retrying, failed.detail.outcome, failed.detail.effect], ['timeout', true, 'abandoned', 'read']);
+  for (const late of [{ status: 'fulfilled', value: { pages: 9 } }, { status: 'rejected', reason: new Error('the late read failed') }]) {
+    let calls = 0;
+    const events = [];
+    const first = deferred();
+    const runEffect = async () => (++calls === 1 ? first.promise.then((settle) => settle()) : { pages: 1 });
+    const out = await runWorkflow(workflow, {}, { runEffect, effectOf: readsOnly, onEvent: (event) => events.push(event) });
+    assert.equal(out.status, 'complete');
+    assert.equal(calls, 2, 'the timeout was retried');
+    const failed = events.find((event) => event.type === 'effect.failed');
+    assert.deepEqual([failed.detail.retry_class, failed.detail.retrying, failed.detail.outcome, failed.detail.effect, failed.detail.attempt], ['timeout', true, 'abandoned', 'read', 1]);
+    // The abandoned first attempt answers after the retry has: its answer is an event, and the run's result stands.
+    const result = JSON.stringify(out.state);
+    first.resolve(() => (late.status === 'fulfilled' ? late.value : Promise.reject(late.reason)));
+    await new Promise((resolve) => setImmediate(resolve));
+    const settled = events.find((event) => event.type === 'effect.late_settled');
+    assert.ok(settled, `${late.status}: the late answer is kept as an event`);
+    assert.deepEqual([settled.detail.attempt, settled.detail.abandoned, settled.detail.effect, settled.detail.interruption, settled.detail.status], [1, true, 'read', 'deadline', late.status]);
+    if (late.status === 'fulfilled') assert.deepEqual(settled.detail.value, { pages: 9 });
+    assert.equal(JSON.stringify(out.state), result, 'the completed result is unchanged');
+  }
   // A write cut so is unknown and never retried in process (the control).
   let writes = 0;
   await assert.rejects(runWorkflow(workflow, {}, { runEffect: async () => (++writes === 1 ? new Promise(() => {}) : { pages: 1 }) }), EffectOutcomeUnknownError);
