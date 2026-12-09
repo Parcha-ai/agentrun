@@ -157,3 +157,35 @@ test('in the keyed layout a read that throws in a map item is retracted from the
   const resumed = await run(store, workflow, { effectOf: readsOnly, runEffect: async () => ({ pages: 2 }) }, { input, layout: 'v4' });
   assert.equal(resumed.status, 'complete');
 });
+
+test('a process that ends right after a read is retracted leaves no expired deadline behind: the resume runs the read', async () => {
+  // The store takes the commit that retracts the read, then refuses every later one, as a process that died there.
+  let record, dead = false, retractions = 0;
+  const backend = { acquire: async () => async () => {}, read: async () => record && structuredClone(record), write: async (next) => {
+    if (dead) throw new Error('the process ended');
+    record = structuredClone(next);
+    const now = next.notes.filter((note) => note.kind === 'effect_retracted').length;
+    if (now > retractions) { retractions = now; dead = true; }
+  } };
+  const store = { open: (bound) => openJournal(backend, bound) };
+  const workflow = workflowOf(pages({ deadline_s: 0.05 })); let calls = 0;
+  const cooperative = ({ signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  await assert.rejects(run(store, workflow, { effectOf: readsOnly, runEffect: (params) => { calls += 1; return cooperative(params); } }));
+  assert.ok(dead, 'the retraction landed and nothing after it');
+  dead = false;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const resumed = await run(store, workflow, { effectOf: readsOnly, runEffect: async () => { calls += 1; return { pages: 1 }; } });
+  assert.deepEqual([resumed.status, calls], ['complete', 2], 'the read ran again with a deadline of its own');
+});
+
+test('a collecting map under recovery collects an item whose read its deadline cut, even when the read never settles', async () => {
+  const workflow = { v: 2, name: 'each', schemas: SCHEMAS, input: { schemaId: 'In' }, output: { schemaId: 'Out', path: 'final' },
+    root: { node: 'chain', steps: [{ node: 'map', label: 'each', itemsPath: 'docs', as: 'pages', maxConcurrency: 2, onItemFailure: 'collect', failedAs: 'missed', body: pages({ args: { path: '{item}' }, deadline_s: 0.05 }) }, finish] } };
+  for (const layout of [undefined, 'v4']) {
+    const store = memoryStore();
+    const out = await run(store, workflow, { effectOf: readsOnly, runEffect: ({ input: args }) => (args.path === 'slow.pdf' ? new Promise(() => {}) : Promise.resolve({ pages: 1 })) }, { input: { docs: ['a.pdf', 'slow.pdf'] }, ...(layout ? { layout } : {}) });
+    assert.equal(out.status, 'complete', `${layout ?? 'whole'}: the map collected the cut read instead of stopping`);
+    assert.equal(out.state.missed.length, 1);
+    assert.deepEqual((await held(store, workflow)).effects.filter((effect) => effect.status !== 'completed'), [], 'nothing left unknown');
+  }
+});

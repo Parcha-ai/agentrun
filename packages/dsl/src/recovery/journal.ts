@@ -131,7 +131,7 @@ export async function openJournal(backend: JournalBackend, bound: RecoveryBindin
       await commit((record) => { stored(record, id).calls = value; });
       effects.set(id, { ...effects.get(id)!, ...(Array.isArray(value) ? { calls: value } : {}) });
     }),
-    retract: (id, detail) => inOrder(async () => {
+    retract: (id, detail, state = opened.state, parts) => inOrder(async () => {
       const known = effects.get(id);
       if (!known) throw new RecoveryError(`Effect ${id} retracts without an admission`);
       if (known.status === "completed") throw new RecoveryError(`Effect ${id} is completed: a receipt is never retracted`);
@@ -140,7 +140,8 @@ export async function openJournal(backend: JournalBackend, bound: RecoveryBindin
         record.effects = record.effects.filter((effect) => effect.id !== id);
         for (const item of Object.values(record.items ?? {})) item.effects = item.effects.filter((listed) => listed !== id);
         record.notes.push({ revision: next, ...entry });
-      });
+        record.state = json(state);
+      }, parts);
       effects.delete(id);
       notes.push({ revision: committed, ...entry });
     }),

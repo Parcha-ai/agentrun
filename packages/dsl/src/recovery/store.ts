@@ -76,9 +76,10 @@ export type RecoveryJournal = {
   /** Take back the admission of an effect that is not completed, with an `effect_retracted` note carrying `detail`, in one
    *  commit: the effect leaves `effects()`, and every map item's record that listed it lists it no more. The driver
    *  retracts only a call the host declared a read, which changed nothing outside the run, so that a resume runs it again
-   *  instead of refusing it. A completed effect is refused: a receipt is never discarded. Optional: a journal without it
-   *  leaves such an effect unknown, as before. */
-  retract?(id: string, detail: unknown): Promise<void>;
+   *  instead of refusing it. A completed effect is refused: a receipt is never discarded. `state` (and `parts`) commit
+   *  with it, as `complete`'s do: the driver's state without the effect's attempt clock, so no process can end between
+   *  the two. Optional: a journal without it leaves such an effect unknown, as before. */
+  retract?(id: string, detail: unknown, state?: unknown, parts?: (revision: number) => RecoveryParts): Promise<void>;
   /** Let go of the journal. No later commit is made through this open, and the next open is the next generation. */
   close(): Promise<void>;
   /** The records of the map items at `paths`, as the last commit that wrote each left it (undefined for one never
