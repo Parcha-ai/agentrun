@@ -1,4 +1,5 @@
-import type { ChannelAttemptRow, ChannelPost, ChannelPostRow, Channels } from "./store.js";
+import { cleanText } from "./dialect.js";
+import type { ChannelAttemptRow, ChannelOutcome, ChannelPost, ChannelPostRow, Channels } from "./store.js";
 import type { SqliteExecutor, StoreConnection } from "./sqlite/connection.js";
 
 /** A channel post's columns, as channelPostOf reads them. */
@@ -8,12 +9,33 @@ const channelPostOf = (row: ChannelPostRecord): ChannelPostRow => ({
   id: row.id, channel: row.channel, runId: row.run_id, moment: row.moment, body: row.body, attempts: Number(row.attempts), nextAt: Number(row.next_at), state: row.state, reason: row.reason,
   claimedUntil: row.claimed_until === null ? null : Number(row.claimed_until), claim: row.claim, createdAt: Number(row.created_at),
 });
+const CHANNEL_ATTEMPT_COLUMNS = "try_id, post_id, moment, at, status_code, latency_ms, error, retry_at, redelivery";
 type ChannelAttemptRecord = { try_id: string; post_id: string; moment: string; at: number; status_code: number | null; latency_ms: number; error: string | null; retry_at: number | null; redelivery: number };
 const channelAttemptOf = (row: ChannelAttemptRecord): ChannelAttemptRow => ({
   tryId: row.try_id, postId: row.post_id, moment: row.moment, at: Number(row.at), statusCode: row.status_code === null ? null : Number(row.status_code), latencyMs: Number(row.latency_ms), error: row.error,
   retryAt: row.retry_at === null ? null : Number(row.retry_at), redelivery: Number(row.redelivery) === 1,
 });
 type ChannelToldRecord = { run_id: string; marker: string; at: number };
+
+type SettlementRecord = Pick<ChannelPostRecord, "channel" | "state" | "claim" | "claimed_until" | "attempts" | "next_at" | "reason">;
+
+const storedText = (text?: string | null): string | null => text == null ? null : cleanText(text);
+
+function settledAs(post: SettlementRecord, to: ChannelOutcome): boolean {
+  return post.state === to.state && post.claimed_until === null && post.reason === storedText(to.reason) &&
+    (to.attempts === undefined || Number(post.attempts) === to.attempts) &&
+    (to.nextAt === undefined || Number(post.next_at) === to.nextAt);
+}
+
+function isSettlementState(state: ChannelPostRow["state"]): state is ChannelOutcome["state"] {
+  return state === "queued" || state === "sent" || state === "dropped";
+}
+
+function sameAttempt(kept: ChannelAttemptRow, attempt: ChannelAttemptRow): boolean {
+  return kept.postId === cleanText(attempt.postId) && kept.moment === cleanText(attempt.moment) && kept.at === attempt.at &&
+    kept.statusCode === attempt.statusCode && kept.latencyMs === attempt.latencyMs && kept.error === storedText(attempt.error) &&
+    kept.retryAt === attempt.retryAt && kept.redelivery === attempt.redelivery;
+}
 
 /** Stage a post in the caller's fenced run transaction. */
 export async function enqueueChannelPostForRun(tx: Pick<SqliteExecutor, "run">, runId: string, post: ChannelPost, now: number): Promise<void> {
@@ -63,20 +85,29 @@ export function channelsOver(db: StoreConnection, now: () => number): Channels {
       db.transaction((tx) => tx.runCounted("UPDATE channel_posts SET state = 'queued', claimed_until = NULL, claim = NULL WHERE channel = ? AND state = 'sending'", channel)),
     settle: async (id, to, attempt, { kept = 50, sending = [], claim } = {}) =>
       db.transaction(async (tx) => {
-        const post = await tx.get<{ channel: string }>("SELECT channel FROM channel_posts WHERE id = ?", id);
+        if (to && !isSettlementState(to.state)) return false;
+        // SQLite already holds its writer lock. On Postgres wait for a concurrent claim, settle or drop of this post,
+        // then check the new owner and its receipt with the row locked until the audit and state commit together.
+        const post = await tx.get<SettlementRecord>(
+          `SELECT channel, state, claim, claimed_until, attempts, next_at, reason FROM channel_posts WHERE id = ?${tx.dialect.claimOneLock}`, id,
+        );
         if (!post) return false;
-        // The fence: one UPDATE whose WHERE names the claim, so the check and the write are one compare-and-set. The
-        // claim stays the try's after its write, so the same write again (its outcome unknown) writes the same row,
-        // until a newer claim or a write outside every claim takes the post.
-        const written = to === undefined ? 0 : claim !== undefined
-          ? await tx.runCounted(
-            "UPDATE channel_posts SET state = ?, attempts = COALESCE(?, attempts), next_at = COALESCE(?, next_at), reason = ?, claimed_until = NULL WHERE id = ? AND claim = ?",
-            to.state, to.attempts ?? null, to.nextAt ?? null, to.reason ?? null, id, claim,
-          )
-          : await tx.runCounted(
-            "UPDATE channel_posts SET state = ?, attempts = COALESCE(?, attempts), next_at = COALESCE(?, next_at), reason = ?, claimed_until = NULL, claim = NULL WHERE id = ?",
-            to.state, to.attempts ?? null, to.nextAt ?? null, to.reason ?? null, id,
+        const owns = claim !== undefined && post.claim === cleanText(claim);
+        if (owns && attempt && (cleanText(attempt.tryId) !== post.claim || cleanText(attempt.postId) !== cleanText(id))) return false;
+        if (owns && post.state !== "sending") {
+          if (!to || !settledAs(post, to)) return false;
+          const receipt = await tx.get<ChannelAttemptRecord>(
+            `SELECT ${CHANNEL_ATTEMPT_COLUMNS} FROM channel_attempts WHERE try_id = ? AND channel = ?`, claim, post.channel,
           );
+          // The bounded log may have pruned the attempt. The token and the kept outcome still acknowledge that write.
+          return receipt === undefined || (attempt !== undefined && sameAttempt(channelAttemptOf(receipt), attempt));
+        }
+        const written = to && (claim === undefined || (owns && post.claimed_until !== null))
+          ? await tx.runCounted(
+            "UPDATE channel_posts SET state = ?, attempts = COALESCE(?, attempts), next_at = COALESCE(?, next_at), reason = ?, claimed_until = NULL, claim = ? WHERE id = ?",
+            to.state, to.attempts ?? null, to.nextAt ?? null, to.reason ?? null, claim ?? null, id,
+          )
+          : 0;
         if (!attempt) return written > 0;
         // The try is logged whether or not its state was written (it was made); a retry_at only when its next try was set.
         await tx.run(
@@ -91,7 +122,7 @@ export function channelsOver(db: StoreConnection, now: () => number): Channels {
     dropAll: async (channel, reason) =>
       db.transaction((tx) => tx.runCounted("UPDATE channel_posts SET state = 'dropped', reason = ?, claimed_until = NULL, claim = NULL WHERE channel = ? AND state IN ('queued', 'sending')", reason, channel)),
     attempts: async (channel, limit) =>
-      (await db.all<ChannelAttemptRecord>("SELECT try_id, post_id, moment, at, status_code, latency_ms, error, retry_at, redelivery FROM channel_attempts WHERE channel = ? ORDER BY seq DESC LIMIT ?", channel, limit)).map(channelAttemptOf),
+      (await db.all<ChannelAttemptRecord>(`SELECT ${CHANNEL_ATTEMPT_COLUMNS} FROM channel_attempts WHERE channel = ? ORDER BY seq DESC LIMIT ?`, channel, limit)).map(channelAttemptOf),
     told: async (channel, runId) =>
       (runId === undefined
         ? await db.all<ChannelToldRecord>("SELECT run_id, marker, at FROM channel_told WHERE channel = ? ORDER BY run_id, at, marker", channel)
