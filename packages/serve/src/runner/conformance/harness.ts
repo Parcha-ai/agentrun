@@ -391,7 +391,7 @@ interface Case {
 }
 
 /** One event of the runner process (child.ts): a claim, a lost claim, a commit's outcome by epoch, and when. */
-export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; claim?: { epoch: number }; end?: string };
+export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; kind?: string; claim?: { epoch: number }; end?: string };
 
 /** What the process wrote after it said it stops at the point, in its file's order (each line is appended synchronously),
  *  or everything when it never said so. One millisecond of the clock can hold the loop's last write before the stop and
@@ -604,19 +604,24 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     await until(() => child.exitCode !== null || child.signalCode !== null || afterStop(childEvents(eventsFile) as Seen[]).some(outcome), "the old loop writes once it goes on, or the process ends", 15_000);
     const after = afterStop(childEvents(eventsFile) as Seen[]);
     const refused = after.find((event) => event.type === "commit-refused" && event.name === "Fenced");
-    if (refused) {
-      await until(
-        () => afterStop(childEvents(eventsFile) as Seen[]).some((event) => event.type === "claim-lost" || event.type === "released" || event.type === "error" || (event.type === "claimed" && event.claim !== undefined && event.claim.epoch > refused.epoch!)),
-        "the fenced commit records the claim lost",
-        15_000,
-      );
-      const decided = afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "claim-lost" || event.type === "claim-revived" || event.type === "released" || event.type === "error");
-      assert.deepEqual(
-        decided && { type: decided.type, epoch: decided.epoch, why: decided.why },
-        { type: "claim-lost", epoch: refused.epoch, why: "fenced" },
-        `the fenced commit loses its claim before a revival or end: ${JSON.stringify(childEvents(eventsFile))}`,
-      );
-    }
+    assert.ok(refused, `the controlled stale commit is refused by the store fence: ${JSON.stringify(childEvents(eventsFile))}`);
+    const laterRenew = await until(
+      () => afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "later-renew" && event.epoch === refused.epoch),
+      "the fixture renews the refused epoch",
+      15_000,
+    );
+    assert.deepEqual(laterRenew && { epoch: laterRenew.epoch, kind: laterRenew.kind }, { epoch: refused.epoch, kind: "renewed" }, `the fixture renews the refused epoch before the loop decides it: ${JSON.stringify(childEvents(eventsFile))}`);
+    await until(
+      () => afterStop(childEvents(eventsFile) as Seen[]).some((event) => event.type === "claim-lost" || event.type === "released" || event.type === "error" || (event.type === "claimed" && event.claim !== undefined && event.claim.epoch > refused.epoch!)),
+      "the fenced commit records the claim lost",
+      15_000,
+    );
+    const decided = afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "claim-lost" || event.type === "claim-revived" || event.type === "released" || event.type === "error");
+    assert.deepEqual(
+      decided && { type: decided.type, epoch: decided.epoch, why: decided.why },
+      { type: "claim-lost", epoch: refused.epoch, why: "fenced" },
+      `the fenced commit loses its claim before a revival or end: ${JSON.stringify(childEvents(eventsFile))}`,
+    );
     const revivedEpoch = fenceHeld(childEvents(eventsFile) as Seen[], continuedAt);
     if (revivedEpoch !== undefined) {
       const finished = await until(async () => {
