@@ -388,7 +388,7 @@ describe("demo mode's writes", () => {
     expect(run.result?.final_answer).toMatch(/^Reviewed PR #2210/);
   });
 
-  it("pauses a workflow run's graph where it stands, and resumes it from there", async () => {
+  it("pauses a workflow run's graph where it stands, its elapsed total still counting the pause as a server's does, and resumes it from there", async () => {
     const { v2, now } = demo();
     now.ms += 3_000;
     expect(await v2.pauseRun("demo-run-certificates-live")).toMatchObject({ paused: true });
@@ -396,7 +396,8 @@ describe("demo mode's writes", () => {
     now.ms += 60_000;
     const later = await v2.getRunGraph("demo-run-certificates-live");
     expect(later.run.paused).toBe(true);
-    expect({ ...later, read_at: null }).toEqual({ ...held, read_at: null });
+    expect(later.totals.elapsed_ms).toBe(held.totals.elapsed_ms! + 60_000);
+    expect({ ...later, read_at: null, totals: held.totals }).toEqual({ ...held, read_at: null });
     expect(await v2.resumeRun("demo-run-certificates-live")).toMatchObject({ paused: false });
     now.ms += 5_000;
     expect((await v2.getRunGraph("demo-run-certificates-live")).decisions.length).toBeGreaterThan(held.decisions.length);
