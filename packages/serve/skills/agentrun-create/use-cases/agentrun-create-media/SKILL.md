@@ -18,7 +18,7 @@ Media is already selected. Read the person's brief and the category's `use_cases
 - **Audio:** turn supplied material into a narrated audio segment with `narrated-snippet`.
 - **My own agent:** describe a different content workflow.
 
-Describe what each agent produces, not its credit provider. If they already chose an output, skip this question. A custom output needs compatible tools from the current catalog; the Media category alone does not establish that a particular generation model is available.
+Lead with what each agent produces. On supported hosted servers, show its verified relevant offers and the separate general-credit status alongside the choices, following the common workflow. If they already chose an output, skip this question. A custom output needs compatible tools from the current catalog; the Media category alone does not establish that a particular generation model is available.
 
 ## Shape the agent
 
@@ -33,4 +33,4 @@ Preserve supplied factual material and distinguish sourced facts from generated 
 
 ## Return to the shared flow
 
-Summarize the source-to-output workflow, audience, format, style, destination and any requested cadence. Retain the selected template identity or clearly describe the custom agent. Use actual model, harness, compute and tool choices from the shared catalog; choose them for the output. Return this brief to `agentrun-create` for the exact plan and, only on a supported hosted server, its applicable offers.
+Summarize the source-to-output workflow, audience, format, style, destination and any requested cadence. Retain the selected template identity or clearly describe the custom agent. Use actual model, harness, compute and tool choices from the shared catalog; choose them for the output. Return this brief to `agentrun-create` for the exact plan and confirmation; hosted offers remain subject to its live status and claim rules.
