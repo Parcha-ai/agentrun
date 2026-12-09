@@ -1361,10 +1361,17 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
   }
   const given = body.parameters ?? {};
   if (!isObject(given)) issues.push({ field: "parameters", reason: "wrong_type", message: "parameters is an object of the package's parameters, by name" });
-  // A parameter left blank (left out, or "") takes its default; then they are checked as a run's input is (the same
-  // compiler, the same words), so a blank required one is missing.
-  // A declared parameter given blank is left out (its default filled); an undeclared one stays, for the check to refuse.
+  // A parameter left out takes its default; then they are checked as a run's input is (the same compiler, the same
+  // words). A required one given "" is left out too, so it is missing. One with a default given "" is refused, never
+  // filled with its default in silence: left out, it takes it. One with no default given "" is left out, as before (a
+  // package may say what blank means, as kyb's "Empty: none"). An undeclared one stays, for the check to refuse.
   const fields = fieldsOf(p.parameters);
+  const required = new Set(Array.isArray(p.parameters?.required) ? p.parameters.required as string[] : []);
+  for (const [key, spec] of Object.entries(fields)) {
+    if (!isObject(given) || !Object.hasOwn(given, key) || given[key] !== "" || required.has(key) || spec.default === undefined) continue;
+    issues.push({ field: `parameters.${key}`, reason: "too_short", message: `parameters.${key} is empty: give it a value, or leave it out to take its default (${asText(spec.default)})` });
+  }
+  // Blank for the fill below, "" included: the refusal above is the one issue an optional "" gets.
   const blank = (key: string) => !isObject(given) || givenOf(given, key) === undefined || given[key] === "";
   const parameters: Json = Object.fromEntries([
     ...Object.entries(isObject(given) ? given : {}).filter(([key]) => !blank(key) || !Object.hasOwn(fields, key)),
