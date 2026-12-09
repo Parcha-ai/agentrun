@@ -13,6 +13,7 @@ import { nodeRunner } from "../workflow/node-runner.js";
 import { taskScope } from "../workflow/node.js";
 import { judgeFromProviders } from "@parcha/agentrun-dsl";
 import { withRecovery, workspaceFiles } from "@parcha/agentrun-dsl/recovery";
+import { builtInEffect } from "../read-tools.js";
 
 /** A model node's tier, as the DSL names it. */
 export type NodeTier = string | undefined;
@@ -207,6 +208,9 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         ...recovered,
         runNode: cap.node(recovered.runNode),
         runEffect: cap.effect(recovered.runEffect, driver as PollDriver),
+        // A built-in that only reads (read-tools.ts) is abandoned when a stop or a sibling's failure cuts it, never left an
+        // effect of unknown outcome; every other call is a write.
+        effectOf: (node: { tool?: unknown }) => builtInEffect(node.tool),
         ...(recovered.runJudge ? { runJudge: unsentAtPause(cap.judge(recovered.runJudge, driver as DecisionDriver), unsent) } : {}),
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),

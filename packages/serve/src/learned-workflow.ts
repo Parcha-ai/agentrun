@@ -45,6 +45,7 @@ import { ARGS_PREVIEW_BYTES, deniedText, type SettingFrom } from "./tool-gate.js
 import type { DenyFrom } from "./refusal-words.js";
 import { allows, CALL_TOOLS, learnedDraftTools, toolOf, workflowTools } from "./tools.js";
 import { isMcpName } from "./tool-names.js";
+import { builtInEffect } from "./read-tools.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
@@ -574,7 +575,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   };
   try {
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
-    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
+    // A built-in that only reads (read-tools.ts) is abandoned when cut; an MCP tool is a write here for now.
+    const effectOf = (node: { tool?: unknown }) => builtInEffect(node.tool);
+    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, effectOf, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
     const skipped = skippedWords();
     if (skipped) return skipped;
     if (result.status === "escalated") return { text: learnedText(handedBackText(flow.name, result.escalation, result.state, nodes)), isError: true, nodes, ended: "escalated" };

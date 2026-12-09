@@ -15,15 +15,11 @@
 // a new one is refused in "none" record mode) for answering writes from the recording and refusing the rest.
 import { wireName } from "../catalog.js";
 import type { McpPin } from "../mcp-gateway.js";
-import { LLM_TOOL } from "../llm.js";
-import { PDF_PAGES_TOOL } from "../pdf-pages.js";
-import { WEB_FETCH_TOOL } from "../web-fetch.js";
-import { WEB_SEARCH_TOOL } from "../web-search.js";
+import { READ_TOOLS } from "../read-tools.js";
 import { CALL_REFUSED } from "../timeline/timeline.js";
 
-/** The built-in tools a call node may run that read only: they change nothing outside the run (a web page or search read,
- *  a document's pages drawn into the run's own work/, one model completion). Every other built-in is a write. */
-export const READ_TOOLS: readonly string[] = [WEB_FETCH_TOOL, WEB_SEARCH_TOOL, PDF_PAGES_TOOL, LLM_TOOL];
+/** The built-in tools a call node may run that only read (read-tools.ts, the one list the workflow engine's effectOf reads too). */
+export { READ_TOOLS };
 
 /** Why a replayed input is skipped, word for word: what a PromotionRecord's reason and the replay's row say. */
 export const SKIPPED_WRITE = "needs a write the recording doesn't have";
