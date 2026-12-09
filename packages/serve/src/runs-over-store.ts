@@ -322,7 +322,9 @@ export async function message(
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
   if (mode === "answer" && answers === false) throw waitingRefusal();
   const messageId = requestId ?? newMessageId();
-  const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}) };
+  // A message sent as a steer or an answer alone (steerOnly) never opens the run again, nor does its row when the run ends
+  // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
+  const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   if (queue && !firing) {
