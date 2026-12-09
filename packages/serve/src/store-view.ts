@@ -15,7 +15,7 @@ import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, START_REFUSED_REASON, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
@@ -61,6 +61,7 @@ import {
   withAsks,
   withApprovalRows,
   windDownOf,
+  paidCallsRefusedOf,
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
@@ -240,7 +241,8 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
  *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
  *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
  *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
- *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`; every other failure is run_failed. */
+ *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`, or that its provider would not
+ *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
 const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
@@ -256,6 +258,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
+  // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable.
+  const startRefused = startRefusedEndMessage(summary);
+  if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: { reason: START_REFUSED_REASON } };
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
   const refused = refusedEndMessage(summary);
   if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };
@@ -327,6 +332,8 @@ interface StoreRun {
   readonly budget: Pending | undefined;
   /** How the run wound down for its cap (run-view.ts windDownOf): its `stopped_for` and `budget_refused_calls`. */
   readonly windDown: ReturnType<typeof windDownOf>;
+  /** The paid calls it went on without, on a run no raise will come to (run-view.ts paidCallsRefusedOf). */
+  readonly paidCallsRefused: ReturnType<typeof paidCallsRefusedOf>;
   /** Whether a workflow run stands paused in its process now (pausedOf): the source of the `paused` fact. */
   readonly paused: boolean;
   /** The browser hand-over the run's agent waits on (the newest ask still waiting), or undefined. Also the `browserAsk`
@@ -692,6 +699,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // learning's, never the job's.
   const reflectTurns = reflectRanges(records.submissions ?? [], records.entries);
   const windDown = windDownOf(records.entries, capUsd, (id) => inReflect(reflectTurns, id));
+  const paidCallsRefused = paidCallsRefusedOf(records.entries, (id) => inReflect(reflectTurns, id));
   const pause = activePauseOf(records.entries);
   // Whether a workflow run stands paused in its process now (its parked row with the pause's words, its newest pause not
   // resumed), the `paused` fact the status table reads for a paused workflow.
@@ -785,7 +793,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1186,6 +1194,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // refused (stoppedfor/1). A run paused at its cap (pending budget) or failed for it (spend_cap_reached) says so there.
     stopped_for: status === "completed" && run.windDown.woundDown ? "budget" : null,
     budget_refused_calls: run.windDown.refusedCalls,
+    // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
+    paid_calls_refused: run.paidCallsRefused,
     // The run an audit's shadow run audits (launch.audit, runner/audit.ts); null for any other run.
     audit_of: launch?.audit?.of ?? null,
     // The learning work the run started beside its turn (its compile turn, its check's replays, its audit's shadow), what

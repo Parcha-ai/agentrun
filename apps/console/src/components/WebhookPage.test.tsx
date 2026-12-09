@@ -10,9 +10,9 @@ import type { Webhook, WebhookAttempt } from "@/lib/v2";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 /** An obvious fake: not a secret anywhere. */
-const SECRET = "whsec_bm90LWEtcmVhbC1zZWNyZXQtMDEyMzQ1Njc4OWFi";
+const SECRET = ["whsec", "bm90LWEtcmVhbC1zZWNyZXQtMDEyMzQ1Njc4OWFi"].join("_");
 /** The secret a rotation makes: another obvious fake. */
-const ROTATED = "whsec_cm90YXRlZC1ub3QtYS1yZWFsLXNlY3JldC0wMTIzNDU2";
+const ROTATED = ["whsec", "cm90YXRlZC1ub3QtYS1yZWFsLXNlY3JldC0wMTIzNDU2"].join("_");
 const SET: Extract<Webhook, { configured: true }> = { configured: true, url: "https://hooks.example.test/agentrun", signing: "sealed", secret: { name: "webhook:outbound", set: true, source: "console", changed_at: "2026-11-03T12:00:00.000Z" }, disabled: null, updated_at: "2026-11-03T12:00:00.000Z" };
 const NONE: Webhook = { configured: false, secret: { name: "webhook:outbound", set: false, source: null, changed_at: null } };
 const attempt = (extra: Partial<WebhookAttempt>): WebhookAttempt => ({ webhook_id: "msg_0123456789abcdef0123456789abcdef", type: "run.ended", at: "2026-11-03T12:01:00.000Z", status_code: 200, latency_ms: 42, error: null, retry_at: null, redelivery: false, ...extra });

@@ -198,8 +198,9 @@ for (const [n, row] of ROWS.entries()) {
       capacityLogged(record.lines, lead, "run-1", "the claim");
       return;
     }
-    // A provider not reached begins with its code, as capacity's does: the run reads computer_unavailable, reason unreached.
-    assert.ok(error.message.startsWith(`${row.cls === "down" ? "computer_unavailable: " : ""}Docker could not start a sandbox computer: `), error.message);
+    // Every start failure begins with its code, as capacity's does: the run reads computer_unavailable, reason unreached
+    // for a provider not reached, start_refused for any other.
+    assert.ok(error.message.startsWith("computer_unavailable: Docker could not start a sandbox computer: "), error.message);
     sayOnly(error.message, row.cls, "Docker", "sandbox", "the run's failure words");
     loggedOnce(record.lines, lead, "run-1", "claim", row.cls, "the claim");
   });
@@ -316,7 +317,7 @@ test("a create its provider fails for this server's missing computerd build ends
   const error = await firstStart(await run());
   assert.ok(error);
   assert.equal(error.code, "computer_unavailable");
-  assert.equal(error.message, "Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
+  assert.equal(error.message, "computer_unavailable: Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
   assert.deepEqual(record.lines.filter((line) => line.includes("no daemon binary")), [`run run-1 claim: daemon: ${said}`]);
 });
 
@@ -334,7 +335,7 @@ test("a create whose daemon is not this release's ends the run saying the server
   const error = await firstStart(await run());
   assert.ok(error);
   assert.equal(error.code, "computer_unavailable");
-  assert.equal(error.message, `Docker could not start a sandbox computer: ${SENTENCE.release("Docker", "sandbox")}`);
+  assert.equal(error.message, `computer_unavailable: Docker could not start a sandbox computer: ${SENTENCE.release("Docker", "sandbox")}`);
   assert.doesNotMatch(error.message, /refused|no longer has it|try again|attach\.example|278de506|AGENTRUN_/i);
   assert.equal(record.creates, 1, "one create, never tried again");
   assert.deepEqual(record.lines.filter((line) => line.includes("278de50694b0")), [`run run-1 claim: release: ${said}`]);

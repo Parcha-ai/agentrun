@@ -153,6 +153,28 @@ const count = (n) => (n < 1_000 ? `${n}` : n < 1_000_000 ? `${(n / 1_000).toFixe
 export const usageLine = (stats) =>
   [`in ${count(stats.tokens.input)}`, `out ${count(stats.tokens.output)}`, ...(stats.tokens.cacheRead ? [`R${count(stats.tokens.cacheRead)}`] : []), ...(stats.tokens.cacheWrite ? [`W${count(stats.tokens.cacheWrite)}`] : []), `$${stats.cost.toFixed(3)}`].join(" ");
 
+/** The footer's line at `width` columns: its parts two spaces apart, on one line at any width. Parts with a `drop` rank
+ *  go first when the line is too wide, lowest rank first (the folder, always /workspace; the session's name; the
+ *  context share), and what still doesn't fit is cut. The model, usage and link state stay longest. */
+export const footerLine = (parts, width) => {
+  let kept = parts.filter((part) => part.text);
+  const line = () => kept.map((part) => part.text).join("  ");
+  for (const rank of [...new Set(kept.map((part) => part.drop).filter((drop) => drop !== undefined))].sort((a, b) => a - b)) {
+    if (T.visibleWidth(line()) <= width) break;
+    kept = kept.filter((part) => part.drop !== rank);
+  }
+  return T.truncateToWidth(line(), Math.max(1, width));
+};
+
+/** The footer: `footerLine` of its parts, dim, one column in from each side. */
+class Footer {
+  parts = [];
+  render(width) {
+    return [` ${DIM(footerLine(this.parts, width - 2))}`];
+  }
+  invalidate() {}
+}
+
 /** An aborted reply that says nothing but the abort, after a tool call that failed: the call's own abort said it (bash's
  *  "Command aborted"), and pi, its signal already aborted, still asks the model once more and has that request end at
  *  once. Drawn as nothing, so the abort is said once. */
@@ -294,7 +316,7 @@ export class PiScreen {
     this.pending = new T.Container();
     this.status = new T.Text("", 1, 0);
     this.editorBox = new T.Container();
-    this.footer = new T.Text("", 1, 0);
+    this.footer = new Footer();
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
     this.editorBox.addChild(this.editor);
     for (const part of [new T.Text(DIM(`pi on AgentRun, run ${runId}: its agent loop on the runner, its tools in the agent's sandbox. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editorBox, this.footer]) this.ui.addChild(part);
@@ -349,7 +371,10 @@ export class PiScreen {
     this.ui.start();
   }
 
-  stop() {
+  /** Stops the screen, as pi's own quit does: the keyboard protocol off first and the key events still on their way read
+   *  and dropped (up to 1 s), so a leave's own key release (Ctrl+D's `CSI 100;5:3u`) never reaches the shell after. */
+  async stop() {
+    await this.ui.terminal.drainInput?.(1000);
     this.ui.stop();
   }
 
@@ -386,8 +411,7 @@ export class PiScreen {
     const context = this.stats?.contextUsage?.percent != null ? `${Math.round(this.stats.contextUsage.percent)}% context` : "";
     const name = this.state.sessionName ? `"${this.state.sessionName}"` : "";
     const link = this.link === "attached" ? "" : YELLOW(this.link);
-    const parts = [CWD, name, model, tokens, context, ...this.statuses.values(), link].filter(Boolean);
-    this.footer.setText(DIM(parts.join("  ")));
+    this.footer.parts = [{ text: CWD, drop: 1 }, { text: name, drop: 2 }, { text: model }, { text: tokens }, { text: context, drop: 3 }, ...[...this.statuses.values()].map((text) => ({ text })), { text: link }];
     this.ui.requestRender();
   }
 
@@ -871,6 +895,6 @@ export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerm
   for (const signal of signals) process.off(signal, onSignal);
   socket?.close();
   opening?.close(1000);
-  screen.stop();
+  await screen.stop();
   return result;
 }

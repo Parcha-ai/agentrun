@@ -520,6 +520,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       (outcome) => ("thrown" in outcome ? (outcome.thrown instanceof AnswerCut && outcome.thrown.status >= 200 && outcome.thrown.status < 300 && deps.route !== "direct" && outcome.thrown.cost !== undefined ? outcome.thrown.cost : null) : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
       ledger.pause,
       ledger.raises,
+      ledger.refused,
     );
     if ("refused" in stepped) return { ok: false, model, refused: stepped.refused };
     submitted = stepped.result;

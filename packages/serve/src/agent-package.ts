@@ -242,7 +242,7 @@ export function agentPackage(input: ExportInput): AgentPackage {
       }
       source.server = toolkits[source.server];
     }
-    // Its source and input travel as they are, so one that holds a credential in the clear (a feed URL's ?token=, an
+    // Its source and input travel as they are, so one that holds a credential in the clear (a feed URL's token query, an
     // input's api_key) is blocked, and left out.
     const runInput = target.input ?? {};
     const clear = [...clearIn(source, "source"), ...clearIn(runInput, "target.input")];

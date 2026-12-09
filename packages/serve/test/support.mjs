@@ -490,11 +490,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     // `childRuns` (a test's): each run a process of its own (run-child-host.ts childLoops), as the CLI's start runs them,
     // its keys and calls the runner's across the channel; the same user unless `childRuns.isolation` says otherwise (a
     // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter); its
-    // processes' liveness ask, OOM-kill count and resumes after a death (`liveness`, `oomKills`, `deathResumes`) a test's
-    // when given.
+    // processes' liveness ask, OOM-kill count and resumes after a death (`liveness`, `oomKills`, `deathResumes`), its
+    // tree's read for a kill (`walk`) and its trace's wait for the runner's decision (`traceDecisionMs`) a test's when
+    // given.
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
+    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes", "walk", "traceDecisionMs"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
     const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),
