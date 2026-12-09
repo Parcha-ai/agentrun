@@ -121,6 +121,12 @@ test("the browser's section, every way it renders, and its skill name only tools
     assert.match(words, /never ask the user for a screenshot or a description of a page you can open/i);
     assert.match(words, /no navigate or extract tool/);
   }
+  // A file the run delivers is save_as's: without it a capture is kept only as evidence, and what was saved is the
+  // answer's saved: line to read.
+  for (const text of sections) {
+    assert.match(text, /To deliver an image as a file, call screenshot with save_as \("save_as":"<name>\.png"\); without save_as the image is kept only as evidence\./);
+    assert.match(text, /read the answer's saved: line and report what it actually saved/);
+  }
 });
 
 // The browser's skill (kind-skills.ts), laid beside the agent's own wherever the browser is bound to the run.

@@ -13,7 +13,9 @@ open. There is no navigate or extract tool: a page opens with a `run` goto actio
 1. **Open it.** `run` with `{"actions":[{"op":"goto","url":"https://example.com"}]}`.
 2. **Look at it.** `screenshot` with `{"save_as":"shots/home.png"}`. You see the image, and it is filed in the run's
    files: the answer's `evidence:` line names its record (the image beside it, under the same name), and its `saved:`
-   line names `shots/home.png`. Take `{"fullPage":true}` for the whole page, or `{"id":"<snapshot ID>"}` for one part.
+   line names `shots/home.png`. Without `save_as` the image is kept only as evidence. Take `{"fullPage":true}` for the
+   whole page, or `{"id":"<snapshot ID>"}` for one part; a capture over the size limit comes back smaller or in parts,
+   so report what the `saved:` line says was saved.
 3. **Read it.** `browser_read` gives the page's words and filed record, with its URL: the copy, headings and links you
    quote.
 4. **Act, when the check needs it.** `snapshot` first, then `run` actions by the IDs it shows (`click`, `fill`), then

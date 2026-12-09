@@ -303,6 +303,9 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
     "",
     "To look at a page: open it with a run goto action ({\"actions\":[{\"op\":\"goto\",\"url\":\"https://example.com\"}]}), snapshot it before acting on it, read and extract its content with browser_read, and screenshot it to see how it looks. There is no navigate or extract tool: opening a page is a run action, and extracting is browser_read. Call browser_release when you are done.",
     "",
+    // A run asked for a full-page screenshot as a named file ended with the evidence image alone: save_as is what makes one.
+    "To deliver an image as a file, call screenshot with save_as (\"save_as\":\"<name>.png\"); without save_as the image is kept only as evidence. A capture over the size limit (a tall full page, say) comes back smaller or in parts, so read the answer's saved: line and report what it actually saved.",
+    "",
     ...(actionsOnly
       ? [
           "Snapshot IDs are valid only for the latest snapshot of the active page; snapshot again after a goto, a back or a stale ID. Put steps that need no new look in one run call. A click that opens a new tab moves you to it. Do not launch another browser.",
