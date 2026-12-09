@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -272,8 +273,15 @@ func TestAListeningPanesListenerTakesNoConnectionFromOutside(t *testing.T) {
 	cmd := exec.Command(jailBinary(t), "pane", "--network-only", "--listen", "1", "--parent", caller, "--",
 		self, "-test.run=^TestHelper$", "--", "listenwait", portFile)
 	cmd.Env = []string{}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	// Written by the pane while it runs: read under the same lock.
+	var said bytes.Buffer
+	var mu sync.Mutex
+	cmd.Stderr = lockedWriter{&mu, &said}
+	stderr := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return said.String()
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -287,16 +295,17 @@ func TestAListeningPanesListenerTakesNoConnectionFromOutside(t *testing.T) {
 			port, _ = strconv.Atoi(string(raw))
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the CLI never listened:\n%s", stderr.String())
+			t.Fatalf("the CLI never listened:\n%s", stderr())
 		}
 	}
 	if e := connectWait("127.0.0.1", port); e != syscall.ETIMEDOUT {
 		t.Errorf("a connect from outside to the CLI's listener (port %d): %v, want ETIMEDOUT", port, e)
 	}
-	if cmd.ProcessState != nil {
-		t.Errorf("the pane ended early:\n%s", stderr.String())
+	// The pane still runs, so the listener the connect timed out on was there to answer: signal 0 reaches its jail.
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Errorf("the pane ended before the connect: %v\n%s", err, stderr())
 	}
-	if !strings.Contains(stderr.String(), "listening: 1 socket the jail made, on loopback, which no peer can connect to") {
-		t.Errorf("the gate's line: %q", stderr.String())
+	if !strings.Contains(stderr(), "listening: 1 socket the jail made, on loopback, which no peer can connect to") {
+		t.Errorf("the gate's line: %q", stderr())
 	}
 }
