@@ -55,7 +55,7 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["jwt", "google-api-key", "slack-token", "webhook-secret", "url-password", "slack-app-token"]),
+  source: new Set(["jwt", "google-api-key", "url-password", "slack-app-token"]),
   archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
@@ -113,6 +113,20 @@ test("release credential gates name only the family when a boundary loses it", (
         : () => assertNoCredential(value, "assets/example.js");
       assert.throws(check, (error) => error.message.includes(id) && !error.message.includes(value));
     }
+  }
+});
+
+test("new source gates name only their credential family", () => {
+  for (const id of ["slack-token", "webhook-secret"]) {
+    const value = samples.find(([sample]) => sample === id)?.[1];
+    assert.ok(value, id);
+    const finding = scanSourceContent("packages/example/src/index.js", value).findings[0];
+    assert.equal(finding.rule, id);
+    assert.ok(!JSON.stringify(finding).includes(value));
+    const without = CREDENTIAL_FAMILIES.map((family) => family.id === id
+      ? { ...family, release: { ...family.release, source: { off: "mutant" } } }
+      : family);
+    assert.deepEqual(scanSourceContent("packages/example/src/index.js", value, without).findings, []);
   }
 });
 
