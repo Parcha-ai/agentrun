@@ -1,0 +1,90 @@
+// A call the host says only reads (deps.effectOf answers "read" for it) changes nothing outside the run, so when a stop
+// or its deadline cuts it before it settles it is abandoned, never an effect whose outcome is unknown: a sibling failure
+// says nothing of it ("uncertain; reconcile"), and its own deadline is a timeout its retry may take. Only the host says
+// so, and only of a `via: "tool"` call: `shell` and `executor` run the author's code and are writes whatever it answers.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { EffectOutcomeUnknownError, runWorkflow } from '../dist/index.js';
+
+const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+const SCHEMAS = { In: { type: 'object', properties: { docs: { type: 'array' } } }, Any: { type: 'object' } };
+const call = (label, tool, extra = {}) => ({ node: 'call', label, via: 'tool', tool, args: {}, out: 'Any', as: label, deadline_s: 120, ...extra });
+const readsOnly = ({ tool }) => (tool === 'pdf_pages' ? 'read' : 'write');
+
+/** A parallel whose first branch fails once the second's call is in flight; that call never settles. */
+function fanOut(second) {
+  const workflow = { v: 2, name: 'fan-out', schemas: SCHEMAS, output: { schemaId: 'Any' }, root: { node: 'parallel', label: 'all', branches: [call('first', 'fail'), second] } };
+  const inFlight = deferred(), never = deferred();
+  const seen = [];
+  const runEffect = async (params) => {
+    seen.push([params.node.label, params.readOnly]);
+    if (params.node.label === 'first') { await inFlight.promise; throw new Error('the first branch failed'); }
+    inFlight.resolve();
+    return never.promise;
+  };
+  return { workflow, runEffect, seen, settle: () => never.resolve({}) };
+}
+
+test('a failing branch beside a cut read says its own words alone: no uncertain effect, nothing to reconcile', async () => {
+  const run = fanOut(call('pages', 'pdf_pages'));
+  let failure;
+  await assert.rejects(runWorkflow(run.workflow, {}, { runEffect: run.runEffect, effectOf: readsOnly }), (error) => { failure = error; return true; });
+  assert.equal(failure.message, 'the first branch failed');
+  assert.ok(!(failure instanceof AggregateError), 'no sibling effect is uncertain');
+  assert.deepEqual(run.seen.find(([label]) => label === 'pages'), ['pages', true], 'the host is told the call reads');
+  assert.deepEqual(run.seen.find(([label]) => label === 'first'), ['first', undefined], 'a write is told nothing');
+  run.settle();
+});
+
+test('the same cut call with no effectOf, or one effectOf calls a write, is still uncertain (the control)', async () => {
+  for (const deps of [{}, { effectOf: () => 'write' }, { effectOf: () => { throw new Error('host broke'); } }, { effectOf: () => 'READ' }]) {
+    const run = fanOut(call('pages', 'pdf_pages'));
+    let failure;
+    await assert.rejects(runWorkflow(run.workflow, {}, { runEffect: run.runEffect, ...deps }), (error) => { failure = error; return true; });
+    assert.equal(failure.message, 'the first branch failed (1 sibling effect is uncertain; reconcile each effect before retrying)', JSON.stringify(Object.keys(deps)));
+    assert.ok(failure.errors.slice(1).every((error) => error instanceof EffectOutcomeUnknownError));
+    run.settle();
+  }
+});
+
+test('shell and executor calls are writes whatever effectOf answers: the author\'s code can do anything', async () => {
+  for (const second of [
+    { node: 'call', label: 'script', via: 'shell', command: 'true', as: 'script', deadline_s: 120 },
+    { node: 'call', label: 'code', via: 'executor', code: 'return {}', out: 'Any', as: 'code', deadline_s: 120 },
+  ]) {
+    const run = fanOut(second);
+    let failure;
+    await assert.rejects(runWorkflow(run.workflow, {}, { runEffect: run.runEffect, effectOf: () => 'read' }), (error) => { failure = error; return true; });
+    assert.match(failure.message, /1 sibling effect is uncertain/, second.via);
+    assert.equal(run.seen.find(([label]) => label === second.label)[1], undefined, `${second.via} is never told it reads`);
+    run.settle();
+  }
+});
+
+test('a read cut by its own deadline is a timeout its retry takes, and the late answer is evidence only', async () => {
+  const workflow = { v: 2, name: 'slow', schemas: SCHEMAS, output: { schemaId: 'Any' }, root: call('pages', 'pdf_pages', { deadline_s: 0.05, retry: { attempts: 2, on: ['timeout'], backoff_s: 0 } }) };
+  let calls = 0;
+  const events = [];
+  const runEffect = async () => (++calls === 1 ? new Promise(() => {}) : { pages: 1 });
+  const out = await runWorkflow(workflow, {}, { runEffect, effectOf: readsOnly, onEvent: (event) => events.push(event) });
+  assert.equal(out.status, 'complete');
+  assert.equal(calls, 2, 'the timeout was retried');
+  const failed = events.find((event) => event.type === 'effect.failed');
+  assert.deepEqual([failed.detail.retry_class, failed.detail.retrying, failed.detail.outcome, failed.detail.effect], ['timeout', true, 'abandoned', 'read']);
+  // A write cut so is unknown and never retried in process (the control).
+  let writes = 0;
+  await assert.rejects(runWorkflow(workflow, {}, { runEffect: async () => (++writes === 1 ? new Promise(() => {}) : { pages: 1 }) }), EffectOutcomeUnknownError);
+  assert.equal(writes, 1);
+});
+
+test('a collecting map collects an item whose read its deadline cut, and the other items finish', async () => {
+  const workflow = {
+    v: 2, name: 'each', schemas: SCHEMAS, input: { schemaId: 'In' }, output: { schemaId: 'Any' },
+    root: { node: 'map', label: 'each', itemsPath: 'docs', as: 'pages', maxConcurrency: 2, onItemFailure: 'collect', failedAs: 'missed', body: call('render', 'pdf_pages', { args: { path: '{item}' }, deadline_s: 0.05 }) },
+  };
+  const runEffect = async ({ input }) => (input.path === 'slow.pdf' ? new Promise(() => {}) : { pages: 1 });
+  const out = await runWorkflow(workflow, { docs: ['a.pdf', 'slow.pdf'] }, { runEffect, effectOf: readsOnly });
+  assert.equal(out.status, 'complete');
+  assert.equal(out.state.missed.length, 1);
+  assert.match(JSON.stringify(out.state.missed[0]), /deadline/);
+});
