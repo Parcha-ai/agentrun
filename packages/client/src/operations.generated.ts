@@ -652,6 +652,7 @@ export type Cost = {
     rates?: Record<string, number>;
   };
   unknown?: "booking_unread";
+  repair?: "pending" | "gave_up";
   cut_at_end?: number;
   tokens?: {
     input: number;

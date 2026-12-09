@@ -361,13 +361,15 @@ levels, default model and console address. The other tools:
 | `runs_files` | The files it wrote; with `path`, one file's text. |
 | `runs_respond` | Answers a run's question (`content`), or follows up after it completed or was stopped (a fresh turn with its history). |
 | `runs_cancel` | Ends a run for good: it takes no more messages (`409 not_continuable`); go on in a new run. |
-| `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, and why each other one can't (its key to save, say). |
+| `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, why each other one can't, and `unconfigured`: the ones with no keys here. |
 | `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`, a size) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
 | `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
 | `computers_port` | Opens a `port` a program on the computer listens on (a model server) through the provider's own tunnel: its `url` and `auth`, a header every request sends. The header's value is a credential. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
+| `computers_search` | The typed `computers` API a `computers_code` script calls, with each computer tool's full docs. |
+| `computers_code` | Runs a script over the computer tools in one call (`computers.start`, `computers.call`, `computers.release`...): start, fan commands out with `Promise.all`, release, return a summary. Only its output comes back. |
 
 A refusal comes back as a tool error holding the server's `error`: `code`, `message`, and for a `422` each field to fix.
 
@@ -377,8 +379,8 @@ For a machine of your own (a sandbox to build or test in, a desktop, a phone), w
 of the server, so any provider whose keys are saved serves one (a Modal, Daytona or E2B sandbox, a GPU one too) on a
 laptop server as well; files go in and out through `computers_call` (`files.write`, `files.read`):
 
-1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks means no provider's keys are
-   saved here: each `skipped` row says which key; tell the person, never guess one.
+1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks with the providers in
+   `unconfigured` means no provider's keys are saved here: tell the person, never guess one.
 2. `computers_start` with `{"kind": "sandbox", "idempotency_key": "<your task's id>"}` (add `gpu`, `image` or
    `isolation` only when the work needs them, and `cpus` with `memory_gb`, at least that much, or `size`, one of a
    pick's `sizes` by name, when it needs a bigger machine). It waits until one is up and answers its `id`; `tried` says what came of
@@ -392,6 +394,21 @@ laptop server as well; files go in and out through `computers_call` (`files.writ
    wait for it (`process.wait` with `timeoutMs` 50000 at most, again until it has ended: Claude Code cuts a tool call that answers
    nothing for 60 s) and read its output.
 4. `computers_release` with `{"id": "..."}` once you are done. It is billed until then.
+
+Or all of it in one `computers_code` call (`computers_search` shows the API, typed):
+
+```js
+const box = await computers.start({ kind: "sandbox" });
+try {
+  const runs = await Promise.all(["nproc", "free -m", "df -h /", "uname -a"].map((cmd) =>
+    computers.call({ id: box.id, method: "exec.run", params: { argv: ["sh", "-c", cmd] } })));
+  return runs.map((one) => one.value.stdout.trim());
+} finally {
+  await computers.release({ id: box.id });
+}
+```
+
+A script has about 50 s; its answer names any computer it left held.
 
 The CLI calls the same routes (`GET /v2/computers/providers`, `POST /v2/computers/held` and the rest): `agentrun
 computers providers --kind sandbox`, `agentrun computers start --kind sandbox --idempotency-key <key>`, `agentrun

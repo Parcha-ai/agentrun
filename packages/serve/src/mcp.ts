@@ -7,6 +7,7 @@
 // its call open for a run.
 // The endpoint takes the Bearer token only, never the page's cookie, and refuses a browser Origin other than this
 // server's own (the transport's rule against DNS rebinding; on loopback the Host check comes first, in server.ts).
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, invalid } from "./errors.js";
@@ -91,15 +92,17 @@ const RESPOND_AGAIN = "answers the message the first call sent and sends no seco
 export const TOOLS: Tool[] = [
   {
     name: "whoami", title: "Check the connection", annotations: READ,
-    description: "Checks the connection and the token, and says what this server runs: its version, its address and console, the harnesses, tools, efforts, thinking levels and default model it has (GET /v2/capabilities). Call it first.",
+    description: "Checks the connection and the token, and says what this server runs: its version and deployed commit, the hash of its tool list (schema: a client whose list hashes otherwise is out of date, and reconnects), its address and console, the harnesses, tools, efforts, thinking levels and default model it has (GET /v2/capabilities). Call it first.",
     // Capabilities waits for a change to Claude Code's login on this machine, and the model offers read after it.
     late: () => "The server is reading its model offers, or a change to Claude Code's login on this machine: call whoami again in a few seconds.",
     inputSchema: { type: "object", properties: {} },
     outputSchema: output({
       type: "object",
-      required: ["authenticated", "credential", "server", "version", "base_url", "console_url", "harnesses", "tools", "efforts", "thinking", "models"],
+      required: ["authenticated", "credential", "server", "version", "commit", "schema", "base_url", "console_url", "harnesses", "tools", "efforts", "thinking", "models"],
       properties: {
         authenticated: { const: true }, credential: { const: "token" }, server: { const: "agentrun-serve" }, version: { type: "string" },
+        commit: { type: ["string", "null"], description: "The commit this server was built from (AGENTRUN_COMMIT, or the host's RENDER_GIT_COMMIT); null where neither is set." },
+        schema: { type: "string", description: "A short hash of this endpoint's tools/list." },
         base_url: { type: "string", description: "The /v2 API's address." }, console_url: { type: "string" },
         harnesses: { ...STRINGS, description: "The harnesses that run here." }, tools: { ...STRINGS, description: "The tools an agent may be given here." },
         efforts: STRINGS, thinking: STRINGS, models: { type: "object", description: "Where this server's models come from (GET /v2/capabilities' models)." },
@@ -110,7 +113,7 @@ export const TOOLS: Tool[] = [
       if (answer.status >= 400) return resultOf(answer);
       const caps = json(answer) as { harnesses?: { id: string; available: boolean }[]; tools?: { name: string; available: boolean; meta?: true }[]; models?: Json; features?: { efforts?: string[]; thinking?: string[] } };
       const me = {
-        authenticated: true, credential: "token", server: "agentrun-serve", version: context.version,
+        authenticated: true, credential: "token", server: "agentrun-serve", version: context.version, commit: deployedCommit(), schema: context.schema ?? "",
         base_url: `${context.origin}/v2`, console_url: `${context.origin}/`,
         harnesses: (caps.harnesses ?? []).filter((h) => h.available).map((h) => h.id),
         tools: (caps.tools ?? []).filter((t) => t.available && !t.meta).map((t) => t.name),
@@ -262,6 +265,30 @@ export const TOOLS: Tool[] = [
 const INSTRUCTIONS =
   "Tools over this AgentRun server's agents and runs. Call whoami first. To run an agent: agents_list (or agents_create, after asking the person), then runs_start, then runs_get every few seconds until its status is completed, failed or cancelled. input_required means it asked a question (runs_get's pending, kind question): answer it with runs_respond, or leave it for the person in the console (console_url). With pending kind budget the run is paused at its spend cap and waits for its cap to be raised: do not answer it (runs_respond is refused 409 budget_reached); tell the person, with its console_url. Read its steps with runs_events and what it wrote with runs_files.";
 
+/** The commit this server was built from, as its host says it: AGENTRUN_COMMIT (an image's build sets it), else Render's
+ *  RENDER_GIT_COMMIT; null where neither is set. */
+const deployedCommit = (): string | null => process.env.AGENTRUN_COMMIT || process.env.RENDER_GIT_COMMIT || null;
+
+/** tools/list's tools, as sent: what a tool is made of beyond its listing (run, keyed, late, docs) is the endpoint's. */
+const listed = (tools: readonly Tool[]): Json[] => tools.map(({ run: _run, keyed: _keyed, late: _late, docs: _docs, ...tool }) => tool);
+/** A short hash of a tools/list: whoami says it, and a refusal of an argument an older list did not type names it. */
+const schemaOf = (tools: readonly Tool[]): string => createHash("sha256").update(JSON.stringify(listed(tools))).digest("hex").slice(0, 12);
+
+/** The first argument under `schema` (a tool's input schema, its properties' too) that it types a number and that came
+ *  as a string holding one: a client whose tool list predates that argument's type sends what it knows no type of as a
+ *  string (Claude Code does). Its path and value, or undefined. */
+function numberAsString(schema: unknown, value: unknown, path = ""): { path: string; value: string } | undefined {
+  if (!isObject(schema)) return undefined;
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (typeof value === "string" && !types.includes("string") && types.some((type) => type === "number" || type === "integer") && value.trim() !== "" && Number.isFinite(Number(value))) return { path, value };
+  if (!isObject(value) || !isObject(schema.properties)) return undefined;
+  for (const [name, inner] of Object.entries(schema.properties)) {
+    const found = numberAsString(inner, value[name], path ? `${path}.${name}` : name);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } });
 /** A request refused before it is handled: the HTTP status, and the JSON-RPC error it carries. */
 type Refusal = { status: number; code: number; message: string; data?: unknown };
@@ -330,6 +357,7 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
  *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
 export function mcpEndpoint({ route, authorized, authFailed, version, timing: shortened }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
   const tools = [...TOOLS, ...computerTools()];
+  const schema = schemaOf(tools);
   const timing: McpTiming = { ...MCP_TIMING, ...shortened };
   const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
@@ -346,7 +374,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
     const context: Context = {
       call: inProcess(route, req, requestId, "mcp"),
       tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
-      client, origin: ownOrigin(req), version, requestId, timing, ...(signal ? { signal } : {}),
+      client, origin: ownOrigin(req), version, requestId, timing, schema, ...(signal ? { signal } : {}),
     };
     return context;
   }
@@ -378,8 +406,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
         if (!modern) break;
         return { result: { supportedVersions: PROTOCOL_VERSIONS, capabilities: capabilities(true), instructions, ...CACHED } };
       case "tools/list":
-        // What a tool is made of beyond its description (run, keyed, late) is the endpoint's, never sent.
-        return { result: { tools: tools.map(({ run: _run, keyed: _keyed, late: _late, ...tool }) => tool), ...(modern ? CACHED : {}) } };
+        return { result: { tools: listed(tools), ...(modern ? CACHED : {}) } };
       case "tools/call": {
         if (!isObject(params) || typeof params.name !== "string") return { error: { code: -32602, message: "tools/call takes {name, arguments}" } };
         const tool = tools.find((t) => t.name === params.name);
@@ -387,6 +414,8 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
           const given = (params.arguments as Json | undefined) ?? {};
+          const stale = numberAsString(tool.inputSchema, given);
+          if (stale) throw new ArgumentError(stale.path, "wrong_type", `${stale.path} arrived as a string (${JSON.stringify(stale.value)}), not the number it is: this client's tool list is older than the server's (schema ${schema}); reconnect to this server to read it again`);
           const args = tool.keyed === undefined ? given : withKey(given);
           // Answered within the answer time, whatever the tool waits on: past it, in words saying how to read what it did.
           const late = new AbortController();

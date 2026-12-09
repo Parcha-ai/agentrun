@@ -340,6 +340,7 @@ export interface components {
       rates?: Record<string, number>;
     };
     unknown?: "booking_unread";
+    repair?: "pending" | "gave_up";
     cut_at_end?: number;
     tokens?: {
       input: number;
@@ -7324,6 +7325,24 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  quoteFalJob: {
+    body: {
+      endpoint: string;
+      input: Record<string, unknown>;
+      price: {
+        unit: string;
+        unit_price: number;
+      };
+    };
+    answer: {
+      usd: number;
+      unit: string;
+      units: number;
+      words: string;
+    } | {
+      unpriceable: string;
     };
   };
   raiseRunCap: {

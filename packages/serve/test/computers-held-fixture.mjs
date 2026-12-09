@@ -3,8 +3,34 @@
 // (memoryWalks), --faux's desktops ranked by a table of the test's own (the
 // mcpRouteTable seam, dated from now so no pass ages out), and the runner's claim-time computer (computerForClaim): a
 // fake computer over a scratch folder, or a capacity refusal for the provider the test names, so nothing is rented.
+import assert from "node:assert/strict";
 import { scratch, serve } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+
+/** One JSON-RPC message at a time to `server`'s MCP endpoint, with its token (mcp-computers.test.mjs, mcp-code.test.mjs). */
+export function mcpClient(server) {
+  let id = 0;
+  const request = async (method, params) => {
+    const sent = ++id;
+    const res = await fetch(`${server.baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${server.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: sent, method, ...(params === undefined ? {} : { params }) }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, `${method}: ${JSON.stringify(body)}`);
+    assert.equal(body.id, sent);
+    return body;
+  };
+  /** A tool's result; `ok` false expects an error result (isError). */
+  const tool = async (name, args, { ok = true } = {}) => {
+    const { result, error } = await request("tools/call", { name, arguments: args });
+    assert.equal(error, undefined, `${name}: ${JSON.stringify(error)}`);
+    assert.equal(Boolean(result.isError), !ok, `${name}: ${JSON.stringify(result)}`);
+    return result;
+  };
+  return { request, tool };
+}
 
 const { capacityEnd } = await import("../dist/computer-capacity.js");
 

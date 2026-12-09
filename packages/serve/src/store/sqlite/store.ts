@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
-import { backfillNativeCommandOwners, nativeCommandOwner, validConnectorId } from '../native-command-owner.js';
+import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
@@ -22,7 +22,7 @@ import {
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
-  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
+  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
@@ -351,6 +351,35 @@ const mcpPinOf = (r: McpPinRecord): McpPinRow => ({ runId: r.run_id, body: JSON.
 
 type SettingRecord = { key: string; value: string; updated_at: number };
 const settingOf = (r: SettingRecord): SettingRow => ({ key: r.key, value: JSON.parse(r.value), updatedAt: r.updated_at });
+
+async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]> {
+  if (filter?.connectorId !== undefined && !validConnectorId(filter.connectorId)) return [];
+  const clauses: string[] = [], params: string[] = [];
+  if (filter) {
+    // Both stores order keys by bytes (Postgres settings.key is COLLATE C). The range enables namespace indexes.
+    const points = Array.from(filter.prefix);
+    clauses.push("key >= ?");
+    params.push(filter.prefix);
+    for (let i = points.length - 1; i >= 0; i--) {
+      const cp = points[i]!.codePointAt(0)!;
+      if (cp === 0x10ffff) continue;
+      clauses.push("key < ?");
+      params.push(points.slice(0, i).join("") + String.fromCodePoint(cp + 1));
+      break;
+    }
+    clauses.push("substr(key, 1, length(?)) = ?");
+    params.push(filter.prefix, filter.prefix);
+  }
+  const selection = `SELECT key, value, updated_at FROM settings${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`;
+  // UNION ALL keeps both branches in one snapshot. An OR can make SQLite scan every connector's payload in the namespace.
+  // Null metadata can come from a legacy write. Checking the JSON owner in both branches keeps those rows scoped.
+  const query = filter?.connectorId === undefined ? `${selection} ORDER BY key`
+    : `${selection} AND connector_id = ? UNION ALL ${selection} AND connector_id IS NULL ORDER BY key`;
+  const values = filter?.connectorId === undefined ? params : [...params, filter.connectorId, ...params];
+  const rows = await db.all<SettingRecord>(query, ...values);
+  return rows.filter(row => filter?.connectorId === undefined || nativeCommandOwner(row.key, row.value) === filter.connectorId).map(settingOf);
+}
+
 type SealedKeyRecord = { name: string; sealed: Uint8Array; updated_at: number };
 const sealedKeyOf = (r: SealedKeyRecord): SealedKeyRow => ({ name: r.name, sealed: Uint8Array.from(r.sealed), updatedAt: r.updated_at });
 type ComputerLedgerRecord = { provider: string; session_id: string; labels: string; detail: string; updated_at: number };
@@ -1043,6 +1072,7 @@ class SqliteStore implements Store {
   readonly agentAttaches: AgentAttaches;
   readonly learning: Learning;
   readonly settings: Settings;
+  readonly nativeCommands: NativeCommands;
   readonly sealedKeys: SealedKeys;
   readonly computerLedger: ComputerLedger;
   readonly computerIntervals: ComputerIntervals;
@@ -2114,6 +2144,29 @@ class SqliteStore implements Store {
           return true;
         });
       },
+      // A repair of what an end wrote unknown for want of an answer (runner/end-repair.ts): each part one conditional
+      // UPDATE, the cost only over a null with no bound beside it (COST_UNKNOWN), the metrics only over a null, both only at
+      // the end of `epoch` (a reopen leaves the run not final, a later claim moves the epoch), so it never overwrites what an
+      // end wrote, whatever its caller read. Its ledger row is recorded again with them, once, in the same transaction:
+      // one row a run (recordLedger replaces it whole), so a repaired run is never counted twice.
+      repairEnd: async (runId, epoch, { cost, metrics }) => {
+        if (cost && (!Number.isFinite(cost.costUsd) || cost.costUsd < 0)) throw new TypeError(`a repaired cost is a figure of $0 or more (got ${cost.costUsd})`);
+        return db.transaction(async (tx) => {
+          const ended = await tx.get<{ id: string }>(`SELECT id FROM runs WHERE id = ? AND epoch = ? AND state IN (${FINAL_SQL}) AND ended_at IS NOT NULL AND purged_at IS NULL`, runId, epoch);
+          if (!ended) return undefined;
+          const wroteCost = cost
+            ? (await tx.get<{ id: string }>(`UPDATE runs SET cost_usd = ?, cost_upper_bound = ? WHERE id = ? AND ${COST_UNKNOWN} AND epoch = ? RETURNING id`, cost.costUsd, cost.costUpperBound ? 1 : 0, runId, epoch)) !== undefined
+            : false;
+          const wroteMetrics = metrics !== undefined && metrics !== null
+            ? (await tx.get<{ id: string }>(`UPDATE runs SET metrics = ? WHERE id = ? AND metrics IS NULL AND epoch = ? AND state IN (${FINAL_SQL}) RETURNING id`, JSON.stringify(metrics), runId, epoch)) !== undefined
+            : false;
+          if (wroteCost || wroteMetrics) {
+            const row = await tx.get<RunRecord>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ?`, runId);
+            if (row) await recordLedger(tx, runOf(row), now());
+          }
+          return { cost: wroteCost, metrics: wroteMetrics };
+        });
+      },
       // The runs healCost may write that the heal's rule (store-view.ts bookedCostOf, healOf) does not refuse by its
       // columns alone, so the start sweep never reads one that cannot heal again at each start: left out are a person's
       // stop of an agentic run (it reads running, stoppedByPerson), an agentic run whose launch names a native connection
@@ -2122,17 +2175,32 @@ class SqliteStore implements Store {
       // to). Kept, and read at each start while their cost stays null: runs with a booked request whose booking still
       // gives no figure (a charge of no known cost, every request given back). Telling them apart is the booking rule
       // itself (turnCostOf over each turn's data), which no column holds.
-      costUnknown: async ({ limit, after }) => {
+      // The journal is asked of one run at a time, never in the list's own statement: a statement over every such run's
+      // journal grows with the store until no bound lets it answer. A record is parsed only when its text names the kind.
+      costUnknown: async ({ limit, after, stopped = () => false }) => {
         const agentic = "COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic'";
-        const rows = await db.all<{ id: string }>(
-          `SELECT id FROM runs WHERE ${COST_UNKNOWN}
-            AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND ${agentic})
-            AND NOT (${agentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
-            AND EXISTS (SELECT 1 FROM ${PI_TABLE.entries} AS entry WHERE entry.run_id = runs.id AND ${d.jsonText(readableJson(d, "entry.record"), ["kind"])} = ?)
-            ${after === undefined ? "" : "AND id > ? "}ORDER BY id LIMIT ?`,
-          RUNNER_RECORDS.turn, ...(after === undefined ? [] : [after]), limit,
-        );
-        return rows.map((row) => row.id);
+        const booked = async (runId: string): Promise<boolean> => (await db.get(
+          `SELECT 1 AS booked FROM ${PI_TABLE.entries} AS entry WHERE entry.run_id = ?
+            AND CASE WHEN entry.record LIKE ? THEN ${d.jsonText(readableJson(d, "entry.record"), ["kind"])} = ? ELSE FALSE END LIMIT 1`,
+          runId, `%"${RUNNER_RECORDS.turn}"%`, RUNNER_RECORDS.turn,
+        )) !== undefined;
+        const found: string[] = [];
+        for (let from = after; ; ) {
+          const rows = await db.all<{ id: string }>(
+            `SELECT id FROM runs WHERE ${COST_UNKNOWN}
+              AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND ${agentic})
+              AND NOT (${agentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
+              ${from === undefined ? "" : "AND id > ? "}ORDER BY id LIMIT ?`,
+            ...(from === undefined ? [] : [from]), limit,
+          );
+          for (const { id } of rows) {
+            if (stopped()) return found;
+            if (await booked(id)) found.push(id);
+            if (found.length === limit) return found;
+          }
+          if (rows.length < limit) return found;
+          from = rows[rows.length - 1]!.id;
+        }
       },
       relist: async ({ flags, agentId }) => {
         const [result] = await db.write([{
@@ -2815,24 +2883,28 @@ class SqliteStore implements Store {
       remove: async (key) => {
         await db.write([{ sql: "DELETE FROM settings WHERE key = ?", params: [key] }]);
       },
-      all: async (filter) => {
-        const clauses:string[]=[],params:string[]=[];
-        if(filter?.connectorId!==undefined&&!validConnectorId(filter.connectorId))return [];
-        if(filter){
-          // Both stores order keys by bytes (Postgres settings.key is COLLATE C). This range also enables namespace indexes.
-          const points=Array.from(filter.prefix);let upper:string|undefined;
-          for(let i=points.length-1;i>=0;i--){const cp=points[i]!.codePointAt(0)!;if(cp<0x10ffff){upper=points.slice(0,i).join("")+String.fromCodePoint(cp+1);break;}}
-          clauses.push("key >= ?");params.push(filter.prefix);
-          if(upper!==undefined){clauses.push("key < ?");params.push(upper);}
-          clauses.push("substr(key, 1, length(?)) = ?");params.push(filter.prefix,filter.prefix);
-        }
-        const selection=`SELECT key, value, updated_at FROM settings${clauses.length?` WHERE ${clauses.join(" AND ")}`:""}`;
-        // Disjoint indexed branches: an OR lets SQLite choose a namespace scan over every connector's payload.
-        // Null metadata is a legacy write racing setup; strict JS verification below never widens its owner.
-        const query=filter?.connectorId===undefined?`${selection} ORDER BY key`:`${selection} AND connector_id = ? UNION ALL ${selection} AND connector_id IS NULL ORDER BY key`;
-        const values=filter?.connectorId===undefined?params:[...params,filter.connectorId,...params];
-        const rows=await db.all<SettingRecord>(query,...values);
-        return rows.filter(row=>filter?.connectorId===undefined||nativeCommandOwner(row.key,row.value)===filter.connectorId).map(settingOf);
+      all: (filter) => settingsRows(db, filter),
+    };
+
+    this.nativeCommands = {
+      admit: async (command) => {
+        const owner = command.connector_id;
+        // Command and connector IDs share the same alphabet and length bound.
+        if (!validConnectorId(owner) || !validConnectorId(command.command_id)) throw new TypeError("Invalid remote command or connector ID.");
+        return db.transaction(async (tx) => {
+          await d.lockKey(tx, `native.remote.admit:${owner}`);
+          const rows = await settingsRows(tx, { prefix: NATIVE_COMMAND_PREFIX, connectorId: owner });
+          let active = 0;
+          for (const { value } of rows) {
+            const state = (value as { state?: unknown }).state;
+            if ((state === "queued" || state === "leased") && ++active >= 32) return "full";
+          }
+          const added = await tx.runCounted(
+            "INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+            NATIVE_COMMAND_PREFIX + command.command_id, json(command), owner, now(),
+          );
+          return added === 1 ? "admitted" : "collision";
+        });
       },
     };
 
@@ -3551,6 +3623,7 @@ class SqliteStore implements Store {
   }
 
   async #renewAvailable(claims: readonly Claim[], leaseMs: number, revive: boolean, deadlineMs?: number): Promise<RenewResult[]> {
+    if (this.#db.leaseAll) return this.#renewInOneStatement(this.#db.leaseAll.bind(this.#db), claims, leaseMs, revive, deadlineMs);
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
     // their rows held, which on a database a few ms away outlast the lease's margin and lose every claim at once. A claim
@@ -3579,6 +3652,45 @@ class SqliteStore implements Store {
       });
       // On the lease connection (TransactionOptions.lease): a runner whose loops hold every pool client still renews.
     }, { lease: true, deadlineMs });
+  }
+
+  /** The renew on Postgres: for each RENEW_CHUNK claims, one statement on its own on the lease connection (leaseAll)
+   *  that holds the rows it can (SKIP LOCKED, as dialect lockRows), renews those under each claim's own fence, and names
+   *  the rows another transaction held (busy). An interactive transaction took four round trips through this process's
+   *  event loop, and a hold of the loop between them (a long synchronous step of a run's) rolled back a renew the
+   *  database had taken; one statement, once sent, lands whatever the loop does after it. The fences are the
+   *  transaction's: a claim another runner took, or an epoch moved on, changes no row and is answered Fenced. */
+  async #renewInOneStatement(leaseAll: NonNullable<StoreConnection["leaseAll"]>, claims: readonly Claim[], leaseMs: number, revive: boolean, deadlineMs?: number): Promise<RenewResult[]> {
+    const statements = [];
+    for (let at = 0; at < claims.length; at += RENEW_CHUNK) {
+      const chunk = claims.slice(at, at + RENEW_CHUNK);
+      const ids = [...new Set(chunk.map((claim) => claim.runId))];
+      const keys = ids.map(() => "?").join(", ");
+      // The deadlines' clock (the database's) judges each lease and stamps the next one.
+      const now = this.#clock();
+      // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
+      const fences = chunk.map((claim) => claimFence(claim, now, revive ? "revive" : "held"));
+      statements.push({
+        sql:
+          `WITH held AS (SELECT id FROM runs WHERE id IN (${keys}) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED), ` +
+          `renewed AS (UPDATE runs SET claimed_until = ${now.sql} + ? WHERE id IN (SELECT id FROM held) AND (${fences.map((fence) => `(${fence.where} AND runner = ?)`).join(" OR ")}) RETURNING id, epoch, runner, claimed_until) ` +
+          `SELECT 'renewed' AS kind, id, epoch, runner, claimed_until FROM renewed ` +
+          `UNION ALL SELECT 'busy' AS kind, id, NULL, NULL, NULL FROM runs WHERE id IN (${keys}) AND id NOT IN (SELECT id FROM held)`,
+        params: [...ids, ...now.params, leaseMs, ...fences.flatMap((fence, i) => [...fence.params, chunk[i]!.runner]), ...ids],
+      });
+    }
+    const answers = await leaseAll<{ kind: "renewed" | "busy"; id: string; epoch: number | null; runner: string | null; claimed_until: number | null }>(statements, deadlineMs);
+    const renewed = new Map<string, number>();
+    const busy = new Set<string>();
+    for (const row of answers.flat()) {
+      if (row.kind === "busy") busy.add(row.id);
+      else renewed.set(renewKey(row.id, Number(row.epoch), row.runner as string), Number(row.claimed_until));
+    }
+    return claims.map((claim): RenewResult => {
+      if (busy.has(claim.runId)) return { kind: "busy", runId: claim.runId, epoch: claim.epoch };
+      const until = renewed.get(renewKey(claim.runId, claim.epoch, claim.runner));
+      return until === undefined ? new Fenced(claim.runId, claim.epoch) : { ...claim, kind: "renewed", until };
+    });
   }
 
   async release(claim: Claim, { state, wakeAt = null, backoffUntil = null, cut, died, fault }: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<void> {

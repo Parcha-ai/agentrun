@@ -429,6 +429,12 @@ export interface RunPatch {
    *  launch's `sealed` bytes as they were then. The end that erases them writes it as the launch's census when its sealed
    *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. */
   readonly census?: { readonly json: string; readonly sealed: Uint8Array };
+  /** A final patch whose end could not read its cost or metrics in time (written unknown: loop.ts END_PATCH_UNKNOWN): its
+   *  repair's mark (store/end-repair-mark.ts), pending, written in this same commit under endRepairKey at the ended row's
+   *  epoch, from the store's clock to `forMs` on. So no reader sees the end without it, and a runner gone before its
+   *  repair began finds it at its next start (runner/end-repair.ts). `runner`, whose repair it is; `cost` and `metrics`,
+   *  what is unknown. Ignored on a patch that does not end the run. */
+  readonly endRepair?: { readonly runner: string; readonly cost: boolean; readonly metrics: boolean; readonly forMs: number };
 }
 
 /** The row runs.update answers. When the patch wrote `signInHanded` (the runner's bind at its claim), `save` rides with it:
@@ -1455,11 +1461,18 @@ export interface Runs {
    *  stored figure is never overwritten, a run reopened or ended again since keeps what its end wrote, and a second heal
    *  writes nothing. True when it was written. */
   healCost(runId: string, at: { readonly epoch: number; readonly endedAt: number }, cost: { readonly costUsd: number; readonly costUpperBound: boolean }): Promise<boolean>;
+  /** Writes what ended run `runId`'s end of claim `epoch` wrote unknown for want of an answer (runner/end-repair.ts):
+   *  `cost`, by the end's own rule (metrics.ts endCostOf), only while its stored cost is still unknown (null, no bound);
+   *  `metrics` (not null), only while its stored metrics are still null. One transaction, with the run's ledger row and
+   *  spend rows written again (recordLedger), as an end writes them. Which part it wrote; undefined when the run is not
+   *  ended at `epoch` (reopened, claimed again, purged), and nothing is written. */
+  repairEnd(runId: string, epoch: number, patch: { readonly cost?: { readonly costUsd: number; readonly costUpperBound: boolean }; readonly metrics?: unknown }): Promise<{ readonly cost: boolean; readonly metrics: boolean } | undefined>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
-   *  which are kept, and why). */
-  costUnknown(options: { limit: number; after?: string }): Promise<string[]>;
+   *  which are kept, and why). Each run's journal is asked in a short statement of its own; `stopped`, read before each,
+   *  ends the call with the ids found so far. */
+  costUnknown(options: { limit: number; after?: string; stopped?: () => boolean }): Promise<string[]>;
   /** Archives the run (its own archive time), or unarchives it: idempotent. */
   archive(runId: string, archived: boolean): Promise<void>;
   /** Every run of agent `agentId` with its state, oldest first, its built-in learning runs and purged runs included
@@ -2315,10 +2328,16 @@ export interface SecureRewrite {
   readonly rewritten: number;
   readonly left?: "busy" | "failed" | "deferred";
 }
+
 /** secureRewrite's options: `vacuum: false` rewrites with secure_delete on and leaves the marker, with no VACUUM or
  *  checkpoint: for a server already serving, where a VACUUM would hold every store call (and another process's writes)
  *  while it rebuilds the whole file, and needs about its size again on disk. The next start's scrub runs it. */
 export type SecureRewriteOptions = { readonly vacuum?: boolean };
+
+export interface NativeCommands {
+  /** Count this connector's pending commands and insert the queued command in one transaction. */
+  admit(command: { readonly command_id: string; readonly connector_id: string; readonly state: "queued" }): Promise<"admitted" | "full" | "collision">;
+}
 
 export interface Store {
   /** Where this store's data is, as an identity two instances over the same data share and two over different data never
@@ -2337,6 +2356,7 @@ export interface Store {
   readonly learning: Learning;
   /** The server's tool settings and any other server setting it keeps (design 2.1): one JSON value per key. */
   readonly settings: Settings;
+  readonly nativeCommands: NativeCommands;
   /** The model and provider keys the server holds, sealed (store/seal.ts): bytes the store never opens. */
   readonly sealedKeys: SealedKeys;
   /** The labels of the sessions a provider runs with none of its own (a phone provider's). */

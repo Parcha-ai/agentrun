@@ -153,11 +153,12 @@ COPY packages/dsl/schema packages/dsl/schema
 COPY packages/client/src/run-status.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
+COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
 COPY packages/web/src/text-urls.ts packages/web/src/
 COPY packages/pi-browser/src/core packages/pi-browser/src/core
 COPY packages/workflow-ui/src packages/workflow-ui/src
 COPY packages/serve/test/fixtures/run-export/golden.json packages/serve/test/fixtures/run-export/
-COPY scripts/build-console.mjs scripts/is-main.mjs scripts/pnpm-command.mjs scripts/pnpm-lock.mjs scripts/
+COPY scripts/build-console.mjs scripts/credential-shapes.mjs scripts/is-main.mjs scripts/pnpm-command.mjs scripts/pnpm-lock.mjs scripts/
 RUN cd apps/console && pnpm run build
 
 # The workspace's build, from the checkout without the console (the three entries below, with the manifests the deps stage

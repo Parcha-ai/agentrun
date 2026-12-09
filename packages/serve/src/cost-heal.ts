@@ -22,7 +22,7 @@ export async function healEndedCosts(store: Store, { stopped = () => false, page
   let [read, healed, failed] = [0, 0, 0];
   let after: string | undefined;
   for (;;) {
-    const ids = await store.runs.costUnknown({ limit: page, ...(after === undefined ? {} : { after }) });
+    const ids = await store.runs.costUnknown({ limit: page, stopped, ...(after === undefined ? {} : { after }) });
     for (const id of ids) {
       if (stopped()) return { read, healed, failed };
       read += 1;

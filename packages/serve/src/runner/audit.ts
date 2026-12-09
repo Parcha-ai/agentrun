@@ -59,6 +59,8 @@ import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
 import { held, heldEndOfRun } from "./held.js";
+import { endRepairPending } from "./end-repair.js";
+import { endRepairMs } from "./loop.js";
 
 /** What the audit reads and writes at a claim (or the server's grade): the agent, the run claimed (none for a grade),
  *  its revision (whose definition holds the numbers) and launch, the host's secrets as a
@@ -315,17 +317,22 @@ const SHADOW_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
  *  the served run's learning_work reads the shadow's verdict once it is known. A follow-up that reopened the served run
  *  since holds nothing back: the row is of the turn the audit drew. Runs beside the claim in the runner's process until
  *  then or the shadow's deadline passed (LEARNING_CHILD_MS, its runner cancels it there); a read that fails ends it, and
- *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). */
-function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
+ *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). A settle that left the
+ *  row unwritten (an end repair of either run still pending, or an older audit that holds it back in served order) is
+ *  tried again on the same waits, until the row is written or an end repair's deadline past the shadow's
+ *  (end-repair.ts endRepairMs) passed. */
+export function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
   const ports: AuditDeps = { ...deps, context: BACKGROUND_CONTEXT };
   const now = deps.now ?? Date.now;
-  const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)!;
+  const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)! + endRepairMs();
   void (async () => {
     for (let i = 0; now() <= until; i++) {
       await new Promise((resolve) => setTimeout(resolve, SHADOW_WAITS_MS[Math.min(i, SHADOW_WAITS_MS.length - 1)]).unref());
       const [served, audit] = await Promise.all([ports.store.runs.get(runId), ports.store.runs.get(shadow)]);
       if (!served || !audit) return;
-      if (ended(audit) && (ended(served) || (epoch !== undefined && served.epoch > epoch))) return settleAudits(ports);
+      if (!(ended(audit) && (ended(served) || (epoch !== undefined && served.epoch > epoch)))) continue;
+      await settleAudits(ports);
+      if (!openAudits(await readLedger(ports)).some((line) => line.run === runId && line.shadow_run === shadow)) return;
     }
   })().catch((error: unknown) => deps.log(`workflow-first: the audit of this run is written at a later claim (${(error as Error)?.message ?? error})`));
 }
@@ -373,6 +380,10 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
       // of a shadow that never ran has no verdict, which the hold window never counts.
       if (!shadow && servedRow && !ended(servedRow)) continue;
       if (servedRow && !ended(servedRow) && !(line.epoch !== undefined && servedRow.epoch > line.epoch)) break;
+      // One whose end's cost or metrics its runner still reads again (end-repair.ts): its row waits for them, as for an
+      // end not committed yet, and holds every newer row back with it (served order), so it never keeps a cost or a
+      // verdict an unknown the repair is about to fill. A repair of an end the run left since (a later epoch) is none.
+      if ((servedRow && (await endRepairPending(store.settings, servedRow, now))) || (shadow && (await endRepairPending(store.settings, shadow, now)))) break;
       // One that ended where it would wait on a person (AUDIT_PARKED: an approval, a raise of its cap, a question), or
       // once its cost passed its cap (the kernel's overCapEnd: it would wait on a raise), has no answer: `parked`.
       const parked = shadow?.state === "failed" && ((shadow.summary ?? "").startsWith(AUDIT_PARKED) || overCapMessage(shadow.summary) !== undefined);

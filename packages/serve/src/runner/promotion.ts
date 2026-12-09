@@ -88,6 +88,7 @@ import { dslRefusalOf } from "../learn/workflow-draft.js";
 import type { Shown } from "../learning.js";
 import { workflowsAt } from "./learning-seed.js";
 import { held } from "./held.js";
+import { endRepairPending } from "./end-repair.js";
 
 /** A replay run still not ended this long after its replay started counts as failed (no evidence), and is cancelled once
  *  the replay is decided without it. */
@@ -1021,6 +1022,11 @@ async function checkRows(deps: Pick<PromotionDeps, "store" | "agentId" | "contex
   const runs = await Promise.all((record.runs ?? []).map((id) => store.runs.get(id)));
   const late = (deps.now ?? Date.now)() - Date.parse(record.at) > REPLAY_DEADLINE_MS;
   if (!late && runs.some((row) => !row || !FINAL_STATES.includes(row.state))) return undefined;
+  // A replay whose end was written with its cost or metrics unknown for want of an answer, its runner still reading them
+  // again (end-repair.ts): waited for as one at work, so the decision never keeps an unknown cost, nor reads an outcome
+  // from metrics about to be written. Past the deadline it is read as it stands.
+  const at = (deps.now ?? Date.now)();
+  if (!late && (await Promise.all(runs.map((row) => endRepairPending(store.settings, row!, at)))).some(Boolean)) return undefined;
   // The newest grade of each run (gradesOf keeps them oldest first): a re-grade replaces what an earlier one said.
   const grades = new Map((await gradesOf(store.learning, deps.agentId)).map((grade) => [grade.run, grade] as const));
   // An input whose grader was asked is judged on the grade and the correction it was asked against (Compared.graded,

@@ -59,13 +59,13 @@ const outputRetried = (entries: readonly { readonly kind?: string; readonly data
   return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -250,8 +250,9 @@ export interface AdapterRunSpec {
   readonly cwd?: string;
   /** The end's patch beside its state: the run's outcome, cost and metrics, read when the end is written and carried in
    *  its commit. Bounded (END_PATCH_MS): a reader that stalls gives no patch, and the end is still written, its cost and
-   *  metrics unknown (END_PATCH_UNKNOWN). */
-  readonly endPatch?: (end: EndData) => Promise<Pick<EndData, "outcome" | "costUsd" | "metrics">>;
+   *  metrics unknown (END_PATCH_UNKNOWN), and its runner reads it again after the end (end-repair.ts) with `after` set:
+   *  the claim is let go by then, so the run's journal is read apart from it (Store.readJournal), never through it. */
+  readonly endPatch?: (end: EndData, after?: true) => Promise<Pick<EndData, "outcome" | "costUsd" | "metrics">>;
   /** The run's cost for its end, read apart from the end's patch and in place of the patch's own `costUsd`: one cheap
    *  read of its booking (metrics.ts runCostOf), so a patch whose metrics run past END_PATCH_MS never takes the cost with
    *  them. Bounded by END_PATCH_MS too: a read that fails is read again (END_COST_TRIES in all, within the bound), and
@@ -1209,6 +1210,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const unsettledCalls = new Set<() => Promise<boolean>>();
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
+  let runnerNow: string | undefined;
   /** This claim's step marks (step-marks.ts) on the run's log, once its claim is known: its spec, its first input, and
    *  its session's first model request, first token and first answer, each said once (`marked`). */
   let loopMarks: StepMarks = () => {};
@@ -2115,6 +2118,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   async function run(claim: Claim): Promise<LoopEnd> {
     const claimedAt = Date.now();
+    runnerNow = claim.runner;
     context = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
     // Every row the runner read for this claim is with the loop once delivered resolves (at once without a runner's).
     void (deps.delivered ?? Promise.resolve()).then(() => {
@@ -5011,13 +5015,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   }
 
   /** The end's patch from the run's spec (AdapterRunSpec.endPatch), bounded (END_PATCH_MS): late or failing, the end says
-   *  its cost and metrics are unknown (END_PATCH_UNKNOWN). */
-  async function endPatchOf(data: EndData): Promise<Pick<EndData, "outcome" | "costUsd" | "costUpperBound" | "metrics">> {
+   *  its cost and metrics are unknown (END_PATCH_UNKNOWN), and `repair` says which (EndRepair), for the runner to read
+   *  them again after the end (end-repair.ts), with the spec's own metrics read (`metricsRead`). */
+  async function endPatchOf(data: EndData): Promise<{ patch: Pick<EndData, "outcome" | "costUsd" | "costUpperBound" | "metrics">; repair?: EndRepair }> {
     const spec = specNow;
-    if (!spec?.endPatch && !spec?.endCost) return {};
+    if (!spec?.endPatch && !spec?.endCost) return { patch: {} };
     const bound = spec.endPatchTimer ?? REAL_TIMER;
     let timer: unknown;
     const late = new Promise<"late">((resolve) => (timer = bound.setTimeout(() => resolve("late"), END_PATCH_MS)));
+    // What the end writes unknown for want of an answer (late, or failed every time), never for the booking's own rule.
+    let costLate = false;
+    let metricsLate = false;
     // The cost, read apart (AdapterRunSpec.endCost): a patch whose metrics run late or fail never takes it with them. A
     // read that fails is read again within the same bound (END_COST_TRIES): the stored cost is every reader's answer
     // (the list, the view, usage), so a null there is kept only when the booking could not be read at all.
@@ -5027,30 +5035,44 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           console.warn(last ? `[runner] its end's cost failed ${tries} times, last: ${said(error)}; the end is written with its cost unknown` : `[runner] its end's cost failed: ${said(error)}; read again`),
         ).then((answer): EndCost => {
           if (answer === "late") console.warn(`[runner] its end's cost gave no answer within ${END_PATCH_MS / 1000} s; the end is written with its cost unknown`);
+          if (answer === "late" || answer === "failed") costLate = true;
           return answer === "late" || answer === "failed" ? { costUsd: null, costUpperBound: false } : answer;
         })
       : undefined;
+    // A cut end's metrics keep its stop, which learning reads off the run's row (learn/compile.ts cutRun); metrics
+    // unknown (null) or absent are left as they are.
+    const stopKept = <T extends Pick<EndData, "metrics">>(answered: T): T => {
+      const metrics = answered.metrics;
+      return data.stop === OUTPUT_LIMIT && metrics !== null && typeof metrics === "object" && !Array.isArray(metrics) ? { ...answered, metrics: { ...metrics, stop: OUTPUT_LIMIT } } : answered;
+    };
+    const unknown = () => {
+      metricsLate = true;
+      if (!cost) costLate = true;
+      return END_PATCH_UNKNOWN;
+    };
     const patched = async (): Promise<Pick<EndData, "outcome" | "costUsd" | "metrics">> => {
       if (!spec.endPatch) return {};
       try {
         const patch = await Promise.race([spec.endPatch(data), late]);
         if (patch === "late") {
           console.warn(`[runner] its end's patch gave no answer within ${END_PATCH_MS / 1000} s; the end is written with its ${cost ? "metrics" : "cost and metrics"} unknown`);
-          return END_PATCH_UNKNOWN;
+          return unknown();
         }
         return patch ?? {};
       } catch (error) {
         console.warn(`[runner] its end's patch failed: ${said(error)}; the end is written with its ${cost ? "metrics" : "cost and metrics"} unknown`);
-        return END_PATCH_UNKNOWN;
+        return unknown();
       }
     };
     try {
       const [answered, read] = await Promise.all([patched(), cost]);
-      // A cut end's metrics keep its stop, which learning reads off the run's row (learn/compile.ts cutRun); metrics
-      // unknown (null) or absent are left as they are.
-      const metrics = answered.metrics;
-      const patch = data.stop === OUTPUT_LIMIT && metrics !== null && typeof metrics === "object" && !Array.isArray(metrics) ? { ...answered, metrics: { ...metrics, stop: OUTPUT_LIMIT } } : answered;
-      return read ? { ...patch, ...read } : patch;
+      const patch = stopKept(answered);
+      const endPatch = spec.endPatch;
+      // The same read of its metrics, made again by the runner after the end (end-repair.ts): its own bound is the runner's.
+      const repair: EndRepair | undefined = costLate || metricsLate
+        ? { cost: costLate, metrics: metricsLate, ...(metricsLate && endPatch ? { metricsRead: async () => stopKept(await endPatch(data, true)).metrics } : {}) }
+        : undefined;
+      return { patch: read ? { ...patch, ...read } : patch, ...(repair ? { repair } : {}) };
     } finally {
       bound.clearTimeout(timer);
     }
@@ -5335,7 +5357,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // same thread, never beside this one still closing. Closed before the end's patch and its late stop are read, so a
     // stop that comes while it closes is this end's; what its close writes (a turn it halts) lands above the end.
     if (cliRecord) await closeCliSession();
-    const patch = await endPatchOf(base);
+    const { patch, repair } = await endPatchOf(base);
     // A person's stop that came while the end waited (its host's release, its bookings, its patch's reads, up to
     // END_PATCH_MS on a busy store) is this end's, as a stop during any earlier await of the end path is: the run ends
     // stopped and the end takes its row, never written completed with the stop left to be refused (refuseLeftovers).
@@ -5345,7 +5367,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (lateStop) take = [...take, lateStop.commandId];
     // An end that keeps the job's takes it too, and stays the job's.
     const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd, ...(patch.costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
+    // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
+    // its repair's mark pending in the end's own commit (RunPatch.endRepair).
+    const unread = repair ? { ...repair, cost: repair.cost && data.costUsd === null, metrics: repair.metrics && data.metrics === null } : undefined;
+    const endRepair = unread && (unread.cost || unread.metrics) ? unread : undefined;
     const run = {
+      ...(endRepair && runnerNow !== undefined ? { endRepair: { runner: runnerNow, cost: endRepair.cost, metrics: endRepair.metrics, forMs: endRepairMs() } } : {}),
       state: data.state,
       ...(keptAt !== undefined ? { endedAt: keptAt, keepsEnd: true } : {}),
       // An end's summary is its own: with none, a wait's summary the row still says (a question's, a hand-over's: HELD_WAITS
@@ -5397,7 +5424,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await ended;
     for (const callId of recordEnds) ends.noteEnd(callId, "refused", notRun);
     for (const callId of cutOpen) ends.noteEnd(callId, "interrupted");
-    return data.state === "failed" ? { state: "failed", error: { code: "run-failed", message: data.summary ?? "the run failed", ...(data.cause ? { cause: data.cause } : {}) } } : { state: data.state };
+    const repairing = endRepair ? { endRepair } : {};
+    return data.state === "failed" ? { state: "failed", error: { code: "run-failed", message: data.summary ?? "the run failed", ...(data.cause ? { cause: data.cause } : {}) }, ...repairing } : { state: data.state, ...repairing };
   }
 
   return {

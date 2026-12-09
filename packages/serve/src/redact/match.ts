@@ -91,6 +91,80 @@ function find(hay: string, needle: string, from: number): number {
   return at;
 }
 
+// ---- Many needles in one pass.
+
+/** A set of needles as maybeIn looks for them together (Wu and Manber's search): a window of `size` characters, the most
+ *  that each of them has (at most WINDOW_MOST), moves over the text. The BLOCK characters at its end say how far it can
+ *  move (`shift`) with no needle's first `size` characters passed over; where that is nothing, the needles whose first
+ *  `size` characters end in a block of that hash (`heads`, then `next`) are each compared in place. A needle shorter
+ *  than WINDOW_LEAST is not among them: it is always one that may stand (`always`). */
+type Together = { readonly size: number; readonly mask: number; readonly headMask: number; readonly shift: Uint8Array; readonly heads: Int32Array; readonly next: Int32Array; readonly always: Uint8Array };
+const BLOCK = 4;
+const WINDOW_LEAST = 8;
+const WINDOW_MOST = 16;
+/** The fewest needles looked for together: one pass costs about what this many searches for one needle each do. */
+const TOGETHER_LEAST = 24;
+const blockAt = (text: string, at: number, mask: number): number =>
+  (Math.imul(text.charCodeAt(at) ^ (text.charCodeAt(at + 1) << 8) ^ (text.charCodeAt(at + 2) << 16) ^ (text.charCodeAt(at + 3) << 24), 0x9e3779b1) >>> 12) & mask;
+
+function togetherOf(needles: readonly string[]): Together {
+  const always = Uint8Array.from(needles, (needle) => (needle.length < WINDOW_LEAST ? 1 : 0));
+  const size = needles.reduce((least, needle) => (needle.length < WINDOW_LEAST ? least : Math.min(least, needle.length)), WINDOW_MOST);
+  // Four to eight places for each block kept, so most of a text's blocks meet none of them (a byte each, 128 KiB at most).
+  const mask = 2 ** Math.min(17, Math.ceil(Math.log2(needles.length * (size - BLOCK + 1))) + 2) - 1;
+  const headMask = 2 ** Math.min(17, Math.ceil(Math.log2(needles.length)) + 1) - 1;
+  const shift = new Uint8Array(mask + 1).fill(size - BLOCK + 1);
+  const heads = new Int32Array(headMask + 1).fill(-1);
+  const next = new Int32Array(needles.length);
+  for (const [index, needle] of needles.entries()) {
+    if (always[index]) continue;
+    for (let at = 0; at + BLOCK <= size; at++) {
+      const block = blockAt(needle, at, mask);
+      shift[block] = Math.min(shift[block]!, size - BLOCK - at);
+    }
+    const last = blockAt(needle, size - BLOCK, mask);
+    next[index] = heads[last & headMask]!;
+    heads[last & headMask] = index;
+  }
+  return { size, mask, headMask, shift, heads, next, always };
+}
+
+/** Each large set of needles made ready, by its array, which nothing changes once it is made (Needles). */
+const TOGETHER = new WeakMap<readonly string[], Together>();
+
+/** Those of `needles` that may stand in `hay`, in their order: every one that does, so a search for each of these finds
+ *  all that a search for each of `needles` does. A few are all handed back unread; many are looked for together, in one
+ *  read of the text. Where the needles compared in place come to more than the text itself (a text made of their first
+ *  characters), all are handed back, so a text costs at most about two reads more than those searches. */
+export function maybeIn(hay: string, needles: readonly string[]): readonly string[] {
+  if (needles.length < TOGETHER_LEAST) return needles;
+  let together = TOGETHER.get(needles);
+  if (!together) TOGETHER.set(needles, (together = togetherOf(needles)));
+  const { size, mask, headMask, shift, heads, next, always } = together;
+  const may = always.slice();
+  // The text read once, then each needle compared.
+  scanned.chars += hay.length;
+  let left = hay.length;
+  for (let end = size; end <= hay.length; ) {
+    const block = blockAt(hay, end - BLOCK, mask);
+    const move = shift[block]!;
+    if (move > 0) {
+      end += move;
+      continue;
+    }
+    for (let index = heads[block & headMask]!; index >= 0; index = next[index]!) {
+      // One found already is passed over, which counts too: a text can meet it again at every character.
+      const cost = may[index] ? 1 : needles[index]!.length;
+      scanned.chars += cost;
+      left -= cost;
+      if (left < 0) return needles;
+      if (!may[index] && hay.startsWith(needles[index]!, end - size)) may[index] = 1;
+    }
+    end++;
+  }
+  return needles.filter((_, index) => may[index] === 1);
+}
+
 /** `text` with A-Z lowered and nothing else changed, so each offset is the same in both. */
 export const asciiLower = (text: string): string => (NOT_ASCII.test(text) ? text.replace(/[A-Z]+/g, (upper) => upper.toLowerCase()) : text.toLowerCase());
 /** A character past ASCII, which toLowerCase can change (the Kelvin sign to "k") or make longer. */
@@ -743,7 +817,7 @@ function foldSpans(text: string, folds: readonly string[], out: Span[]): void {
   scanned.chars += 2 * text.length;
   const flat = asciiLower(text).replace(SEPARATORS, "");
   // Most texts hold none of them: the offsets are kept only for one that does.
-  const found = folds.filter((needle) => needle && find(flat, needle, 0) >= 0);
+  const found = maybeIn(flat, folds).filter((needle) => needle && find(flat, needle, 0) >= 0);
   if (!found.length) return;
   scanned.chars += text.length;
   const at = new Int32Array(flat.length);
@@ -2321,7 +2395,7 @@ function coveringFrom(covered: readonly Span[], from: number, start: number): nu
 
 /** Whether `view` holds one of `needles` outside its covered stretches (with no `covered`, anywhere). */
 function holdsIn(view: string, covered: readonly Span[] | undefined, needles: readonly string[]): boolean {
-  for (const needle of needles) {
+  for (const needle of maybeIn(view, needles)) {
     if (!needle) continue;
     if (!covered) {
       if (find(view, needle, 0) >= 0) return true;
@@ -2408,8 +2482,8 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
 export function cutSpans(text: string, needles: Needles, shapes: readonly Shape[], held: readonly (readonly [number, number])[] = []): Span[] {
   const lower = lowered(text);
   const found: Span[] = held.map(([start, end]): Span => [start, end]);
-  for (const form of needles.forms) places(text, form, found);
-  for (const hex of needles.hexes) places(lower(), hex, found);
+  for (const form of maybeIn(text, needles.forms)) places(text, form, found);
+  if (needles.hexes.length) for (const hex of maybeIn(lower(), needles.hexes)) places(lower(), hex, found);
   // One by one: a text of very many finds would overflow the stack as one call's arguments.
   let credentials: ReturnType<typeof credentialSpans> | undefined;
   for (const shape of shapes) {
