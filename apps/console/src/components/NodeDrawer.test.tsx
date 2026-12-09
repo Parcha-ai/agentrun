@@ -17,6 +17,12 @@ describe("ToolCard", () => {
       expect(h).not.toContain("Running");
     }
   });
+  it("shows a call's warning in its answer (an llm call whose model wrote no text) above its output", () => {
+    const h = html(effect({ tool: "llm", output: { text: "", model: "faux/m", usage: null, cost_usd: null, warning: "The model wrote no text (it stopped: length)." } }));
+    expect(h).toContain("The model wrote no text (it stopped: length).");
+    expect(h).toContain("text-warning-text");
+    expect(html(effect({ tool: "llm", output: { text: "A report.", model: "faux/m", usage: null, cost_usd: null } }))).not.toContain("text-warning-text");
+  });
   it("says a finished call with no output finished, and a call in flight is running", () => {
     expect(html(effect({ output: null }))).toContain("Finished with no output.");
     expect(html(effect({ output: null, status: "working", endedAt: null }))).toContain("Running");
