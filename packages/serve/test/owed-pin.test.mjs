@@ -46,7 +46,7 @@ const OWED_STEPS = {
     personTime: /a person's time in the browser/,
   },
   "serve/src/compute-cost.ts": {
-    bookedTime: /name: `\$\{one\.provider\}'s computer time \(\$\{tag\}\)`/,
+    bookedTime: /name: `\$\{provider\}'s computer time \(\$\{tag\}\)`/,
     madeFirstStretch: /holdOf\(provider, stretchUsd\(priced\), basisOf\(provider, priced\), OWED\.madeFirstStretch\)/,
   },
 };
