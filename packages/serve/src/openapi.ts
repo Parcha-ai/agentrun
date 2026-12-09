@@ -5236,6 +5236,20 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
+    paid_calls_refused: {
+      type: "array",
+      description: "The paid tool calls the run went on without, on a run started with `raises: \"never\"`: each a call of the agent's own that its cap had no room for, answered to the agent in words that say so (nothing sent, nothing charged), after which the run went on. One item per provider and what its allowance lacked, in the order each was first refused, each call once (a replay is the same call); its end-of-run learning turn's calls are not counted. These calls are no wind-down for the cap: `stopped_for` and `budget_refused_calls` never count them. Empty for every other run: one that may be raised pauses at its cap (`pending.kind` `budget`) instead, and a workflow run or a pane keeps none. Sent on the run read by a server that keeps it (`paidrefused/1`); absent from an earlier one's answer and from list items.",
+      items: {
+        type: "object",
+        required: ["provider", "allowance", "calls"],
+        properties: {
+          provider: { type: "string", description: "Who charges for the calls: the provider its allowance names, else the call's own (`monid`, `fal`, an MCP server)." },
+          allowance: { oneOf: [{ enum: ["none", "short"] }, { type: "null" }], description: "What its allowance lacked: `none`, the run has no allowance for this provider (`limits.allowances`) and its budget outside them had too little left; `short`, its allowance had too little left; null, no allowance was in it, only the run's budget had too little left." },
+          calls: { type: "integer", minimum: 1, description: "How many of its calls were refused, each once." },
+        },
+      },
+      "x-agentrun-serve": "paidrefused/1",
+    },
     approvals: { enum: ["ask", "never"], description: "Whether the run runs unattended: its revision's approvals, as it started (a run keeps the revision it started on). never: each tool that would ask was allowed at its gate, a deny still refused; ask: a tool set to ask parks it for an approval.", "x-agentrun-serve": "unattended/1" },
     last_progress_at: {
       type: ["string", "null"],

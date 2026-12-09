@@ -24,7 +24,7 @@ import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
@@ -1821,10 +1821,12 @@ export function startRunner(options: RunnerOptions): Runner {
         // meanwhile (the drain's bound): that stop counts as one. A person's stop or a lost claim never does. So does a
         // death past the turn's budget (RunProcessDied) by a signal a machine's stop sends (run-death.ts stopDeath): never
         // a SIGKILL, an OOM kill, a crash or a hang, which are no stop's.
-        if ((error instanceof RunProcessGone || (error instanceof RunProcessDied && error.byStop)) && (await closesUnder(held))) {
+        if (closeMayHandBack(error) && (await closesUnder(held))) {
           threw = false;
           end = { state: "interrupted" };
         }
+        // The trace its loop left to this decision (run-child-host.ts): no error for a run handed back, a run error else.
+        await endTraceAfter(error, threw ? "run-error" : undefined);
       }
       // A death the loop handed back itself, under the turn's budget (LoopEnd `died`), by a signal a machine's stop sends
       // (`byStop`), while this runner closes (or within RUN_GONE_CLOSE_WAIT_MS of its close): the machine's stop, as above,

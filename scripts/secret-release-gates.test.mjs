@@ -55,7 +55,7 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["jwt", "google-api-key", "url-password"]),
+  source: new Set(["url-password"]),
   archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
@@ -117,7 +117,7 @@ test("release credential gates name only the family when a boundary loses it", (
 });
 
 test("new source gates name only their credential family", () => {
-  for (const id of ["slack-token", "webhook-secret"]) {
+  for (const id of ["google-api-key", "jwt", "slack-token", "webhook-secret"]) {
     const value = samples.find(([sample]) => sample === id)?.[1];
     assert.ok(value, id);
     const finding = scanSourceContent("packages/example/src/index.js", value).findings[0];
@@ -141,6 +141,7 @@ test("source credential fixtures are reviewed by exact path, family and line", (
   for (const { path, rule, reason, changed } of [
     { path: "packages/serve/test/fixtures/scrub-negatives/code.txt", rule: "url-credential", reason: "Variable-reference negative fixture.", changed: (content) => content.replace("SERPAPI_API_KEY", "SERPAPI_API_KEY_CHANGED") },
     { path: "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt", rule: "url-credential", reason: "Variable-reference negative fixture.", changed: (content) => content.replace("SEARCH_API_KEY", "SEARCH_API_KEY_CHANGED") },
+    { path: "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt", rule: "google-api-key", reason: "Known-shape boundary negative fixture.", changed: (content) => content.replace("bm9yZ2NvcmdlUXV1eFp6eVdpZGdldHM=", "bm9yZ2NvcmdlUXV1eFp6eVdpZGdldHM-changed") },
     { path: "packages/serve/test/fixtures/composio-webhook-vector.json", rule: "webhook-secret", reason: "Fixed webhook signature vector.", changed: (content) => content.replace("TestVectorOnly", "ChangedVector") },
     { path: "packages/serve/test/fixtures/scrub-negatives/GRAY.md", rule: "slack-token", reason: "Gray credential-shape fixture.", changed: (content) => content.replace(["xoxb", "your-token"].join("-"), ["xoxb", "changed-token"].join("-")) },
   ]) {

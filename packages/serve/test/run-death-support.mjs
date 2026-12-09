@@ -21,7 +21,8 @@ export const scratchDir = (prefix) => {
 
 /** A faux model that writes one line per call to `calls` (its process, the last message's role and tool) and, at the
  *  turn's step `at` ("first": the opening ask; "result": once the write tool's result is in), does `death` while fewer
- *  than `times` of its processes have done it (counted by files in `marks`): "kill" SIGKILLs itself, "exit" exits 7,
+ *  than `times` of its processes have done it (counted by files in `marks`): "kill" SIGKILLs itself, "term" SIGTERMs
+ *  itself (a machine's stop, as a rollout's drain sends it), "exit" exits 7,
  *  "stop" SIGSTOPs itself. Else it asks for one write, then answers with what the write's result said. With `armed`, no
  *  process dies until the test says how many more may (arm(n)): `times` is then read from a file at each call. */
 export function model(dir, { death, at, times, armed = false }) {
@@ -41,6 +42,7 @@ export default function reply(context, faux) {
   if (step === ${JSON.stringify(at)} && readdirSync(${JSON.stringify(marks)}).length < ${limit}) {
     writeFileSync(${JSON.stringify(marks)} + "/" + process.pid, "");
     if (${JSON.stringify(death)} === "kill") process.kill(process.pid, "SIGKILL");
+    if (${JSON.stringify(death)} === "term") process.kill(process.pid, "SIGTERM");
     if (${JSON.stringify(death)} === "exit") process.exit(7);
     if (${JSON.stringify(death)} === "stop") process.kill(process.pid, "SIGSTOP");
   }
