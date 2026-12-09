@@ -37,6 +37,7 @@ import {
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { threadInstructions } from './catalog.js';
+import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -221,6 +222,27 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
 
+/** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
+const WEB_SEARCH_STREAM = 'codex.web_search';
+
+/** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
+export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
+
+/**
+ * A Codex `webSearch` item's call input, as the timeline labels a web_search call: a search's query (and its queries,
+ * when Codex lists them), a page it opened (`url`), or what it looked for on one (`url`, `pattern`).
+ */
+export function webSearchInput(item: { query?: unknown; action?: unknown }): Record<string, unknown> {
+  const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
+  const action = (typeof item.action === 'object' && item.action !== null ? item.action : {}) as Record<string, unknown>;
+  const queries = Array.isArray(action.queries) ? action.queries.map(text).filter((q): q is string => q !== undefined) : [];
+  const url = text(action.url);
+  if (action.type === 'openPage' && url) return { url };
+  if (action.type === 'findInPage' && url) return { url, ...(text(action.pattern) ? { pattern: action.pattern } : {}) };
+  const query = text(action.query) ?? queries[0] ?? text(item.query);
+  return { ...(query ? { query } : {}), ...(queries.length ? { queries } : {}) };
+}
+
 /** A Codex item's replay policy: a command whose every action reads is `safe`; any other command, and every patch, `never`. */
 export function codexItemReplay(item: { type?: string; commandActions?: { type?: string }[] }): ReplayPolicy {
   if (item.type !== 'commandExecution') return 'never';
@@ -239,8 +261,6 @@ export function codexItemReplay(item: { type?: string; commandActions?: { type?:
  */
 export const KEY_ENV = 'HARNESS_CODEX_GATEWAY_KEY';
 
-/** How long the drive waits for a call's `function_call` line before it declines the call: `SYNC` and look again, this many times, with a growing pause. */
-const BARRIER_TRIES = 5;
 /** What the model is told when a call was declined because its line wasn't in the log yet. */
 export const LAGGING_NOTE = "[harness] The previous tool call was not run: the session's log had not caught up with it yet. Nothing happened; make the same call again.";
 /** A dynamic tool's result when its call was declined for the same reason. */
@@ -850,7 +870,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
+      const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -867,19 +889,18 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
-       * asynchronous, so the line is looked for again after each drain, a
-       * bounded number of times. False: it never came, and the call must be
-       * declined (it never ran; the model is told to make it again).
+       * asynchronous, so the line is looked for again after each drain, until
+       * the barrier's time bound (barrier.ts). False: it never came, and the
+       * call must be declined (it never ran; the model is told to make it again).
        */
       const barrier = async (callId: string): Promise<boolean> => {
-        for (let i = 0; ; i++) {
+        const look = async () => {
           await synced();
-          if (logged.has(callId)) {
-            await journal.flush();
-            return true;
-          }
-          if (i + 1 >= BARRIER_TRIES) break;
-          await sleep(50 * 2 ** i);
+          return logged.has(callId) || undefined;
+        };
+        if (await untilLogged(look, barrierWaitMs(), machine.signal)) {
+          await journal.flush();
+          return true;
         }
         log('codex: declined a call whose function_call line is not in the log', { callId });
         return false;
@@ -1010,12 +1031,49 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         driveFiles.changed({ tool: item.type === 'commandExecution' ? 'shell' : 'apply_patch', callId: item.id, ...(paths.length ? { paths } : {}) });
       };
 
+      /**
+       * A search the provider ran inside a model request (Codex's `webSearch` item, its web_search on), once Codex
+       * reports it done: a `web_search` call in the log, intent then outcome (the live events and a resume's note), and
+       * its row on the host's record (SessionIO.ownCalls), which the run's timeline shows as it shows a host's search.
+       * Nothing runs here, and the host's own web_search is never called for it. `safe`: its record says only what the
+       * model searched, and a resume repeats nothing.
+       *
+       * The search is kept first (WEB_SEARCH_STREAM, flushed), since Codex reports it once: a drive that stops before its
+       * call or its row is written writes them when the session opens again (below). Each write takes a call id once (the
+       * log's call returns its outcome, the host's record says nothing to a second start or end), so doing it again adds
+       * nothing.
+       */
+      const searched = async (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        if (!kept) {
+          journal.append(WEB_SEARCH_STREAM, search);
+          await journal.flush();
+        }
+        const start = await calls.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
+        if (start.run) await calls.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+        const own = options.ownCalls;
+        if (!own) return;
+        await own.opened(search.id, 'web_search', search.input);
+        await own.ended(search.id, WEB_SEARCH_OUTCOME, false);
+      };
+
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
+      /** Records a search on its way into the log; a turn ends only once it is in. */
+      const record = (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        ending.add(done);
+        void done.finally(() => ending.delete(done));
+      };
+      // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
+      for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
+        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown> }, true);
+      }
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
-        else if (n.method === 'item/completed' && p.item) {
+        else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
+          if (typeof p.item.id === 'string' && p.item.id) record({ id: p.item.id, input: webSearchInput(p.item) });
+        } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
           void done.finally(() => ending.delete(done));

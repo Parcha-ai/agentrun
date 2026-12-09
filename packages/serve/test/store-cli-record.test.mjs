@@ -396,8 +396,8 @@ test("a workflow whose only bookings are decisions has a graph model-node cost o
 
 /** A run on `harness` that made two model requests at $0.01 each and one call to an MCP tool with no price (the gateway's
  *  agentrun.tool_unmetered on the root), as pi writes it or as a CLI harness's record and booking do; ended unless
- *  `running`. */
-async function unmeteredRun(t, harness, { running = false, stopped = false, aggregate = false } = {}) {
+ *  `running`; with `unpriced`, a CLI harness's second request has no price. */
+async function unmeteredRun(t, harness, { running = false, stopped = false, aggregate = false, unpriced = false } = {}) {
   const { store } = await storeOn(t);
   const claim = await claimed(store, { harness, runId: "run-1" });
   const j = store.journal(claim);
@@ -424,7 +424,7 @@ async function unmeteredRun(t, harness, { running = false, stopped = false, aggr
       unmetered,
       entry(await j.mintId(), "agentrun.call.end", { callId: "c1", status: "done", output: "ok" }),
       { type: "entry", value: { id: req2, conversationId: conv, kind: "runner.request", data: { turn: 2, model: "gpt-test", heldUsd: 0.02, ...(aggregate ? { aggregate: true } : {}) } } },
-      { type: "entry", value: { id: turn2, conversationId: conv, kind: "runner.turn", data: { turn: 2, usd: 0.01 } } },
+      { type: "entry", value: { id: turn2, conversationId: conv, kind: "runner.turn", data: { turn: 2, usd: unpriced ? null : 0.01 } } },
       entry(await j.mintId(), "agentrun.message", { role: "model", text: "Done." }),
     ], context);
   }
@@ -465,5 +465,18 @@ for (const harness of ["codex", "claude-agent"]) {
   test(`a native ${harness} aggregate keeps unknown request count and unmetered tool coverage in the ended usage row`, async (t) => {
     const ended = [[{ usd: 0.02, requests: null, not_metered: 1 }, "Cost: $0.0200; native model request count unavailable; 1 tool call not metered"]];
     assert.deepEqual(await usageRowsOf(await unmeteredRun(t, harness, { aggregate: true })), [ended, ended]);
+  });
+}
+
+for (const harness of ["codex", "claude-agent"]) {
+  test(`a native ${harness} aggregate with a request not priced says its known part and the count unavailable, with no stray comma`, async (t) => {
+    const rows = await usageRowsOf(await unmeteredRun(t, harness, { aggregate: true, unpriced: true }));
+    assert.equal(rows.length, 2);
+    for (const view of rows) {
+      assert.equal(view.length, 1, "one usage row");
+      const [[usage, summary]] = view;
+      assert.equal(usage.usd, null);
+      assert.equal(summary, "Cost: $0.0100 known, 1 not priced; native model request count unavailable; 1 tool call not metered");
+    }
   });
 }

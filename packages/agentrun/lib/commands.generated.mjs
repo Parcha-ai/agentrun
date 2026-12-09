@@ -1236,12 +1236,15 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
-      "list"
+      "get-held-computer-exec"
     ],
-    "operationId": "listHeldComputers",
+    "operationId": "getHeldComputerExec",
     "method": "GET",
-    "path": "/computers/held",
-    "pathParams": [],
+    "path": "/computers/held/{id}/exec/{process_id}",
+    "pathParams": [
+      "id",
+      "process_id"
+    ],
     "multiSegment": [],
     "query": [],
     "headers": [],
@@ -1251,7 +1254,65 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The computers held for you now"
+    "summary": "A command a held computer ran in the background, or its kept end"
+  },
+  {
+    "command": [
+      "computers",
+      "list"
+    ],
+    "operationId": "listHeldComputers",
+    "method": "GET",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "Only the computers whose start gave this name."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The computers held for you now, and those let go in the last day"
+  },
+  {
+    "command": [
+      "computers",
+      "port"
+    ],
+    "operationId": "openHeldComputerPort",
+    "method": "POST",
+    "path": "/computers/held/{id}/ports",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "port",
+        "type": "integer",
+        "required": true,
+        "description": "The port a program on the computer listens on."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Open a port of a held computer through its provider's tunnel"
   },
   {
     "command": [
@@ -1436,6 +1497,12 @@ export const COMMANDS = [
         "type": "boolean",
         "required": false,
         "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character."
       }
     ],
     "hasBody": true,
@@ -2088,6 +2155,30 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "rm"
+    ],
+    "operationId": "deleteWorkspaceDiskFile",
+    "method": "DELETE",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: delete one file under desk/ or an agent's folder"
   },
   {
     "command": [
@@ -3824,7 +3915,7 @@ export const COMMANDS = [
         "name": "model_key",
         "type": "string",
         "required": false,
-        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call."
+        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call."
       },
       {
         "name": "workflow_first",
@@ -4278,6 +4369,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Only runs that sent at least one request to this model, named as a run's metrics name it: `provider/model` (`anthropic/claude-sonnet-5`, `openai/gpt-5`, ...), matched exactly: no prefix, no case folding. A run counts from its first finished turn: its metrics are written each time a turn ends, covering every turn so far, so a run in its first turn is not listed yet, and a model it first uses in a later turn counts once that turn ends. A model no run used lists none. Once per request; a second `model`, or an empty one, is 400."
+      },
+      {
+        "name": "view",
+        "type": "string",
+        "enum": [
+          "light"
+        ],
+        "required": false,
+        "description": "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`."
       }
     ],
     "headers": [],
@@ -4339,7 +4439,7 @@ export const COMMANDS = [
         "name": "model_key",
         "type": "string",
         "required": false,
-        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written."
+        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written."
       }
     ],
     "hasBody": true,
@@ -4588,7 +4688,7 @@ export const COMMANDS = [
         "name": "model_key",
         "type": "string",
         "required": false,
-        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call."
+        "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call."
       },
       {
         "name": "workflow_first",
@@ -4603,7 +4703,7 @@ export const COMMANDS = [
           "use"
         ],
         "required": false,
-        "description": "`use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). An object `{settings?}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers, whatever its revision's `learning` says (one that says none included), its corrections and learned workflows its agent's as for any run that learns. All of its learning work spends the run's own `model_key` inside its own `max_cost_usd`: its compile turn inside its claim, a check's replay runs each on its share of what the cap leaves (one that does not fit is dropped, nothing spent, `learning_work.dropped` says so), an audit's shadow on what is left after. Without both `model_key` and `max_cost_usd` it is `400 learning_needs_cap` and nothing starts or is stored; settings a definition's `learning` would refuse are 422 at `learning.settings.<field>`. On a server whose learning is off it is `400 learning_off` (\"Learning is off on this server.\") and nothing starts or is stored. The agent's own learning reads (its view's `learning.pending`, its learning loop and promotions, an owner's replay, an audit's hold) take the newer of its newest run that asked (from its start) and its current revision (from its save): a revision saved after that run wins, one that says no learning reading as not learning, until another run asks. A start whose ask can't be recorded for its agent is refused (5xx) and nothing is made. Its follow-ups spend its own key alone: a message (POST /runs/{run_id}/messages) to it once its turn's end erased its key must bring `model_key` (its `max_cost_usd` still caps it), else `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round on it. The object on a start a trigger makes (`trigger_firing`) or on a workflow revision's is 422 not_an_option at `learning`, nothing stored: a run a trigger starts keeps its revision's learning, and a workflow's run learns nothing. 422 not_an_option for anything else."
+        "description": "`use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). An object `{settings?}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers, whatever its revision's `learning` says (one that says none included), its corrections and learned workflows its agent's as for any run that learns. All of its learning work spends the run's own `model_key`: its compile turn inside its claim, a check's replay runs each on its share of what learning's safety bound for the run leaves, an audit's shadow on what is left after. Its `max_cost_usd` bounds its job, never its learning: that bound is the cap and max($2, 2x the cap) past it, what learning spends past the cap is `cost.learning_spend.absorbed_usd`, never billed, and a piece the bound leaves too little for is dropped, nothing spent (`learning_bound`: `learning_work.dropped` says so). Without both `model_key` and `max_cost_usd` it is `400 learning_needs_cap` and nothing starts or is stored; settings a definition's `learning` would refuse are 422 at `learning.settings.<field>`. On a server whose learning is off it is `400 learning_off` (\"Learning is off on this server.\") and nothing starts or is stored. The agent's own learning reads (its view's `learning.pending`, its learning loop and promotions, an owner's replay, an audit's hold) take the newer of its newest run that asked (from its start) and its current revision (from its save): a revision saved after that run wins, one that says no learning reading as not learning, until another run asks. A start whose ask can't be recorded for its agent is refused (5xx) and nothing is made. Its follow-ups spend its own key alone: a message (POST /runs/{run_id}/messages) to it once its turn's end erased its key must bring `model_key` (its `max_cost_usd` still caps it), else `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round on it. The object on a start a trigger makes (`trigger_firing`) or on a workflow revision's is 422 not_an_option at `learning`, nothing stored: a run a trigger starts keeps its revision's learning, and a workflow's run learns nothing. 422 not_an_option for anything else."
       },
       {
         "name": "repo",

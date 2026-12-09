@@ -452,6 +452,8 @@ test("every route, called with no credential, enforces its public, owner, API or
       // A key's revoke of itself (caller-revoke.test.mjs) revokes a bearer key alone: the session is 403 (it ends by
       // signing out), and the server's own token 409 key_set_by_server, below.
       else if (route.name === "revokeCaller" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
+      // A fal job's price is the operator's (fal-quote.ts): the server's own token alone, never the console's session.
+      else if (route.name === "quoteFalJob" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An OAuth callback takes neither: only the cookie its own start set in the browser that started it.
       else if (route.name === "mcpOAuthCallback") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
       else assert.ok(![401, 403].includes(res.status), `${route.method} ${path} with ${headers.cookie ? "the session" : "the token"}: ${res.status} ${res.text}`);

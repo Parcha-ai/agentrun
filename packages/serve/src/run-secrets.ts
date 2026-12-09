@@ -14,6 +14,7 @@ import { DECISION_KEYS, SECRET_NAMES } from "./secrets.js";
 import { TOOL_KEYS, unlocksTool } from "./tool-keys.js";
 import { workflowTools } from "./tools.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "./trigger-launch-hook.js";
+import { WEBHOOK_SECRET_ENV } from "./webhooks.js";
 import { ARCHIL_API_KEY_ENV } from "./workspace/archil-key.js";
 import { TOKEN_ENV as ONEPASSWORD_TOKEN_ENV } from "./onepassword/vault.js";
 
@@ -30,7 +31,7 @@ export const BROWSER_FIELDS: readonly string[] = TOOL_KEYS.filter((row) => row.k
  *  (composio-made.ts), which reaches a run only as the MCP header of a Composio server its revision is granted, sent by
  *  the runner, and the key the server signs its proofs to its runners with (live-reach.ts RELAY_SIGNING_KEY_ENV), and the
  *  1Password service account's token (onepassword/vault.ts), which the runner reads with: a run gets granted values, never it. */
-const SERVER_ONLY: ReadonlySet<string> = new Set(["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...COMPUTER_KEY_NAMES, ...BROWSER_FIELDS, ARCHIL_API_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, ...COMPOSIO_KEY_ENVS, RELAY_SIGNING_KEY_ENV, ONEPASSWORD_TOKEN_ENV]);
+const SERVER_ONLY: ReadonlySet<string> = new Set(["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...COMPUTER_KEY_NAMES, ...BROWSER_FIELDS, ARCHIL_API_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, WEBHOOK_SECRET_ENV, ...COMPOSIO_KEY_ENVS, RELAY_SIGNING_KEY_ENV, ONEPASSWORD_TOKEN_ENV]);
 /** The secrets a run may be handed: every one but the server's own and the decision keys, which go apart. */
 export const RUN_SECRETS = SECRET_NAMES.filter((name) => !SERVER_ONLY.has(name) && !DECISION_KEYS.includes(name));
 type KeyRow = { kind: string; fields: readonly string[]; unlocks: readonly string[] };

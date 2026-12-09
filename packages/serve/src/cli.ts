@@ -25,6 +25,7 @@ import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
+import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
 import { installEnvProxy } from "./env-proxy.js";
 import { startTelemetry, type UsageEventName } from "./telemetry.js";
@@ -155,6 +156,10 @@ templates and files (README, API only).
 AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): each trigger firing that would start a run
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
 none for it. A 2xx answer marks the firing sent; any other, or none in 10 s, skipped. Set both, or neither.
+
+AGENTRUN_WEBHOOK_URL with AGENTRUN_WEBHOOK_SECRET (a whsec_ secret you make): the outbound webhook is that URL, each
+message signed with that secret, in place of the one /v2/settings/webhook sets; its PUT, rotation and removal are
+refused, so neither the token nor the console changes it. Set both, or neither.
 
 The page is for one person, who signs in with a password (AGENTRUN_ACCOUNTS=0 turns this off; the token works for
 scripts and the CLI either way). With no AGENTRUN_PUBLIC_URL, listening on loopback, the first visit to the page sets the
@@ -706,6 +711,15 @@ if (process.argv[2] === "eval-template") {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(2);
   }
+  // The outbound webhook the operator sets here, as the launch hook is: half set or malformed stops here, in words that
+  // never hold the secret.
+  let envWebhook: EnvWebhook | undefined;
+  try {
+    envWebhook = webhookFromEnv({ url: process.env[WEBHOOK_URL_ENV], secret: secret(WEBHOOK_SECRET_ENV) });
+  } catch (error) {
+    console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
   // Which recipe each --harness-recipe NAME resolved to, said before the start: one AgentRun ships (resolveRecipe), and a
   // name a file here also holds refuses the start, saying both.
   if (harnessRecipesOf(values["harness-recipe"], process.env).length) {
@@ -778,7 +792,7 @@ if (process.argv[2] === "eval-template") {
       ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
-      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
+      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
@@ -839,6 +853,7 @@ if (process.argv[2] === "eval-template") {
   const source = given ? "env" : givenList ? "list" : serve.tokenMade ? "made" : "file";
   for (const line of banner({ url: serve.url, baseUrl: serve.baseUrl, data, token: serve.token, source, tokenIds: serve.tokenIds, accounts, ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(serve.launchCode ? { launchCode: serve.launchCode } : {}), ...(shareHost ? {} : { boxes: serve.boxesLine }), ...(values.listen ? { listen: values.listen } : {}), ...(publicUrl ? { publicUrl } : {}) })) console.log(line);
   if (launchHook) console.log(`Launch hook (${LAUNCH_HOOK_URL_ENV}): trigger firings go to ${hookOrigin(launchHook)}, whose host starts their runs; this server starts none for them.`);
+  if (envWebhook) console.log(`Webhook (${WEBHOOK_URL_ENV}): messages go to ${shownUrl(envWebhook.url)}, signed with ${WEBHOOK_SECRET_ENV}; /v2/settings/webhook reads it and changes nothing.`);
   // Open setup (no public address, a loopback listener): the link that sets the password. Any other start printed the
   // setup link with its code as the code was made (owner.ts).
   if (serve.setupUrl && serve.setupOpen) console.log(`Set your password: ${serve.setupUrl} (the first visit sets it)`);

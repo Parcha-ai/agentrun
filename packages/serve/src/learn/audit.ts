@@ -31,9 +31,17 @@ export const AUDITS_KEPT = 2_000;
  *  either answer is missing (a shadow that failed, parked or never ran), the grader's verdict on them could not be read
  *  (learn/promote.ts Compared.unread), or a grade contradicts itself: no evidence either way, never counted by the hold rule; the two runs' costs (null unknown). `turn`: the served run's answer the audit is
  *  of, the id of its answer row (its newest final answer when the audit began, or at the grade): a follow-up's later
- *  answer is never the one compared; absent when it had none. `skipped`: a drawn run whose cap left its shadow no
- *  allowance (less than a run's smallest cap): no shadow was started. `parked`: its shadow came to wait on a person (an
- *  approval, a question, a raise of its cap: what the served run's cap left) and ended there, so it has no answer. */
+ *  answer is never the one compared; absent when it had none. `skipped`: no shadow was started for a drawn run:
+ *  `learning_bound`, its learning's runaway bound (its cap and learningOverCapOf past it, learning-work.ts) left less
+ *  than a run's smallest cap; `no allowance`, on a row written before a run's cap stopped bounding its learning, its
+ *  cap left that little (kept as written, never written again). `parked`: its shadow came to wait on a person (an
+ *  approval, a question, a raise of its cap: what the served run's learning bound left) and ended there, so it has no
+ *  answer. */
+/** Why a drawn run's audit started no shadow (AuditRow.skipped): `learning_bound` as every row says it now, `no
+ *  allowance` as a row written before a run's cap stopped bounding its learning says it. */
+export const AUDIT_SKIPPED = ["learning_bound", "no allowance"] as const;
+export type AuditSkipped = (typeof AUDIT_SKIPPED)[number];
+
 export interface AuditRow {
   readonly run: string;
   readonly shadow_run: string | null;
@@ -45,13 +53,15 @@ export interface AuditRow {
   readonly served_cost: number | null;
   readonly shadow_cost: number | null;
   readonly turn?: string;
-  readonly skipped?: "no allowance";
+  readonly skipped?: AuditSkipped;
   readonly parked?: true;
   readonly at: string;
 }
 
 /** A shadow audit begun (runner/audit.ts startAudit), written before its shadow run is created: open until a row of
- *  source `shadow` for the same `run` is written. `turn`: the served run's answer row it audits (AuditRow.turn). */
+ *  source `shadow` for the same `run` is written. `turn`: the served run's answer row it audits (AuditRow.turn).
+ *  `epoch`: the served run's epoch as the claim whose end drew the audit held it. The run at work at that epoch has not
+ *  committed that end yet; at work at a later one, a follow-up reopened it since. None on a line written before. */
 export interface AuditStarted {
   readonly source: "started";
   readonly run: string;
@@ -60,6 +70,7 @@ export interface AuditStarted {
   readonly digest: string;
   readonly promoted_at: string | null;
   readonly turn?: string;
+  readonly epoch?: number;
   readonly at: string;
 }
 
@@ -155,14 +166,14 @@ const isLine = (value: unknown): value is LedgerLine => {
   const cost = (one: unknown) => one === null || (typeof one === "number" && Number.isFinite(one));
   const common = typeof line.run === "string" && typeof line.workflow === "string" && typeof line.digest === "string" && (line.promoted_at === null || typeof line.promoted_at === "string")
     && (line.turn === undefined || typeof line.turn === "string") && typeof line.at === "string";
-  if (line.source === "started") return common && typeof line.shadow_run === "string";
+  if (line.source === "started") return common && typeof line.shadow_run === "string" && (line.epoch === undefined || Number.isSafeInteger(line.epoch));
   return common && (line.shadow_run === null || typeof line.shadow_run === "string") && (line.source === "shadow" || line.source === "grade")
     && (line.agreed === null || typeof line.agreed === "boolean") && cost(line.served_cost) && cost(line.shadow_cost);
 };
 
 /** Why a row has no verdict, as written (AuditRow.skipped, AuditRow.parked): never one of a row with one. */
 const noVerdictOf = (line: AuditRow): Pick<AuditRow, "skipped" | "parked"> =>
-  line.agreed !== null ? {} : line.skipped === "no allowance" ? { skipped: "no allowance" } : line.parked === true ? { parked: true } : {};
+  line.agreed !== null ? {} : AUDIT_SKIPPED.includes(line.skipped as AuditSkipped) ? { skipped: line.skipped } : line.parked === true ? { parked: true } : {};
 
 /** A line's turn (AuditRow.turn), as written: none when it has none. */
 const turnOf = (line: { readonly turn?: string }): Pick<AuditRow, "turn"> => (line.turn === undefined ? {} : { turn: line.turn });
@@ -172,7 +183,7 @@ function lineOf(value: unknown): LedgerLine | undefined {
   if (!isLine(value)) return undefined;
   const { run, workflow, digest, promoted_at, at } = value;
   return value.source === "started"
-    ? { source: "started", run, shadow_run: value.shadow_run, workflow, digest, promoted_at, ...turnOf(value), at }
+    ? { source: "started", run, shadow_run: value.shadow_run, workflow, digest, promoted_at, ...turnOf(value), ...(value.epoch === undefined ? {} : { epoch: value.epoch }), at }
     : { run, shadow_run: value.shadow_run, workflow, digest, promoted_at, source: value.source, agreed: value.agreed, served_cost: value.served_cost, shadow_cost: value.shadow_cost, ...turnOf(value), ...noVerdictOf(value), at };
 }
 

@@ -19,6 +19,7 @@ import { mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
+import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
@@ -67,6 +68,7 @@ import {
 	marked,
 	type NetworkPolicy,
 	type NetworkSpec,
+	type PortOpen,
 	type Refusal,
 	type ReleaseContext,
 	type ReleaseHow,
@@ -97,6 +99,7 @@ import {
 	INSTALL_REFUSED,
 	installerOf,
 	NOT_HELD,
+	portCommands,
 	READY_DONE,
 	START_REFUSED,
 } from "./scripts.js";
@@ -494,6 +497,7 @@ interface Made extends DaemonRead {
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
+type Port = (ref: ComputerRef, port: number, context?: CallContext) => Promise<Result<PortOpen>>;
 
 /** One connection held by leases (shared): closed once every lease is closed, or by its own close. */
 type Shared = { lease(): ComputerConnection; close(): Promise<void> };
@@ -509,6 +513,7 @@ export class HostedProvider implements ComputerProvider {
 	/** The vendor's machines, for the live sweep (conformance/sweep.ts); nothing else reaches past the provider to them. */
 	readonly host: MachineHost;
 	readonly extend?: Extend;
+	readonly port?: Port;
 	/** The host's descriptor's configuration of this provider's kind: its groups and GPUs. */
 	readonly #configuration: KindCapabilities;
 	readonly #label: string;
@@ -645,6 +650,9 @@ export class HostedProvider implements ComputerProvider {
 		if (host.facts.labels?.runServerInName) this.listForBulkRecovery = (filter, { signal } = {}) => this.#list({}, signal, filter);
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
+		// A port where the vendor has a tunnel with a guard, as its descriptor declares: the two agree, or nothing is made.
+		if ((host.descriptor.ports !== undefined) !== (typeof host.port === "function")) throw new Error(`${label}'s descriptor ${host.descriptor.ports === undefined ? "declares no ports, and its host opens them" : "declares ports, and its host opens none"}: the two agree`);
+		if (host.port) this.port = (ref, port, context) => this.#port(ref, port, context?.signal);
 		const { bake = {} } = options;
 		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix, sweepAfterMs }, not ${JSON.stringify(bake)}`);
 		const prefix = bake === false ? undefined : (bake.prefix ?? "agentrun-seed");
@@ -1414,6 +1422,43 @@ export class HostedProvider implements ComputerProvider {
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
 		const baked = await this.#bake(key, image, read);
 		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
+	}
+
+	/**
+	 * The provider contract's buildImage: the host's (MachineHost.buildImage) under the spec's digest's name
+	 * (builtImageName), within BAKE_BUILD_MS; its progress said on onProgress. unsupported where the host builds none, or
+	 * where its machines dial this server: a built image holds no agentrun-dial, so its machine would never dial.
+	 */
+	async buildImage(image: ImageSpec, { signal, onProgress }: CallContext & { onProgress?: (words: string) => void } = {}): Promise<Result<string>> {
+		const build = this.host.buildImage;
+		const refused = this.buildRefusal();
+		if (build === undefined || refused !== undefined) return this.#fail("unsupported", refused ?? `${this.#label} builds no image from a spec`);
+		const issues = imageSpecIssues(image, "image");
+		if (issues.length > 0) return this.#fail("invalid", issues.map(({ message }) => message).join("; "));
+		const name = builtImageName(image);
+		const say = (words: string) => {
+			try {
+				onProgress?.(words);
+			} catch {
+				// A listener that throws is no failure of the build's.
+			}
+		};
+		return this.#call(`the build of the image ${name} (FROM ${image.from})`, (ctx) => build.call(this.host, image, name, say, ctx), BAKE_BUILD_MS, signal);
+	}
+
+	/** The provider contract's buildRefusal: none where the host builds and its machines are exec'd; a machine that dials
+	 *  this server takes the box image's agentrun-dial, which an image built from a spec lacks. */
+	buildRefusal(): string | undefined {
+		if (this.host.buildImage === undefined) return `${this.#label} builds no image from a spec`;
+		if (this.host.facts.connect === "dial") return `${this.#label} computers here dial this server, which takes the box image's agentrun-dial: an image built from a spec has none, so it builds on connect exec alone`;
+		return undefined;
+	}
+
+	/** The provider contract's hasImage: the host's (MachineHost.hasImage), within requestMs; unsupported where it has none. */
+	async hasImage(image: string, { signal }: CallContext = {}): Promise<Result<boolean>> {
+		const has = this.host.hasImage;
+		if (has === undefined) return this.#fail("unsupported", `${this.#label} can't say whether it holds an image`);
+		return this.#call(`the read of the image ${image}`, (ctx) => has.call(this.host, image, ctx), this.#timeouts.requestMs, signal);
 	}
 
 	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */
@@ -2856,6 +2901,47 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			await opened.value.close();
 		}
+	}
+
+	/**
+	 * A port of the computer's programs, opened through the vendor's tunnel (ComputerProvider.port). The programs run in a
+	 * network of their own (init --own-network) and the tunnel ends in the machine's, so two relays carry the port across
+	 * (computerd port-in and port-out, daemon/internal/portrelay): port-in through the daemon (process.start, as the
+	 * computer's user, in the programs' network), then port-out as root through the vendor's exec, which waits for
+	 * port-in and leaves its relay listening on the port; then the vendor's tunnel to it (MachineHost.port). Each step is
+	 * idempotent, so a port opened again answers its tunnel again. A port something else in the machine listens on (the
+	 * vendor's own service) is refused: only the relay is ever handed a tunnel. A machine that dials this server takes no
+	 * root command, so it opens none. The relays and the tunnel end with the machine.
+	 */
+	async #port(ref: ComputerRef, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
+		const problem = this.#refProblem(ref);
+		if (problem) return this.#fail("invalid", problem);
+		if (!isWhole(port) || port < 1 || port > 65_535) return this.#fail("invalid", `port is a whole number from 1 to 65535, not ${show(port)}`);
+		if (this.#dialing) return this.#fail("unsupported", `${ref.name} dials this server, so no root command reaches it, and no port of it is carried out to ${this.#label}'s tunnel`);
+		const found = await this.#own(ref, signal);
+		if (!found.ok) return found;
+		if (found.value.state !== "running") return this.#fail("refused", `${ref.name} is ${found.value.state}, not running`);
+		const opened = await this.#open(ref, signal);
+		if (!opened.ok) return this.#fail(opened.error.code, `the daemon in ${ref.name} was not reached to open port ${port}: ${opened.error.message}`);
+		let relays: ReturnType<typeof portCommands>;
+		try {
+			// port-in runs as the daemon's user, which a host that takes a spec's user makes the spec's: port-out is told the
+			// uid the daemon's own probe reads, never this provider's default, and never root's.
+			const read = await this.#probe(opened.value, ref.name, signal, []);
+			if (!read.ok) return this.#fail(read.error.code, `the user port ${port}'s relay in ${ref.name} runs as was not read: ${read.error.message}`);
+			if (read.value.uid === 0) return this.#fail("refused", `the daemon in ${ref.name} reads back as root, so no port of it is carried out`);
+			relays = portCommands(port, String(read.value.uid));
+			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
+			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);
+		} finally {
+			await opened.value.close();
+		}
+		const out = await runToExit(this.host, ref.id, relays.out, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `port ${port}'s relay out of ${ref.name}` });
+		if (!out.ok) return out;
+		if (out.value.exitCode !== 0) return this.#fail("refused", `port ${port} of ${ref.name} was not carried out to ${this.#label}'s tunnel (exit ${out.value.exitCode}): ${(out.value.stderr.trim() || out.value.stdout.trim()).slice(-500) || "it said nothing"}`);
+		const open = this.host.port!.bind(this.host);
+		const tunnel = await this.#call(`${this.#label}'s tunnel to port ${port} of ${ref.name}`, (ctx) => open(ref.id, port, ctx), this.#timeouts.requestMs, signal);
+		return tunnel.ok ? tunnel : this.#fail(tunnel.error.code, `${this.#label} gave no tunnel to port ${port} of ${ref.name}: ${tunnel.error.message}`);
 	}
 
 	/**

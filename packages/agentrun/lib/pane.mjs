@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
+import { basename } from "node:path";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
@@ -70,6 +71,14 @@ export function agentIdOf(repo, taken) {
     const id = n === 1 ? stem : `${stem}-${n}`;
     if (!taken.has(id)) return id;
   }
+}
+
+/** A pane run's title when --task names none: the TUI's name and where it was started, the GitHub repo of the
+ *  checkout's origin (owner/name), else the folder's name ("Codex · acme/widget", "pi · notes"); "<TUI> session" where
+ *  neither is known. Read from this machine alone: the run's record names it, and its session is never told it. */
+export function paneTitle(label, env, cwd = process.cwd()) {
+  const where = githubRepo(originOf(env)) ?? basename(cwd);
+  return where ? `${label} · ${where}` : `${label} session`;
 }
 
 /** The address of the origin of the checkout this command runs in, or undefined (no checkout, no origin, no git). */
@@ -251,8 +260,8 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
- *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting) is
- *  waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
+ *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
+ *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
 export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended }) {
   const base = new URL(target.base);
@@ -276,6 +285,11 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
       read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
     } catch (error) {
       if (!patient) throw error;
+      if (said !== "unreachable") say((said = "unreachable"));
+      continue;
+    }
+    // 502 and 504: the gateway in front of the server could not reach it (a redeploy), as a server it cannot reach.
+    if (patient && (read.refused?.status === 502 || read.refused?.status === 504)) {
       if (said !== "unreachable") say((said = "unreachable"));
       continue;
     }

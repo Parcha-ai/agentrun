@@ -110,17 +110,14 @@ test("a run stopped during its compile turn (an earlier claim asked it) keeps th
   assert.deepEqual(runCostOf(0.01, end), { cost_usd: 0.002, learning_usd: null, total_usd: null });
 });
 
-test("a cancelled run is dropped in the server's words; a run its cap stopped, or whose spend is unknown under a cap, asks no compile turn", async () => {
+test("a cancelled run is dropped in the server's words; a run its cap stopped, or whose spend is unknown under a cap, is still asked its compile turn", async () => {
   const cancelled = hookWith({ facts: { cancelled: true }, compile: NEW });
   assert.deepEqual(await cancelled.hook(cancelled.input()), { also: [dropped("cancelled", said.stopped(STOPPED.cancelled))] });
-  for (const [facts, reason, detail] of [
-    [{ capReached: true }, "no_budget", said.noBudget],
-    [{ capUsd: 1, costUsd: null, spentUsd: null }, "unknown_cost", said.unknownCost],
-  ]) {
+  for (const facts of [{ capReached: true }, { capUsd: 1, costUsd: null, spentUsd: null }]) {
     const { hook, input, calls } = hookWith({ facts, compile: NEW });
     const rows = await hook(input());
-    assert.deepEqual([kept(rows).state, kept(rows).reason, kept(rows).detail], ["dropped", reason, detail], reason);
-    assert.deepEqual(calls.asked, [], `${reason}: no compile turn asked`);
+    assert.deepEqual([kept(rows).state, kept(rows).reason], ["merged", null], JSON.stringify(facts));
+    assert.equal(calls.asked.length, 1, `${JSON.stringify(facts)}: the cap bounds the job, not its learning`);
   }
 });
 
@@ -260,10 +257,11 @@ test("a revision is checked against the commit its text was read at, kept with i
   assert.deepEqual([end.state, end.answered_at, end.job_cost_usd, end.look_back_usd], ["merged", "2026-11-09T04:00:00.000Z", 0.002, 0.008], "the job's figures are the earlier ask's; what it spent since is learning's");
 });
 
-test("a compile ask the cap refused keeps nothing, saying so; a turn that failed or timed out is recorded as an attempt and drops as failed, never as a refused draft", async () => {
+test("a compile ask refused at learning's bound keeps nothing, saying so; a turn that failed or timed out is recorded as an attempt and drops as failed, never as a refused draft", async () => {
   const capped = hookWith({ compile: NEW, answers: [{ failed: { code: "run-failed", message: "spend_cap_reached ($1.00): the cap is reached" } }] });
   const end = kept(await capped.hook(capped.input()));
-  assert.deepEqual([end.state, end.reason, end.detail], ["dropped", "no_budget", said.noBudget]);
+  assert.deepEqual([end.state, end.reason, end.compiled?.stopped], ["dropped", "learning_bound", "learning_bound"], JSON.stringify(end));
+  assert.equal(end.detail, said.learningBound("the cap is reached"));
   for (const answer of [{ timedOut: true }, { failed: { code: "run-failed", message: "the model refused" } }]) {
     const { hook, input, calls } = hookWith({ compile: NEW, answers: [answer] });
     const out = kept(await hook(input()));
@@ -305,7 +303,7 @@ test("a later round's rows carry its round", async () => {
 
 // What became of the compile (learning.ts LearningCompile) is kept on the row the step closes with, once its end could ask
 // one: a run whose learning_usd is $0 still says whether a compile was asked, refused, failed its checks or errored.
-test("what became of the compile: kept (the revision), kept nothing (how many drafts, the first error), refused before or by the cap", async () => {
+test("what became of the compile: kept (the revision), kept nothing (how many drafts, the first error), kept past a spent or unknown cap, refused at learning's bound", async () => {
   const keptOne = hookWith({ compile: NEW });
   assert.deepEqual(kept(await keptOne.hook(keptOne.input())).compile, { outcome: "kept", workflow: "answer", digest: "d1" });
 
@@ -317,20 +315,25 @@ test("what became of the compile: kept (the revision), kept nothing (how many dr
   const oneThenGone = hookWith({ compile: NEW, answers: [{ ended: true, answer: BLOCK }, { timedOut: true }], checks: [{ errors }] });
   assert.deepEqual(kept(await oneThenGone.hook(oneThenGone.input())).compile, { outcome: "kept_nothing", drafts: 1, first_error: errors[0] });
 
-  for (const [facts, reason] of [[{ capReached: true }, "no_budget"], [{ capUsd: 1, costUsd: null, spentUsd: null }, "unknown_cost"]]) {
+  // The cap bounds the job, not its learning: a run that spent its whole cap, or whose spend under it is unknown, is
+  // asked its compile and keeps it, never refused for the cap (no_budget and unknown_cost read on old rows only).
+  for (const facts of [{ capReached: true, capUsd: 1, spentUsd: 1 }, { capUsd: 1, costUsd: null, spentUsd: null }]) {
     const { hook, input } = hookWith({ facts, compile: NEW });
-    assert.deepEqual(kept(await hook(input())).compile, { outcome: "refused", reason }, reason);
+    assert.deepEqual(kept(await hook(input())).compile, { outcome: "kept", workflow: "answer", digest: "d1" }, JSON.stringify(facts));
   }
-  const capped = hookWith({ compile: NEW, answers: [{ failed: { code: "run-failed", message: "spend_cap_reached ($1.00): the cap is reached" } }] });
-  assert.deepEqual(kept(await capped.hook(capped.input())).compile, { outcome: "refused", reason: "no_budget" });
-  // The cap's refusal beside a correction that still merges.
-  const cappedBeside = hookWith({ compile: NEW, words: ["Keep it short."], answers: [{ failed: { code: "run-failed", message: "spend_cap_reached ($1.00): the cap is reached" } }] });
+  // A request refused at learning's runaway bound: refused, `learning_bound`, never errored and never missing.
+  const bound = { failed: { code: "run-failed", message: "spend_cap_reached: The run cost $2.50, past learning's safety bound of $2.01: its cap of $0.01 and $2 past it." } };
+  const capped = hookWith({ compile: NEW, answers: [bound] });
+  const alone = kept(await capped.hook(capped.input()));
+  assert.deepEqual([alone.state, alone.reason, alone.compile], ["dropped", "learning_bound", { outcome: "refused", reason: "learning_bound" }]);
+  // The bound's refusal beside a correction that still merges.
+  const cappedBeside = hookWith({ compile: NEW, words: ["Keep it short."], answers: [bound] });
   const beside = kept(await cappedBeside.hook(cappedBeside.input()));
-  assert.deepEqual([beside.state, beside.compile], ["merged", { outcome: "refused", reason: "no_budget" }]);
+  assert.deepEqual([beside.state, beside.compiled?.stopped, beside.compile], ["merged", "learning_bound", { outcome: "refused", reason: "learning_bound" }]);
 });
 
 test("what became of the compile when its facts asked none: their reason (not due, refused), or not_due with none; a run with no compile facts keeps none", async () => {
-  for (const why of [{ outcome: "not_due", reason: "runs", runs: 3, compile_after: 20 }, { outcome: "not_due", reason: "no_caller" }, { outcome: "refused", reason: "secret_in_prompt" }, { outcome: "refused", reason: "hook_withheld" }, { outcome: "refused", reason: "safety_bound" }]) {
+  for (const why of [{ outcome: "not_due", reason: "runs", runs: 3, compile_after: 20 }, { outcome: "not_due", reason: "no_caller" }, { outcome: "refused", reason: "secret_in_prompt" }, { outcome: "refused", reason: "hook_withheld" }]) {
     const { hook, input, calls } = hookWith({ compile: ({ skipped }) => (skipped(why), undefined) });
     const end = kept(await hook(input()));
     assert.deepEqual([end.state, end.reason, end.compile], ["dropped", "empty", why], JSON.stringify(why));

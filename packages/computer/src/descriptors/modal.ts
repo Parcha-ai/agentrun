@@ -30,7 +30,10 @@ export const MODAL_GPU: Readonly<GpuCapability> = Object.freeze({
 	fence: "userns-netns",
 });
 
-const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } } };
+// With no size asked its create sizes the computer at serve's box size, 2 CPUs and 4 GiB (modal.ts create:
+// `req.cpus ?? DEFAULT_CPUS`, `req.memoryMb ?? DEFAULT_MEMORY_MB`, drift.ts; route-size.test.mjs holds the two
+// equal): that is its default. A descriptor imports no adapter module, so the numbers are written here.
+const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } }, default: { name: "default", cpus: 2, memoryGb: 4 } };
 
 export const MODAL = defineProvider({
 	id: "modal",
@@ -67,7 +70,12 @@ export const MODAL = defineProvider({
 		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU },
 		{ ...LINUX_DESKTOP, isolation: "vm", options: { kind: "desktop", connect: "dial" } },
 	],
-	// No default image: every computer starts from the box image its prepareImage() answers.
+	// No default image: every computer starts from the box image its prepareImage() answers, unless its caller names one
+	// (a registry ref Modal pulls, or an image Modal holds by its id) or a spec its image builder builds (modal.ts
+	// buildImage: FROM the ref, the env, each step), whose im- id a later create starts from.
 	prepareImage: true,
+	// A port through a Modal connect token (modal.ts port), sent as a bearer; a computer whose network is none has none.
+	ports: "provider_token",
+	images: { names: "a public registry image for linux/amd64 (python:3.12-slim), or an image Modal holds by its id (im-...)", builds: true },
 	load: () => import("../modal.js"),
 });

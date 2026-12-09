@@ -102,6 +102,9 @@ const AGY_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
  *  without the jail then, saying so (pty-pane.ts ptyIsolation), with the same scrubbed environment. */
 export const AGY_UNJAILED = "agy's language server listens on loopback, and the pane jail takes no listening socket";
 
+/** Why agy's network stays open: the network-only jail takes no listening socket either. */
+export const AGY_NETWORK_OPEN = "it listens, and the network-only jail takes no listening socket either";
+
 /** What the pane's jail would let agy reach (its install, the system's programs and libraries, node, the sandbox
  *  shell's program (claudeBinOf) and its script's folder; its home and its working directory to write; the pane's MCP
  *  server's port), and why it runs without it (AGY_UNJAILED). Its version answers with no /proc, so it never asks for it. */
@@ -111,6 +114,7 @@ export function agyJailed(opts: Pick<AgyAttachOptions, "binary" | "home" | "cwd"
     path: opts.path ?? "/usr/bin:/bin",
     read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
     unjailed: AGY_UNJAILED,
+    networkOpen: AGY_NETWORK_OPEN,
     write: [opts.home, opts.cwd],
     ...(opts.mcp ? { connect: [portOf(opts.mcp.url)] } : {}),
   };

@@ -178,7 +178,7 @@ async function messagesGateway(t) {
 }
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
-async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code.", env = {} } = {}) {
+async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code.", env = {}, launched = {} } = {}) {
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -191,7 +191,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp,
   await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
   // The run's resolved tool plane, as the server lays it at launch: its web tools on keyless Firecrawl (a fake of it here).
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
-  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane };
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane, ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
 
   const gateway = api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t);
@@ -591,6 +591,53 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
   }, `the requests booked: ${said()}`);
   assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
 });
+
+/** OpenRouter, as a pane's translated route reaches it for particle-ai/particle-1 (Chat Completions): every request
+ *  answered with a few words and its usage, 4000 tokens in and 300 out, and `stated` beside them (OpenRouter's usage
+ *  accounting: `cost`, `is_byok`), or nothing more. Each request's model is kept in `asked`. */
+function openRouterAnswering(stated) {
+  const asked = [];
+  const fetch = async (_url, init) => {
+    asked.push(JSON.parse(String(init.body)).model);
+    const chunks = [
+      { id: "gen-1", model: "particle-ai/particle-1", choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }] },
+      { id: "gen-1", model: "particle-ai/particle-1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "particle-ai/particle-1", choices: [], usage: { prompt_tokens: 4000, completion_tokens: 300, total_tokens: 4300, ...stated } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  return { asked, fetch };
+}
+
+for (const [stated, usd, basis, why] of [
+  [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
+  // serve's price for it, Particle's list price (local-models.ts PRICE_OVERRIDES), never OpenRouter's promotional one.
+  [{}, (4000 * 0.25 + 300 * 1) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
+]) {
+  test(`a pi pane on OpenRouter's particle-1, through the translated route, books each request at what OpenRouter says it charged: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+    const { routeOf } = await import("../dist/runner/model-route.js");
+    const { viewOverStore } = await import("../dist/store-view.js");
+    const openRouter = openRouterAnswering(stated);
+    const route = await routeOf("openrouter/particle-ai/particle-1", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter.fetch);
+    const { server, logged, entries } = await piPaneRun(t, { launched: { maxCostUsd: 2 }, hosted: { routeOf: async () => route } });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+    const client = await rpcClient(t, handover);
+    await client.send({ type: "prompt", message: "Say done." });
+    await until(() => client.seen.find((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+    assert.deepEqual(openRouter.asked, ["particle-ai/particle-1"], said());
+    const turns = await until(async () => {
+      const now = (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+      return now.length >= 1 ? now : undefined;
+    }, `the request booked: ${said()}`);
+    assert.equal(turns.length, 1, JSON.stringify(turns));
+    assert.equal(turns[0].bookedUsd ?? turns[0].usd, usd, `booked at ${usd}: ${JSON.stringify(turns[0])}`);
+    const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.equal(cost.usd, usd, JSON.stringify(cost));
+    assert.equal(cost.basis, basis, JSON.stringify(cost));
+  });
+}
 
 test("an output file is read once the process writing it has closed it: held open, nothing resolves; closed, it does; still open past the bound, the wait says so", { skip: process.platform !== "linux" && "reads /proc", timeout: 30_000 }, async (t) => {
   const dir = scratch(t, "held");

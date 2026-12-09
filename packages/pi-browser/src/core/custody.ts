@@ -25,7 +25,14 @@ export async function closeDriver(driver: BrowserDriver): Promise<void> {
   await settledWithin(driver.close(), DRIVER_CLOSE_MS);
 }
 export type DriverOptions = { batchTimeoutMs: number };
-export type DriverFactory<D extends BrowserDriver = BrowserDriver> = (target: AttachTarget, signal?: AbortSignal, options?: DriverOptions) => Promise<D>;
+export interface DriverFactory<D extends BrowserDriver = BrowserDriver> {
+  (target: AttachTarget, signal?: AbortSignal, options?: DriverOptions): Promise<D>;
+  /** Its drivers run no code, and take scroll, wait and back beside the other actions. The factory says it of itself, and
+   *  `run`'s schema, the tool text and the prompt section follow from it. */
+  readonly actionsOnly?: true;
+}
+/** What a driver factory says of its drivers: the one mark the model-facing text reads. */
+export type DriverMark = Pick<DriverFactory, "actionsOnly">;
 
 export class BrowserFailureError extends Error {
   override name = "BrowserFailureError";

@@ -29,9 +29,12 @@ export function learningOf(env: NodeJS.ProcessEnv, given?: string): LearningMode
 /** Where a run's learning stands (its `learning`, runs.ts): `seeded` once it starts from what its agent learned,
  *  `reflecting` while its end-of-run step runs (its compile turn, its owner's correction), `merged` once what it learned
  *  is on main, or `dropped` with a reason from the closed list. A learning fault never refuses a run: it starts with
- *  nothing learned, `seed_failed`. */
+ *  nothing learned, `seed_failed`. `learning_bound`: its compile turn was refused at learning's runaway bound
+ *  (learning-work.ts learningCeilingOf), its model key or its free-request limit, never at its cap, which bounds the
+ *  agent's work and not its learning. `no_budget` and `unknown_cost` are read on runs that ended before that (their cap,
+ *  or a spend under it unknown, stopped their compile turn) and written no more. */
 export const LEARNING_STATES = ["seeded", "reflecting", "merged", "dropped"] as const;
-export const LEARNING_REASONS = ["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] as const;
+export const LEARNING_REASONS = ["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] as const;
 /** A run's own `learning` on its start (POST /agents/{agent_id}/runs): it starts from what its agent learned, as a run that
  *  learns does, and keeps nothing (no compile, no correction, at any end), so runs of one agent read one learned state
  *  however many run at once. Its learning ends `dropped`, reason `use`. */
@@ -67,11 +70,12 @@ export type Learning = {
   /** What the checks refused of a compiled draft that never passed: never silent, on the run's learning and its API. */
   draft_errors?: string[];
 };
-/** Why a compile was refused before it asked a model: `no_budget`, the run's cap was reached (before the turn, or by
- *  its first ask); `unknown_cost`, its spend under its cap is unknown; `secret_in_prompt`, its prompt held a secret;
- *  `hook_withheld`, the launch hook's host did not keep the held workflow's text a revise would show; `safety_bound`, a
- *  bound on learning's own work stopped it (kept for that bound's writer: nothing here writes it yet). */
-export const COMPILE_REFUSED = ["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"] as const;
+/** Why a compile kept nothing for a refusal: `learning_bound`, a request of its turn was refused at learning's runaway
+ *  bound for the run (its cap and learning-work.ts learningOverCapOf past it), by the run's model key, or at its
+ *  free-request limit; `secret_in_prompt`, its prompt held a secret; `hook_withheld`, the launch hook's host did not keep
+ *  the held workflow's text a revise would show. `no_budget` (the run's cap reached) and `unknown_cost` (its spend under
+ *  its cap unknown) read on rows written before the cap stopped bounding a run's learning: none is written now. */
+export const COMPILE_REFUSED = ["learning_bound", "no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"] as const;
 export type CompileRefused = (typeof COMPILE_REFUSED)[number];
 /** Why no compile was due: `runs`, fewer of the caller's own completed runs than its threshold (`runs` of
  *  `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not
@@ -112,8 +116,9 @@ export function compileKept(value: unknown): LearningCompile | undefined {
   }
 }
 /** A compile turn's record (learn/compile.ts CompiledRecord): `digest`, the kept draft's; `promoted`, read from the agent's
- *  promotion records when the run's learning is read, absent while undecided. */
-export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean };
+ *  promotion records when the run's learning is read, absent while undecided. `stopped`: `learning_bound`, refused at
+ *  learning's runaway bound (learn/compile.ts CompiledRecord). */
+export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean; stopped?: "learning_bound" };
 /** A workflow draft a merge added or changed. */
 export type LearnedFile = { file: string; name: string; pending?: true };
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -190,7 +190,7 @@ test('the report: what is listed keeps the issue open, a check not configured is
 test('the issue: opened or rewritten while anything is listed or a check failed, closed only when every check passes with nothing listed', () => {
   const runUrl = 'https://github.com/o/r/actions/runs/1';
   assert.deepEqual(issuePlan({ behind: false, text: 't', runUrl }), { action: 'none' });
-  assert.deepEqual(issuePlan({ behind: false, text: 't', open: 7, runUrl }), { action: 'close', number: 7, body: `The weekly fal model check ([run](${runUrl})) finds serve's fal table current with fal's catalog.` });
+  assert.deepEqual(issuePlan({ behind: false, text: 't', open: 7, runUrl }), { action: 'close', number: 7, body: `The daily fal model check ([run](${runUrl})) finds serve's fal table current with fal's catalog.` });
   const opened = issuePlan({ behind: true, text: 'the list', runUrl });
   assert.equal(opened.action, 'open');
   assert.match(opened.body, /A change to the table's prices, units or rates is a money change/);
@@ -271,4 +271,30 @@ test('the report names an unpriced endpoint as unpriced, and counts the unpriced
   assert.equal(behind, true);
   assert.match(text, /- `fal-ai\/a`: unpriced: fal's pricing API does not know it \(404 for it alone\)\./);
   assert.match(text, /1 of them are unpriced: fal's pricing API does not know them \(404 for each alone\)\./);
+});
+
+test('per-second models with a length rule from fal\'s OpenAPI are counted, and a new one is not listed as new', async () => {
+  const { falLengthRuleOf } = await import('../packages/serve/dist/fal-length-rule.js');
+  const { readFileSync } = await import('node:fs');
+  const docs = JSON.parse(readFileSync(new URL('../packages/serve/test/fixtures/fal-openapi.json', import.meta.url), 'utf8'));
+  const read = async (id) => { if (!Object.hasOwn(docs, id)) throw new Error('404'); return docs[id]; };
+  const ids = ['kling/v4/flash/text-to-video', 'kling/v4/text-to-video', 'fal-ai/not-recorded'];
+  const readings = await lengthRules(ids, { read, ruleOf: falLengthRuleOf });
+  assert.deepEqual(Object.fromEntries(readings), { 'kling/v4/flash/text-to-video': 'derived', 'kling/v4/text-to-video': 'refused', 'fal-ai/not-recorded': 'unread' });
+  // Past the deadline, nothing more is read: each left is unread.
+  let at = 0;
+  const late = await lengthRules(ids, { read: async (id) => { at += 10; return read(id); }, ruleOf: falLengthRuleOf, now: () => at, deadlineMs: 5, concurrency: 1 });
+  assert.deepEqual([...late.values()], ['derived', 'unread', 'unread']);
+
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: ['fal-ai/flux-3/pro', 'kling/v4/flash/text-to-video'], offer: [] };
+  const { diff: kept, lengths } = withLengths(diff, ids, readings);
+  assert.deepEqual(kept.fresh, ['fal-ai/flux-3/pro']);
+  assert.deepEqual(lengths, { perSecond: 3, derived: 1, refused: 1, unread: 1, freshDerived: 1 });
+  const { text } = report({ table: TABLE, diff: { ...kept, offer: [{ id: 'x' }] }, readAt: 'x', shape: [], priced: 0, lengths });
+  assert.match(text, /1 image, video or audio models: `fal-ai\/flux-3\/pro`\.\n1 more, priced per second, are not listed: fal's OpenAPI gives each a length rule serve prices it by\./);
+  assert.match(text, /fal prices 3 of them per second: 1 have a length rule from fal's OpenAPI, so a job is priced at the duration it names; 1 have none and are refused under a cap; 1 could not be read\./);
+  // Every new model priced per second with a rule: nothing new is listed, and nothing keeps the issue open for it.
+  const quiet = withLengths({ ...diff, fresh: ['kling/v4/flash/text-to-video'] }, [], readings);
+  const current = report({ table: TABLE, diff: { ...quiet.diff, retired: [], offer: [] }, readAt: 'x', shape: [], lengths: quiet.lengths });
+  assert.equal(current.behind, false);
 });
