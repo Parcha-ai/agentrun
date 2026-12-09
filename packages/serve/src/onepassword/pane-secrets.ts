@@ -61,14 +61,23 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     async prime() {
       try {
         const grants = await readGrants(deps.settings);
-        const granted = grantedTo(grants, deps.agentId);
+        const own = grantedTo(grants, deps.agentId);
         // Seeing other agents' workspaces, every other grant too (another agent's, or one this agent's own grant of the
         // name shadows), under `NAME (agent <id>)`: two grants of one name are both read, and this agent's keep their names.
-        if (deps.seesOtherAgents) for (const grant of grants) if (granted.get(grant.name) !== grant.reference) granted.set(`${grant.name} (agent ${grant.agent})`, grant.reference);
-        if (!granted.size) return { held: [], unread: [] };
-        const got = await resolveSlots(Object.fromEntries(granted), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
-        for (const value of Object.values(got.values)) held.add(value);
-        return { held: Object.keys(got.values).sort(), unread: Object.keys(got.refused).sort() };
+        const others = new Map<string, string>();
+        if (deps.seesOtherAgents) for (const grant of grants) if (own.get(grant.name) !== grant.reference) others.set(`${grant.name} (agent ${grant.agent})`, grant.reference);
+        const heldNames: string[] = [];
+        const unread: string[] = [];
+        // This agent's own first, carried as soon as they are read: another agent's slow read never holds them back past
+        // the pane's start (pane-loop.ts PRIME_MS).
+        for (const slots of [own, others]) {
+          if (!slots.size) continue;
+          const got = await resolveSlots(Object.fromEntries(slots), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
+          for (const value of Object.values(got.values)) held.add(value);
+          heldNames.push(...Object.keys(got.values));
+          unread.push(...Object.keys(got.refused));
+        }
+        return { held: heldNames.sort(), unread: unread.sort() };
       } catch {
         return { held: [], unread: ["(the grants could not be read)"] };
       }

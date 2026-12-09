@@ -238,7 +238,8 @@ test("a key not granted, one 1Password refuses, a malformed use, or a pane with 
 
 test("a pane that reads other agents' workspaces (a workspace disk's /ws) cuts every agent's granted value from its views, and still gives its commands this agent's alone", async (t) => {
   const grants = [...GRANTS, { agent: "someone-else", name: "GH_TOKEN", reference: "op://Shared/Sentry/credential" }];
-  const { fx, secrets, carried, audit } = await paneKeys(t, grants, [], { seesOtherAgents: true });
+  const events = [];
+  const { fx, secrets, carried, audit } = await paneKeys(t, grants, events, { seesOtherAgents: true });
   const { sh, root } = await bridged(t, secrets);
   // What another agent's command saved in its own workspace, which this pane reads at /ws.
   writeFileSync(join(root, "other.env"), `SHARED=${fx.values.shared}\n`);
@@ -247,6 +248,9 @@ test("a pane that reads other agents' workspaces (a workspace disk's /ws) cuts e
   // named, as this agent's own are.
   assert.deepEqual(primed, { held: ["GH_TOKEN", "GH_TOKEN (agent someone-else)", "LINEAR_API_KEY"], unread: ["OPS_KEY (agent someone-else)"] });
   assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear, fx.values.shared].sort());
+  // This agent's own values are carried on their own, before any other agent's is read: a slow read of another agent's
+  // never holds this agent's masks back past the pane's start.
+  assert.deepEqual(events.map((e) => [...e.carried].sort()), [[fx.values.github, fx.values.envLinear].sort(), [fx.values.shared]]);
   assert.deepEqual(audit, [], "no command was given one: nothing on the timeline");
   const read = await sh("cat other.env");
   assert.equal(read.out, `SHARED=${"*".repeat(fx.values.shared.length)}\n`);
