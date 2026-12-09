@@ -81,9 +81,11 @@ ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
                     with --faux only: the fetch Parallel's decisions and web tools send through, from MODULE's default
                     export (a fake Parallel API), so none reaches Parallel. Its key (PARALLEL_API_KEY) goes to the fake alone
   --faux-openrouter MODULE
-                    with --faux only: the fetch OpenRouter's decision models send through, from MODULE's default export
-                    (@parcha/agentrun-decisions/testing/faux-system-one is one), so none reaches OpenRouter, its
-                    catalog read and an apply's price check included. Its key (OPENROUTER_API_KEY) goes to the fake alone
+                    with --faux only: the fetch OpenRouter's decision models send through, from MODULE's default export,
+                    so none reaches OpenRouter, its catalog read and an apply's price check included. MODULE is a file
+                    path; for the packaged fake, a file holding
+                    export { default } from "@parcha/agentrun-decisions/testing/faux-system-one";
+                    Its key (OPENROUTER_API_KEY) goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
