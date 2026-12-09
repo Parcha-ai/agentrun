@@ -14,13 +14,11 @@ import { freePort } from "./fixtures/ports.mjs";
 import { agent, answerFlow, flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
 
 const KEY = "not-a-secret-gateway";
-/** An id no catalog lists in any form, and the one the catalog lists flipped (gpt-6.1-sol: $2 in, $10 out, $2.50 a cache
- *  write). The faux gateway reports no cache writes, so each answer's uncached input is booked at the cache-write rate, as
- *  the gateway bills it (model.ts gatewayBilledCost). */
+/** An id no catalog lists in any form, and the one the catalog lists flipped (gpt-6.1-sol: $2 in, $10 out). */
 const NO_PRICE = "house-model-x";
 const PRICED = "gpt-6-1-sol";
 const USAGE = { input: 1000, output: 100 };
-const PRICED_EACH = (USAGE.input * 2.5 + USAGE.output * 10) / 1e6;
+const PRICED_EACH = (USAGE.input * 2 + USAGE.output * 10) / 1e6;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN", "AGENTRUN_OPENCODE_STANDIN", "AGENTRUN_SERVE_OPENCODE_STANDIN"];
 const CODEX_STAND_IN_FILE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
 const CODEX_STAND_IN = { AGENTRUN_CODEX_STANDIN: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [CODEX_STAND_IN_FILE], env: { FAKE_CODEX_MODEL: "remote" } }) };

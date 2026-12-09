@@ -54,13 +54,12 @@ test("on OpenAI's key and OpenRouter's, gpt-6.2-sol and gpt-6.2-astra take GPT-6
 // route's price) and held (the kernel cap's pricingOf on the route's cap model) at the tier's rates; one under it, at the
 // base rates. The "past" request's fresh input alone (230k) is under the threshold: its cache reads take it over.
 // USD, by hand from PRICES: booked = input, output and cache reads each at its rate; held = the whole input uncached at the
-// dearer of input and cache write, and the output. On the gateway an answer that reports no cache writes is billed its
-// uncached input at the cache-write rate (model.ts gatewayBilledCost): `gateway` is what it books there.
+// dearer of input and cache write, and the output.
 const UNDER = { input: 200_000, output: 10_000, cacheRead: 50_000, cacheWrite: 0 };
 const PAST = { input: 230_000, output: 10_000, cacheRead: 50_000, cacheWrite: 0 };
 const AT_TIER = {
-  "gpt-6.2-sol": { booked: [0.505, 1.08], gateway: [0.605, 1.31], held: [0.725, 1.55] },
-  "gpt-6.2-astra": { booked: [2.02, 4.32], gateway: [2.42, 5.24], held: [2.9, 6.2] },
+  "gpt-6.2-sol": { booked: [0.505, 1.08], held: [0.725, 1.55] },
+  "gpt-6.2-astra": { booked: [2.02, 4.32], held: [2.9, 6.2] },
 };
 
 test("past 272k input tokens gpt-6.2-sol and gpt-6.2-astra are booked and held at the tier's rates, under it at the base's, on the gateway, OpenAI's key and OpenRouter's", async () => {
@@ -81,8 +80,7 @@ test("past 272k input tokens gpt-6.2-sol and gpt-6.2-astra are booked and held a
       const capModel = capModelOf(route);
       assert.deepEqual(capModel.price, PRICES[id], `${what}: the cap holds at the list price, its tier included`);
       const held = pricingOf(capModel.price);
-      const onGateway = env === GATEWAY || env.AGENT_MODEL_BASE_URL !== undefined;
-      const { booked: [bookedUnder, bookedPast], held: [heldUnder, heldPast] } = onGateway ? { ...AT_TIER[id], booked: AT_TIER[id].gateway } : AT_TIER[id];
+      const { booked: [bookedUnder, bookedPast], held: [heldUnder, heldPast] } = AT_TIER[id];
       near(route.price(route.model, UNDER), bookedUnder, `${what} booked under the tier`);
       near(route.price(route.model, PAST), bookedPast, `${what} booked past the tier`);
       near(held(UNDER.input + UNDER.cacheRead, UNDER.output), heldUnder, `${what} held under the tier`);

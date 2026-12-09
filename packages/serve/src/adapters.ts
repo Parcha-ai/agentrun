@@ -374,9 +374,9 @@ export function harnessModelKeys(harness: string, env: NodeJS.ProcessEnv, model?
  *  harness's request and pi's are priced alike: a request whose prompt (its input, cache reads and cache writes) is past
  *  one of its model's long-context tiers is priced wholly at that tier. Null when the model has no price. The usage's
  *  input is net of the cached tokens, which are priced at their own rate; a price that names no cache rate prices them
- *  at none. On a gateway, this is what a streamed answer is booked at: its cost header is written before it is priced; on
- *  its Responses wire, an answer that reports no cache writes has its uncached input at the cache-write rate, as the
- *  gateway bills it (model.ts gatewayBilledCost). */
+ *  at none. On a gateway, this is what a streamed answer is booked at: its cost header is written before it is priced;
+ *  where the host says its gateway bills uncached input as cache writes (AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached), a
+ *  Responses answer that reports no writes has its uncached input at the cache-write rate (model.ts gatewayBilledCost). */
 export function priceOf(needs: AdapterNeeds) {
   return (_model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }): number | null => {
     // A model serve has no price for (runModels' `unpriced`) carries a placeholder cost of zeros: unknown, never $0.
@@ -385,7 +385,7 @@ export function priceOf(needs: AdapterNeeds) {
     const cost = model?.cost;
     if (!cost || typeof cost.input !== "number" || typeof cost.output !== "number") return null;
     const listed: ModelCost = { input: cost.input, output: cost.output, cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0, ...(cost.tiers?.length ? { tiers: cost.tiers } : {}) };
-    const rates = gatewayBilledCost({ provider: needs.model.provider, api: model?.api }, listed, usage);
+    const rates = gatewayBilledCost({ ...model, provider: needs.model.provider }, listed, usage);
     const counted: Usage = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead ?? 0, cacheWrite: usage.cacheWrite ?? 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
     return calculateCost({ cost: rates } as Model<never>, counted).total;
   };

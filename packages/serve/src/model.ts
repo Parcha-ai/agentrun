@@ -583,6 +583,9 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     unpriced.add(id);
     return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   };
+  // Whether the host's gateway bills an answer's uncached input as cache writes (GATEWAY_CACHE_WRITES_ENV): its Responses
+  // models then say so, and each answer on them is priced as it bills it (gatewayBilledCost).
+  const writesUncached = env[GATEWAY_CACHE_WRITES_ENV]?.trim() === "uncached";
   // `models` is priced first, which fills `unpriced`, and `api` is chosen by it. Each model on its wire (gatewayWire), and
   // the provider's client per wire, which pi-ai picks by the model's `api`.
   const gatewayModels = ids.map((id) => {
@@ -594,7 +597,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // a long input almost nothing to answer in. gpt-6.1's and gpt-6.2's from the catalog, under their price tier; 128k else.
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
     const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
-    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false } };
+    return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
   models.setProvider(createProvider({
@@ -856,16 +859,25 @@ type PricedModel = Parameters<typeof import("@earendil-works/pi-ai").calculateCo
 /** An answer's usage as pi-ai writes it, with its cost. */
 type PricedUsage = Parameters<typeof import("@earendil-works/pi-ai").calculateCost>[1] & { cost: { totalFromProvider?: boolean } };
 
-/** The rates the model gateway bills an answer at: on its OpenAI Responses wire, an answer whose usage reports no cache
- *  writes has its uncached input billed at the cache-write rate where that rate is dearer than input (each tier alike).
- *  Everywhere else, and wherever no cache-write rate is dearer, `cost` itself. Why: the gateway (LiteLLM) bills those
- *  tokens as cache writes at its `cache_creation_input_token_cost`, while the usage it streams back says none were
- *  written, so the plain input rate read about 18% under its bill on a cold request (GRE-5066: azure/gpt-6-sol, 66,787
- *  uncached, 61,700 cache-read and 206 output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A
- *  Messages answer reports its writes itself, an answer that reports writes is priced as reported, and a route off the
- *  gateway is billed by its provider as its usage says. */
+/** The host's word that its model gateway bills an answer's uncached input as cache writes: `uncached`. Any other value,
+ *  or none, and an answer is priced as its usage reports it. A LiteLLM proxy whose deployments set
+ *  `cache_creation_input_token_cost` bills so on OpenAI's Responses API while the usage it streams back says no token was
+ *  written; another gateway (OpenRouter, a plain pass-through) may not, so it is the host's to say. */
+export const GATEWAY_CACHE_WRITES_ENV = "AGENT_MODEL_GATEWAY_CACHE_WRITES";
+/** The mark a gateway Responses model carries when GATEWAY_CACHE_WRITES_ENV is `uncached` (runModels). */
+const WRITES_UNCACHED = "gatewayWritesUncached";
+
+/** The rates the model gateway bills an answer at. On a gateway Responses model whose host says the gateway bills an
+ *  answer's uncached input as cache writes (GATEWAY_CACHE_WRITES_ENV), an answer whose usage reports no cache writes has
+ *  its uncached input at the cache-write rate where that rate is dearer than input (each tier alike). Everywhere else, and
+ *  wherever no cache-write rate is dearer, `cost` itself. Why: such a gateway (LiteLLM) bills those tokens at its
+ *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
+ *  about 18% under its bill on a cold request (GRE-5066: azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
+ *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
+ *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
 export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
-  if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
+  if (model.provider !== MODEL_PROVIDER || model.api !== "openai-responses" || (model as { [WRITES_UNCACHED]?: unknown })[WRITES_UNCACHED] !== true) return cost;
+  if ((usage.cacheWrite ?? 0) > 0 || !(usage.input > 0)) return cost;
   const written = <R extends Rates>(rates: R): R => (typeof rates.cacheWrite === "number" && rates.cacheWrite > rates.input ? { ...rates, input: rates.cacheWrite } : rates);
   const own = written(cost);
   const tiers = cost.tiers?.map(written);

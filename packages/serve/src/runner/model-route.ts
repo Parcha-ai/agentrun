@@ -1010,8 +1010,8 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
 const TEXT_TOOL_TRIES = 3;
 
 /** `used` priced on `target`'s catalog entry: pi-ai's calculateCost, tiers included (the proxy's booking, and the cap's).
- *  On the gateway's Responses wire, an answer that reports no cache writes has its uncached input at the cache-write rate,
- *  as the gateway bills it (model.ts gatewayBilledCost). */
+ *  Where the host says its gateway bills uncached input as cache writes (AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached), a
+ *  Responses answer that reports no writes has its uncached input at the cache-write rate (model.ts gatewayBilledCost). */
 function priceOn(target: PiModel, given: RouteUsage | (Omit<RouteUsage, "cacheWrite"> & { cacheWrite?: number })): number {
   // A usage that says no cache write wrote none: Gemini's (agy's proxy, gemini-proxy.ts geminiUsage) never does, its cache
   // being implicit. Never undefined in the sum, which would price every such answer at NaN, booked as no price at all.

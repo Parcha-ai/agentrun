@@ -43,11 +43,9 @@ const GATEWAY_PRICE = "1,2,0.5";
 /** An answer's cost at $`input` in and $`output` out per million tokens. */
 const atPrice = (input, output) => (USAGE.input * input + USAGE.output * output) / 1e6;
 /** The OpenRouter defaults in serve's catalog, at every provider that lists them: Claude Sonnet 5.5 at $2 in, $10 out per
- *  million; GPT-6.1 Terra at $1 in, $5 out, and $1.25 a cache write. Through serve's gateway on Responses, an answer that
- *  reports no cache writes is booked its uncached input at the cache-write rate, as the gateway bills it (model.ts
- *  gatewayBilledCost): GPT-6.1 Terra's at $1.25 in. */
+ *  million; GPT-6.1 Terra at $1 in, $5 out. */
 const AT_CLAUDE_OR_PRICE = atPrice(2, 10);
-const AT_CODEX_OR_PRICE = atPrice(1.25, 5);
+const AT_CODEX_OR_PRICE = atPrice(1, 5);
 /** `requests` answers at `each` USD, as the run's usage row rounds it (to the millionth). */
 const booked = (requests, each) => ({ usd: Math.round(requests * each * 1e6) / 1e6, requests });
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
