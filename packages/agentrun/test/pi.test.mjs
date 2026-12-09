@@ -257,10 +257,15 @@ test("the footer stays one line at 80 columns: the folder goes first, then the s
 
 test("a leave reads and drops the key events still on their way before it stops the screen, as pi's own quit does: Ctrl+D's release never reaches the shell", async () => {
   const done = [];
-  const term = { ...terminal(), drainInput: async (ms) => void done.push(`drain ${ms}`), stop: () => void done.push("stop") };
+  let drained;
+  const term = { ...terminal(), drainInput: (ms) => (done.push(`drain ${ms}`), new Promise((resolve) => (drained = resolve))), stop: () => void done.push("stop") };
   const screen = new PiScreen({ terminal: term, send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
   screen.start();
-  await screen.stop();
+  const stopping = screen.stop();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(done, ["drain 1000"], "the screen stays up while the drain still reads");
+  drained();
+  await stopping;
   assert.deepEqual(done, ["drain 1000", "stop"]);
 });
 

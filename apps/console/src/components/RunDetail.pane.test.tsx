@@ -5,9 +5,17 @@ import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import type { Run, TimelineRow } from "@/lib/v2";
 
-const page = (run: Run, rows: TimelineRow[], tab: "report" | "timeline") =>
-  renderToStaticMarkup(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, onMessage: () => {}, tab }))
-    .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+const markup = (run: Run, rows: TimelineRow[], tab: "report" | "timeline") =>
+  renderToStaticMarkup(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, onMessage: () => {}, tab }));
+const page = (run: Run, rows: TimelineRow[], tab: "report" | "timeline") => markup(run, rows, tab).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+/** The markup of the timeline's foot titled `title` (Timeline's Working: its spinner, then its title's paragraph), from the
+ *  start of its block to the title. The badge above says the same words in a span of its own. */
+const foot = (html: string, title: string) => {
+  const at = html.lastIndexOf(`>${title}</p>`);
+  expect(at).toBeGreaterThan(-1);
+  return html.slice(html.lastIndexOf("flex flex-col items-center", at), at);
+};
 
 const f = runFixture("run.with-files");
 const pane = (cli: NonNullable<Run["pane"]>, state: Run["state"]): Run => ({ ...f.run, status: "working", state, pane: cli, result: null, ended_at: null }) as Run;
@@ -69,6 +77,11 @@ describe("RunDetail, a pane run with steps on its timeline", () => {
     expect(shown).toContain("Between turns");
     expect(shown).toContain("The session waits for you in Claude Code.");
     expect(shown).not.toContain("Steps appear as the agent takes them.");
+  });
+
+  it("draws no spinner in the foot while idle, and one mid-turn", () => {
+    expect(foot(markup(pane("claude", "idle"), f.page.rows, "timeline"), "Between turns")).not.toContain("animate-spin");
+    expect(foot(markup(pane("claude", "working"), f.page.rows, "timeline"), "Working in Claude Code")).toContain("animate-spin");
   });
 
   it("reads Working in its CLI below the steps mid-turn", () => {
