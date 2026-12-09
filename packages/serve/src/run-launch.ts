@@ -18,6 +18,7 @@ import type { ToolQuota } from "./tool-quotas.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { ID, isObject, type Json } from "./validate.js";
+import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 
@@ -137,6 +138,10 @@ export interface RunLaunch {
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
   readonly toolQuotas?: readonly ToolQuota[];
+  /** The operator's limits on the run's browser sends, as its start's AgentRun-Browser-Sends header named them
+   *  (browser-sends.ts). Absent: its sends are counted, never refused. Kept as `browser_sends`; one kept that can't be read
+   *  makes the whole launch unreadable, so its claim fails rather than send unheld. */
+  readonly browserSends?: BrowserSendLimits;
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
@@ -287,6 +292,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
+    ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
   };
 }
@@ -339,6 +345,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const limits = runLimitsOf(stored.limits);
   const toolQuotas = readToolQuotas(stored.tool_quotas);
   if (toolQuotas === null) return undefined;
+  const browserSends = readBrowserSends(stored.browser_sends);
+  if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
@@ -375,6 +383,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
+    ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
   };
 }

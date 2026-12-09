@@ -35,6 +35,7 @@ import type { Refusal } from "@parcha/agentrun-kernel";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { browserPrice, browserSpend } from "./browser-cost.js";
 import { sessionEnds } from "./browser-sessions.js";
+import { BROWSER_SEND, type BrowserSendLimits, browserSendMeter, recordSend, runnerSendDay, sendDayVia } from "./browser-sends.js";
 import { sessionRecordings } from "./computer-record.js";
 import { forModel } from "./result.js";
 import { fetchAskOf, fetchFor, WEB_FETCH_TOOL, webFetchTool } from "./web-fetch.js";
@@ -195,6 +196,9 @@ export type ToolHost = {
   /** The run's tool that keeps a URL whole as a file (web_save), where it has it: web_fetch names it on a page it can't
    *  read whole (webFetchText's `save`). Set where the run's grants are known (adapter-run-spec.ts webHostTools). */
   saves?: string;
+  /** The operator's limits on the run's browser sends, as its launch keeps them (RunLaunch.browserSends,
+   *  browser-sends.ts). Absent: the browser's sends are counted, never refused. */
+  browserSends?: BrowserSendLimits;
 };
 /** A fake mail account's servers, on loopback (email/email-faux.ts), and the kind of server it plays: what email_file's
  *  description says, which a loopback account saved as `other` would otherwise read as folders. */
@@ -749,7 +753,18 @@ const browserTool: ToolEntry = {
     // vendor's refusal can quote it, as pi-browser's one-saver rule names Kernel's profile.
     // A run handed its agent's sign-in tells the model its browser keeps it (`run`'s description): one with none claims
     // cookies across pages only.
-    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
+    // The run's browser sends (browser-sends.ts): each counted on the run's root, held to the operator's limits where its
+    // start set them (its day's count on its runner's store, asked over the channel from a run's own process).
+    const runId = host.claim?.runId ?? host.where.ref.id;
+    const perDay = host.browserSends?.per_day;
+    const sends = browserSendMeter({
+      runId,
+      ...(host.browserSends ? { limits: host.browserSends } : {}),
+      day: sendDayVia(async (at, back) => (perDay !== undefined && host.store ? runnerSendDay(host.store, runId, perDay, undefined, { at, back }) : "skipped")),
+      record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
+      log: runLog,
+    });
+    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
@@ -762,6 +777,19 @@ const browserTool: ToolEntry = {
     });
     host.beforeResume(async (harness) => {
       opened = harness;
+      // The run's sends of its earlier claims, from its root: its limit counts them too.
+      if (await harness.conversation(ROOT_CONVERSATION_ID as never, context).catch(() => undefined)) {
+        const sent: { kind: string; data?: unknown }[] = [];
+        await harness.commit(async (tx) => {
+          for (let cursor: Parameters<Tx["scanEntries"]>[2] | undefined; ; ) {
+            const page = await tx.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending" }, 200, cursor);
+            for (const entry of page.items) if (entry.kind === BROWSER_SEND) sent.push({ kind: entry.kind, data: entry.data });
+            if (page.next === undefined) return;
+            cursor = page.next;
+          }
+        }, context);
+        sends.seed(sent);
+      }
       // A hand-over still waiting from an earlier pass or claim (its waiting entry, no answer yet): its answer, in this
       // pass, clears the row's waiting summary too, as the pass that asked would have.
       // A first claim has no root yet (the session creates it): nothing waits then.
@@ -862,6 +890,9 @@ const browserTool: ToolEntry = {
         // commit, which ends the claim, never fences one (nothing to wait for off the ledger).
         await spend.ledgerIdle();
       } finally {
+        // The run's sends so far, counts and hosts only (browser-sends.ts), when it sent anything.
+        const sendsLine = sends.line();
+        if (sendsLine) process.stderr.write(`agentrun-serve: ${sendsLine}\n`);
         // Every viewer's token dies with the process's hold on its sessions, and the hand-over with it; the person's
         // holds go. The asks are the journal's, and stay there with their answers.
         await view.close();

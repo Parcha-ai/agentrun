@@ -83,7 +83,7 @@ export type CdpPageDriver = PageDriver & { run(input: Omit<Parameters<PageDriver
 
 /** The raw-CDP page driver: snapshot ids and actions only, as its factory says of itself (`actionsOnly`). */
 export function cdpDriver(): DriverFactory<CdpPageDriver> {
-  const open: DriverFactory<CdpPageDriver> = async (target, signal) => {
+  const open: DriverFactory<CdpPageDriver> = async (target, signal, options) => {
     signal?.throwIfAborted();
     const cdp = await CDP.open(openDial(target), COMMAND_MS);
     let page: Page;
@@ -170,6 +170,17 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
       }
     };
 
+    /** An action that puts the agent's input into the page, told to the host's send watch (DriverOptions.input) for as long
+     *  as it runs. */
+    const asInput = async (act: () => Promise<string>): Promise<string> => {
+      const end = options?.input?.();
+      try {
+        return await act();
+      } finally {
+        end?.();
+      }
+    };
+
     const runOne = async (action: PageAction, signal: AbortSignal | undefined): Promise<string> => {
       const driven = { cdp, page, ax, signal };
       switch (action.op) {
@@ -182,17 +193,17 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
           return `[ok] goto ${action.url} -> ${await ax.change(before, settled.probe)}`;
         }
         case "click":
-          return ax.click(action.id);
+          return asInput(() => ax.click(action.id));
         case "hover":
           return ax.hover(action.id);
         case "fill":
-          return ax.fill(action.id, action.value);
+          return asInput(() => ax.fill(action.id, action.value));
         case "type":
-          return ax.type(action.id, action.text, action.delay);
+          return asInput(() => ax.type(action.id, action.text, action.delay));
         case "press":
-          return ax.press(action.id, action.key);
+          return asInput(() => ax.press(action.id, action.key));
         case "select":
-          return ax.select(action.id, action.values);
+          return asInput(() => ax.select(action.id, action.values));
         case "scroll":
           return scroll(driven, action, action.id ? ax.nodeOf(action.id) : undefined);
         case "wait":

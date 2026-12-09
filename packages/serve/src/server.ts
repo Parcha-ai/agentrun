@@ -45,6 +45,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
+import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
@@ -1354,6 +1355,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  `header` (fetch-group.ts) from a server token, which the run's reads are counted under with other runs' when it is
        *  in no workspace. */
       fetch_budget: { header: FETCH_GROUP_NAME, groups: true },
+      /** A run's browser sends (browser-sends.ts): counted on every run, held to the limits a run's start names in
+       *  `header` from a server token, the operator's words in `note_header`. */
+      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -5536,9 +5540,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** The fetch group a start's request names (fetch-group.ts), as its start's option: written with the run it makes, never
    *  part of the idempotency fingerprint (a header, not the body), so a replay under the key answers the run the first made. */
-  const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string } => {
+  const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string; browserSends?: BrowserSendLimits } => {
     const fetchGroup = fetchGroupOf(req);
-    return fetchGroup === undefined ? {} : { fetchGroup };
+    // The operator's browser send limits (browser-sends.ts), taken as the fetch group is: written with the run's launch,
+    // never part of the idempotency fingerprint.
+    const browserSends = browserSendsOf(req);
+    return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
   /** POST /runs: a run of an agent another system owns, given inline. The body is POST /agents/{agent_id}/runs' own, but
@@ -8772,6 +8779,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const serverToken = bearerOf(req.headers.authorization) !== undefined;
       if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
       const refused = fetchGroupRefusal(req, operation, serverToken);
+      if (refused) return fail(new ApiError("bad_request", refused));
+    }
+    // A run's browser send limits (browser-sends.ts): the operator's, taken as the fetch group is, on a run's start alone
+    // from a request a server token opened; malformed, or anywhere else, the request is refused before it is served.
+    if (req.headers[BROWSER_SENDS_HEADER] !== undefined || req.headers[BROWSER_SENDS_NOTE_HEADER] !== undefined) {
+      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
+      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
+      const serverToken = bearerOf(req.headers.authorization) !== undefined;
+      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
+      const refused = browserSendsRefusal(req, operation, serverToken);
       if (refused) return fail(new ApiError("bad_request", refused));
     }
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,

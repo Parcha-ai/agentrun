@@ -134,6 +134,16 @@ const withLost = (error: unknown, lost: Lost[]): unknown => {
   Object.defineProperty(carrier, LOST, { value: lost, configurable: true });
   return carrier;
 };
+const REFUSED_SENDS = Symbol("refused sends");
+/** A failed run's error carries the words of the sends its actions had refused (sends.ts) before it failed, so its
+ *  failure answer tells them. */
+const withRefusedSends = (error: unknown, words: string[]): unknown => {
+  if (!words.length) return error;
+  const carrier = error !== null && typeof error === "object" ? error : Object.assign(new Error(String(error)), { cause: error });
+  Object.defineProperty(carrier, REFUSED_SENDS, { value: words, configurable: true });
+  return carrier;
+};
+const refusedSendsOf = (error: unknown): string[] => (error !== null && typeof error === "object" ? ((error as { [REFUSED_SENDS]?: string[] })[REFUSED_SENDS] ?? []) : []);
 const lostOf = (error: unknown): Lost[] => (error !== null && typeof error === "object" ? ((error as { [LOST]?: Lost[] })[LOST] ?? []) : []);
 /** Told to a call whose page sent requests the browser lost before they left it (Chrome's network service restarted under
  *  them): they were not sent, so the model may send them again. */
@@ -356,10 +366,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     let partial: PartialRun | undefined;
     // Requests the failed action's call lost: told in the failure's message and listed in details, as on success.
     let lostOnError: Lost[] = [];
+    // The words of sends refused before the failed action's call failed: told in the failure's message too.
+    let refusedOnError: string[] = [];
     const fail = (given: BrowserFailure) => {
       const failure = partial ? asPartial(given, partial) : given;
       guard.note(tool, args, failure);
-      const told = lostOnError.length ? { ...failure, message: `${failure.message} ${lostRequests(lostOnError)}` } : failure;
+      const extra = [...(lostOnError.length ? [lostRequests(lostOnError)] : []), ...refusedOnError];
+      const told = extra.length ? { ...failure, message: [failure.message, ...extra].join(" ") } : failure;
       const out = tell(text(news ? { notice: news, ...(previous ? { previous_session: previous } : {}), ...told } : told, true));
       return lostOnError.length ? { ...out, details: { ...(out.details as object | undefined), lost: lostOnError } } : out;
     };
@@ -372,7 +385,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     };
     try {
       const s = await port.session();
-      news = s.notice ?? "";
+      // A send the page made after an earlier call had answered, refused since (sends.ts), is told first.
+      news = [s.notice ?? "", ...(s.sends?.told() ?? [])].filter(Boolean).join(" ");
       if (s.notice && s.replaced) previous = { released: true, reason: s.replaced.reason, at: s.replaced.at };
       cut = s.interrupted;
       cuts = s.cuts ?? (cut ? [cut] : []);
@@ -408,6 +422,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     } catch (error) {
       partial = partialOf(error);
       lostOnError = lostOf(error);
+      refusedOnError = refusedSendsOf(error);
       const failure = await failureOf(error, effectful, port, call, action);
       if (failure.code !== "browser_unavailable" || error instanceof BrowserFailureError) return fail(failure);
       // A dropped CDP connection to a session the provider still runs: a read reconnects and runs once more; a run, which
@@ -461,17 +476,22 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           const input = args.code !== undefined ? { code: runnableCode(args.code) } : { actions: args.actions as RunAction[] | undefined };
           value = await s.driver.run(call.actionsOnly && call.signal ? { ...input, signal: call.signal } : input);
         } catch (error) {
-          throw withLost(error, lost);
+          // A send refused before a later action failed is told in the failure, not left for a call that may not come.
+          await s.sends?.settled();
+          throw withRefusedSends(withLost(error, lost), s.sends?.told() ?? []);
         } finally {
           await s.effects?.flush(call.signal).catch(() => undefined);
           stop?.();
         }
+        // What the actions sent and the host refused (sends.ts): weighed before the answer, and told in it.
+        await s.sends?.settled();
+        const refusedSends = s.sends?.told() ?? [];
         const url = await s.driver.url().catch(() => null);
         // Compared as custody keeps it, so a page with a query value never looks new on every run.
         if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call).moved(); await port.navigated(url); }
         const reported = args.actions !== undefined && value && typeof value === "object" && typeof (value as { url?: unknown }).url === "string" ? { ...(value as object), url: pageUrl(call, (value as { url: string }).url) } : value;
         const shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
-        const told = lost.length ? `${shown}\n\n${lostRequests(lost)}` : shown;
+        const told = [shown, ...(lost.length ? [lostRequests(lost)] : []), ...refusedSends].join("\n\n");
         return { ...text(withNews(news, told)), ...(sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {}) };
       });
     },
