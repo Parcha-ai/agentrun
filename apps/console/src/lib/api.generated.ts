@@ -754,6 +754,7 @@ export interface components {
       events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
+      env?: boolean;
     };
     workspaces?: {
       header: "AgentRun-Workspace";
@@ -1126,6 +1127,11 @@ export interface components {
     }[];
     cap_pricing?: "expected";
     raises?: "never";
+    paid_calls_refused?: {
+      provider: string;
+      allowance: "none" | "short" | null;
+      calls: number;
+    }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1482,7 +1488,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
     };
     limit?: "usd" | "requests";
   };
@@ -5076,7 +5082,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -7967,7 +7973,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8272,7 +8278,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8282,7 +8288,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8293,7 +8299,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;

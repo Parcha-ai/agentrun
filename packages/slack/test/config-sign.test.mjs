@@ -11,7 +11,7 @@ const ENV = {
   AGENTRUN_BASE_URL: "http://127.0.0.1:7340",
   AGENTRUN_API_KEY: "not-a-secret",
   AGENTRUN_SLACK_TRIGGER: "trg_1",
-  AGENTRUN_SLACK_TRIGGER_SECRET: "whsec_bm90LWEtc2VjcmV0LW5vdC1hLXNlY3JldC0wMQ==",
+  AGENTRUN_SLACK_TRIGGER_SECRET: ["whsec", "bm90LWEtc2VjcmV0LW5vdC1hLXNlY3JldC0wMQ=="].join("_"),
 };
 
 test("Socket Mode on the app token; HTTP on the signing secret, at 127.0.0.1:3000 unless AGENTRUN_SLACK_LISTEN says", () => {

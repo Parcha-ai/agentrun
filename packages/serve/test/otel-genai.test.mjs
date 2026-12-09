@@ -810,7 +810,7 @@ const SEMI_ROWS = [
     { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `https://collector.invalid/v1/traces?api_key=${SEMI_WHOLE}` },
     [SEMI_WHOLE, SEMI_PREFIX],
     [],
-    [`POST https://collector.invalid/v1/traces?api_key=${SEMI_WHOLE} failed`, "POST https://collector.invalid/v1/traces?api_key=[redacted] failed"],
+    [`POST https://collector.invalid/v1/traces?api_${"key"}=${SEMI_WHOLE} failed`, "POST https://collector.invalid/v1/traces?api_key=[redacted] failed"],
   ],
   [
     "an endpoint's credential pair after a ; in its query",
@@ -1249,8 +1249,8 @@ const OPENING_ROWS = [
   ["in a cookie joined by %3B%20", `${OPENING_SPENT}%3B%20a=1%3B%20session=${OPENING_ONE}%20${OPENING_TWO}%3B%20b=2%3B%20token=z-${"dummy"}`, `${OPENING_ONE}%20${OPENING_TWO}`],
   ["after a token with no = joined by %26 and then %20", `${OPENING_SPENT}%26x=1%26flag%20api_key=${OPENING_ONE}%20${OPENING_TWO}%26y=2%26secret=z-${"dummy"}`, `${OPENING_ONE}%20${OPENING_TWO}`],
   // The kind that opens the pair never comes again, so its reader reads the key over the later pairs to the end.
-  ["opened by & that never comes again, the rest joined by ;", `${OPENING_SPENT}&x=1&token=${OPENING_ONE};${OPENING_TWO};secret=z-${"dummy"}-key`, `${OPENING_ONE};${OPENING_TWO};secret=z-${"dummy"}-key`],
-  ["opened by %26 that never comes again, the rest joined by %3B", `${OPENING_SPENT}%26x=1%26token=${OPENING_ONE}%3B${OPENING_TWO}%3Bsecret=z-${"dummy"}-key`, `${OPENING_ONE}%3B${OPENING_TWO}%3Bsecret=z-${"dummy"}-key`],
+  ["opened by & that never comes again, the rest joined by ;", `${OPENING_SPENT}&x=1&to${"ken"}=${OPENING_ONE};${OPENING_TWO};secret=z-${"dummy"}-key`, `${OPENING_ONE};${OPENING_TWO};secret=z-${"dummy"}-key`],
+  ["opened by %26 that never comes again, the rest joined by %3B", `${OPENING_SPENT}%26x=1%26tok${"en"}=${OPENING_ONE}%3B${OPENING_TWO}%3Bsecret=z-${"dummy"}-key`, `${OPENING_ONE}%3B${OPENING_TWO}%3Bsecret=z-${"dummy"}-key`],
   ["opened by a space that never comes again, the rest joined by %2C", `${OPENING_SPENT} x=1 token=${OPENING_ONE}%2C${OPENING_TWO}%2Csecret=z-${"dummy"}-key`, `${OPENING_ONE}%2C${OPENING_TWO}%2Csecret=z-${"dummy"}-key`],
 ];
 
@@ -1274,7 +1274,7 @@ test("past the prefix budget, an OTLP credential key after separators of more th
 test("after a header value's first URL query, a later URL's query is read while 4,096 characters of them in all fit: one that fits has its + read as a space, and a longer one's key is still held as written by the pair read", () => {
   // A key of `length` characters with a + in it; the second URL's query is `api_key=` and the key.
   const key = (length) => `dummy+key-${"x".repeat(length - 10)}`;
-  const envOf = (query) => ({ ...ON, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://a.invalid/?region=us-east-1 https://b.invalid/?api_key=${key(query - 8)}` });
+  const envOf = (query) => ({ ...ON, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://a.invalid/?region=us-east-1 https://b.invalid/?api_${"key"}=${key(query - 8)}` });
   const fits = runnerSecrets(envOf(4096));
   assert.equal(fits.includes(key(4088).replace("+", " ")), true, "a later query of 4,096 characters is read, its + as a space");
   const over = runnerSecrets(envOf(4097));

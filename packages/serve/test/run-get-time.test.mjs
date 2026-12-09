@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SECRET_NAMES } from "../dist/secrets.js";
-import { client, LAUNCH_HOOK_URL, launchHookCanary, printed, relaySigningCanary } from "./support.mjs";
+import { client, LAUNCH_HOOK_URL, launchHookCanary, printed, relaySigningCanary, WEBHOOK_URL } from "./support.mjs";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const FAT = new URL("./fixtures/faux-fat-writes.mjs", import.meta.url).pathname;
@@ -28,10 +28,10 @@ test("a GET of a run that wrote 48 MiB of files through its tools: its median ti
   const secrets = Object.fromEntries(
     SECRET_NAMES.map((name, i) => [
       name,
-      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `fat:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`.slice(0, 43)) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : name === "AGENTRUN_SEAL_KEY" || name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
+      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `fat:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? launchHookCanary(`${canary}-${i}`.slice(0, 43)) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : name === "AGENTRUN_SEAL_KEY" || name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
     ]),
   );
-  const env = { ...process.env, ...LAUNCH_HOOK_URL, ...secrets, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };
+  const env = { ...process.env, ...LAUNCH_HOOK_URL, ...WEBHOOK_URL, ...secrets, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
   const data = join(dir, "data");
   const child = spawn(LAUNCHER, ["--data", data, "--port", "0", "--faux", FAT], { detached: true, stdio: ["ignore", "pipe", "pipe"], env });

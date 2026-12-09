@@ -23,7 +23,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneTitle, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -362,7 +362,7 @@ export const CODEX = {
     ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
     ["--new", "with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given"],
-    ["--task TEXT", "the run's input, as its record names it (default: \"Codex session\")"],
+    ["--task TEXT", "the run's input, as its record names it (default: \"Codex · \" and the checkout's GitHub repo, else this folder's name)"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
     ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
@@ -395,7 +395,7 @@ export const CODEX = {
       const fallback = env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT;
       const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback }) : fallback);
       if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
-      const body = { input: { content: values.task ?? "Codex session" }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
+      const body = { input: { content: values.task ?? paneTitle("Codex", env) }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
       const missing = values.agent === undefined && !repo ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
       const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });

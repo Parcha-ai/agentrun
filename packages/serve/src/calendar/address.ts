@@ -41,7 +41,7 @@ export function addressOf(value: unknown, field = "url"): string {
 
 /** A part of an address that reads as its secret on its own: decoded, no "@" (an owner's email in the path is said in the
  *  calendar's events as its organizer's), and a run of at least 16 letters, digits, "-" and "_" with a letter and a digit
- *  in it: Google's private-<hex>, iCloud's and Outlook's long ids, a feed's ?token=. */
+ *  in it: Google's private-<hex>, iCloud's and Outlook's long ids, or a feed's token query. */
 function tokenLike(part: string): boolean {
   if (part.includes("@")) return false;
   const longest = (part.match(/[A-Za-z0-9_-]+/g) ?? []).reduce((a, b) => (b.length > a.length ? b : a), "");

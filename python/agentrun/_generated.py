@@ -1266,6 +1266,7 @@ __all__ = [
     "RunNativeUsage",
     "RunNativeUsageReflectionItem",
     "RunNativeUsageTask",
+    "RunPaidCallsRefusedItem",
     "RunPending1",
     "RunPending2",
     "RunPending3",
@@ -4121,7 +4122,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -7232,6 +7233,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    paid_calls_refused: list[RunPaidCallsRefusedItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -7415,6 +7417,12 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
     ask: bool
     check: bool
     reason: str
+
+
+class RunPaidCallsRefusedItem(TypedDict):
+    provider: str
+    allowance: Literal["none", "short"] | None
+    calls: int
 
 
 class RunRecordingsItem(TypedDict):
@@ -10837,11 +10845,15 @@ class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_max_tools: int
 
 
-class FeaturesWebhooks(TypedDict):
+class _FeaturesWebhooksRequired(TypedDict):
     routes: bool
     events: list[Literal["run.needs_input", "run.ended", "trigger.failed"]]
     signing: Literal["standard-webhooks/v1"]
     at_rest: Literal["sealed"]
+
+
+class FeaturesWebhooks(_FeaturesWebhooksRequired, total=False):
+    env: bool
 
 
 class FeaturesWorkspaces(TypedDict):
@@ -14229,7 +14241,7 @@ class GetWebhookResponseObject2(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: GetWebhookResponseObject2Disabled | None
     updated_at: str
 
@@ -14254,7 +14266,7 @@ class RotateWebhookSecretResponse(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: RotateWebhookSecretResponseDisabled | None
     updated_at: str
     signing_secret: str
@@ -14276,7 +14288,7 @@ class SaveWebhookResponseObject1(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject1Disabled | None
     updated_at: str
 
@@ -14290,7 +14302,7 @@ class SaveWebhookResponseObject21(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject21Disabled | None
     updated_at: str
     signing_secret: str
@@ -14305,7 +14317,7 @@ class SaveWebhookResponseObject22(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject22Disabled | None
     updated_at: str
     note: str

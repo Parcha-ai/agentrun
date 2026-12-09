@@ -64,3 +64,24 @@ export const unreachedEnd = (label: string, kind: string, words: string): string
 /** The message of a run's end in unreachedEnd's words: what follows its code; undefined for any other summary. */
 export const unreachedEndMessage = (summary: string | null | undefined): string | undefined =>
   typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(UNREACHED_TAIL) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;
+
+/** The run's error's `details.reason` for a computer its provider would not start for any other reason than capacity or
+ *  an unreached provider (a key refused, a setting it rejects, a workspace to pick): what a client matches, not the
+ *  words. Not retryable: the same start fails the same way until its owner changes something. */
+export const START_REFUSED_REASON = "start_refused";
+
+const START_LEAD = " could not start a ";
+
+/** The run's end once `label`'s `kind` computer could not be started for any other reason (`words`: serve's own, or its
+ *  sentence for the provider's class, provider-error-words.ts; the provider's words went to the server's log). It begins
+ *  with its code, as capacityEnd's does, so a reader of the run's summary serves it as computer_unavailable with
+ *  `details.reason` start_refused, never as the run's own failure. */
+export const startRefusedEnd = (label: string, kind: string, words: string): string => `${CAPACITY_END}${label}${START_LEAD}${kind} computer: ${words}`;
+
+/** The message of a run's end in startRefusedEnd's words: what follows its code; undefined for any other summary. Read
+ *  after capacity's, unreached's, an unoffered computer's and a lost one's, which begin with the same code. */
+export const startRefusedEndMessage = (summary: string | null | undefined): string | undefined => {
+  if (typeof summary !== "string" || !summary.startsWith(CAPACITY_END)) return undefined;
+  const message = summary.slice(CAPACITY_END.length);
+  return message.indexOf(START_LEAD) > 0 ? message : undefined;
+};

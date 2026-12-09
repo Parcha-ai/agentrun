@@ -63,7 +63,7 @@ import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, R
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
-import { capacityEndMessage, createRefusal, unreachedEndMessage } from "../computer-capacity.js";
+import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
@@ -1729,12 +1729,13 @@ export async function computerForClaim(
   });
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
-   *  capacity, or whose provider was not reached, is said on the run's timeline in the run's error's words. */
+   *  capacity, whose provider was not reached, or that its provider would not start for another reason, is said on the
+   *  run's timeline in the run's error's words. */
   const startFailed = async (error: unknown): Promise<void> => {
     await meter?.stopAll().catch(() => undefined);
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
     const message = (error as Error | null)?.message;
-    const said = capacityEndMessage(message) ?? unreachedEndMessage(message);
+    const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
     if (said !== undefined) deps.onComputerNote?.(said);
   };
   /**
@@ -1807,7 +1808,7 @@ export async function computerForClaim(
             try {
               await setUp(cutFresh);
             } catch (error) {
-              throw unavailable(`${entry.label} could not start a sandbox computer: ${error instanceof Error ? error.message : String(error)}`);
+              throw unavailable(startRefusedEnd(entry.label, "sandbox", error instanceof Error ? error.message : String(error)));
             } finally {
               cut?.release();
             }

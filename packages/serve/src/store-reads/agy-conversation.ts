@@ -23,6 +23,14 @@ const USER_INPUT = 14;
 const RESPONSE = 15;
 const TOOL = 132;
 
+/** A call of the session's own sandbox server as agy names it, `mcp_<server>_<tool>` of runner/pty-pane.ts SANDBOX_MCP
+ *  (`agentrun_files`). Its tools are pi's own (runner/pane-mcp.ts: read, write, edit and bash, run in the sandbox), so the
+ *  timeline names the call as pi's pane does, and draws it the same: bash as "Ran `…`", not "Using tool: mcp_…". */
+const SANDBOX_CALL = /^mcp_agentrun_files_([a-z][a-z0-9_]*)$/;
+
+/** A tool's name as the timeline says it: a sandbox call by its own tool's name, any other as agy named it. */
+export const agyToolName = (name: string): string => SANDBOX_CALL.exec(name)?.[1] ?? name;
+
 type Field = { readonly n: number; readonly v: bigint | Buffer };
 
 /** The fields of a protobuf message, in order; undefined when `bytes` is not one (a field's bytes running past its end, a
@@ -101,7 +109,7 @@ function callsOf(response: Buffer): Extract<Turn, { role: "assistant" }>["calls"
     } catch {
       args = undefined;
     }
-    calls.push({ type: "toolCall", id, name, arguments: args !== null && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {} });
+    calls.push({ type: "toolCall", id, name: agyToolName(name), arguments: args !== null && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {} });
   }
   return calls;
 }
@@ -138,7 +146,7 @@ export function agyTurns(rows: Iterable<Row>): Turn[] {
       if (!callId || !name || !asked.has(callId)) continue;
       const failed = at(payload, 31) !== undefined;
       const text = (failed ? textAt(payload, 31, 2) : undefined) ?? textAt(payload, 140, 2, 1) ?? "";
-      turns.push({ role: "toolResult", callId, name, text, isError: failed, at: when });
+      turns.push({ role: "toolResult", callId, name: agyToolName(name), text, isError: failed, at: when });
     }
   }
   return turns;

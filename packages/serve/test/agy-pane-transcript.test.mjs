@@ -15,7 +15,7 @@ const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { AGY_STATE_PATHS, PANE_STATE } = await import("../dist/runner/pane-drivers.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
-const { agyTurns, protoFields } = await import("../dist/store-reads/agy-conversation.js");
+const { agyToolName, agyTurns, protoFields } = await import("../dist/store-reads/agy-conversation.js");
 const { agyCallKey, mcpCallKeyOf, ownTurns, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
 const { forgetServed } = await import("../dist/store-view.js");
 
@@ -104,6 +104,9 @@ function converse(step) {
   step(132, toolStep(4, { output: "page" }), toolMeta("call_1", "mcp_agentrun_web_fetch"));
   step(15, response(7, { calls: [call("call_2", "read_file", { Path: "/workspace/notes.md" })] }));
   step(132, toolStep(8, { error: "file does not exist" }), toolMeta("call_2", "read_file"));
+  // A command in the sandbox, through the session's own sandbox server (agentrun_files): named as pi's pane names it.
+  step(15, response(8, { calls: [call("call_3", "mcp_agentrun_files_bash", { command: "echo hi" })] }));
+  step(132, toolStep(9, { output: "hi" }), toolMeta("call_3", "mcp_agentrun_files_bash"));
   // A task's note: not a turn.
   step(17, payload(17, 9, field(24, message(field(1, "checkpoint")))));
   // A background task's tool step, answering no call of the conversation's: not a turn.
@@ -122,8 +125,12 @@ test("an agy pane's timeline shows its conversation from the store the runner co
     "tool_result agentrun.web_fetch",
     "tool_use read_file",
     "tool_result read_file",
+    "tool_use bash",
+    "tool_result bash",
     "final_answer It is sunny.",
   ]);
+  assert.equal(rows.find((row) => row.kind === "tool_use" && row.tool_name === "bash").summary, "Ran `echo hi`", "a sandbox command reads as pi's does");
+  assert.ok(!JSON.stringify(rows).includes("mcp_agentrun_files"), "no row says the sandbox server's name");
   const failed = rows.find((row) => row.kind === "tool_result" && row.tool_name === "read_file");
   assert.equal(failed.tool_status, "failed");
   assert.equal(failed.tool_result_preview, "file does not exist");
@@ -167,6 +174,10 @@ test("agy's name of an MCP server's tool, mcp_<server>_<tool>, keys as the runne
   assert.equal(agyCallKey("mcp_github-tools_create_issue"), mcpCallKeyOf("github-tools.create_issue"));
   assert.equal(agyCallKey("mcp_github_find__issue"), mcpCallKeyOf("github.find__issue"));
   assert.equal(agyCallKey("read_file"), undefined);
+  assert.equal(agyToolName("mcp_agentrun_files_bash"), "bash");
+  assert.equal(agyToolName("mcp_agentrun_files_read"), "read");
+  assert.equal(agyToolName("mcp_agentrun_web_fetch"), "mcp_agentrun_web_fetch", "another server's call keeps agy's name (the journal's row is the one shown)");
+  assert.equal(agyToolName("read_file"), "read_file");
   // The call and its result are the runner's: dropped, where the other CLIs' reading would keep them.
   const turns = [
     { role: "assistant", text: "", calls: [{ type: "toolCall", id: "c1", name: "mcp_github_find__issue", arguments: {} }], at: 1 },
