@@ -54,8 +54,8 @@ const PUSH_DIR = "/tmp/agentrun-push-";
 /** Who a clone written as root belongs to: the tool user a computer's Archil mount runs every tool as. */
 const CLONE_OWNER = `${ARCHIL_TOOL_UID}:${ARCHIL_TOOL_UID}`;
 
-/** The App's token, its Authorization header (what goes on stdin), and every form of it the redactor holds. */
-async function tokenFor(mint: GithubAppMint | undefined, repo: string, permissions: Record<string, "read" | "write">): Promise<{ token?: string; header: string; secrets: string[]; why: string }> {
+/** The App's token (also repo-mirror.ts's), its Authorization header (what goes on stdin), and every form of it the redactor holds. */
+export async function tokenFor(mint: GithubAppMint | undefined, repo: string, permissions: Record<string, "read" | "write">): Promise<{ token?: string; header: string; secrets: string[]; why: string }> {
   if (!mint) return { header: "", secrets: [], why: "this server has no GitHub App" };
   let got: Awaited<ReturnType<GithubAppMint>>;
   try {
