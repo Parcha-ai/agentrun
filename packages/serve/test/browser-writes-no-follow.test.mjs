@@ -52,6 +52,18 @@ test("evidence: an evidence/ that is a link out is never written through, and th
   assert.deepEqual(await filesIn(outside), ["secret.txt"], "nothing landed outside the run's folder");
 });
 
+test("evidence: a refusal while evidence/ is a link out is not kept: once the box removes the link, the same run's next read is filed", async (t) => {
+  const { work, outside, filed } = await rig(t);
+  const sink = evidenceIn(filed);
+  await symlink(outside, join(work, "evidence"));
+  await assert.rejects(sink.file("run", read(1)), (error) => error.code === "ESCAPE", "refused while it is a link");
+  await rm(join(work, "evidence"));
+  const filedAt = await sink.file("run", read(2));
+  assert.equal(filedAt.path, "evidence/0001-browser_read.md");
+  assert.deepEqual(await filesIn(join(work, "evidence")), ["0001-browser_read.md"]);
+  assert.deepEqual(await filesIn(outside), ["secret.txt"], "nothing landed outside the run's folder");
+});
+
 test("evidence: a link at the name a capture would take is stepped past, never written through", async (t) => {
   const { work, outside, filed } = await rig(t);
   await mkdir(join(work, "evidence"));

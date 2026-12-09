@@ -335,7 +335,8 @@ export const evidenceIn = (work: Workspace) => {
     file: async (label: string, record: { tool: string; facts: Record<string, unknown>; body: string | Uint8Array; ext?: string }) => {
       const facts = JSON.stringify({ label, tool: record.tool, ...record.facts });
       const text = typeof record.body === "string";
-      const counter = await (seq ??= lastEvidence(work).then((n) => ({ n })));
+      // A count that failed (evidence/ a link while it was read) is not kept: the next read counts again.
+      const counter = await (seq ??= lastEvidence(work).then((n) => ({ n }), (error) => { seq = undefined; throw error; }));
       for (let tries = 0; ; tries++) {
         const name = `${String(++counter.n).padStart(4, "0")}-${record.tool}`;
         try {
