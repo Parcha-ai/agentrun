@@ -83,7 +83,9 @@ Cloud the stored id can differ from the `id` you picked (it carries the workspac
 
 Add `harness`, `model` and `computer` as the person chose them. Each entry of `tools` is a grant string:
 
-- a built-in tool by its name in `capabilities.tools` (`tools_search`, `tools_call` and `codemode` are never granted);
+- a built-in tool by its name in `capabilities.tools`. `codemode`, `tools_search` and `tools_call` are not granted: they
+  are host tools every run gets unless Settings, Tools denies them, and each tool call a script makes through them is
+  checked and billed exactly as a direct call;
 - fal as `fal`, with the model ids it may use in `tool_settings.fal.models`;
 - a Monid endpoint as `monid:<provider>/<endpoint>`, or a provider's every endpoint as `monid:<provider>/*`;
 - a Composio action on AgentRun Cloud as `mcp:composio-agentrun-<toolkit>/<ACTION>`, or a toolkit's every action as
@@ -180,6 +182,10 @@ on a person (step 6), 1 when it failed. Then
 `result.output_error` says why; fix the instructions or the schema and fire again with a new key, because a null
 output hands the next run nothing (step 7). Ask the person whether the report reached them, and whether it is what they
 wanted.
+
+Tell them what the run cost. On AgentRun Cloud, `agentrun runs usage RUN_ID` answers its `charge_state`: the cost is
+final once that reads `settled` (`released`: nothing was charged). Right after the run ends it can read `held` for a
+minute or two, about 11 minutes at the most; until it settles, say the cost is not final yet.
 
 This is a real run: it searches, spends and sends. Three things carry over from it:
 
