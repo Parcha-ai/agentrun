@@ -18,7 +18,7 @@ import { serveFile } from "./serve-file.js";
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
 // icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. `blob:` is the page's own object
 // URLs: a workflow run's page images, which the console reads with its client and draws from the bytes
-// (apps/console/src/workflow-ui/components/NodeDrawer.tsx RunImage). frame-src: this origin's pages (a run's own HTML runs
+// (packages/workflow-ui/src/components/NodeDrawer.tsx RunImage). frame-src: this origin's pages (a run's own HTML runs
 // in artifact-frame.html, sandboxed) and the page's own object URLs: a run's PDF, read from its route and typed
 // application/pdf by the console whatever the route said (ArtifactView.tsx PdfView), so the browser's PDF viewer shows it and
 // it never reads as a page. Everything else is this origin's.
