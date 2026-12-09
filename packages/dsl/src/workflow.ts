@@ -8,7 +8,7 @@ import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEviden
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
 import { Compile } from "typebox/compile";
 import { riskyPatterns } from "./pattern-screen.js";
-import { formatPointerWarning } from "./pointer-warning.js";
+import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
@@ -1479,6 +1479,13 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           if (typeof child.input?.schemaId !== "string" || !Object.hasOwn(child.schemas, child.input.schemaId)) fail("WORKFLOW_FIELD_INVALID", `${ptrOf(path)}/workflow`, `${path} (${label}): the child must declare input.schemaId in its own schemas`);
           const validated = validateWorkflow(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) });
           if (!validated.ok) for (const issue of validated.issues) fail(issue.code, `${ptr}/workflow${issue.path}`, `${path} (${label}) child: ${issue.message}`);
+          // The child's findings that warn (past a map or a loop in it, or against derived keys) are the parent's too, at their
+          // place in the parent, as its errors are. Its cost advice is the parent's own walk's (workflowWarnings visits a
+          // child), and its reserved names follow, so only its pointer warnings are carried.
+          for (const warning of validated.warnings ?? []) {
+            const found = parsePointerWarning(warning);
+            if (found) derivedWarnings.push(formatPointerWarning(found.code, `${ptr}/workflow${found.pointer}`, `${path} (${label}) child: ${found.message}`));
+          }
           // Warned (reservedNames "warn"), the child's reserved names are the parent's, at their paths in the parent.
           for (const hit of validated.reserved ?? []) reserved.push({ hit: { ...hit, path: `${ptr}/workflow${hit.path}` }, message: `${path} (${label}) child: ${hit.path}: ${reservedWords(hit.field, hit.name)} on your next save` });
           for (const step of steps) if (step.node === "call" && Array.isArray(step.produces)) for (const file of step.produces) producedFiles.add(String(file));
