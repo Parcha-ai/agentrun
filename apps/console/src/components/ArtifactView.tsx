@@ -5,6 +5,8 @@ import { buttonVariants } from "@/components/ui/button";
 import { embedKind, framedPage, problemWords, type RunArtifact } from "@/lib/artifact";
 import { bytes } from "@/lib/format";
 import { cn } from "@/lib/utils";
+// RunFiles imports this file's frame; this file reads its words for an unread file only when it renders, so the cycle holds.
+import { unshownFile } from "@/components/RunFiles";
 import type { RunFile } from "@/lib/v2";
 
 /** Where the frame page is (serve's page.ts ARTIFACT_FRAME): the console's own origin, under its own policy. */
@@ -105,6 +107,8 @@ function FileCard({ file, path, title, src, onOpen }: { file?: RunFile; path: st
 export function MainArtifactView({ artifact, reads, onOpen }: { artifact: RunArtifact | undefined; reads: FrameReads; onOpen?: (file: RunFile) => void }) {
   const main = artifact?.main;
   const [html, setHtml] = useState<string | null>(null);
+  // Why the page could not be read (too large for the cut read, withheld, the server's error), said where it would be.
+  const [unread, setUnread] = useState<string | null>(null);
   const path = main?.path;
   const file = path === undefined ? undefined : reads.files.find((f) => f.path === path);
   const kind = path === undefined ? undefined : embedKind(path);
@@ -113,10 +117,15 @@ export function MainArtifactView({ artifact, reads, onOpen }: { artifact: RunArt
   // The page's text, read again only when the file is another or has changed (its path, its time), never on a poll alone.
   useEffect(() => {
     setHtml(null);
+    setUnread(null);
     const readFile = read.current.readFile;
     if (kind !== "html" || !file || !readFile) return;
     let live = true;
-    readFile(file).then((text) => live && setHtml(text), () => live && setHtml(""));
+    readFile(file).then((text) => live && setHtml(text), (error: unknown) => {
+      if (!live) return;
+      setHtml("");
+      setUnread(unshownFile(error));
+    });
     return () => { live = false; };
   }, [kind, file?.path, file?.modified_at]); // eslint-disable-line react-hooks/exhaustive-deps
   if (artifact?.problem) return <Banner tone="warning" title="The run's result is not shown">{problemWords(artifact.problem)}</Banner>;
@@ -130,6 +139,7 @@ export function MainArtifactView({ artifact, reads, onOpen }: { artifact: RunArt
     if (src !== undefined && kind === "image") return <img src={src} alt={title} className="max-h-[70vh] max-w-full object-contain" data-testid="artifact-image" />;
     if (src !== undefined && kind === "pdf") return <PdfView src={src} title={title} />;
     if (kind === "html" && html) return <ArtifactFrame html={html} path={path} title={title} reads={reads} />;
+    if (kind === "html" && unread !== null) return <p className="border px-4 py-3 font-mono text-body text-muted-foreground" data-testid="artifact-unread">{unread}</p>;
     if (kind === "html" && html === null && reads.readFile && file) return <p className="border px-4 py-8 text-center font-mono text-body text-muted-foreground">Loading the page...</p>;
     return null;
   })();

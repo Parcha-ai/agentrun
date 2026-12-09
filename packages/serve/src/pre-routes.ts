@@ -37,6 +37,7 @@ export const UNPUBLISHED: Readonly<Record<string, string>> = {
   "/skills/agentrun-serve/SKILL.md": "The serve skill's text at the server's root, for a coding agent; not under /v2.",
   "/": "The console's page, for a person's browser.",
   "/assets/{...path}": "The console's built assets, for its page.",
+  "/artifact-frame.html": "The page a run's own HTML runs inside, framed by the console's page under its own policy (page.ts ARTIFACT_FRAME); not an API a client calls.",
   "/console": "An earlier console address: a redirect to /.",
   "/console/": "An earlier console address: a redirect to /.",
   "/setup": "An earlier console address: a redirect to /.",

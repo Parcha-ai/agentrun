@@ -48,12 +48,41 @@ describe("lib/artifact", () => {
     expect(FRAME_CSP).toContain("connect-src 'none'");
     expect(doc.querySelectorAll("base, iframe, meta[http-equiv='refresh'], link").length).toBe(0);
     expect([...doc.querySelectorAll("style")].map((s) => s.textContent)).toEqual(["/* site/style.css */"]);
-    expect([...doc.querySelectorAll("script")].map((s) => [s.getAttribute("src"), s.textContent])).toEqual([[null, "/* site/app.js */"], [null, "window.ok = 1"]]);
+    const [external, own] = [...doc.querySelectorAll("script")];
+    expect(atob(external!.getAttribute("src")!.replace("data:text/javascript;base64,", ""))).toBe("/* site/app.js */");
+    expect([own!.getAttribute("src"), own!.textContent]).toEqual([null, "window.ok = 1"]);
     expect([...doc.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual(["data:image/png;base64,AAAA", null]);
     expect(doc.querySelector("form")?.hasAttribute("action")).toBe(false);
     expect(doc.querySelector("button")?.hasAttribute("formaction")).toBe(false);
     expect([...doc.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([null, "#part"]);
     expect(asset.mock.calls.map(([path]) => path).sort()).toEqual(["site/app.js", "site/logo.png", "site/style.css"]);
+  });
+});
+
+describe("lib/artifact framedPage, what a page reads in", () => {
+  const data = (text: string) => `data:image/png;base64,${btoa(text)}`;
+
+  it("a script that writes </script> runs whole: it goes in as a data: URL, never as text", async () => {
+    const script = 'const closing = "</script>"; window.done = closing.length;';
+    const framed = await framedPage('<script src="app.js"></script><p id="after">after</p>', "", ["app.js"], async () => script);
+    const doc = new DOMParser().parseFromString(framed, "text/html");
+    const src = doc.querySelector("script")!.getAttribute("src")!;
+    expect(new TextDecoder().decode(Uint8Array.from(atob(src.split(",")[1]!), (c) => c.charCodeAt(0)))).toBe(script);
+    expect(doc.getElementById("after")?.textContent).toBe("after");
+  });
+
+  it("a stylesheet's url()s are read from its own folder; a page's <style> from the page's; @import and remote ones go", async () => {
+    const files: Record<string, string> = { "site/css/main.css": 'body { background: url("../images/chart.png") } .a { background: url(https://cdn.example/x.png) } @import "other.css"; .b::after { content: "</style>" }', "site/images/chart.png": "PNG", "site/logo.png": "LOGO" };
+    const framed = await framedPage('<link rel="stylesheet" href="css/main.css"><style>.c { background: url(logo.png) }</style>', "site", Object.keys(files), async (path, as) => (as === "text" ? files[path] : data(files[path]!)));
+    const doc = new DOMParser().parseFromString(framed, "text/html");
+    const styles = [...doc.querySelectorAll("style")].map((style) => style.textContent ?? "");
+    expect(styles).toHaveLength(2);
+    expect(styles.join("\n")).toContain(`url("${data("LOGO")}")`);
+    const linked = styles.find((text) => text.includes("body"))!;
+    expect(linked).toContain(`url("${data("PNG")}")`);
+    expect(linked).toContain('url("")');
+    expect(linked).not.toContain("@import");
+    expect(linked).toContain("<\\/style>");
   });
 });
 
@@ -133,6 +162,21 @@ describe("RunResult's main artifact", () => {
     // A message from anything but its own frame sends nothing.
     await act(async () => { window.dispatchEvent(new MessageEvent("message", { data: { type: "agentrun-artifact-ready" }, source: window })); });
     expect(sent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a page that can't be read", () => {
+  it("says why where the page would be, with its card under it", async () => {
+    const files = [file("site/index.html", "text/html; charset=utf-8", 400_000)];
+    const run = completed({ main: { kind: "html", path: "site/index.html", field: "artifact" }, embeds: [], problem: null });
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const readFile = vi.fn(async () => { throw new Error("too large to cut"); });
+    await act(async () => { root!.render(createElement(RunResult, { run, rows: [], files, readFile, fileUrl, onOpen: () => {} })); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(host.querySelector("[data-testid='artifact-unread']")?.textContent).toContain("could not be read");
+    expect(host.querySelector("[data-testid='artifact-card']")).not.toBeNull();
+    expect(host.querySelector("iframe")).toBeNull();
   });
 });
 
