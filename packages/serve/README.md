@@ -959,8 +959,8 @@ HEAD, after its credential is checked) is refused, with `503 unavailable`, `retr
 A server token's list of working runs in the light view (`GET /v2/runs?status=working&view=light`, a host's sweep of the
 runs under way) has a lane of its own, `AGENTRUN_SHED_SWEEP_READS` (default 2), which no other caller's reads count
 against, and the loop's lag and `AGENTRUN_SHED_READS` never refuse it: refusing it would send the host to read each run on
-its own. An event stream and a long poll (`wait_ms`) are not counted in flight, since they mostly wait; the loop's lag
-still refuses them before they start. `AGENTRUN_SHED=0` turns shedding off, and a bound that is not a number of 1 or more
+its own. The timeline's event stream and long poll (`wait_ms`) are not counted in flight, since they mostly wait; the
+loop's lag still refuses them before they start. `AGENTRUN_SHED=0` turns shedding off, and a bound that is not a number of 1 or more
 reads as its default; each is read at start. The `server_gauge` line, every minute, says `reads_in_flight` and how many
 reads were refused that minute for each reason (`shed_loop_behind`, `shed_server_busy`, `shed_caller_busy`), beside the
 loop's `loop_p99_ms`.
