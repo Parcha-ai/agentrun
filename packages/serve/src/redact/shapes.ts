@@ -86,7 +86,7 @@ const OFF_ALL = { source: { off: "covered by this family's combined release patt
 /** In matcher order. A display prefix is public format text that can appear in a cut description. */
 export const SHAPE_ROWS: readonly ShapeRow[] = [
   { kind: "format", id: "aws-access-key", name: "AWS access key id", prefixes: ["AKIA", "ASIA"], scan: "fixed", chars: "upper-digit", count: 16, display: true, release: { source: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, archive: FORMAT, console: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/ } },
-  { kind: "format", id: "google-api-key", name: "Google API key", prefixes: ["AIza"], scan: "fixed", chars: "part", count: 35, display: true, release: NO_SOURCE },
+  { kind: "format", id: "google-api-key", name: "Google API key", prefixes: ["AIza"], scan: "fixed", chars: "part", count: 35, display: true, release: ALL_FORMAT },
   { kind: "format", id: "private-key-block", name: "private key block", prefixes: ["-----BEGIN"], scan: "named", display: true, release: { source: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, archive: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, console: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/ } },
   { kind: "format", id: "github-token", name: "GitHub token", prefixes: ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], scan: "run", chars: "alnum", min: 30, display: true, release: { source: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/, archive: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/, console: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b/ } },
   { kind: "format", id: "github-token", name: "GitHub token", prefixes: ["github_pat_"], scan: "run", chars: "word", min: 20, display: true, release: OFF_ALL },

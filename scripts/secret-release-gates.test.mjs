@@ -116,6 +116,17 @@ test("release credential gates name only the family when a boundary loses it", (
   }
 });
 
+test("the Google-key source gate names only its family", () => {
+  const [id, value] = samples.find(([sample]) => sample === "google-api-key");
+  const finding = scanSourceContent("packages/example/src/index.js", value).findings[0];
+  assert.equal(finding.rule, id);
+  assert.ok(!JSON.stringify(finding).includes(value));
+  const without = CREDENTIAL_FAMILIES.map((family) => family.id === id
+    ? { ...family, release: { ...family.release, source: { off: "mutant" } } }
+    : family);
+  assert.deepEqual(scanSourceContent("packages/example/src/index.js", value, without).findings, []);
+});
+
 test("release credential gates accept ordinary text", () => {
   const text = "const title = 'Example session';";
   assert.deepEqual(scanSourceContent("packages/example/src/index.js", text).findings, []);
@@ -134,6 +145,12 @@ test("source credential fixtures are reviewed by exact path, family and line", (
     const changed = scanSourceContent(path, content.replace("SERPAPI_API_KEY", "SERPAPI_API_KEY_CHANGED").replace("SEARCH_API_KEY", "SEARCH_API_KEY_CHANGED"));
     assert.ok(changed.findings.some(({ rule }) => rule === "url-credential"), `${path}: a changed line is a finding`);
   }
+  const path = "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt";
+  const content = readFileSync(path, "utf8");
+  const scanned = scanSourceContent(path, content);
+  assert.ok(scanned.reviewed.some(({ rule, reason }) => rule === "google-api-key" && reason === "Known-shape boundary negative fixture."));
+  const changed = scanSourceContent(path, content.replace("bm9yZ2NvcmdlUXV1eFp6eVdpZGdldHM=", "bm9yZ2NvcmdlUXV1eFp6eVdpZGdldHM-changed"));
+  assert.ok(changed.findings.some(({ rule }) => rule === "google-api-key"), "a changed Google-key negative is a finding");
 });
 
 test("console minification does not turn an ordinary password label into a credential", () => {
