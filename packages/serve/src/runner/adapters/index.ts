@@ -5,11 +5,8 @@
 // asked for, as serve loads it today (it may install on first use).
 import type { AgentAdapter, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS } from "@parcha/agentrun-kernel/host";
-import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
-import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import type { AdapterRun } from "../adapter-loop.js";
 import type { HeldRedact } from "../redact.js";
-import { facts as openCodeFacts } from "../../harness-opencode/facts.js";
 import { harnessOf, ON_TABLE } from "../../harness-table.js";
 import { piAdapter, type PiAdapterOptions } from "./pi.js";
 import type { KeyWatch } from "../../key-refusals.js";
@@ -47,11 +44,6 @@ export interface RunnerHarness {
   adapter(launch: HarnessLaunch, extra?: Readonly<Record<string, unknown>>): Promise<AgentAdapter>;
 }
 
-type ClaudePackage = { LOCAL_STREAM_IDLE_MS: number; claudeAgentAdapter(options: Record<string, unknown>): AgentAdapter; verifyClaudeAgentCliAsync(path: string | undefined): Promise<unknown>; claudeAgentExecutable(): string | undefined };
-const CLAUDE_PACKAGE = "@parcha/agentrun-harness-claude";
-type CodexPackage = { LOCAL_STREAM_IDLE_MS: number; codexAdapter(options: Record<string, unknown>): AgentAdapter; verifyCodexAsync(found?: { path: string; packageVersion?: string }): Promise<unknown> };
-const CODEX_PACKAGE = "@parcha/agentrun-harness-codex";
-
 /** pi's options for a launch: the launch's model, provider, price and fetch, then `extra` (pi's own, as the run's spec gives
  *  them), its redactor the launch's. A local model says nothing while it loads or reads a long prompt: the session's
  *  proxy waits it out (LOCAL_MODEL_STALL_MS), as the CLIs do (their LOCAL_STREAM_IDLE_MS). */
@@ -74,62 +66,6 @@ export const RUNNER_HARNESSES: Readonly<Record<string, RunnerHarness>> = {
     // `extra`: pi's own options (PiAdapterOptions), as the run's spec gives them (adapter-run-spec.ts): its extensions,
     // tools, tiers, and the route's whole provider over the launch's. Its redactor is the launch's, typed.
     adapter: async (launch, extra = {}) => piAdapter(piOptionsOf(launch, extra)),
-  },
-  [claudeFacts.id]: {
-    record: "loop",
-    adapter: async (launch, extra = {}) => {
-      const claude = (await import(CLAUDE_PACKAGE)) as ClaudePackage;
-      // The CLI the adapter checks, checked first off the event loop: a pass is kept, and the adapter's own check answers
-      // from it; a failure is the adapter's to report (warm).
-      if (!extra.standIn) await claude.verifyClaudeAgentCliAsync((extra.cliPath as string | undefined) ?? claude.claudeAgentExecutable());
-      return claude.claudeAgentAdapter({
-        model: launch.model,
-        provider: { origin: launch.provider.origin, credential: launch.provider.credential, ...(launch.provider.headers ? { headers: launch.provider.headers } : {}) },
-        ...(launch.price ? { price: launch.price } : {}),
-        ...(launch.fetch ? { fetch: launch.fetch } : {}),
-        // A local model says nothing while it loads, reads its prompt or thinks: the CLI waits it out. A paid route's hung
-        // stream keeps the CLI's own limit, so it holds the run's slot and its cap no longer than that.
-        ...(launch.local ? { streamIdleMs: claude.LOCAL_STREAM_IDLE_MS } : {}),
-        sessionsDir: launch.sessionsDir,
-        ...extra,
-      });
-    },
-  },
-  [codexFacts.id]: {
-    record: "loop",
-    adapter: async (launch, extra = {}) => {
-      const codex = (await import(CODEX_PACKAGE)) as CodexPackage;
-      // Its binary checked first off the event loop, as claude-agent's CLI is (warm): a failure is the adapter's to report.
-      if (!extra.standIn) await codex.verifyCodexAsync(extra.binary as { path: string; packageVersion?: string } | undefined).catch(() => undefined);
-      // Codex's provider is its origin and credential, as serve gives it today (adapters.ts, codexOf): no headers.
-      return codex.codexAdapter({
-        model: launch.model,
-        provider: { origin: launch.provider.origin, credential: launch.provider.credential },
-        ...(launch.price ? { price: launch.price } : {}),
-        ...(launch.fetch ? { fetch: launch.fetch } : {}),
-        // A local model says nothing while it loads or reads a long prompt: Codex waits it out, as claude-agent's CLI does.
-        ...(launch.local ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}),
-        sessionsDir: launch.sessionsDir,
-        ...extra,
-      });
-    },
-  },
-  [openCodeFacts.id]: {
-    record: "loop",
-    adapter: async (launch, extra = {}) => {
-      // OpenCode's adapter is serve's own (its pinned binary is checked when the adapter is made); loaded when first asked.
-      const { openCodeAdapter, verifyOpenCodeAsync } = await import("../../harness-opencode/index.js");
-      // Its binary checked first off the event loop, as codex's is (warm): a failure is the adapter's to report.
-      if (!extra.standIn) await verifyOpenCodeAsync().catch(() => undefined);
-      return openCodeAdapter({
-        model: launch.model,
-        provider: { origin: launch.provider.origin, credential: launch.provider.credential },
-        ...(launch.price ? { price: launch.price as never } : {}),
-        ...(launch.fetch ? { fetch: launch.fetch } : {}),
-        sessionsDir: launch.sessionsDir,
-        ...extra,
-      });
-    },
   },
 };
 

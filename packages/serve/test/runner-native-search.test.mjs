@@ -203,7 +203,8 @@ test("a CLI run whose web_search is picked native gets its harness's own search 
   withEnv(t, { ANTHROPIC_API_KEY: fake("anthropic"), AGENT_MODEL: "anthropic/claude-sonnet-5-5", OPENAI_API_KEY: fake("openai"), AGENTRUN_TEST_FAUX_HARNESS_OPENED: opened }, ["AGENT_MODEL_BASE_URL", "OPENROUTER_API_KEY", "ANTHROPIC_BASE_URL", "PARALLEL_API_KEY"]);
   const { api } = await serve(t, { faux: undefined, harnessTable: fauxTable(harness) });
   assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "native" } })).status, 200);
-  for (const [id, model] of [["claude-agent", "anthropic/claude-sonnet-5-5"], ["codex", "openai/gpt-6.1-terra"]]) {
+  // Codex on a model it offers its own search on (Codex 0.174 runs gpt-6.1-terra in code mode, which has none).
+  for (const [id, model] of [["claude-agent", "anthropic/claude-sonnet-5-5"], ["codex", "openai/gpt-5.5"]]) {
     assert.equal((await api("POST", "/agents", agent(`own-${id}`, { harness: id, model, tools: ["web_search"] }))).status, 201);
     const started = await api("POST", `/agents/own-${id}/runs`, { input: { content: "hi" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { changeWorkflow } from "../dist/learning-routes.js";
+import { changeWorkflow, correctionsWrite } from "../dist/learning-routes.js";
 import { blobOid } from "../dist/learn/rows.js";
 import { openPostgresStore, openStore } from "../dist/store/index.js";
 import { LISTING_HELD } from "../dist/store/schema.js";
@@ -37,8 +37,7 @@ for (const [view, query] of Object.entries(listingViews)) {
     let store;
     let cold = false;
     let builds = 0;
-    let retryArmed = false;
-    let relists = 0;
+    let approvalRelist = "unarmed";
     const server = await serveList(t, {
       runner: false,
       openStore: async (options) => {
@@ -67,7 +66,16 @@ for (const [view, query] of Object.entries(listingViews)) {
         });
         const relist = store.runs.relist;
         t.mock.method(store.runs, "relist", async (options) => {
-          if (retryArmed && options.flags === LISTING_HELD && options.agentId === learning && ++relists === 1) throw new Error("the first relist did not land");
+          if (options.flags !== LISTING_HELD || options.agentId !== learning) return relist(options);
+          if (approvalRelist === "armed") {
+            approvalRelist = "failed";
+            throw new Error("the first relist did not land");
+          }
+          if (approvalRelist === "failed") {
+            const marked = await relist(options);
+            approvalRelist = "retried";
+            return marked;
+          }
           return relist(options);
         });
         return store;
@@ -139,14 +147,18 @@ for (const [view, query] of Object.entries(listingViews)) {
     assert.match((await read(learning, "completed", "review")).item.learning.detail, /Waiting for your OK/);
     assert.equal((await row(learning)).behind, false, "the pending draft was kept before the approval");
     const text = (await learningAt(store, learning)).text(readme);
-    retryArmed = true;
+    approvalRelist = "armed";
     assert.equal((await changeWorkflow(store, learning, readme, { action: "approve", ifMatch: `"${blobOid(text)}"`, refuse: [] })).status, 200);
     await server.listingSettled();
-    assert.equal(relists, 1, "the first external invalidation failed");
+    assert.ok(approvalRelist === "failed" || approvalRelist === "retried", "the first external invalidation failed");
+    await server.listingSettled();
+    assert.equal(approvalRelist, "retried", "a later pass retried the invalidation");
+    // A separate learning save can give the lister another observation before the list is read.
+    const corrections = (await learningAt(store, learning)).text("corrections.md") ?? "";
+    await correctionsWrite(store, learning, { text: "Keep the ticket title short.\n", ifMatch: `"${blobOid(corrections)}"`, refuse: [] });
     await server.listingSettled();
     const approved = await matchesFresh(learning, "completed", "review", "relist retry");
     assert.match(approved.learning.detail, /Learned the workflow/);
-    assert.equal(relists, 2, "the next pass retried the invalidation");
   });
 }
 

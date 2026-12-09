@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { FiringMoved, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
 import { storeOn } from "./store-helpers.mjs";
 import { fakeClock } from "./trigger-support.mjs";
@@ -662,9 +663,56 @@ async function heldHost(t) {
  *  with it in the same write. */
 const hostRun = (store, key, runId) => async (handed) => {
   assert.equal(handed.key, key);
-  await store.runs.create({ id: runId, agentId: "a", revisionId: "rev-a", origin: { key }, firing: { triggerId: handed.trigger.id, key } });
+  await store.runs.create({ id: runId, agentId: "a", revisionId: "rev-a", origin: { key }, firing: { triggerId: handed.trigger.id, key, admittedAt: handed.admittedAt } });
   return { run_id: runId };
 };
+
+test("host start admission uses the checked deadline and rolls back a fresh expired start", async (t) => {
+  const { store, clocks } = await shared(t, "2026-06-01T00:00:00Z");
+  const clock = clocks.current;
+  const began = clock.now();
+  const host = body({ kind: "webhook" });
+  const { id: triggerId } = await store.triggers.create({ ...host, id: "trg-admission", agentId: "a", enabled: true, nextAt: null, catchupWindowS: 0 });
+  const startBy = began + 600_000;
+  const cases = [
+    ["the deadline is inclusive", startBy, undefined, true],
+    ["an in-window request can commit after the deadline", startBy + 1, startBy, true],
+    ["a fresh start after the deadline leaves no run", startBy + 1, undefined, false],
+    ["a request checked after the deadline leaves no run", startBy + 2, startBy + 1, false],
+  ];
+  for (const [index, [name, at, admittedAt, allowed]] of cases.entries()) await t.test(name, async () => {
+    const key = `fir-admitted-${index}`;
+    const conversation = `C:admitted:${index}`;
+    const runId = `run-admitted-${index}`;
+    clock.to(new Date(began).toISOString());
+    await store.triggers.record(triggerId, [{ key, by: "webhook", nominalAt: began, status: "due", attrs: { conversation } }], { conversation: { key: conversation, was: null, opener: key, at: began } });
+    await store.triggers.settle(triggerId, key, { status: "sent", startBy }, { reset: true });
+    const before = await store.triggers.firing(triggerId, key);
+    const triggerBefore = await store.triggers.get(triggerId);
+    const opener = await store.triggers.conversation(triggerId, conversation);
+    clock.to(new Date(at).toISOString());
+    const start = store.runs.create({
+      id: runId, agentId: "a", revisionId: "rev-a", origin: { key },
+      firing: { triggerId, key, ...(admittedAt === undefined ? {} : { admittedAt }) },
+    }, { body: { input: { content: "Answer the thread." } } });
+    if (allowed) {
+      assert.equal((await start).id, runId);
+      assert.equal((await store.runs.launch(runId)).runId, runId);
+      assert.deepEqual((await store.triggers.firing(triggerId, key)).state, { kind: "started", runId });
+      const linked = await store.triggers.conversation(triggerId, conversation);
+      assert.deepEqual([linked.opener, linked.runId], [null, runId]);
+      return;
+    }
+    await assert.rejects(start, (error) => error instanceof FiringMoved);
+    assert.equal(await store.runs.get(runId), undefined);
+    assert.equal(await store.runOfOrigin(key), undefined);
+    await assert.rejects(store.runs.launch(runId), (error) => error instanceof StoreLaunchMissing);
+    assert.deepEqual(await store.triggers.firing(triggerId, key), before);
+    assert.deepEqual(await store.triggers.get(triggerId), triggerBefore);
+    assert.deepEqual(await store.triggers.conversation(triggerId, conversation), opener);
+  });
+});
+
 /** A firing of trigger `id` for `event`, received, its hook's POST cut by hand once its host has it: due on its retry. */
 async function timedOut(triggers, store, host, id, event) {
   const n = host.open.length;
@@ -2290,17 +2338,17 @@ test("with a launch hook, an opener its host took with no run yet holds its conv
 test("conversationState: none, opening or open from the row, its opener firing and its run's status alone", () => {
   const now = Date.parse("2026-06-01T00:00:00Z");
   const row = (fields) => ({ triggerId: "trg", key: "C", runId: null, opener: null, createdAt: now, lastAt: now, ...fields });
-  const firing = (fields) => ({ key: "fir_1", status: "due", runId: null, startBy: null, ...fields });
+  const firing = (state) => ({ state });
   const day = 86_400_000;
   const cases = [
     ["no row", undefined, undefined, undefined, "none"],
     ["a row with neither run nor opener", row({}), undefined, undefined, "none"],
     ["past its keep", row({ runId: "run-1", lastAt: now - 31 * day }), undefined, "working", "none"],
-    ["opener due", row({ opener: "fir_1" }), firing({}), undefined, "opening"],
-    ["opener handed, its host may still start it", row({ opener: "fir_1" }), firing({ status: "sent", startBy: now + 60_000 }), undefined, "opening"],
-    ["opener handed, its start_by passed", row({ opener: "fir_1" }), firing({ status: "sent", startBy: now - 1 }), undefined, "none"],
-    ["opener failed", row({ opener: "fir_1" }), firing({ status: "failed" }), undefined, "none"],
-    ["opener skipped", row({ opener: "fir_1" }), firing({ status: "skipped" }), undefined, "none"],
+    ["opener due", row({ opener: "fir_1" }), firing({ kind: "due", retryAt: null, waitsOn: null }), undefined, "opening"],
+    ["opener handed, its host may still start it", row({ opener: "fir_1" }), firing({ kind: "awaiting_host_start", startBy: now + 60_000 }), undefined, "opening"],
+    ["opener handed, its start_by passed", row({ opener: "fir_1" }), firing({ kind: "awaiting_host_start", startBy: now - 1 }), undefined, "none"],
+    ["opener failed", row({ opener: "fir_1" }), firing({ kind: "failed" }), undefined, "none"],
+    ["opener skipped", row({ opener: "fir_1" }), firing({ kind: "skipped" }), undefined, "none"],
     ["opener gone from the history", row({ opener: "fir_1" }), undefined, undefined, "none"],
     ["run working", row({ runId: "run-1" }), undefined, "working", "open"],
     ["run waiting for a person", row({ runId: "run-1" }), undefined, "input_required", "open"],

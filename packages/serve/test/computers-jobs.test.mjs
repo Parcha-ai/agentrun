@@ -95,6 +95,9 @@ test("served: a computer started with a name and limits.max_seconds says them on
   assert.equal((await server.api("POST", `/computers/held/${got.id}/call`, { method: "ping" })).status, 409);
   const late = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["true"] });
   assert.deepEqual([late.status, late.body.error?.code], [409, "computer_not_live"], JSON.stringify(late.body));
+  // A push too, before its body is read (this one is no archive, which would be 400).
+  const push = await server.api("POST", `/computers/held/${got.id}/push?to=/opt/app`, { not: "a tar" });
+  assert.deepEqual([push.status, push.body.error?.code], [409, "computer_not_live"], JSON.stringify(push.body));
   await until(() => seam.released.includes(got.id), "the claim let the computer go");
 });
 

@@ -125,7 +125,7 @@ test("the cases that cut across a match still redact what they did: a github_pat
   const alnum = "a".repeat(24);
   const crossed = `x ghp_${alnum}github_pat_${"b".repeat(20)} y`;
   assert.equal(redactSecrets(crossed, [], 1 << 20), reference(crossed));
-  const chain = "eyJaaaaaaaa.eyJbbbbbbbb.eyJcccccccc.dddddddd";
+  const chain = ["eyJaaaaaaaa", "eyJbbbbbbbb", "eyJcccccccc", "dddddddd"].join(".");
   assert.equal(redactSecrets(`p ${chain} q`, [], 1 << 20), reference(`p ${chain} q`));
 });
 
