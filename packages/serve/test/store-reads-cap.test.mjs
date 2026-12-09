@@ -7,7 +7,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
-const { spentOverStore } = await import("../dist/store-reads/cap.js");
+const { spendOverStore, spentOverStore } = await import("../dist/store-reads/cap.js");
+const { purgeRun } = await import("../dist/agent-delete.js");
 const { spentFrom } = await import("../dist/cap.js");
 const { runEntries } = await import("../dist/store-reads/journal.js");
 const { REQUEST_STARTED } = await import("../dist/timeline/index.js");
@@ -52,6 +53,40 @@ test("a marked request whose priced error resembles a cap refusal keeps its spen
   const spend = await spentOverStore(store, "run-current", context);
   assert.equal(spend, 0.02, "the normal start mark says this request was sent");
   await store.runs.update(claim, { state: "ended", costUsd: spend });
-  await store.runs.purge("run-current", { meters: null, spend: { usd: spend }, learning: null });
+  await purgeRun({
+    store,
+    madeFrom: async () => [],
+    forgetCopies: async () => {},
+    forgetRun: async () => {},
+    kept: async (runId) => ({ meters: null, spend: await spendOverStore(store, runId, context), learning: null }),
+    turnOver: async () => false,
+    waitMs: 0,
+    pollMs: 1,
+  }, "run-current");
   assert.equal(await spentOverStore(store, "run-current", context), 0.02, "the purge tombstone keeps the same spend");
+});
+
+test("a current cap-refused marker costs nothing without refusal words", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-refused", agentId: "agent-1", revisionId: "rev-1" });
+  const journal = store.journal(await store.claim("run-refused", "runner-a", { leaseMs: 60_000 }));
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: { capRefused: true } } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "the request was not sent", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+  ], context);
+  assert.equal(await spentOverStore(store, "run-refused", context), 0, "the marker, not the words, says nothing was sent");
+});
+
+test("an unmarked refusal from an older run still uses the legacy words decoder", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-legacy", agentId: "agent-1", revisionId: "rev-1" });
+  const journal = store.journal(await store.claim("run-legacy", "runner-a", { leaseMs: 60_000 }));
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: this older request was not sent", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+  ], context);
+  assert.equal(await spentOverStore(store, "run-legacy", context), 0, "the released unmarked row stays compatible");
 });

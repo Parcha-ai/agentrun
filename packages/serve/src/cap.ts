@@ -2,6 +2,7 @@
 // refusal's code and words as every reader of a refusal reads them, the cap modes a run is created with, and the spend
 // and /usage meters read back from a run's entries (spentFrom, meterFiguresFrom), over marks the kernel's cap also reads.
 import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
+import { legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX } from "./legacy-cap-refusal.js";
 
 /** How a request the cap refused begins its error, which the server ends the run with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
@@ -44,13 +45,35 @@ export const NATIVE_SEARCH_ALLOWANCE_TOKENS = 8 * 25_000;
 /** The code a cap's refusal begins with: `spend_cap_reached: `, or with a note after it, as a request it limited refuses
  *  in (CAP_REFUSAL_CODE, "spend_cap_reached (out of budget): "). Every reader of a refusal's text (a run's end, its
  *  learning, the spend read back) reads the code through this, never a bare prefix. */
-export const CAP_REFUSAL_PREFIX = /^spend_cap_reached(?: \([^)]*\))?: /;
+export const CAP_REFUSAL_PREFIX = LEGACY_CAP_REFUSAL_PREFIX;
 
-/** Whether `entry` is pi's answer to a request this cap refused (capModels): an error that begins spend_cap_reached. */
-const refusedHere = (entry: EntryLike): boolean => {
-  const message = entry.kind === "pi.assistant" ? (entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined) : undefined;
-  return message?.stopReason === "error" && typeof message.errorMessage === "string" && CAP_REFUSAL_PREFIX.test(message.errorMessage);
-};
+/** The assistant entries that answer requests refused before they were sent.
+ * Current runs name that state on REQUEST_STARTED. Only a run with no request
+ * marker yet may use the historical words decoder. */
+function refusedEntriesOf(rows: readonly EntryLike[]): Set<number> {
+  const refused = new Set<number>();
+  let hasMarker = false;
+  let explicit = 0;
+  rows.forEach((entry, at) => {
+    const data = (entry.data ?? {}) as Record<string, unknown>;
+    const message = entry.kind === "pi.assistant" ? (entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined) : undefined;
+    if (entry.kind === REQUEST_STARTED) {
+      if (data[CAP_REFUSED_FIELD] === true) {
+        hasMarker = true;
+        explicit += 1;
+      } else if (typeof data.request !== "string") {
+        hasMarker = true;
+        explicit = 0;
+      }
+    } else if (message?.stopReason === "error") {
+      if (explicit > 0) {
+        explicit -= 1;
+        refused.add(at);
+      } else if (!hasMarker && legacyCapRefusal(message.errorMessage)) refused.add(at);
+    }
+  });
+  return refused;
+}
 
 /** Whether `entry` is pi's error for a request whose start mark could not be written (request-start.ts, MARK_NOT_WRITTEN):
  *  it never left and has no mark of its own, so it answers no request, and read as an answer it would close another's. */
@@ -145,6 +168,7 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
   // The store's own entries, as read (without the answers written below for a stopped request): openFigures reads them.
   const entries: EntryLike[] = [];
   const read: EntryLike[] = [];
+  const refusedAt = refusedEntriesOf(rows);
   let marked = false;
   // pi's error entry for a request that ended on an error after its response began is left out, as an aborted one is: its
   // end mark (`error`) counts it at its hold. pi writes the entry as the mark is written, before it or after, so each such
@@ -168,7 +192,7 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
   let refusals = 0;
   rows.forEach((entry, at) => {
     if (entry.kind === REQUEST_REFUSED) refusals += 1;
-    else if (entry.kind === "pi.assistant" && stopOf(entry) === "error" && !refusedHere(entry) && !notSentHere(entry) && !endUnrecorded(entry)) {
+    else if (entry.kind === "pi.assistant" && stopOf(entry) === "error" && !refusedAt.has(at) && !notSentHere(entry) && !endUnrecorded(entry)) {
       if (refusals > 0) refusals -= 1;
       else errorsAt.push(at);
     } else if (entry.kind === "pi.assistant" && stopOf(entry) !== "error" && stopOf(entry) !== "aborted") answersAt.push(at);
@@ -205,7 +229,7 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
     // has the entry alone, which the timeline would count as answering an earlier request a crash cut). Nor did one
     // whose start mark could not be written, whose error entry has no mark at all. A cancel's refusal is its mark
     // (REQUEST_REFUSED) and pi's error for it, which close nothing together (openFigures, and the timeline).
-    if (refusedHere(entry) || notSentHere(entry) || (entry.kind === REQUEST_STARTED && data[CAP_REFUSED_FIELD] === true)) continue;
+    if (refusedAt.has(at) || notSentHere(entry) || (entry.kind === REQUEST_STARTED && data[CAP_REFUSED_FIELD] === true)) continue;
     // A paid call settled at a charge it did not say: at the figure its mark holds, the cap's bound for it.
     const bound = entry.kind === TOOL_COST && figureOf(data.usd) === undefined ? figureOf(calls.get(data.call)) : undefined;
     if (entry.kind === TOOL_STARTED) calls.set(data.call, data[HELD_FIELD]);
