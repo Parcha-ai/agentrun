@@ -1337,15 +1337,14 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
   const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(ask.needs.gpu === undefined ? {} : { gpu: ask.needs.gpu }) };
   let created: Answered;
-  const naming = deps.now().getTime();
   try {
-    // The volumes reserved for this start (keepVolumes' marks), then its first create: whatever fails, every mark it
-    // put is cleared (settleVolumes clears this stamp's alone), a reservation that stopped part way included.
-    if (ask.needs.volumes !== undefined) await keepVolumes(deps, ask.needs.volumes, candidates[0]!.provider, naming);
+    // The volumes reserved for this start (keepVolumes' marks, by its first run's id), then its first create: whatever
+    // fails, every mark it put is cleared (settleVolumes takes off its own alone), one that stopped part way included.
+    if (ask.needs.volumes !== undefined) await keepVolumes(deps, ask.needs.volumes, candidates[0]!.provider, first, deps.now().getTime());
     created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: agentlessOf(labels), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   } finally {
     // Its run made (or not): it mounts the volumes from now on as a computer not ended, which a delete reads.
-    if (ask.needs.volumes !== undefined) await settleVolumes(deps, ask.needs.volumes, naming);
+    if (ask.needs.volumes !== undefined) await settleVolumes(deps, ask.needs.volumes, first);
   }
   if (created.status >= 400) {
     // Another start under the key made its walk first (each minted a first run of its own, so the bodies differ): this
@@ -1493,11 +1492,12 @@ async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, ru
 /**
  * A named volume a computer here mounted (needs.volumes), as the store keeps it (deps.walks, under volumeKey): its
  * provider, and when a start here first asked for it. One per name: a later start that names it starts on its provider.
- * `naming` (ms): a start naming it is on its way, its run not made yet (keepVolumes; cleared once the create answered);
- * `deleting` (ms): DELETE /computers/volumes/{name} is deleting it at its provider. Each holds for VOLUME_HOLD_MS at
- * most, past which a server that went away mid-way holds it no longer.
+ * `naming`: the starts naming it on their way, their runs not made yet, each by its own token (its first run's id) to
+ * when it marked it (ms; keepVolumes, cleared by that start alone once its create answered): several at once, each its
+ * own. `deleting` (ms): DELETE /computers/volumes/{name} is deleting it at its provider, which no start mark may share.
+ * Each mark holds for VOLUME_HOLD_MS at most, past which a server that went away mid-way holds it no longer.
  */
-type VolumeRow = { name: string; provider: string; created_at: string; naming?: number; deleting?: number };
+type VolumeRow = { name: string; provider: string; created_at: string; naming?: Record<string, number>; deleting?: number };
 const VOLUME_PREFIX = "computers.volume.";
 /** How long a start's `naming` or a delete's `deleting` mark holds a volume: past any start's create or vendor delete. */
 const VOLUME_HOLD_MS = 10 * 60_000;
@@ -1505,10 +1505,15 @@ const volumeKey = (name: string): string => `${VOLUME_PREFIX}${name}`;
 const volumeRowOf = (value: unknown): VolumeRow | undefined => {
   const row = value as Json;
   if (!isObject(row) || typeof row.name !== "string" || typeof row.provider !== "string" || typeof row.created_at !== "string") return undefined;
-  return { name: row.name, provider: row.provider, created_at: row.created_at, ...(typeof row.naming === "number" ? { naming: row.naming } : {}), ...(typeof row.deleting === "number" ? { deleting: row.deleting } : {}) };
+  const naming = isObject(row.naming) ? Object.fromEntries(Object.entries(row.naming).filter((entry): entry is [string, number] => typeof entry[1] === "number")) : {};
+  return { name: row.name, provider: row.provider, created_at: row.created_at, ...(Object.keys(naming).length > 0 ? { naming } : {}), ...(typeof row.deleting === "number" ? { deleting: row.deleting } : {}) };
 };
 /** Whether a mark of `row`'s (naming or deleting) holds now. */
 const holds = (at: number | undefined, now: number): boolean => at !== undefined && now - at < VOLUME_HOLD_MS;
+/** `naming`'s start marks that hold now, by token: those past VOLUME_HOLD_MS dropped. */
+const liveNaming = (naming: VolumeRow["naming"], now: number): Record<string, number> => Object.fromEntries(Object.entries(naming ?? {}).filter(([, at]) => holds(at, now)));
+/** `row` with `naming` as given: the field left out where it holds none. */
+const withNaming = ({ naming: _, ...rest }: VolumeRow, naming: Record<string, number>): VolumeRow => (Object.keys(naming).length > 0 ? { ...rest, naming } : rest);
 const beingDeleted = (name: string): ApiError => new ApiError("volume_busy", `volume ${name} is being deleted (DELETE /v2/computers/volumes/${name}): start once that finished, and the volume is made again, or name another`, { details: { name } });
 
 /** The provider the volumes `ask` names are on, where a start here mounted any of them before; undefined for none. Two
@@ -1522,38 +1527,45 @@ async function volumesHome(deps: ComputersDeps, ask: StartAsk): Promise<string |
   return home;
 }
 
+/** How many times a mark's compare-and-set is tried again when another start or a delete wrote the row meanwhile. */
+const VOLUME_TRIES = 8;
+
 /**
- * Each of `volumes` kept as `provider`'s and marked as named by a start on its way (`naming`, `stamp`), by a
- * compare-and-set on its row: keepVolumes runs before the start's first create, which makes any missing, and
- * settleVolumes clears the mark once that create answered. A delete reads the mark and refuses (volume_busy), so no
- * volume goes between a start's choice of it and its run. One being deleted is refused (409 volume_busy), one another
- * start kept on another provider meanwhile (422); nothing made either way.
+ * Each of `volumes` kept as `provider`'s and marked as named by this start on its way: its own mark (`token`, its
+ * first run's id, at `at`) added to the row's `naming` beside any other start's, by a compare-and-set, marks past
+ * VOLUME_HOLD_MS dropped. keepVolumes runs before the start's first create, which makes any missing, and settleVolumes
+ * takes this start's mark off once that create answered, whatever else stopped it. A delete refuses (volume_busy)
+ * while any start's mark holds, so no volume goes between a start's choice of it and its run. One being deleted is
+ * refused (409 volume_busy), one another start kept on another provider meanwhile (422); nothing made either way.
  */
-async function keepVolumes(deps: ComputersDeps, volumes: Readonly<Record<string, string>>, provider: string, stamp: number): Promise<void> {
+async function keepVolumes(deps: ComputersDeps, volumes: Readonly<Record<string, string>>, provider: string, token: string, at: number): Promise<void> {
   for (const name of Object.values(volumes)) {
     for (let tries = 0; ; tries++) {
       const had = await deps.walks.get(volumeKey(name));
       const row = volumeRowOf(had);
-      if (row !== undefined && holds(row.deleting, stamp)) throw beingDeleted(name);
+      if (row !== undefined && holds(row.deleting, at)) throw beingDeleted(name);
       if (row !== undefined && row.provider !== provider) throw invalid([issue("needs.volumes", "not_allowed", `volume ${name} is on ${row.provider}, not ${provider}: start this computer there`)]);
-      const named = { ...(row ?? { name, provider, created_at: deps.now().toISOString() }), naming: stamp };
-      delete (named as VolumeRow).deleting;
-      const put = had === undefined ? volumeRowOf(await deps.walks.putIfAbsent(volumeKey(name), named))?.naming === stamp : await deps.walks.replaceIf(volumeKey(name), had, named);
+      const { deleting: _, ...base } = row ?? { name, provider, created_at: deps.now().toISOString() };
+      const named = withNaming(base, { ...liveNaming(row?.naming, at), [token]: at });
+      const put = had === undefined ? volumeRowOf(await deps.walks.putIfAbsent(volumeKey(name), named))?.naming?.[token] === at : await deps.walks.replaceIf(volumeKey(name), had, named);
       if (put) break;
       // Another start, or a delete, wrote it meanwhile: read it again.
-      if (tries >= 3) throw new ApiError("volume_busy", `volume ${name} changed under this start each time it was read: try again`, { details: { name } });
+      if (tries >= VOLUME_TRIES) throw new ApiError("volume_busy", `volume ${name} changed under this start each time it was read: try again`, { details: { name } });
     }
   }
 }
 
-/** The `naming` marks keepVolumes put (`stamp`) cleared, once the start's create answered: best effort, as each lapses. */
-async function settleVolumes(deps: ComputersDeps, volumes: Readonly<Record<string, string>>, stamp: number): Promise<void> {
+/** This start's marks (`token`) taken off `volumes`, once its create answered or anything before it stopped it: every
+ *  other start's mark left as it is. Best effort: a mark not taken off lapses at VOLUME_HOLD_MS. */
+async function settleVolumes(deps: ComputersDeps, volumes: Readonly<Record<string, string>>, token: string): Promise<void> {
   await Promise.all(Object.values(volumes).map(async (name) => {
-    const had = await deps.walks.get(volumeKey(name));
-    const row = volumeRowOf(had);
-    if (row?.naming !== stamp) return;
-    const { naming: _, ...rest } = row;
-    await deps.walks.replaceIf(volumeKey(name), had, rest).catch(() => false);
+    for (let tries = 0; tries <= VOLUME_TRIES; tries++) {
+      const had = await deps.walks.get(volumeKey(name));
+      const row = volumeRowOf(had);
+      if (row?.naming?.[token] === undefined) return;
+      const { [token]: _, ...others } = row.naming;
+      if (await deps.walks.replaceIf(volumeKey(name), had, withNaming(row, others)).catch(() => false)) return;
+    }
   }));
 }
 
@@ -1593,9 +1605,10 @@ async function volumesAnswer(call: Dispatch, deps: ComputersDeps): Promise<HeldA
 /**
  * DELETE /computers/volumes/{name}: the volume deleted on its provider, its files with it, and dropped here. 404 for a
  * name no start here mounted; 409 volume_in_use while a computer not ended mounts it (details.ids); 409 volume_busy
- * while a start naming it is on its way (keepVolumes' mark) or another delete of it is. Its row is marked `deleting`
- * (compare-and-set) before the provider's delete, so a start naming it meanwhile is refused, never recreating it after;
- * a provider delete that fails clears the mark. {name, provider, deleted}: false where the provider had none of it.
+ * while any start naming it is on its way (a mark of keepVolumes' that holds, whoever's) or another delete of it is.
+ * Its row is marked `deleting` (compare-and-set, the start marks all lapsed) before the provider's delete, so a start
+ * naming it meanwhile is refused, never recreating it after; a provider delete that fails clears the mark. {name,
+ * provider, deleted}: false where the provider had none of it.
  */
 async function deleteVolumeAnswer(call: Dispatch, deps: ComputersDeps, name: string): Promise<HeldAnswer> {
   const had = await deps.walks.get(volumeKey(name));
@@ -1604,7 +1617,7 @@ async function deleteVolumeAnswer(call: Dispatch, deps: ComputersDeps, name: str
   const now = deps.now().getTime();
   if (holds(row.deleting, now)) throw beingDeleted(name);
   const busy = (): ApiError => new ApiError("volume_busy", `a start naming volume ${name} is on its way: once its computer is up, let it go, then delete`, { details: { name } });
-  if (holds(row.naming, now)) throw busy();
+  if (Object.keys(liveNaming(row.naming, now)).length > 0) throw busy();
   const ids = (await mountersOf(call)).get(name) ?? [];
   if (ids.length > 0) throw new ApiError("volume_in_use", `volume ${name} is mounted by ${ids.join(", ")}: let ${ids.length === 1 ? "it" : "them"} go (DELETE /v2/computers/held/{id}) first`, { details: { ids } });
   const { naming: _, ...rest } = row;

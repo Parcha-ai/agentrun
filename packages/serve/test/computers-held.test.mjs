@@ -1194,6 +1194,40 @@ test("a start whose volumes are reserved part way (one free, one being deleted) 
   assert.deepEqual(deleted, ["free-a"]);
 });
 
+test("each start's volume reservation is its own: one start failing clears its own mark alone, and a delete stays refused while another start holding the volume has no run yet", async () => {
+  let entered;
+  const inCreate = new Promise((resolve) => (entered = resolve));
+  let finish;
+  const held = new Promise((resolve) => (finish = resolve));
+  const deleted = [];
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP] },
+    deleteVolume: async (provider, name) => (deleted.push(name), { deleted: true }),
+    // Start A's create, held until the test lets it answer.
+    fail: async ({ method, path }) => {
+      if (method === "POST" && path === "/runs" && routes.bodies.length === 0) {
+        entered();
+        await held;
+      }
+      return undefined;
+    },
+  });
+  const at = new Date().toISOString();
+  await routes.walks.putIfAbsent("computers.volume.shared", { name: "shared", provider: "modal", created_at: at });
+  await routes.walks.putIfAbsent("computers.volume.gone-b", { name: "gone-b", provider: "modal", created_at: at, deleting: Date.now() });
+  const a = routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+  await inCreate;
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/a": "shared", "/b": "gone-b" } } } }), (error) => error.code === "volume_busy" && /gone-b is being deleted/.test(error.message));
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_busy", error.message), assert.match(error.message, /a start naming volume shared is on its way/), true), "A's mark stands though B cleared its own");
+  assert.deepEqual(deleted, []);
+  finish();
+  const started = await a;
+  assert.equal(started.status, 201, JSON.stringify(started.body));
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => error.code === "volume_in_use", "its run made, it mounts it");
+  assert.deepEqual(Object.keys((await routes.walks.get("computers.volume.shared")).naming ?? {}), [], "no mark left once both answered");
+});
+
 test("a delete while a start naming the volume is on its way (its run not made yet) is 409 volume_busy, nothing deleted", async () => {
   const deleted = [];
   let during;
