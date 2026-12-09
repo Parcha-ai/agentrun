@@ -23,7 +23,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS } from '../dist/host-jail.js';
+import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS, HOST_PATH_ENV } from '../dist/host-jail.js';
 import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary } from '../dist/verify.js';
 
@@ -174,7 +174,8 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
 
 test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex starts the host: every layer and every row holds', { skip: skipJail || (spawnSync('bash', ['-c', 'true']).status !== 0 && 'no bash, to start a group leader'), timeout: 60_000 }, () => {
   // The wrapper's flags, read from the wrapper itself.
-  const line = /exec --parent "\$PPID" (.*) --read "\$host"/.exec(CODE_MODE_HOST_WRAPPER)?.[1];
+  const line = new RegExp(`exec --parent "\\$PPID" (.*) --read "\\$${HOST_PATH_ENV}"`).exec(CODE_MODE_HOST_WRAPPER)?.[1];
+  assert.ok(line, `the wrapper names the jail's flags before --read "$${HOST_PATH_ENV}": ${CODE_MODE_HOST_WRAPPER}`);
   assert.equal(line, HOST_JAIL_FLAGS.join(' '));
   const victim = spawnSync('sh', ['-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout.trim();
   try {
