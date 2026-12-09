@@ -405,6 +405,16 @@ Route: `GET /computers/held`.
 
 - `--name STRING` (string): Only the computers whose start gave this name.
 
+### `agentrun computers port ID`
+
+Open a port of a held computer through its provider's tunnel.
+
+Route: `POST /computers/held/{id}/ports`.
+
+- `--port INTEGER` (integer, required): The port a program on the computer listens on.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun computers providers`
 
 The providers a held computer of a kind would be tried on, best first, and why each other is skipped.

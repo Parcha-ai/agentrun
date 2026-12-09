@@ -19,7 +19,7 @@ import { dialLaunch } from "./hosted/scripts.js";
 import { connectOf } from "./descriptor.js";
 import { dateOf, DOMAIN, isWhole, sizeRefusals } from "./hosted/values.js";
 import { PassThrough } from "node:stream";
-import type { ComputerSpec, Refusal } from "./provider.js";
+import type { ComputerSpec, PortOpen, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
 
@@ -609,6 +609,18 @@ class E2BHost implements MachineHost {
 			ctx.signal?.removeEventListener("abort", startAbort);
 		}
 		return { pid, events, stream };
+	}
+
+	/**
+	 * The port's host on E2B's edge (Sandbox.getHost), https, and the sandbox's traffic token, which the edge takes as
+	 * e2b-traffic-access-token: the sandbox is made with its public traffic off (create), so a request without it is
+	 * refused. A sandbox E2B gave no token is one whose traffic is public: refused, never opened with no guard.
+	 */
+	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
+		const sandbox = await this.#sandbox(id, ctx);
+		const token = sandbox.trafficAccessToken;
+		if (typeof token !== "string" || token === "") throw new HostError("refused", `E2B gave ${id} no traffic token, so its ports would be public; none is opened`);
+		return { url: `https://${sandbox.getHost(port)}`, auth: { type: "provider_token", header: "e2b-traffic-access-token", value: token } };
 	}
 
 	/**

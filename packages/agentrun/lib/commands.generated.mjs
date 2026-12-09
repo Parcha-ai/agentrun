@@ -1286,6 +1286,37 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "port"
+    ],
+    "operationId": "openHeldComputerPort",
+    "method": "POST",
+    "path": "/computers/held/{id}/ports",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "port",
+        "type": "integer",
+        "required": true,
+        "description": "The port a program on the computer listens on."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Open a port of a held computer through its provider's tunnel"
+  },
+  {
+    "command": [
+      "computers",
       "providers"
     ],
     "operationId": "listComputerProviders",

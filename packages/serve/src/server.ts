@@ -109,6 +109,7 @@ import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
+import { portRoute } from "./computer-ports.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -920,6 +921,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
   { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -7281,9 +7283,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "releaseHeldComputer":
       case "callHeldComputer":
       case "execHeldComputer":
-      case "getHeldComputerExec": {
+      case "getHeldComputerExec":
+      case "openHeldComputerPort": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
+        if (found.name === "openHeldComputerPort") {
+          // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
+          // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
+          const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
+          return send(res, 200, await portRoute(store, id, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
+        }
         if (found.name === "callHeldComputer") {
           // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
           // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.

@@ -54,6 +54,8 @@ export const BODY_FIELDS = {
   callHeldComputer: ["method", "params"],
   // A command in the background on a held computer (computer-exec.ts execParams).
   execHeldComputer: ["argv", "cwd", "env"],
+  // A port of a held computer through its provider's tunnel (computer-ports.ts portOf).
+  openHeldComputerPort: ["port"],
   putWorkspaceArchil: ["region", "s3Url", "image", "keys"],
   saveToolKey: ["values"],
   saveHarnessKey: ["value"],

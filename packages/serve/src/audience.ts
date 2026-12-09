@@ -35,7 +35,7 @@ const CUSTOMER = [
   "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
   // The held computers (computers-held.ts): a computer for an API user's code or coding agent.
   "callHeldComputer", "execHeldComputer", "getHeldComputer", "getHeldComputerExec", "listComputerProviders", "listHeldComputers",
-  "releaseHeldComputer", "startHeldComputer",
+  "openHeldComputerPort", "releaseHeldComputer", "startHeldComputer",
 ];
 
 const OWNER = [
