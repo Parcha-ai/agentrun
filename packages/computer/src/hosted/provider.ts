@@ -2764,10 +2764,12 @@ export class HostedProvider implements ComputerProvider {
 	 * which makes nothing; a refused key is unauthorized, a vendor not reached unreachable, the message never carrying a key.
 	 */
 	/** The account's volume `name` deleted through the host (MachineHost.deleteVolume), within requestMs: whether there
-	 *  was one. A provider that declares no volumes refuses as unsupported; a name no volume has, as invalid. */
+	 *  was one. A provider whose configuration declares no volumes, or whose host deletes none, refuses as unsupported; a
+	 *  name no volume has, as invalid. On dial too, which mounts none (capabilities()): the delete is the account's API
+	 *  alone, so a volume made while this server was on exec still goes. */
 	async deleteVolume(name: string, { signal }: CallContext = {}): Promise<Result<{ deleted: boolean }>> {
 		const host = this.host;
-		if (this.capabilities().volumes === undefined || host.deleteVolume === undefined) return this.#fail("unsupported", `${a(this.#label)} computer keeps no named volumes`);
+		if (this.#configuration.volumes === undefined || host.deleteVolume === undefined) return this.#fail("unsupported", `${a(this.#label)} computer keeps no named volumes`);
 		if (!VOLUME_NAME.test(name)) return this.#fail("invalid", `volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most`);
 		const deleted = await this.#call(`${this.#label}'s delete of volume ${name}`, (ctx) => host.deleteVolume!(name, ctx), this.#timeouts.requestMs, signal);
 		return deleted.ok ? ok({ deleted: deleted.value }) : deleted;

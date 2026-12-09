@@ -1263,6 +1263,9 @@ test("connect dial: no named volumes (a machine that dials runs nothing as root 
 	assert.equal(made.error?.code, "refused", "its check's refusal");
 	assert.equal(rec.calls.some(([name]) => name === "sandboxes.create" || name === "volumes.fromName"), false, "nothing made");
 	assert.ok(setup().provider.capabilities().volumes, "on exec they are");
+	// Deleting one is the account's API alone: a volume made while this server was on exec still goes.
+	assert.deepEqual(await provider.deleteVolume("weights"), { ok: true, value: { deleted: true } });
+	assert.deepEqual(rec.calls.filter(([name]) => name === "volumes.delete").map(([, name]) => name), ["weights"]);
 });
 
 test("connect dial: init is agentrun-dial's child, no Archil mount (refused in words), GPUs still offered; no value but exec or dial", () => {
