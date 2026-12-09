@@ -195,7 +195,8 @@ export type LinkedFiles = { paths: readonly string[]; from?: string; images?: fa
  *  null when it names none (a link no URL parser takes included). A path from the root (/x) is the server's, never a run
  *  file. The folder is a path, not a URL: each of its names is encoded, so a #, ? or % in one is a character of it. */
 function runFile(href: string, files: LinkedFiles): string | null {
-  if (href.startsWith("/") || href.startsWith("#")) return null;
+  // A URL with a scheme (https://cdn/images/x.png) is elsewhere, never the run file its path happens to share.
+  if (href.startsWith("/") || href.startsWith("#") || /^[a-z][a-z\d+.-]*:/i.test(href)) return null;
   const from = files.from ? `${files.from.replace(/\/*$/, "").split("/").map(encodeURIComponent).join("/")}/` : "";
   try {
     const path = decodeURIComponent(new URL(href, `file:///${from}`).pathname.slice(1));
