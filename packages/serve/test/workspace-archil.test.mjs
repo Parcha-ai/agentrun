@@ -15,6 +15,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { archilDisk, archilWorkspace, layOwnSkills, localWorkspace, READ_MAX, runFolder, runKey } from "../dist/workspace/index.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { APPEND_MAX } from "../dist/workspace/archil.js";
+import { INLINE_STDIN_MAX } from "../dist/workspace/archil-exec.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { PATH, suite } from "./workspace-conformance.mjs";
 
@@ -154,7 +155,10 @@ test("archil: the spill and staged stdin live outside the run's folder: list and
     seenDuring.push((await workspace.list("")).map((e) => e.name), (await workspace.grep("needle")).matches.map((m) => m.path));
     return answer;
   };
-  await workspace.exec(["bash", "-c", "cat; echo needle >&2"], { env: ENV, stdin: Buffer.from("needle in\n"), timeoutMs: 10_000 });
+  // A stdin past INLINE_STDIN_MAX is staged in exec-out.
+  const big = Buffer.concat([Buffer.from("needle in\n"), Buffer.alloc(INLINE_STDIN_MAX, 0x61)]);
+  const ran = await workspace.exec(["bash", "-c", "wc -c; echo needle >&2"], { env: ENV, stdin: big, timeoutMs: 10_000 });
+  assert.equal(text(ran.stdout).trim(), String(big.length), "the staged stdin whole");
   assert.ok(seenDuring[0] >= 2, `the spill was in exec-out while the call answered (${seenDuring[0]} files)`);
   assert.deepEqual(seenDuring.slice(1), [["note.txt"], ["note.txt"]], "list and grep meet only the run's own files");
   assert.ok(disk.calls.some((call) => call.op === "putObject" && under(call.key, OUT) && call.key.endsWith(".in")), "stdin is staged in exec-out");
@@ -168,6 +172,28 @@ test("archil: the spill and staged stdin live outside the run's folder: list and
   disk.exec = async (request) => { await exec(request); throw Object.assign(new Error("the answer was lost"), { status: 502 }); };
   await refused(workspace.exec(["bash", "-c", "echo x"], { env: ENV, stdin: Buffer.from("in"), timeoutMs: 10_000 }), "UNAVAILABLE");
   assert.deepEqual(left(), [], "an error: nothing left");
+});
+
+test("archil: a stdin of INLINE_STDIN_MAX bytes or less rides in the exec's line and never reaches the disk, which other clients of it may read; its bytes arrive whole", async () => {
+  const { disk, workspace } = fresh();
+  const header = Buffer.from(`Authorization: Basic ${Buffer.from(`x-access-token:ghs_${"T".repeat(36)}`).toString("base64")}\n`);
+  const onDisk = [];
+  const exec = disk.exec.bind(disk);
+  disk.exec = async (request) => {
+    onDisk.push(...[...disk.files.entries()].filter(([, body]) => Buffer.from(body).includes(header.subarray(0, 40))).map(([key]) => key));
+    return exec(request);
+  };
+  const read = await workspace.exec(["sh", "-c", "IFS= read -r line; printf '%s' \"$line\""], { env: ENV, stdin: header, timeoutMs: 10_000 });
+  assert.equal(text(read.stdout), header.toString().trimEnd(), "the program read its stdin");
+  assert.deepEqual(onDisk, [], "no file of the disk held it while the exec ran");
+  assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), "nothing was staged");
+  const every = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+  const binary = await workspace.exec(["od", "-An", "-tx1", "-v"], { env: ENV, stdin: every, timeoutMs: 10_000 });
+  assert.equal(text(binary.stdout).replace(/\s+/g, ""), every.toString("hex"), "every byte value, whole");
+  const edge = await workspace.exec(["wc", "-c"], { env: ENV, stdin: Buffer.alloc(INLINE_STDIN_MAX, 0x62), timeoutMs: 10_000 });
+  assert.equal(text(edge.stdout).trim(), String(INLINE_STDIN_MAX));
+  assert.ok(!disk.calls.some((call) => call.op === "putObject" && String(call.key).endsWith(".in")), `${INLINE_STDIN_MAX} bytes are still carried inline`);
+  disk.exec = exec;
 });
 
 test("archil: sweep() clears what a killed exec left in exec-out, and nothing in the run's folder", async () => {
