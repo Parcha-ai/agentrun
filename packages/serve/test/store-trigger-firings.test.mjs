@@ -282,3 +282,43 @@ test("the firing state keeps a host window separate from a due retry, including 
   assert.deepEqual(await state("fir-retry"), { kind: "due", retryAt: startBy, waitsOn: null });
   assert.deepEqual(await state("fir-delivered"), { kind: "delivered", runId: recipient });
 });
+
+test("settlement refuses the wrong event or stale receipt without moving the firing or streak", async (t) => {
+  const { store, trigger } = await withTrigger(t);
+  const { id } = trigger;
+  const runId = "run-recipient";
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
+  const startBy = T0 + 600_000;
+  const error = { code: "host_released", message: "The host released its firing." };
+  const start = { status: "sent", startBy, keepAttrs: true };
+  const delivery = { ...start, runId };
+  const retry = { retryAt: T0 + 5_000, attempts: 1, from: "sent" };
+  const refused = { status: "skipped", reason: "Run refused the delivery.", from: "sent", startByWas: startBy };
+  const released = { status: "failed", error, from: "sent", startByWas: startBy };
+  const restore = { ...start, from: "sent", startByWas: startBy + 1 };
+  const cases = [
+    ["a due retry lands", undefined, { ...retry, from: "due" }, true],
+    ["a retry cannot overwrite a host start deadline", start, retry, false],
+    ["a delivery refusal cannot retire a host start", start, refused, false],
+    ["a delivery refusal can retire its own receipt", delivery, refused, true],
+    ["a release cannot retire a pending delivery", delivery, released, false],
+    ["a release can retire the start it read", start, released, true],
+    ["a stale restore cannot move the start deadline", start, restore, false],
+    ["a restore cannot change a pending delivery", delivery, { ...restore, startByWas: startBy }, false],
+    ["an archive skip cannot erase a started receipt", { status: "started", runId }, { status: "skipped", reason: "Agent archived." }, false],
+    ["a notification cannot mark a delivered receipt", { status: "sent", runId }, { notified: true }, false],
+  ];
+  for (const [index, [name, before, event, allowed]] of cases.entries()) await t.test(name, async () => {
+    const key = `fir-settlement-${index}`;
+    await store.triggers.record(id, [due(key, "webhook", { attrs: { event: "push" }, payload: "{}" })]);
+    if (before) await store.triggers.settle(id, key, before);
+    const saved = await store.triggers.firing(id, key);
+    const triggerBefore = await store.triggers.get(id);
+    const result = await store.triggers.settle(id, key, event, event.status === "failed" ? { failure: true, pauseAt: 5 } : undefined);
+    assert.equal(result !== undefined, allowed, name);
+    if (!allowed) {
+      assert.deepEqual(await store.triggers.firing(id, key), saved);
+      assert.deepEqual(await store.triggers.get(id), triggerBefore);
+    }
+  });
+});
