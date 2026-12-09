@@ -11,7 +11,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { until } from "./runner-support.mjs";
-import { serve, withEnv } from "./support.mjs";
+import { agent, FAUX, serve, withEnv } from "./support.mjs";
 
 const { captureFault } = await import("../dist/sentry.js");
 const { clientGone } = await import("../dist/agents.js");
@@ -164,6 +164,32 @@ test("a client that hangs up mid-body is no fault: no stack, no Sentry issue, no
   const events = await until(() => (sentry.events().some((each) => each.tags.where === "marker") ? sentry.events() : undefined), "the marker issue reached Sentry", 20_000);
   assert.deepEqual(events.filter((each) => each.tags.where === "request").map((each) => each.exception?.values?.[0]?.value), [], "a hung-up request is no issue");
   assert.deepEqual(said.filter((line) => line.startsWith("agentrun-serve: ") && /aborted|ECONNRESET/.test(line)), [], "no stack on standard error");
+});
+
+test("a client that leaves while it waits for its answer has one request line, with how long it waited; one answered, or one cut by the server's stop, has no such line", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { runner: false, faux: FAUX, log: (line) => lines.push(line) });
+  assert.equal((await server.api("POST", "/agents", agent("waits"))).status, 201);
+  const { body: run } = await server.api("POST", "/agents/waits/runs", { input: { content: "Hi" } });
+  const path = `/v2/runs/${run.run_id}/timeline`;
+  const page = await server.api("GET", `/runs/${run.run_id}/timeline`);
+  assert.equal(page.status, 200, JSON.stringify(page.body));
+  // No runner takes the run, so a page past its last row waits.
+  const wait = (ms, signal) => fetch(`${server.url}${path}?after=${page.body.next_after}&wait_ms=${ms}`, { headers: { authorization: `Bearer ${server.token}` }, signal });
+  const of = () => lines.filter((line) => / event=request /.test(line) && line.includes(` path=${path} `));
+  await assert.rejects(wait(1000, AbortSignal.timeout(300)), { name: "TimeoutError" });
+  await until(() => of().length === 2 || undefined, "the line of the request its client left");
+  assert.match(of()[0], / status=200 ms=\d+/);
+  assert.match(of()[1], / method=GET path=\S+ closed=client ms=\d+$/);
+  assert.ok(Number(/ ms=(\d+)$/.exec(of()[1])[1]) >= 200, of()[1]);
+  // The server's own work for it ends later: no second line.
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal(of().length, 2, of().join("\n"));
+  const cut = wait(20_000).catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await server.close();
+  await cut;
+  assert.equal(of().filter((line) => / closed=client\b/.test(line)).length, 1, "the stop's own close is no client leaving");
 });
 
 test("clientGone: only an error of a request whose body its client cut short", () => {
