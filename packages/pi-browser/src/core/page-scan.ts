@@ -653,14 +653,14 @@ export function tagsOf(html: string): (at: number) => Tag | null {
 const TITLE_END = /<\/title(?=[\s/>])/gi;
 
 /**
- * The value of a tag's first `name` attribute (href or src), decoded; "" for one written with no value; null when it has
+ * The value of a tag's first `name` attribute (href, src, type or data), decoded; "" for one written with no value; null when it has
  * none. `inside` is what the tag holds between its name and its ">" (insideOf). Its attributes are read in one pass, as a
  * browser reads them: a name (up to a space, "/", "=" or ">"; a "=" that starts one is part of it), then "=" and a
  * value, quoted or up to a space, or no value. So a "src=" inside another attribute's quoted value is that value's
  * text, and an attribute right after a closing quote (`class="x"src=...`) is one. A value is quoted by the same rule
  * tagsOf ends a tag by: a quote right after the "=" and its spaces; one that no quote closes runs to the tag's end.
  */
-function attrOf(inside: string, name: "href" | "src", decode: Decode): string | null {
+function attrOf(inside: string, name: "href" | "src" | "type" | "data", decode: Decode): string | null {
   let found: string | null = null;
   eachAttribute(inside, (named, value) => {
     if (named.length !== name.length || named.toLowerCase() !== name) return false;
@@ -735,13 +735,16 @@ export function mainOf(html: string): string {
  *  `iframe` element's, and each `frame` element's inside a `frameset` (a `<frame>` outside one is no element, as in a
  *  browser), `src` (decoded; null without one), in page order, with the text inside an iframe element (the fallback a
  *  browser does not render, where a block page keeps its message: its tags skipped, its entities decoded, read up to
- *  `readChars` characters); and the page's first `<base href>`. Inside an iframe element, only its end tag is a tag. */
+ *  `readChars` characters); the page's first `<base href>`; and each `embed` element's `src` and `object` element's
+ *  `data` whose `type` is application/pdf (parameters dropped, case ignored), in page order (`pdfs`, null without one).
+ *  Inside an iframe element, only its end tag is a tag. */
 export class FrameScan {
   #at = 0;
   #frameset = 0;
   #base: string | null = null;
   #open: { src: string | null; text: string[]; read: number } | null = null;
   readonly #frames: Array<{ src: string | null; text: string }> = [];
+  readonly #pdfs: Array<string | null> = [];
   readonly #next: (at: number) => Tag | null;
 
   constructor(readonly html: string, readonly decode: Decode, readonly readChars: number) {
@@ -767,6 +770,10 @@ export class FrameScan {
       else if (name === "base" && this.#base === null) this.#base = attrOf(insideOf(html, name, lt, gt), "href", this.decode);
       else if (name === "iframe") this.#open = { src: attrOf(insideOf(html, name, lt, gt), "src", this.decode), text: [], read: 0 };
       else if (name === "frame" && this.#frameset > 0) this.#frames.push({ src: attrOf(insideOf(html, name, lt, gt), "src", this.decode), text: "" });
+      else if (name === "embed" || name === "object") {
+        const inside = insideOf(html, name, lt, gt);
+        if (attrOf(inside, "type", this.decode)?.split(";")[0].trim().toLowerCase() === "application/pdf") this.#pdfs.push(attrOf(inside, name === "embed" ? "src" : "data", this.decode));
+      }
     }
     if (this.done && this.#open) this.#close();
     return this.done;
@@ -785,9 +792,9 @@ export class FrameScan {
     this.#open = null;
   }
 
-  /** The frames scanned, and the first base href (null without one). */
-  result(): { frames: Array<{ src: string | null; text: string }>; base: string | null } {
-    return { frames: [...this.#frames], base: this.#base };
+  /** The frames scanned, the first base href (null without one), and the PDF elements' sources. */
+  result(): { frames: Array<{ src: string | null; text: string }>; base: string | null; pdfs: Array<string | null> } {
+    return { frames: [...this.#frames], base: this.#base, pdfs: [...this.#pdfs] };
   }
 }
 
