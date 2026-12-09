@@ -258,6 +258,9 @@ A failed run's `run_ended` says why: `cause`, which part of the run failed (`mod
 was handed, so they stay on the run's `error.message`, served under the run's own redaction. A `run_failed` error with no
 more specific `details.reason` carries the same class there.
 
+A request whose client left before its answer began has `closed=client` in place of `status`, and `ms` is how long the
+client waited.
+
 A request's path has no query. `auth_failed` names the route and why (`no_credential`, `wrong_token`,
 `wrong_launch_code`, `wrong_password`, `sign_in_table_full`), never the token given nor any part of it. `AGENTRUN_LOG=quiet` leaves out the request lines; the
 run and `auth_failed` lines stay. A run whose process failed at its start says why in its `error.message`, in words.
