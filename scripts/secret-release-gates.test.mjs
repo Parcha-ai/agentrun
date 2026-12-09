@@ -55,7 +55,7 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["url-password"]),
+  source: new Set(),
   archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
@@ -65,6 +65,13 @@ for (const [gate, rejects] of Object.entries(gates)) {
     assert.deepEqual(samples.filter(([, text]) => rejects(text)).map(([id]) => id), samples.filter(([id]) => !offPilot[gate].has(id)).map(([id]) => id));
   });
 }
+
+test("the source gate rejects URL passwords beyond HTTP", () => {
+  for (const scheme of ["postgresql", "redis", "ssh", "mongodb+srv"]) {
+    const fixture = [scheme, "://fixture:", word(16), "@db.example.invalid/example"].join("");
+    assert.equal(gates.source(fixture), true, `${scheme} URL password`);
+  }
+});
 
 const pairs = (rows) => Object.fromEntries(rows);
 const mainPatterns = {
