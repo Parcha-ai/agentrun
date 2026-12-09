@@ -79,6 +79,11 @@ test("the source gate rejects URL passwords beyond HTTP", () => {
   }
 });
 
+test("the source gate rejects a password-only Redis URL", () => {
+  const fixture = ["redis", "://:", word(16), "@cache.example.invalid/0"].join("");
+  assert.equal(gates.source(fixture), true);
+});
+
 test("the source URL gate leaves templates and bracketed hosts", () => {
   for (const fixture of [
     ["postgresql", "://${user}:${password}@${host}/example"].join(""),
