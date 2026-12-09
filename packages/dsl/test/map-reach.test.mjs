@@ -124,11 +124,21 @@ test('a key only some route branches write, read inside or past a map or a loop,
   }
 });
 
-test('a child workflow\'s finding past a map warns when the child is checked alone, and never refuses the parent\'s save or run', async () => {
+test('a child workflow\'s finding past a map warns at the parent too, at its place in the parent, and never refuses the parent\'s save or run', async () => {
   const child = { v: 2, name: 'child', schemas: SCHEMAS, input: { schemaId: 'In' }, output: { schemaId: 'Out', path: 'found' }, root: { node: 'chain', steps: [map(judged, { resultPath: 'verdcit' })] } };
   const parent = doc([{ node: 'workflow', label: 'inner', workflow: child, input: { docs: '{docs}' }, out: 'Out', as: 'found' }]);
-  assert.deepEqual(validateWorkflow(parent), { ok: true });
-  assert.deepEqual(validateWorkflow(parent, { input: { docs: [] } }), { ok: true });
+  const at = '/root/steps/0/workflow/root/steps/0';
+  for (const checked of [validateWorkflow(parent), validateWorkflow(parent, { input: { docs: [] } })]) {
+    assert.equal(checked.ok, true);
+    assert.deepEqual(findings(checked.warnings), [['STATE_PATH_UNPRODUCED', at]]);
+    assert.match(parsePointerWarning(checked.warnings.find((w) => parsePointerWarning(w)?.pointer === at)).message, /\(inner\) child: /, 'the message names the child it is in');
+  }
+  // A grandchild's finding reaches the top, each level's place prefixed once.
+  const grand = doc([{ node: 'workflow', label: 'outer', workflow: { ...parent, name: 'middle' }, input: { docs: '{docs}' }, out: 'Out', as: 'found' }]);
+  assert.deepEqual(findings(validateWorkflow(grand).warnings), [['STATE_PATH_UNPRODUCED', `/root/steps/0/workflow${at}`]]);
+  // A child with no finding adds none: a clean child leaves the parent as it was.
+  const clean = doc([{ node: 'workflow', label: 'inner', workflow: { ...child, root: { node: 'chain', steps: [map(judged, { resultPath: 'verdict' })] } }, input: { docs: '{docs}' }, out: 'Out', as: 'found' }]);
+  assert.deepEqual(findings(validateWorkflow(clean).warnings), []);
   assert.deepEqual(findings(validateWorkflow(child).warnings), [['STATE_PATH_UNPRODUCED', '/root/steps/0']]);
   const run = await runWorkflow(parent, { docs: [] }, deps);
   assert.equal(run.status, 'complete');
