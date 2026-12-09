@@ -105,6 +105,8 @@ An edit is a new revision: `PUT $AGENTRUN_BASE_URL/agents/calc/definition` with
 | `--faux MODULE` | none | Answer every model request from the module's default export (below). |
 | `--faux-browser MODULE` | none | With `--faux` only: the `browser` tool's provider and driver from the module's default export, a fake browser with no vendor and no key ([below](#the-faux-model)). The console's real-browser tests run on it. |
 | `--faux-jev MODULE` | none | With `--faux` only: the fetch Jev sends through, from the module's default export (a fake TypeSafe API such as `test/fixtures/faux-jev.mjs`), for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none reaches the network. The nodes still need `TYPESAFE_API_KEY` set; it goes to the fake alone. The console's end-to-end tests start their servers with it. |
+| `--faux-parallel MODULE` | none | With `--faux` only: the fetch Parallel's decisions and web tools send through, from the module's default export (a fake Parallel API such as `test/fixtures/faux-parallel.mjs`), so none reaches Parallel. `PARALLEL_API_KEY` still has to be set; it goes to the fake alone. |
+| `--faux-openrouter MODULE` | none | With `--faux` only: the fetch OpenRouter's decision models send through, from the module's default export, so none reaches OpenRouter, including its model catalog read and an apply's price check. `MODULE` is a file path, like every `--faux*` module; for the packaged fake, pass a file containing `export { default } from "@parcha/agentrun-decisions/testing/faux-system-one";`. `OPENROUTER_API_KEY` still has to be set; it goes to the fake alone. |
 | `--allow-host NAME` | none | Another `Host` name to accept on a loopback address, on any port. Repeat it. |
 | `--max-runs N` | `AGENTRUN_MAX_RUNS`, else as many pi runs as fit | The most runs the runner beside the server holds at once ([capacity](#capacity-and-health)); a run past that waits `queued` until one ends. Capabilities report the same number (`limits.max_concurrent_runs`), capped by each harness's memory. |
 | `--documents DIR` | `AGENTRUN_SERVE_DOCUMENTS` | A read-only directory of documents a workflow's `pdf_pages` calls read by file name, confined to it. |
@@ -2799,13 +2801,14 @@ is used in its place.
   ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
   stored is migrated. A save also warns of an operator price list that does not read.
 - **The models to pick from.** `GET /v2/settings/fal/models` (`agentrun local list-fal-models`) lists priced models
-  alone, read-only, and takes no price. On the gateway it is the operator's `AGENT_FAL_PRICES` and nothing else, each id
-  with the price of one job, searched with `q`; fal is not asked. With no prices that read, it lists none and says why.
-  On a server's own `FAL_KEY` it is a short featured order, then fal's public catalog of image, video and audio models
+  alone, read-only, and takes no price. On the gateway and on a server's own `FAL_KEY` alike it is a short featured order, then fal's public catalog of image, video and audio models
   (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
   marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
   it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
-  is priced at fal's list price for its input when it is made. With neither, it lists none.
+  is priced at fal's list price for its input when it is made, so no price is shown. On the gateway, while the operator
+  sets `AGENT_FAL_PRICES`, a model it names carries its price of one job and its other models follow on a first page; a
+  list that does not read offers none and says why, and a catalog fal does not answer leaves the operator's models alone.
+  With neither route, it lists none.
 - **One call.** The submit goes to the model's route (`/fal-submit/<model>`). Its status and result are read on its app's
   request routes (`/fal-requests/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the
   URLs fal answers. For one release, a gateway whose `/fal-submit` answers 404 gets the submit once more on its older

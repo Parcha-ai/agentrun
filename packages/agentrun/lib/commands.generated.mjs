@@ -3226,7 +3226,7 @@ export const COMMANDS = [
         "name": "q",
         "type": "string",
         "required": false,
-        "description": "Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key."
+        "description": "Search text, as fal's catalog searches it (a name, a vendor, a family); on the gateway, the operator's ids too."
       },
       {
         "name": "category",
@@ -3248,13 +3248,13 @@ export const COMMANDS = [
           "video-to-text"
         ],
         "required": false,
-        "description": "One category of fal's catalog (a server's own fal key alone)."
+        "description": "One category of fal's catalog."
       },
       {
         "name": "cursor",
         "type": "string",
         "required": false,
-        "description": "A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone)."
+        "description": "A later page of fal's catalog: an answer's `next_cursor`."
       }
     ],
     "headers": [],
