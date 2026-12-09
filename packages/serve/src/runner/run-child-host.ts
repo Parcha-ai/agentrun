@@ -1758,10 +1758,15 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
   const paid = handed.paid as PaidBooking;
   const pause = typeof handed.pause === "function" ? (handed.pause as (refusal: Refusal) => Promise<void>) : undefined;
   let judges = false;
-  void Promise.resolve()
+  // Asked once: `judges` reads it as it settles, and `judged` hands it on, so what waits for the cap (the owed time an
+  // earlier claim of the run held: compute-cost.ts bookOwed) waits for this spec rather than for none.
+  const judged = Promise.resolve()
     .then(() => (handed.judged as () => Promise<void>)())
-    .then(() => (judges = true), () => undefined);
-  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges };
+    .then(() => {
+      judges = true;
+    });
+  judged.catch(() => undefined);
+  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges, judged: () => judged };
 }
 
 /** The claim's computers' ledgers for computerForClaim: the runner's own (`own`, runner-ledger.ts), which judges at once

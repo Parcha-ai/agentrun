@@ -10,6 +10,7 @@ import { queued, storeOn } from "./store-helpers.mjs";
 const { bookOwed, computeMeter } = await import("../dist/compute-cost.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { Fenced } = await import("../dist/store/store.js");
+const { heldComputeLedger } = await import("../dist/runner/run-child-host.js");
 
 const T0 = Date.UTC(2026, 11, 8, 22, 40);
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000005" };
@@ -196,4 +197,32 @@ test("a stretch refused after its run has ended is not kept owed, and says so: n
   await written.owed("daytona", "sb-1", T0, T0 + STRETCH_MS, [{ resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.00001 }]);
   assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
   assert.ok(lines.some((line) => line.includes("compute_spend_unbooked") && line.includes("was not kept owed: its run has ended")), lines.join("\n"));
+});
+
+
+test("a claim whose run is a process of its own books the owed time once its spec is built, not only at its settle", async (t) => {
+  // The run's ledger crosses the channel (heldComputeLedger): its cap can't judge while the spec is built, and the owed
+  // sweep at the claim's start waits for it. Without the spec's judgment handed on, that sweep gave up at once, and the
+  // run spent its budget without the earlier claim's owed time until its settle.
+  const store = await computerOf(t);
+  const clock = { at: T0 };
+  const one = meterOn(store, ledgerOf({ fenced: true }).ledger, clock, []);
+  one.meter.start("daytona", "sb-1", FIGURES);
+  clock.at += STRETCH_MS;
+  one.tick();
+  await until(async () => (await store.computerIntervals.owedForRun("run-1")).length === 1, "the refused stretch kept owed");
+
+  const next = ledgerOf();
+  let built;
+  const spec = new Promise((resolve) => (built = resolve));
+  const handed = { paid: next.ledger.paid, judged: () => spec };
+  const ledger = heldComputeLedger(handed);
+  assert.equal(ledger.judges(), false, "the spec is still built");
+  const booking = bookOwed({ ledger, intervals: store.computerIntervals, runId: "run-1" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(next.admitted, [], "nothing asked of the ledger while its cap can't judge");
+  built();
+  await booking;
+  assert.deepEqual(next.admitted.map((step) => step.tag).sort(), ["memory", "vcpu"], "booked once the spec is built");
+  assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
 });
