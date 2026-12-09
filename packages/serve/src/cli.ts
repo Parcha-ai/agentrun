@@ -42,7 +42,7 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-parallel MODULE] [--faux-openrouter MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
        agentrun-serve secrets disconnect 1password [--data DIR]
@@ -77,6 +77,13 @@ ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
   --faux-jev MODULE with --faux only: the fetch Jev sends through, from MODULE's default export (a fake TypeSafe API),
                     for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none
                     reaches the network. The nodes still need TYPESAFE_API_KEY set; it goes to the fake alone
+  --faux-parallel MODULE
+                    with --faux only: the fetch Parallel's decisions and web tools send through, from MODULE's default
+                    export (a fake Parallel API), so none reaches Parallel. Its key (PARALLEL_API_KEY) goes to the fake alone
+  --faux-openrouter MODULE
+                    with --faux only: the fetch OpenRouter's decision models send through, from MODULE's default export
+                    (@parcha/agentrun-decisions/testing/faux-system-one is one), so none reaches OpenRouter, its
+                    catalog read and an apply's price check included. Its key (OPENROUTER_API_KEY) goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
@@ -598,6 +605,8 @@ if (process.argv[2] === "eval-template") {
         faux: { type: "string" },
         "faux-browser": { type: "string" },
         "faux-jev": { type: "string" },
+        "faux-parallel": { type: "string" },
+        "faux-openrouter": { type: "string" },
         "faux-github": { type: "boolean", default: false },
         "allow-host": { type: "string", multiple: true, default: [] },
         "max-runs": { type: "string" },
@@ -644,9 +653,11 @@ if (process.argv[2] === "eval-template") {
     console.error(`--faux-browser goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
-  if (values["faux-jev"] && !values.faux) {
-    console.error(`--faux-jev goes with --faux\n\n${USAGE}`);
-    process.exit(2);
+  for (const flag of ["faux-jev", "faux-parallel", "faux-openrouter"] as const) {
+    if (values[flag] && !values.faux) {
+      console.error(`--${flag} goes with --faux\n\n${USAGE}`);
+      process.exit(2);
+    }
   }
   if (values["faux-github"] && !values.faux) {
     console.error(`--faux-github goes with --faux\n\n${USAGE}`);
@@ -794,7 +805,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),
