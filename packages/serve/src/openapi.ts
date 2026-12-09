@@ -5904,6 +5904,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       ...TRIGGER_MARK,
     },
     launch_hook: { type: "boolean", description: "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.", "x-agentrun-serve": "launchhookstate/1" },
+    email: {
+      type: "object", additionalProperties: false, required: ["mode"],
+      properties: { mode: { enum: ["account", "host"], description: "`account`: the email tools run on the server's one email account (Settings → Email). `host`: the server has its email hook (`AGENTRUN_EMAIL_HOOK_URL` and `AGENTRUN_EMAIL_HOOK_SECRET`): each email_send call is handed to the hook's host, which sends it from its own sender to the recipients it allows; a send it refuses, or that it can't be reached for, ends the run failed (`run_failed`, `details.reason` `refused` or `platform`), in its words and its fix. The tools that read or change a mailbox (email_search, email_read, email_draft, email_file) are unavailable there, saying why." } },
+      description: "Where the email tools' mail is. Absent on an earlier server, which runs them on its account.",
+      "x-agentrun-serve": "emailhook/1",
+    },
     sdk_runs: {
       type: "object", additionalProperties: false, required: ["started_at", "title", "labels", "max_open_s"],
       properties: {

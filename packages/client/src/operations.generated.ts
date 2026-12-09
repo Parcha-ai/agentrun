@@ -1773,6 +1773,9 @@ export type Features = {
     public_url?: boolean;
   };
   launch_hook?: boolean;
+  email?: {
+    mode: "account" | "host";
+  };
   sdk_runs?: {
     started_at: boolean;
     title: boolean;

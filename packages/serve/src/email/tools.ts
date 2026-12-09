@@ -21,13 +21,15 @@ import type { AskContext, ToolBinding, ToolHost } from "../tools.js";
 import { isObject } from "../validate.js";
 import { isGmailAccount, keepsSentCopy, keptAccount, NO_ACCOUNT, openAccount, type OpenedAccount } from "./account.js";
 import { held } from "../runner/held.js";
+import { emailRelayed, emailSendOf, type HostVerdict } from "../learning-judge.js";
+import { stopRun } from "../paid-calls.js";
 
 /** Whether this process can open the server's email account: with the seal key, or through its runner (held.ts). */
 const opens = (host: ToolHost): boolean => host.store !== undefined && (host.sealKey !== undefined || held() !== undefined);
 /** The server's email account, opened here with the seal key, or by the runner for a run its revision grants it. */
 const accountOf = async (host: ToolHost): Promise<OpenedAccount | undefined> => (host.sealKey ? openAccount(host.store!, host.sealKey) : held()?.emailAccount());
 import { EMAIL_ANSWER_MAX_CHARS, emailError, emailText } from "./answer.js";
-import { archiveDescription, EMAIL_ADDRESS, EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileDescription, LIMIT_DEFAULT, LIMIT_MAX, OUTSIDE_THREAD, SEND_CAP, type ServerKind } from "./names.js";
+import { archiveDescription, EMAIL_ADDRESS, EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileDescription, LIMIT_DEFAULT, LIMIT_MAX, OUTSIDE_THREAD, RELAYED_NO_MAILBOX, RELAYED_SEND_DESCRIPTION, SEND_CAP, type ServerKind } from "./names.js";
 import { addressKey, composed, foundOf, type ImapSession, inThread, involves, MailError, type MailHead, type MailMessage, neverSentTo, READ_BYTES, readOf, SEARCH_BYTES, SENT_HEADER, smtpSend, TOOL_SOCKET_TIMEOUT_MS, withImap } from "./mail.js";
 
 export { EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SCOPES, EMAIL_SEARCH, EMAIL_SEND, OUTSIDE_THREAD, SCOPED_TOOLS, SEND_CAP, sendSummary } from "./names.js";
@@ -393,6 +395,9 @@ const listed = (names: readonly string[]) => (names.length < 2 ? names.join("") 
  *  or a Sent folder that can't be read asks too, saying so. A call whose arguments don't read asks nothing: the tool
  *  refuses it in its own words. */
 export async function sendAsks(args: Record<string, unknown>, ctx: AskContext): Promise<string | undefined> {
+  // A server that sends through its host (email-hook.ts) has no account whose Sent mail or thread a send is checked
+  // against: its host decides whom each send may go to, and refuses any other, so nothing asks here.
+  if (await relayedOn(ctx.host)) return undefined;
   const why: string[] = [];
   const sent = await ctx.ran(EMAIL_SEND);
   if (sent >= SEND_CAP) why.push(`this run has sent ${sent} emails`);
@@ -595,19 +600,25 @@ export const emailRegistrations = (host: ToolHost): ToolRegistration[] => Object
 /** `name`'s tool, bound for the run `host` serves: its account opened at each call (a password saved since counts), its
  *  scope read once. email_file's description and archive parameter say what filing does on `kind`'s server, both kinds
  *  when it is not known. */
-function emailTool(name: string, host: ToolHost, kind?: ServerKind): ToolRegistration {
+function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = false): ToolRegistration {
   const tool = TOOLS[name]!;
   let scope: Promise<Scope> | undefined;
   const filing = name === EMAIL_FILE;
   const properties = filing ? { ...tool.properties, archive: { type: "boolean", description: archiveDescription(kind) } } : tool.properties;
   return defineTool({
     name,
-    description: filing ? fileDescription(kind) : tool.description,
+    description: relayed && name === EMAIL_SEND ? RELAYED_SEND_DESCRIPTION : filing ? fileDescription(kind) : tool.description,
     parameters: { type: "object", additionalProperties: false, properties, required: tool.required } as unknown as TSchema,
     replay: tool.replay,
-    execute: async (args) => {
+    execute: async (args, api) => {
       try {
         if (!opens(host)) return forModel(`${name}: the email tools run on the runner, which this run is not on.`, { isError: true });
+        // A server that sends through its host (email-hook.ts), read at each call: email_send goes to the host, and the
+        // tools that need a mailbox have none.
+        if (await relayedOn(host)) {
+          if (name !== EMAIL_SEND) return forModel(`${name}: ${RELAYED_NO_MAILBOX}.`, { isError: true });
+          return await relayedSend(host, (isObject(args) ? args : {}) as Record<string, unknown>, api.callId);
+        }
         const account = await accountOf(host);
         if (!account) return forModel(`${name}: ${NO_ACCOUNT}`, { isError: true });
         if (!fakeHeld(host, account)) return forModel(`${name}: this eval run reads only its case's fake mailbox, and the server's email account is another.`, { isError: true });
@@ -627,9 +638,49 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind): ToolRegistr
  *  kind of server, read once at bind from the account's row (no connection; the password is never used); a template
  *  eval's fake account says the kind it plays. */
 export async function bindEmail(name: string, host: ToolHost): Promise<ToolBinding> {
-  const kept = name === EMAIL_FILE && !host.emailFake && opens(host) ? (host.sealKey ? await keptAccount(host.store!, host.sealKey) : await accountOf(host)) : undefined;
-  const registration = emailTool(name, host, host.emailFake ? host.emailFake.kind : kept ? (isGmailAccount(kept) ? "gmail" : "folders") : undefined);
+  const relayed = await relayedOn(host);
+  const kept = name === EMAIL_FILE && !relayed && !host.emailFake && opens(host) ? (host.sealKey ? await keptAccount(host.store!, host.sealKey) : await accountOf(host)) : undefined;
+  const registration = emailTool(name, host, host.emailFake ? host.emailFake.kind : kept ? (isGmailAccount(kept) ? "gmail" : "folders") : undefined, relayed);
   const extension = defineExtension({ name: name.replaceAll("_", "-"), tools: [registration] });
   host.install(extension);
   return { tools: [registration], extensions: [extension] };
+}
+
+/** Whether the server `host`'s run is on sends its mail through its host (learning-judge.ts emailRelayed): never for a
+ *  template eval's run on its fake mailbox, nor a process with no store to read the server's row in. */
+async function relayedOn(host: ToolHost): Promise<boolean> {
+  if (host.emailFake || !host.store) return false;
+  // A run's own process reads no server row: its runner says (Held.emailRelayed).
+  const runner = held();
+  if (runner && !host.sealKey) return runner.emailRelayed().catch(() => false);
+  return emailRelayed(host.store.settings).catch(() => false);
+}
+
+/** email_send on a server that sends through its host: the call put to the email hook's host (email-hook.ts), through
+ *  the runner where this is a run's own process (Held.emailSend), else on this process's store. Sent: its answer. Refused
+ *  by the host, or not delivered: the call is answered in words that say so (the host's, and its fix), and the run ends
+ *  failed in them (stopRun: refused, or the platform's for a host that could not be reached), so a run whose mail did
+ *  not go never reads completed, whatever its model does next. */
+async function relayedSend(host: ToolHost, args: Record<string, unknown>, callId: string) {
+  const letter = letterOf(args);
+  const question = { to: letter.to, cc: letter.cc, subject: letter.subject, text: letter.text, in_reply_to: letter.inReplyTo ?? null };
+  const runner = held();
+  let verdict: HostVerdict;
+  if (runner && !host.sealKey) verdict = await runner.emailSend({ call_id: callId, ...question });
+  else {
+    const runId = host.where.ref.id;
+    const run = await host.store!.runs.get(runId);
+    verdict = run ? await emailSendOf(host.store!.settings, undefined)({ kind: "email_send", run_id: runId, agent_id: run.agentId, ...question }, `${runId}:${callId}`) : { unjudged: "the run's row could not be read" };
+  }
+  if ("keep" in verdict) return forModel(emailText({ sent: true, ...(verdict.message_id ? { message_id: verdict.message_id } : {}) }));
+  if ("refused" in verdict) {
+    const said = verdict.message ?? "the host refused it";
+    const words = `${EMAIL_SEND}: ${said}${/[.!?…]$/.test(said) ? "" : "."}${verdict.fix ? ` Fix: ${verdict.fix}` : ""}`;
+    await stopRun(words);
+    return forModel(emailError(words), { isError: true });
+  }
+  const why = "unjudged" in verdict ? verdict.unjudged : "the host gave no answer a send takes";
+  const words = `${EMAIL_SEND}: not sent: this server's host could not deliver it (${why}). The run stops here; start it again once the host answers.`;
+  await stopRun(words, "platform");
+  return forModel(emailError(words), { isError: true });
 }

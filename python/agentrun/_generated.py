@@ -377,6 +377,7 @@ __all__ = [
     "FeaturesArchive",
     "FeaturesBrowserLive",
     "FeaturesComputers",
+    "FeaturesEmail",
     "FeaturesFetchBudget",
     "FeaturesFiles",
     "FeaturesHarnessKeys",
@@ -10733,6 +10734,7 @@ class Features(_FeaturesRequired, total=False):
     slack: FeaturesSlack
     triggers: FeaturesTriggers
     launch_hook: bool
+    email: FeaturesEmail
     sdk_runs: FeaturesSdkRuns
 
 
@@ -10895,6 +10897,10 @@ class FeaturesTriggersWebhook(TypedDict):
     max_body_bytes: int
     payload_kept_bytes: int
     at_rest: Literal["sealed"]
+
+
+class FeaturesEmail(TypedDict):
+    mode: Literal["account", "host"]
 
 
 class FeaturesSdkRuns(TypedDict):

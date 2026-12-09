@@ -262,6 +262,7 @@ import { permissionFrom, pinnedEffect, toolEffect } from "./tool-gate.js";
 import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
@@ -462,6 +463,9 @@ export type ServeOptions = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
+  /** The email hook (AGENTRUN_EMAIL_HOOK_URL and _SECRET, email-hook.ts): each email_send call of a run is handed to the
+   *  host, which sends it, and the tools that read a mailbox are not offered. None, the tools run on the server's account. */
+  emailHook?: LaunchHook;
   /** The outbound webhook the operator sets where the server starts (AGENTRUN_WEBHOOK_URL and _SECRET, webhooks.ts
    *  webhookFromEnv): the webhook while it is set, every message signed with its secret, and a PUT, a rotation or a
    *  removal of it refused. None, the webhook is the one /v2/settings/webhook keeps. */
@@ -1421,6 +1425,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether the launch hook is set (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, launch-hook-off.ts): what the server hands
        *  its host goes there. False here, where no server's options are read; the server's own answer sets it (compose). */
       launch_hook: false as boolean,
+      /** Where the email tools' mail is (emailhook/1, email-hook.ts): `account`, the server's one email account (Settings →
+       *  Email); `host`, the email hook's host (AGENTRUN_EMAIL_HOOK_URL and _SECRET), which sends each email_send from its
+       *  own sender to the recipients it allows, with no mailbox here to read. `account` here, where no server's options
+       *  are read; the server's own answer sets it (compose). */
+      email: { mode: "account" as "account" | "host" },
     },
     /** A run's budgets (run-limits.ts): `allowances` is true because each provider's allowance is enforced (a charge
      *  draws its provider's allowance, then the run's pool); `limits` stays false while the pool's split between
@@ -1988,15 +1997,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Whether the host judges what this server's agents learn (learning-judge.ts): an API-only server's, asked over its
   // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
   // server: one beside it in this process, one apart through the store, which the relay answers.
-  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
+  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined, email: options.emailHook !== undefined });
   // An API-only server with no hook keeps nothing its agents learn: its start's launch_hook_off line names it
   // (launch-hook-off.ts), and capabilities.learning says it too (kept: false), for the console.
   // The same host answers a run's tool checks (tool-quotas.ts `check`) on any server with a launch hook, API-only or not:
   // its relay and its in-process answer are kept wherever there is a hook.
+  // The email hook's sends (email-hook.ts) go the same way, to that hook: the relay runs wherever there is either.
   let learningJudgeStop: (() => Promise<void>) | undefined;
-  if (options.launchHook) {
-    const unbeside = besideLearningJudge(data, options.launchHook);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+  if (options.launchHook || options.emailHook) {
+    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
@@ -2092,8 +2102,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const ids = (list: readonly string[]) => allowedOnly(offeredNow, list, (id) => id);
     return { ...made, features: { ...made.features, mcp_client: { ...made.features.mcp_client, harnesses: ids(made.features.mcp_client.harnesses) }, harness_keys: { ...made.features.harness_keys, harnesses: ids(made.features.harness_keys.harnesses) } } };
   };
-  /** `made` saying whether this server has its launch hook (features.launch_hook), which its start fixes. */
-  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, features: { ...made.features, launch_hook: options.launchHook !== undefined } });
+  /** `made` saying whether this server has its launch hook (features.launch_hook) and where its mail is (features.email,
+   *  with the tools no mailbox here serves unavailable: emailHookTools), both of which its start fixes. */
+  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.

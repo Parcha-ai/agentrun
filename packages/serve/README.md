@@ -5873,6 +5873,36 @@ and never carries a run's.
 `GET /v2/openapi.json` marks each `x-agentrun-serve: "harness/1"`, beside the other properties it adds (`model/1`,
 `serve/1`), and lists them in `info.x-agentrun-serve.fields`.
 
+### Email hook
+
+For an install that sends mail for other people, where the host decides whom each message may go to and sends it from
+its own sender, set `AGENTRUN_EMAIL_HOOK_URL` to the host's address and `AGENTRUN_EMAIL_HOOK_SECRET` to a Standard
+Webhooks secret (`whsec_` and 32 random bytes in base64; one of the server's own secrets, never a run's). Set both, or
+neither: one alone, an http URL off this machine (only `127.0.0.0/8`, `::1` and `localhost` take plain http), or a URL
+with a user or password stops the start. Each `email_send` call of a run is then POSTed to the host instead of being sent
+over the server's account:
+
+```json
+{ "kind": "email_send", "event_id": "<run_id>:<call id>", "run_id": "...", "agent_id": "digest",
+  "to": ["ana@example.com"], "cc": [], "subject": "Morning brief", "text": "...", "in_reply_to": null }
+```
+
+The POST carries `webhook-id` (the call's `event_id`, the same if it is tried again), `webhook-timestamp` and
+`webhook-signature` as [webhooks](#webhooks) do, under the email hook's own secret. The host answers within 15 s:
+
+- 2xx `{"message_id": "..."}`: sent. The call answers `{"sent": true, "message_id": "..."}`.
+- 4xx `{"code": "...", "message": "...", "fix": "..."}`: refused, for good. The call answers `email_send: <message>`
+  and ` Fix: <fix>` when the host gives one, and the run ends `failed` in those words (`run_failed`, `details.reason`
+  `refused`): it never reads `completed`, whatever its model does next.
+- A 5xx, a redirect, no answer or no connection: tried once more 2 s later, under the same `webhook-id`, so a host
+  sends it once. If that fails too, the run ends `failed`, `details.reason` `platform`.
+
+With the hook, `email_send` needs no account and asks no one before a send (the host decides whom it goes to), and its
+description says the host sends it. The tools that read or change a mailbox (`email_search`, `email_read`,
+`email_draft`, `email_file`) have none here: capabilities lists them unavailable, saying why, and a call answers so.
+`capabilities.features.email.mode` is `host` (`account` on a server with no hook). The secret is the server's alone: a
+runner apart puts each send to the server, which signs it, as the launch hook's asks are.
+
 ### Harness modules
 
 A harness is one entry in serve's harness table (`src/harness-table.ts`). Capabilities, a save's check, the runner and

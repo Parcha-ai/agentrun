@@ -167,16 +167,18 @@ export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.pai
 /** Stops the run the current call books in, in `words`: handed to its pause (Ledger.pause) as a cap refusal no raise
  *  could fix, so the run's next request and every tool call after this one (a script's too) are refused in them, and the
  *  run ends failed in them, past its cap too, as a cap refusal for good ends it. Its code is the cap's, so the refused
- *  request reads as the cap's refusal (no model error row of its own). */
-export const stopRun = async (words: string): Promise<void> => {
+ *  request reads as the cap's refusal (no model error row of its own). `ends` "platform": the failure is the platform's
+ *  (a host that could not be reached), not the run's, and the run's end says so (its cause). Outside a run's ledger (an
+ *  old per-run process) there is nothing to stop, and the call's own answer is all that says it. */
+export const stopRun = async (words: string, ends?: "platform"): Promise<void> => {
   const pause = ledgers.getStore()?.pause;
-  if (pause) await stopRunWith(pause)(words);
+  if (pause) await stopRunWith(pause)(words, ends);
 };
 
 /** Stops the run whose pause is `pause` (its ledger's: the adapter loop's RunLedger.pause), in `words`, as stopRun does,
  *  from any caller: one outside a tool call (the owner's computer channel) too. */
-export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words: string): Promise<void> => {
-  await pause({ refuse: words, code: SPEND_CAP_REACHED, forGood: true });
+export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words: string, ends?: "platform"): Promise<void> => {
+  await pause({ refuse: words, code: SPEND_CAP_REACHED, forGood: true, ...(ends ? { ends } : {}) });
 };
 
 /** One paid step on the run's one ledger `paid`, under call `call`: admitted at `holdUsd` (refused unsent: the cap's words,
