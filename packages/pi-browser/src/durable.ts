@@ -105,6 +105,11 @@ export type BrowserExtensionHandle = {
   extension: Extension;
   docs: { Config: ConversationDocToken<BrowserConfig>; Sessions: ConversationDocToken<SessionsState>; Inventory: SessionDocToken<{ rows: Record<string, InventoryRow> }> };
   tools: readonly ToolRegistration[];
+  /** The prompt text pi's section renders, for a host that hands these tools to another harness and writes its system
+   *  prompt itself: for an agent whose tools are `tools` (by name), undefined when none is this extension's. `policy`: the
+   *  idle release the conversation's Config holds, DEFAULT_BROWSER_POLICY's when not given. Render it in one place only:
+   *  pi renders it for this extension already. */
+  section(tools: readonly string[], policy?: { readonly idleReleaseS: number }): string | undefined;
   /** Shutdown path (pi has no conversation-end event): closes the conversation's drivers and commits `releasing` and a
    *  release task; it does not wait for the task. A commit that throws still releases the conversation's sessions at
    *  the provider, then rejects with the commit's error. */
@@ -859,14 +864,23 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
     }));
 }
 
+/** The extension's prompt text for an agent whose tools are `tools` (by name): undefined when none of them is this
+ *  extension's. One text for every host that renders it: pi's section (sectionFor) and a host that hands the tools to
+ *  another harness and writes its own system prompt (BrowserExtensionHandle.section). */
+function sectionText<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>, tools: readonly string[], policy: { readonly idleReleaseS: number }): string | undefined {
+  if (!tools.some((tool) => names.has(tool))) return undefined;
+  const offered = (tool: string) => names.has(tool) && tools.includes(tool);
+  return [browserSection(policy, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault, driver: c.options.driver }), c.options.section?.addendum].filter(Boolean).join("\n\n");
+}
+
 function sectionFor<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>): PromptSection {
   return {
     key: c.name,
     async render(input, context) {
-      if (!input.agent.tools.some((tool) => names.has(tool.name))) return undefined;
+      const tools = input.agent.tools.map((tool) => tool.name);
+      if (!tools.some((tool) => names.has(tool))) return undefined;
       const config = await input.read.snapshot(c.Config, input.conversationId, context);
-      const offered = (tool: string) => input.agent.tools.some((t) => t.name === tool && names.has(tool));
-      return [browserSection({ idleReleaseS: config?.policy.idleReleaseS ?? UNCONFIGURED.policy.idleReleaseS }, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault, driver: c.options.driver }), c.options.section?.addendum].filter(Boolean).join("\n\n");
+      return sectionText(c, names, tools, { idleReleaseS: config?.policy.idleReleaseS ?? UNCONFIGURED.policy.idleReleaseS });
     },
   };
 }
@@ -945,6 +959,7 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
     extension: defineExtension({ name, tools, sections: [sectionFor(c, names)], tasks: [store.ReleaseTask, store.HandoffTask] }),
     docs: { Config, Sessions, Inventory: store.Inventory },
     tools,
+    section: (offered, policy = UNCONFIGURED.policy) => sectionText(c, names, offered, policy),
     release: (conversation, reason, context) => releasePlane(c, conversation, reason, context),
     charge: (conversation, context) => chargeOpen(c, conversation, context),
     async reconcile(harness, isActive, context) {
