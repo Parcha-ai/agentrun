@@ -60,3 +60,30 @@ describe("RunDetail, a pane run with nothing on its timeline yet", () => {
     expect(page({ ...f.run, status: "working", state: "working", result: null, ended_at: null } as Run, [], "timeline")).toContain("The run is starting");
   });
 });
+
+// Once its CLI's conversation is on the timeline, the foot below the last step says the same: a pane between turns is not
+// working, so no "Working" spinner under its steps.
+describe("RunDetail, a pane run with steps on its timeline", () => {
+  it("reads Between turns below the steps while idle", () => {
+    const shown = page(pane("claude", "idle"), f.page.rows, "timeline");
+    expect(shown).toContain("Between turns");
+    expect(shown).toContain("The session waits for you in Claude Code.");
+    expect(shown).not.toContain("Steps appear as the agent takes them.");
+  });
+
+  it("reads Working in its CLI below the steps mid-turn", () => {
+    const shown = page(pane("agy", "working"), f.page.rows, "timeline");
+    expect(shown).toContain("Working in agy");
+    expect(shown).toContain("Steps appear here a few seconds after agy takes them.");
+  });
+
+  it("says which CLI the run is a session in, with no a/an to get wrong", () => {
+    expect(page(pane("agy", "idle"), f.page.rows, "timeline")).toContain("This run is a session in agy. Send it messages there");
+  });
+
+  it("leaves a live run that is no pane as it was", () => {
+    const shown = page({ ...f.run, status: "working", state: "working", result: null, ended_at: null } as Run, f.page.rows, "timeline");
+    expect(shown).toContain("Steps appear as the agent takes them.");
+    expect(shown).not.toContain("Between turns");
+  });
+});
