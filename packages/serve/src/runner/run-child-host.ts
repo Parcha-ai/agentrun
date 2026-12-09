@@ -1541,6 +1541,9 @@ export interface ChildLoopsOptions {
   /** How many times a run whose process died is handed back to resume, on this runner, before the next death ends it
    *  (run-death.ts RUN_DEATH_RESUMES, by default). */
   readonly deathResumes?: number;
+  /** How long the trace of a claim its runner may still hand back waits, once the claim's cleanup is done, for the
+   *  runner's decision before it ends failed (TRACE_DECISION_MS by default). A test shortens it. */
+  readonly traceDecisionMs?: number;
 }
 
 /** The runner's switch for where each run's process starts from: `1` the self-contained bundle (scripts/bundle-runner.mjs),
@@ -2375,30 +2378,39 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           ready();
           viewer?.close();
           // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op), by how
-          // the claim ended (traceFailed). One the runner may still hand back ends once it has decided, or failed after
-          // TRACE_DECISION_MS where no runner decides.
+          // the claim ended (traceFailed). One the runner may still hand back ends once it has decided (it decides once
+          // this cleanup is done and the loop has thrown), or failed TRACE_DECISION_MS after the cleanup where no runner
+          // decides: never while the cleanup still runs, however long a process's end takes.
           const posts = traced;
+          let fallback: NodeJS.Timeout | undefined;
+          let decided = false;
           if (posts && leftToRunner) {
-            const fallback = setTimeout(() => void posts.end("run-error"), TRACE_DECISION_MS);
-            fallback.unref?.();
             traceEndsAfter(leftToRunner, async (failed) => {
+              decided = true;
               clearTimeout(fallback);
               await posts.end(failed);
             });
           } else await posts?.end(traceFailed);
-          await heldSide.projectEnd?.();
-          const reaped = await end(slot, tops).catch((error: unknown) => {
-            log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
-            return false;
-          });
-          await heldSide.release();
-          // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here once
-          // the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's own
-          // process sweeps it.
-          if (reaped) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
-          // No kill of this run reaps the slot once it is given back: those still reaping end first.
-          await hold?.settle();
-          await letGo(slot, reaped, claim.runId);
+          try {
+            await heldSide.projectEnd?.();
+            const reaped = await end(slot, tops).catch((error: unknown) => {
+              log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
+              return false;
+            });
+            await heldSide.release();
+            // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
+            // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
+            // own process sweeps it.
+            if (reaped) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
+            // No kill of this run reaps the slot once it is given back: those still reaping end first.
+            await hold?.settle();
+            await letGo(slot, reaped, claim.runId);
+          } finally {
+            if (posts && leftToRunner && !decided) {
+              fallback = setTimeout(() => void posts.end("run-error"), options.traceDecisionMs ?? TRACE_DECISION_MS);
+              fallback.unref?.();
+            }
+          }
         }
       })().finally(() => ready()));
     },

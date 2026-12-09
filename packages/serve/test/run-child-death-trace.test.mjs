@@ -103,3 +103,26 @@ test("a run whose process a SIGTERM ends past the turn's death budget while its 
   const [claim] = await claimSpans(exporter, runId, 1);
   assert.deepEqual(failedOf(claim), { status: "error", type: "run-error" });
 });
+
+// The claim's cleanup (its process's end, the reap) can take longer than the trace's wait for its runner's decision: a
+// process that broke its channel alive is given its grace to exit. That wait starts once the cleanup is done, so a run
+// its runner's close hands back after a slow cleanup still ends its span with no error.
+test("a run handed back for its runner's close after a cleanup longer than the trace's wait for that decision ends its span with no error", { timeout: 180_000 }, async (t) => {
+  const dir = scratchDir("child-death-trace-slow-cleanup-");
+  const faux = model(dir, { death: "term", at: "first", times: 1 });
+  const { exporter, tracing } = memoryTracing();
+  const lines = [];
+  // The kill's tree read at the claim's end takes 1.5 s, three times the trace's 0.5 s wait for the runner's decision.
+  const walk = async () => {
+    await sleep(1_500);
+    return [];
+  };
+  const server = await serve(t, { faux: faux.file, childRuns: { log: (line) => void lines.push(line), tracing, deathResumes: 0, walk, traceDecisionMs: 500 } });
+  const runId = await started(server.api, "termed-slow-cleanup");
+  const pastBudget = (line) => /its process died \(a signal: the run's process was killed by SIGTERM[^)]*\), the turn's death 1, past its 0 resumes: the run ends/.test(line);
+  for (const end = Date.now() + 60_000; !lines.some(pastBudget); await sleep(10)) assert.ok(Date.now() < end, `the run's process never died past its budget: ${lines.join("\n").slice(-3000)}`);
+  await server.stop();
+
+  const [claim] = await claimSpans(exporter, runId, 1);
+  assert.deepEqual(failedOf(claim), { status: "ok", type: null }, "the trace waited for the runner's decision, not the cleanup's length");
+});
