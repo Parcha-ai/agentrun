@@ -190,6 +190,73 @@ test("one end at a time: none while the last is still ending, then none within a
   assert.equal(it.ends(), 2);
 });
 
+test("a check from inside an end cannot start a second end before it settles", async () => {
+  const clock = { now: 0 };
+  const ended = [];
+  let release;
+  const done = new Promise((resolve) => { release = resolve; });
+  let nested;
+  const first = {
+    runId: "run-a",
+    processes: () => ended.length === 0 ? { root: 10 } : undefined,
+    async end() {
+      ended.push({ runId: "run-a" });
+      clock.now += MEMORY_END_PACE_MS;
+      nested = it.check();
+      await done;
+      return "failed";
+    },
+  };
+  const { it } = ender({ memory: () => at(99), runs: [first, run("run-b", 20, ended)], rows: procs([11, 10, 120], [21, 20, 100]), clock });
+  const ending = it.check();
+  const askedWhileEnding = ended.map(({ runId }) => runId);
+  release();
+  await Promise.all([ending, nested]);
+  assert.deepEqual(askedWhileEnding, ["run-a"], "only one end before the first end completes");
+});
+
+test("memory end moves distinguish measuring, blocked and both cooldowns", async () => {
+  const { moveMemoryEnd } = await import("../dist/runner/memory-pressure.js");
+  assert.equal(typeof moveMemoryEnd, "function", "the ender has one typed transition function");
+  const baseline = { usedBytes: 990, memBytes: 120, level: "v2:/runner" };
+  const hold = { why: "none_covers", most: 30, at: 10 };
+  const selecting = { kind: "selecting" };
+  const ending = { kind: "ending", baseline };
+  const measuring = { kind: "measuring", baseline, reads: 0, lastEndAt: 10 };
+  const sampled = { ...measuring, reads: 1, lowest: 980 };
+  const measured = { ...sampled, reads: 2 };
+  const freed = { ...measured, lowest: 930 };
+  const blocked = { kind: "blocked", lastEndAt: 10 };
+  const cooling = { kind: "cooling", lastEndAt: 10 };
+  const walked = { kind: "cooling", hold, lastEndAt: 10 };
+  const withHistory = { ...selecting, lastEndAt: 10 };
+  const begin = { kind: "chosen", baseline };
+  const complete = { kind: "settled", baseline, as: "failed", at: 10 };
+  const sample = { kind: "sample", used: 980 };
+  const high = { kind: "selection", low: false, keepWalk: false };
+  const low = { ...high, low: true };
+  const walkHeld = { kind: "walk-held", hold };
+  const elapsed = { kind: "release-pace" };
+  const events = [begin, complete, sample, high, low, walkHeld, elapsed];
+  const rows = [
+    [selecting, [ending, undefined, undefined, selecting, selecting, { kind: "cooling", hold }, undefined]],
+    [ending, [undefined, measuring, undefined, undefined, undefined, undefined, undefined]],
+    [measuring, [undefined, undefined, sampled, withHistory, withHistory, undefined, undefined]],
+    [sampled, [undefined, undefined, measured, blocked, withHistory, undefined, undefined]],
+    [blocked, [undefined, undefined, undefined, blocked, withHistory, undefined, undefined]],
+    [cooling, [undefined, undefined, undefined, withHistory, withHistory, undefined, undefined]],
+    [walked, [undefined, undefined, undefined, withHistory, withHistory, undefined, undefined]],
+  ];
+  for (const [state, expected] of rows) {
+    events.forEach((event, i) => assert.deepEqual(moveMemoryEnd(state, event), expected[i], `${state.kind} × ${event.kind}`));
+  }
+  assert.deepEqual(moveMemoryEnd(ending, { ...complete, as: false }), cooling);
+  assert.equal(moveMemoryEnd(ending, { ...complete, baseline: { ...baseline } }), undefined, "another end cannot settle this choice");
+  assert.deepEqual(moveMemoryEnd(walked, { ...high, keepWalk: true }), walked);
+  assert.deepEqual(moveMemoryEnd(measured, { ...sample, used: 900 }), measured, "the third sample cannot count");
+  assert.deepEqual(moveMemoryEnd(freed, elapsed), { kind: "measuring", baseline, reads: 2, lowest: 930 }, "half freed opens the pace");
+});
+
 test("a second end is paced from the first's end, not its start: an end that took two minutes leaves a minute before the next", async () => {
   const ended = [];
   let free;
