@@ -254,3 +254,31 @@ for (const detach of ["purge", "remove"]) test(`${detach} of a delivery recipien
   assert.deepEqual(await store.triggers.firing(trigger.id, "fir-delivered"), { ...delivered.firing, runId: null });
   assert.deepEqual(await store.triggers.firing(trigger.id, "fir-started"), { ...started.firing, runId: null });
 });
+
+test("the firing state keeps a host window separate from a due retry, including after expiry", async (t) => {
+  const { store, trigger, clock } = await withTrigger(t);
+  const { id } = trigger;
+  const recipient = "run-host-recipient";
+  await store.runs.create({ id: recipient, agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim(recipient, "runner", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await store.triggers.record(id, ["fir-retry", "fir-host-start", "fir-host-delivery", "fir-delivered"].map((key) => due(key)));
+  const startBy = T0 + 600_000;
+  await store.triggers.settle(id, "fir-retry", { retryAt: startBy });
+  await store.triggers.settle(id, "fir-host-start", { status: "sent", startBy });
+  await store.triggers.settle(id, "fir-host-delivery", { status: "sent", startBy, runId: recipient });
+  await store.triggers.settle(id, "fir-delivered", { status: "sent", runId: recipient });
+
+  const state = async (key) => (await store.triggers.firing(id, key)).state;
+  const room = async () => (await store.triggers.roomTaken(id, clock.now)).map(({ id }) => id).sort();
+  for (clock.now of [startBy - 1, startBy]) {
+    assert.deepEqual(await room(), ["fir-host-start", recipient], "both host windows still hold room");
+  }
+  clock.now = startBy + 1;
+  assert.deepEqual(await room(), []);
+  assert.deepEqual((await store.triggers.pending()).map(({ key }) => key), ["fir-retry"]);
+  assert.deepEqual(await state("fir-host-start"), { kind: "awaiting_host_start", startBy });
+  assert.deepEqual(await state("fir-host-delivery"), { kind: "awaiting_host_delivery", startBy, runId: recipient });
+  assert.deepEqual(await state("fir-retry"), { kind: "due", retryAt: startBy, waitsOn: null });
+  assert.deepEqual(await state("fir-delivered"), { kind: "delivered", runId: recipient });
+});
