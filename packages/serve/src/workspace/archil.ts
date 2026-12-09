@@ -53,7 +53,7 @@
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
-import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
+import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
@@ -822,10 +822,11 @@ class ArchilWorkspace implements Workspace {
           const stdin = options.stdin;
           await this.#settle("", () => this.#disk.putObject(files.in, stdin)).catch((error: unknown) => { throw this.#failed(error, "", "exec's stdin"); });
         }
-        const job: ExecJob = {
+        let job: ExecJob = {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
+        if (options.mounts !== undefined) job = { ...job, mounts: extraMounts(options.mounts) };
         const deny = options.network === "deny";
         let read: ExecResult | undefined;
         if (deny && this.#egressOpen === undefined) {
@@ -1157,5 +1158,18 @@ function folderMetaOf(bytes: Uint8Array): FolderMeta {
 }
 
 /** A Workspace on folder `root` of Archil disk `disk` (a relative key, e.g. agents/<agent>/runs/<run>/work). */
+/** ExecOptions.mounts checked: each name lowercase letters, never the exec's own two; each folder a key from the disk's
+ *  root of plain segments (no ".", "..", empty or link-like part). */
+function extraMounts(mounts: Readonly<Record<string, string>>): Record<string, string> {
+  const checked: Record<string, string> = {};
+  for (const [name, folder] of Object.entries(mounts)) {
+    if (!/^[a-z]{1,32}$/.test(name) || name === EXEC_MOUNT || name === SPILL_MOUNT) throw new WorkspaceError("REFUSED", `${JSON.stringify(name)} is no name for an exec's mount: lowercase letters, never "${EXEC_MOUNT}" or "${SPILL_MOUNT}"`);
+    const parts = folder.split("/");
+    if (!parts.every((part) => /^[A-Za-z0-9._@-]{1,255}$/.test(part) && part !== "." && part !== "..")) throw new WorkspaceError("REFUSED", `${JSON.stringify(folder)} is no folder of the disk for an exec's mount`);
+    checked[name] = folder;
+  }
+  return checked;
+}
+
 export const archilWorkspace = (disk: ArchilDisk, root: string, options?: ArchilWorkspaceOptions): ArchilWorkspace => new ArchilWorkspace(disk, root, options);
 export type { ArchilWorkspace };
