@@ -70,26 +70,76 @@ export function artifactKindOf(path: string): ArtifactKind {
   return top === "video" || top === "audio" || top === "image" ? top : "file";
 }
 
-/** `raw` as a path in the run's folder: relative, `./` dropped, no `..`, no scheme, no backslash; undefined when it isn't one. */
+/** `raw` as a path in the run's folder, taken literally (a file may be named `100%.png`): relative, `./` dropped, no
+ *  `..`, no scheme, no backslash; undefined when it isn't one. */
 export function runFilePath(raw: string): string | undefined {
-  let path = raw.trim();
-  try {
-    path = decodeURI(path);
-  } catch {
-    return undefined;
-  }
-  path = path.replace(/^(\.\/)+/, "");
+  const path = raw.trim().replace(/^(\.\/)+/, "");
   if (path === "" || path.startsWith("/") || path.includes("\\") || /^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith("#")) return undefined;
   const parts = path.split("/");
   return parts.some((part) => part === ".." || part === "." || part === "") ? undefined : path;
 }
 
-/** The run files `markdown` embeds as images (`![title](path)`, an optional `"title"` after the path), in order, each
- *  once: a link, a URL or a path outside the run's folder is not one. */
+/** `markdown` with its code (fenced blocks and inline spans) blanked: an image written inside code is shown as text,
+ *  never drawn. */
+function withoutCode(markdown: string): string {
+  let fence: string | undefined;
+  const lines = markdown.split("\n").map((line) => {
+    const opens = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence !== undefined) {
+      if (opens && opens[1]![0] === fence[0] && opens[1]!.length >= fence.length && /^ {0,3}(`+|~+)\s*$/.test(line)) fence = undefined;
+      return "";
+    }
+    if (opens) {
+      fence = opens[1]!;
+      return "";
+    }
+    return line;
+  });
+  return lines.join("\n").replace(/(`+)(?:(?!\1)[^])*?\1/g, "");
+}
+
+/** The destination of a Markdown link that starts at `text[at]` (just past its `(`), as CommonMark reads one: `<...>`,
+ *  or a run without spaces whose parentheses balance, its backslash escapes undone. Undefined when there is none. */
+function destinationAt(text: string, at: number): string | undefined {
+  let i = at;
+  while (text[i] === " " || text[i] === "\t" || text[i] === "\n") i++;
+  let dest = "";
+  if (text[i] === "<") {
+    for (i++; i < text.length && text[i] !== ">" && text[i] !== "\n"; i++) dest += text[i] === "\\" && i + 1 < text.length ? text[++i] : text[i];
+    return text[i] === ">" ? dest : undefined;
+  }
+  let depth = 0;
+  for (; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "\\" && i + 1 < text.length && /[!-/:-@[-`{-~]/.test(text[i + 1]!)) dest += text[++i];
+    else if (/\s/.test(c)) break;
+    else if (c === "(") depth++, (dest += c);
+    else if (c === ")") {
+      if (depth === 0) break;
+      depth--, (dest += c);
+    } else dest += c;
+  }
+  return dest === "" || depth !== 0 ? undefined : dest;
+}
+
+/** A Markdown destination as a run file's path: percent-escapes decoded (a link's `report%202026.md` is the file
+ *  `report 2026.md`), then read as runFilePath reads a path. */
+function markdownPath(raw: string): string | undefined {
+  try {
+    return runFilePath(decodeURI(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The run files `markdown` shows as images (`![title](path)`), in order, each once: one written inside code, a link,
+ *  a URL or a path outside the run's folder is not one. */
 export function embedsOf(markdown: string): string[] {
+  const text = withoutCode(markdown);
   const found: string[] = [];
-  for (const match of markdown.matchAll(/!\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g)) {
-    const path = runFilePath(match[1]!);
+  for (const match of text.matchAll(/!\[(?:[^\]\\\n]|\\.)*\]\(/g)) {
+    const raw = destinationAt(text, match.index! + match[0].length);
+    const path = raw === undefined ? undefined : markdownPath(raw);
     if (path !== undefined && !INPUTS.test(path) && !found.includes(path)) found.push(path);
   }
   return found;
@@ -118,11 +168,14 @@ export function runArtifactOf(run: { readonly kind: "agentic" | "workflow"; read
     const out = isObject(output) ? output : {};
     const text = typeof out.report_markdown === "string" ? out.report_markdown : undefined;
     const embeds = text ? embedsOf(text) : [];
-    if (isObject(out.artifact) && typeof out.artifact.path === "string") {
-      const declared = out.artifact;
+    // The terminal artifact node's `{path, filename, type}`: in the state's `artifact`, or the output itself when the
+    // workflow's output selects it (`output.path: "artifact"`).
+    const [declared, field] = isObject(out.artifact) && typeof out.artifact.path === "string" ? [out.artifact, "artifact"]
+      : typeof out.path === "string" && (typeof out.type === "string" || typeof out.filename === "string") ? [out, "output"] : [undefined, ""];
+    if (declared !== undefined) {
       // A prose artifact (markdown, report) the DSL renders as a report node: its text is report_markdown.
       if (text !== undefined && (declared.type === "markdown" || declared.type === "report")) return { main: report("report_markdown", undefined), embeds, problem: null };
-      const { main, problem } = fileArtifact(declared.path, "artifact", declared.filename);
+      const { main, problem } = fileArtifact(declared.path, field, declared.filename);
       return { main, embeds, problem };
     }
     return { main: text !== undefined ? report("report_markdown", undefined) : null, embeds, problem: null };
@@ -151,11 +204,20 @@ export function runArtifactOf(run: { readonly kind: "agentic" | "workflow"; read
 }
 
 /** `artifact` as a read that looked at the run's folder serves it: its main file's size when `stat` finds a file there,
- *  else no main and `missing`. A report held as text, or none, is as it was. */
+ *  no main and `missing` when it looked and found none (or the folder refused the path: a link out of it). A look that
+ *  failed (the folder unreadable, its disk's service down) proves nothing gone: the declaration is kept, with no size. A report held as text, or none, is as it was. */
 export async function withArtifactFile(artifact: RunArtifact, stat: (path: string) => Promise<{ readonly kind: string; readonly size: number } | undefined>): Promise<RunArtifact> {
   const path = artifact.main?.path;
   if (path === undefined) return artifact;
-  const found = await stat(path).catch(() => undefined);
+  let found: { readonly kind: string; readonly size: number } | undefined;
+  try {
+    found = await stat(path);
+  } catch (error) {
+    // The folder's own refusal of the path (a link out of it, or nothing there) is an answer: no file of the run's.
+    // Anything else (unavailable, timed out) is no answer at all.
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code !== "ESCAPE" && code !== "NOT_FOUND") return artifact;
+  }
   if (found?.kind === "file") return { ...artifact, main: { ...artifact.main!, size_bytes: found.size } };
   return { main: null, embeds: artifact.embeds, problem: { code: "missing", field: artifact.main!.field, path } };
 }

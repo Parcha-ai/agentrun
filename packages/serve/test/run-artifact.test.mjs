@@ -36,10 +36,11 @@ test("a file's kind is read from its extension; a deck is slides; an unknown one
   assert.deepEqual(kinds, { "a.md": "report", "site/index.html": "html", "v.mp4": "video", "v.webm": "video", "a.mp3": "audio", "a.wav": "audio", "i.png": "image", "i.jpg": "image", "d.pdf": "pdf", "deck.pptx": "slides", "data.csv": "file", "x.zip": "file", noext: "file" });
 });
 
-test("a run file's path is relative and stays in the run's folder: ./ dropped, %-escapes read, anything else none", () => {
+test("a run file's path is relative and stays in the run's folder: ./ dropped, taken literally, anything else none", () => {
   assert.equal(runFilePath("./media/launch.mp4"), "media/launch.mp4");
-  assert.equal(runFilePath("media/my%20cut.mp4"), "media/my cut.mp4");
-  for (const raw of ["/etc/passwd", "../x.mp4", "media/../../x", "https://example.com/v.mp4", "data:video/mp4;base64,AA", "C:\\x.mp4", "#top", "a//b", "", "%E0%A4%A"]) assert.equal(runFilePath(raw), undefined, raw);
+  assert.equal(runFilePath("media/100%.png"), "media/100%.png", "a declared path is a file's name, never decoded");
+  assert.equal(runFilePath("report%202026.md"), "report%202026.md");
+  for (const raw of ["/etc/passwd", "../x.mp4", "media/../../x", "https://example.com/v.mp4", "data:video/mp4;base64,AA", "C:\\x.mp4", "#top", "a//b", ""]) assert.equal(runFilePath(raw), undefined, raw);
 });
 
 test("a report's embeds are the run files it shows as images, in order, each once: links, URLs, escapes and inputs are not", () => {
@@ -52,8 +53,14 @@ test("a report's embeds are the run files it shows as images, in order, each onc
     "![angled](<media/my%20clip.mp4>)",
     "![escape](../secrets.txt)",
     "![handed](inputs/brief.pdf)",
+    "![chart](charts/q4(1).png)",
+    "![escaped](media/a\\)b.png)",
+    "```md\n![sample](example.png)\n```",
+    "Write `![inline](inline.png)` to embed one.",
+    "~~~~\n![tilde](tilde.png)\n~~~~",
+    "![bad escape](%E0%A4%A)",
   ].join("\n\n");
-  assert.deepEqual(embedsOf(md), ["media/launch.mp4", "media/poster.png", "media/my clip.mp4"]);
+  assert.deepEqual(embedsOf(md), ["media/launch.mp4", "media/poster.png", "media/my clip.mp4", "charts/q4(1).png", "media/a)b.png"]);
 });
 
 test("an agent with no output schema: its answer is the report, with the files it embeds", () => {
@@ -93,14 +100,21 @@ test("a workflow: its artifact node's file, else its report node's text, else no
   assert.deepEqual(runArtifactOf({ kind: "workflow", schema: undefined, output: { artifact: { path: "site/index.html", filename: "index.html", type: "html" } }, finalAnswer: null }), { main: { kind: "html", path: "site/index.html", content_type: "text/html; charset=utf-8", field: "artifact", title: "index.html" }, embeds: [], problem: null });
   assert.deepEqual(runArtifactOf({ kind: "workflow", schema: undefined, output: { report_markdown: "# R\n\n![x](a.png)" }, finalAnswer: null }), { main: { kind: "report", field: "report_markdown" }, embeds: ["a.png"], problem: null });
   assert.deepEqual(runArtifactOf({ kind: "workflow", schema: undefined, output: { artifact: { path: "r.md", type: "markdown" }, report_markdown: "# R" }, finalAnswer: null }).main, { kind: "report", field: "report_markdown" }, "a prose artifact is its report");
+  assert.deepEqual(runArtifactOf({ kind: "workflow", schema: undefined, output: { path: "out/site.html", filename: "site.html", type: "website", app_type: "static_site" }, finalAnswer: null }), { main: { kind: "html", path: "out/site.html", content_type: "text/html; charset=utf-8", field: "output", title: "site.html" }, embeds: [], problem: null }, "an output that selects the artifact (output.path: \"artifact\") is it");
   assert.deepEqual(runArtifactOf({ kind: "workflow", schema: undefined, output: { verdict: "ok" }, finalAnswer: null }), NONE);
 });
 
-test("the run's own read looks for the file: its size when it is a file there, else missing", async () => {
+/** A workspace's refusal, as workspace.ts's WorkspaceError carries it: its code. */
+const refused = (code) => Object.assign(new Error(`workspace: ${code}`), { code });
+
+test("the run's own read looks for the file: its size when it is a file there, missing when it looked and found none, the declaration kept when it could not look", async () => {
   const named = runArtifactOf({ kind: "agentic", schema: VIDEO, output: { video_path: "media/launch.mp4", report_markdown: "r" }, finalAnswer: "…" });
   assert.equal((await withArtifactFile(named, async () => ({ kind: "file", size: 42 }))).main.size_bytes, 42);
-  for (const stat of [async () => undefined, async () => ({ kind: "dir", size: 0 }), async () => { throw new Error("ESCAPE"); }]) {
+  for (const stat of [async () => undefined, async () => ({ kind: "dir", size: 0 }), async () => { throw refused("ESCAPE"); }, async () => { throw refused("NOT_FOUND"); }]) {
     assert.deepEqual(await withArtifactFile(named, stat), { main: null, embeds: [], problem: { code: "missing", field: "video_path", path: "media/launch.mp4" } });
+  }
+  for (const stat of [async () => { throw refused("UNAVAILABLE"); }, async () => { throw refused("TIMEOUT"); }, async () => { throw new Error("EACCES"); }]) {
+    assert.deepEqual(await withArtifactFile(named, stat), named, "a look that failed proves nothing gone");
   }
   const report = runArtifactOf({ kind: "agentic", schema: undefined, output: null, finalAnswer: "hi" });
   assert.equal(await withArtifactFile(report, async () => { throw new Error("never asked"); }), report, "a report held as text opens no file");
