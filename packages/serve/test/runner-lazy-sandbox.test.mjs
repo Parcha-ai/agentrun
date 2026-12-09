@@ -195,10 +195,13 @@ test("a first bash whose sandbox does not read back the run's folder ends the ru
   const served = await run.served();
   assert.equal(row.state, "failed", said(rows));
   assert.match(String(row.summary), /could not start a sandbox computer: the computer c1 did not say what it mounts/, String(row.summary));
-  assert.equal(served.error?.message, row.summary, JSON.stringify(served.error));
+  // A start that failed is computer_unavailable, reason start_refused: its message the summary's words after the code.
+  assert.equal(served.error?.code, "computer_unavailable", JSON.stringify(served.error));
+  assert.deepEqual(served.error?.details, { reason: "start_refused" }, JSON.stringify(served.error));
+  assert.equal(`computer_unavailable: ${served.error?.message}`, row.summary, JSON.stringify(served.error));
   // The start's failure stops the run through the cap's refusal for good (paid-calls.ts stopRun), but its end is never
   // the cap's: a caller that settles spend_cap_reached as a cap stop (Grep) must read a failure here.
-  assert.equal(served.error?.code, "run_failed", JSON.stringify(served.error));
+  assert.notEqual(served.error?.code, "spend_cap_reached", JSON.stringify(served.error));
   assert.equal(served.error?.limit, undefined, "no cap limit named");
   assert.equal(served.stopped_for ?? null, null, "not stopped for its budget");
   assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create: no second one");
