@@ -1,6 +1,6 @@
 // A LiteLLM gateway whose deployments set `cache_creation_input_token_cost` bills an answer's uncached input on OpenAI's
-// Responses API as cache writes, at the model's cache-write price, while the usage it streams back reports no writes
-// (GRE-5066). A staging run on azure/gpt-6-sol read 66,787 uncached, 61,700 cache-read and 206 output tokens; the gateway
+// Responses API as cache writes, at the model's cache-write price, while the usage it streams back reports no writes.
+// A staging run on azure/gpt-6-sol read 66,787 uncached, 61,700 cache-read and 206 output tokens; the gateway
 // charged $0.1813645, and agentrun's figure, the uncached input at the $2 input price, was $0.14797: about 18% under on a
 // cold request. Where the host says its gateway bills so (AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached), a gateway Responses
 // answer that reports no writes has its uncached input priced at the cache-write rate where that is dearer than input,
@@ -17,7 +17,7 @@ import { agent, follow, serve, withEnv } from "./support.mjs";
 const ON_GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 /** The host's word that its gateway bills uncached input as cache writes. */
 const WRITES = { AGENT_MODEL_GATEWAY_CACHE_WRITES: "uncached" };
-/** The witness's tokens (staging job d264abcf, two requests on azure/gpt-6-sol), summed. */
+/** The witness's tokens (a staging run's two requests on azure/gpt-6-sol), summed. */
 const WITNESS = { input: 66_787, cacheRead: 61_700, output: 206 };
 /** At the gateway's cache-write price ($2.50) for the uncached input, $0.20 cached, $10 output. */
 const BILLED = (66_787 * 2.5 + 61_700 * 0.2 + 206 * 10) / 1e6;

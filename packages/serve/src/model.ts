@@ -872,7 +872,7 @@ const WRITES_UNCACHED = "gatewayWritesUncached";
  *  its uncached input at the cache-write rate where that rate is dearer than input (each tier alike). Everywhere else, and
  *  wherever no cache-write rate is dearer, `cost` itself. Why: such a gateway (LiteLLM) bills those tokens at its
  *  `cache_creation_input_token_cost` while the usage it streams back says none were written, so the plain input rate read
- *  about 18% under its bill on a cold request (GRE-5066: azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
+ *  about 18% under its bill on a cold request (azure/gpt-6-sol, 66,787 uncached, 61,700 cache-read and 206
  *  output tokens; $0.14797 at the input rate, $0.1813645 on the gateway's bill). A Messages answer reports its writes
  *  itself, an answer that reports writes is priced as reported, and a route off the gateway is billed as its usage says. */
 export function gatewayBilledCost<C extends Rates & { readonly tiers?: readonly Rates[] }>(model: { provider: string; api?: string }, cost: C, usage: { input: number; cacheWrite?: number }): C {
