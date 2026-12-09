@@ -30,7 +30,7 @@ import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_INPUT_SCHEMA, LLM_OUTPUT_SCHEMA, LLM_TOOL } from "./llm.js";
 import { DOCUMENTS_ENV, PDF_PAGES_INPUT_SCHEMA, PDF_PAGES_OUTPUT_SCHEMA, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
-import { bookedIn, booking, type Ledger, type PaidBooking } from "./paid-calls.js";
+import { bookedIn, booking, type Ledger, type PaidBooking, type PaidCallRefused } from "./paid-calls.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { browserPrice, browserSpend } from "./browser-cost.js";
@@ -155,7 +155,7 @@ export type ToolHost = {
    *  there, never on this process's own spend; `flush`, the runner's store flush, puts a session's open record on disk
    *  before the vendor is asked. The runner installs the browser only with `paid` and the grant, on pi's native route
    *  (adapter-run-spec.ts browserListed). */
-  ledger?: { paid: PaidBooking; pause?: (refusal: Refusal) => Promise<void>; flush: () => Promise<void>; /** "never": no raise will come to the run (RunLaunch.raises), so a browser call refused for room answers the agent and pauses nothing (paid-calls.ts Ledger.raises). */ raises?: "never" };
+  ledger?: { paid: PaidBooking; pause?: (refusal: Refusal) => Promise<void>; flush: () => Promise<void>; /** "never": no raise will come to the run (RunLaunch.raises), so a browser call refused for room answers the agent and pauses nothing (paid-calls.ts Ledger.raises). */ raises?: "never"; /** On such a run, the run's keeping of a browser call it went on without (paid-calls.ts Ledger.refused). */ refused?: (refusal: PaidCallRefused) => Promise<void> };
   /** The run's one redactor (the runner's: every secret value the runner and the claim hold, in every form): what the
    *  browser's answers pass through before pi stores them or the model reads them. */
   redact: (text: string) => string;
@@ -696,7 +696,7 @@ const browserTool: ToolEntry = {
     const price = browserPrice(providerName, host.env);
     // On the runner, the run's ledger (host.ledger): each call held and settled on its booking, and a session's release one
     // more request there. With none, every browser call is refused unsent (browserSpend).
-    const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush, ...(host.ledger?.raises ? { raises: host.ledger.raises } : {}) });
+    const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush, ...(host.ledger?.raises ? { raises: host.ledger.raises } : {}), ...(host.ledger?.refused ? { refused: host.ledger.refused } : {}) });
     // The run's own Workspace, the one its read opens (on the runner: Mode 1's local folder, Mode 2's folder on the run's
     // disk): the browser files its evidence there, and browser_upload chooses from it.
     const work = host.workspace ?? localWorkspace(host.where.work);
