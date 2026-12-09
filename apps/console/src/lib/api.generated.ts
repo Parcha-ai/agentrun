@@ -174,6 +174,24 @@ export interface components {
       model: string | null;
       needs: "key" | "model" | null;
       reason: string | null;
+      kinds?: {
+        managed: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+        connected: {
+          served: boolean;
+          ready: boolean;
+          model: string | null;
+          needs: "key" | "model" | null;
+          reason: string | null;
+          model_key: "run" | "server" | null;
+        };
+      };
     };
     store_schema?: {
       version: number | null;
@@ -301,10 +319,10 @@ export interface components {
       writes: boolean;
     };
     secrets?: {
-      names: string[];
+      names?: string[];
       handoff: "pipe";
-      condition: string;
-      limit: string;
+      condition?: string;
+      limit?: string;
     };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;
@@ -736,6 +754,7 @@ export interface components {
       events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
+      env?: boolean;
     };
     workspaces?: {
       header: "AgentRun-Workspace";
@@ -5058,7 +5077,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -5642,6 +5661,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        ports: "provider_token" | null;
       }[];
       skipped: {
         provider: string;
@@ -5713,6 +5733,7 @@ export interface operations {
             memory_gb?: number;
             disk_gb?: number;
           } | null;
+          ports: "provider_token" | null;
         }[];
         skipped: {
           provider: string;
@@ -6992,6 +7013,21 @@ export interface operations {
       };
     };
   };
+  openHeldComputerPort: {
+    body: {
+      port: number;
+    };
+    answer: {
+      id: components["Id"];
+      port: number;
+      url: string;
+      auth: {
+        type: "provider_token";
+        header: string;
+        value: string;
+      };
+    };
+  };
   pairComputer: {
     body: {
       code: string;
@@ -7932,7 +7968,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8237,7 +8273,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8247,7 +8283,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8258,7 +8294,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8642,6 +8678,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        ports: "provider_token" | null;
       } | "named" | "replayed";
       tried: {
         provider: string;

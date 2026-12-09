@@ -5,7 +5,7 @@
 import type { KindCapabilities } from "./kinds.js";
 import type { MountKind, Unmounted } from "./mount.js";
 import type { ComputerKind } from "./protocol.js";
-import type { Isolation, NetworkForm } from "./provider.js";
+import type { Isolation, NetworkForm, PortAuth } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
 import { type ProviderSizes, providerSizesProblems, sizesProblems } from "./sizes.js";
@@ -156,6 +156,13 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly prepareImage?: boolean;
 	/**
+	 * Its built providers open a port of a computer's programs through the vendor's own tunnel (ComputerProvider.port),
+	 * and this is how the vendor guards the URL (PortAuth's type): "provider_token". Settings and the router read it
+	 * without loading the provider; the shared adapter refuses a host whose port and this declaration disagree. Absent:
+	 * its computers open no port.
+	 */
+	readonly ports?: PortAuth["type"];
+	/**
 	 * The server's environment variable that, when its operator sets it, names the image every computer of this provider
 	 * starts from in place of defaultImage (Daytona's snapshot of box/Dockerfile, which an Archil mount needs). The
 	 * provider's own check() still judges the image. Absent: its images are its defaultImage alone.
@@ -247,6 +254,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	if (d.ports !== undefined && d.ports !== "provider_token") problems.push("ports is provider_token, how the vendor guards a port's URL, or absent for none");
 	problems.push(...providerSizesProblems(d.sizes));
 	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");
 	if (typeof d.load !== "function") problems.push("load is not a function that imports the provider module");

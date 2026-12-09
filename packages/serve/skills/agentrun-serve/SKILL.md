@@ -365,6 +365,7 @@ levels, default model and console address. The other tools:
 | `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`, a size) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
 | `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
+| `computers_port` | Opens a `port` a program on the computer listens on (a model server) through the provider's own tunnel: its `url` and `auth`, a header every request sends. The header's value is a credential. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 | `computers_search` | The typed `computers` API a `computers_code` script calls, with each computer tool's full docs. |
@@ -416,6 +417,13 @@ takes `timeoutMs` as given: name one), `agentrun computers exec <id> --body '{"a
 computers list` and `agentrun computers release <id>`.
 
 ## 4. Create an agent
+
+Read this build's shared creation workflow at `/skills/agentrun-create/SKILL.md` and its
+`references/coding-agent.md`, or resolve the installed CLI's pinned copy with
+`agentrun skill read --name agentrun-create`. Keep the returned common revision for the task, including the chosen
+use-case skill. It guides templates and custom agents on this server; the local/self-hosted adapter uses the native
+API below, with no partner-claim step. A remote address alone never selects the hosted adapter. Use the shared flow
+for the guided choices and explicit review before writing, and these native operations to carry out that choice.
 
 Look for one first with `agents_list` and inspect the server's templates through `GET /v2/templates` or the
 matching Node CLI's `template list`. A template's entry there lists everything an apply needs: its parameters, secrets,
