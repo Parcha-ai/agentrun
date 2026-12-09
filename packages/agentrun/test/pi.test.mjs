@@ -15,7 +15,7 @@ import { WebSocketServer } from "ws";
 import { runLocal } from "../lib/cli.mjs";
 import { paneUp } from "../lib/pane.mjs";
 import { PI, piPane } from "../lib/pi.mjs";
-import { applyAssistantEvent, commandFor, DIALOG_CLOSED, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
+import { applyAssistantEvent, commandFor, DIALOG_CLOSED, footerLine, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
 import { checkout, paneOf, projectServer as projectServerOf, silentServer } from "./pane-support.mjs";
 
@@ -242,6 +242,26 @@ test("a line typed is pi's RPC command: a prompt, or while a turn runs a steer o
 test("the footer's usage, as pi's own: tokens in and out, the prompt cache's reads and writes when there are any, the cost", () => {
   assert.equal(usageLine({ tokens: { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0 }, cost: 0.0123 }), "in 1.2k out 340 $0.012");
   assert.equal(usageLine({ tokens: { input: 1200, output: 340, cacheRead: 45_000, cacheWrite: 2_100 }, cost: 0.5 }), "in 1.2k out 340 R45k W2.1k $0.500");
+});
+
+test("the footer stays one line at 80 columns: the folder goes first, then the session's name, then the context share; the model, usage and link state stay", () => {
+  // A pane's footer after one turn on particle-1, as it wrapped at 80 columns once the cache's reads were in it.
+  const parts = [{ text: "/workspace", drop: 1 }, { text: '"notes"', drop: 2 }, { text: "particle-ai/particle-1 (medium)" }, { text: "in 9.5k out 204 R3.1k $0.003" }, { text: "5% context", drop: 3 }, { text: "reconnecting" }];
+  assert.equal(footerLine(parts, 120), '/workspace  "notes"  particle-ai/particle-1 (medium)  in 9.5k out 204 R3.1k $0.003  5% context  reconnecting');
+  assert.equal(footerLine(parts.filter((part) => part.text !== '"notes"' && part.text !== "reconnecting"), 78), "particle-ai/particle-1 (medium)  in 9.5k out 204 R3.1k $0.003  5% context");
+  assert.equal(footerLine(parts, 78), "particle-ai/particle-1 (medium)  in 9.5k out 204 R3.1k $0.003  reconnecting");
+  const narrow = footerLine(parts, 30);
+  assert.ok(narrow.replace(/\x1b\[[0-9;]*m/g, "").length <= 30, narrow);
+  assert.ok(narrow.startsWith("particle-ai/"), narrow);
+});
+
+test("a leave reads and drops the key events still on their way before it stops the screen, as pi's own quit does: Ctrl+D's release never reaches the shell", async () => {
+  const done = [];
+  const term = { ...terminal(), drainInput: async (ms) => void done.push(`drain ${ms}`), stop: () => void done.push("stop") };
+  const screen = new PiScreen({ terminal: term, send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  screen.start();
+  await screen.stop();
+  assert.deepEqual(done, ["drain 1000", "stop"]);
 });
 
 test("the agentrun MCP server's web_fetch and web_search are drawn for a person, not as the JSON the model reads: the page's title, status and length, the start of its text, where the part is in the page, its links counted; expanded, every link", () => {
