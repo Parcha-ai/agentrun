@@ -800,7 +800,7 @@ export class Triggers {
   /** A conversation's event kept due behind the firing opening its conversation, read again after BEHIND_OPENER_MS. No
    *  try is counted: it has not been tried. */
   private async behind(triggerId: string, key: string): Promise<void> {
-    await this.store.triggers.settle(triggerId, key, { retryAt: this.clock.now() + BEHIND_OPENER_MS, reason: BEHIND_OPENER, waitsOn: null, from: "due" });
+    await this.store.triggers.settle(triggerId, key, { retryAt: this.clock.now() + BEHIND_OPENER_MS, reason: BEHIND_OPENER, waitsOn: null });
   }
 
   /** Conversation `key` of trigger `triggerId` written now: its last event moved to now, then the trigger's conversations
@@ -1303,9 +1303,9 @@ export class Triggers {
       // run or a message.
       const archived = await this.archivedSkip(trigger.agentId);
       if (this.closed) return;
-      // A host start since the reads above owns the firing: still writing here, or done (past due, so from: "due" holds).
+      // A host start since the reads above owns the firing: still writing here, or done (past due, so the store refuses a due event).
       if (this.starting.has(key)) return;
-      if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived, from: "due" }));
+      if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived }));
       if (trigger.target.kind === "message_run") return void (await this.send(trigger, firing));
       // An event of a conversation, by its conversation's state read now: the row's opener starts its run as any firing
       // does (the run's write links it); on open, it is a message to the conversation's run; on opening, it waits behind
@@ -1325,7 +1325,7 @@ export class Triggers {
       }
       if (talk && read && read.row?.opener !== key && !reach) {
         if (read.state === "opening") return void (await this.behind(triggerId, key));
-        if (!talk.opens) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: NO_CONVERSATION, from: "due" }));
+        if (!talk.opens) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: NO_CONVERSATION }));
         const was = read.row ? { runId: read.row.runId, opener: read.row.opener } : null;
         if (!(await this.store.triggers.claimConversation(triggerId, { key: talk.key, was, opener: key, at: this.clock.now() }))) return void (await this.behind(triggerId, key));
       }
@@ -1347,7 +1347,7 @@ export class Triggers {
       });
       if (typeof claimed !== "function") {
         if (this.closed || "gone" in claimed) return;
-        if ("skipped" in claimed) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: claimed.skipped, from: "due" }));
+        if ("skipped" in claimed) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: claimed.skipped }));
         return void (await this.wait(triggerId, key, claimed.waitsOn, claimed.reason));
       }
       try {
@@ -1405,7 +1405,7 @@ export class Triggers {
     const { target } = trigger;
     if (!(await this.store.runs.get(target.run_id))) {
       await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: RUN_DELETED } });
-      await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: RUN_DELETED, from: "due" });
+      await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: RUN_DELETED });
       this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: RUN_DELETED, level: "warn" });
       await this.offThere([trigger]);
       return;
@@ -1419,8 +1419,8 @@ export class Triggers {
       return this.answered(trigger.id, firing.key, error, target.run_id);
     }
     if (this.closed) return;
-    if (skipped) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: skipped, from: "due" }));
-    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId: target.run_id, from: "due" }, { reset: true });
+    if (skipped) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: skipped }));
+    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId: target.run_id }, { reset: true });
   }
 
   /** An event of conversation `key`, its message to `runId`, the run the conversation reaches (send, `conversation`). The
@@ -1439,14 +1439,14 @@ export class Triggers {
       if (error instanceof ConversationMoved) return void (await this.behind(trigger.id, firing.key));
       // The run takes no message now (it ended meanwhile, was archived or deleted, or its harness may not take one): this
       // event is skipped in its words. Only a busy server's answer is tried again.
-      if (error instanceof ApiError && !RETRYABLE.has(error.code)) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: error.message, from: "due" }));
+      if (error instanceof ApiError && !RETRYABLE.has(error.code)) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: error.message }));
       return this.answered(trigger.id, firing.key, error, runId);
     }
     if (this.closed) return;
-    if (skipped) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: skipped, from: "due" }));
+    if (skipped) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: skipped }));
     // The run's own door may have marked it sent with the message, in one write (store.triggers.message): then this
     // writes nothing.
-    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId, from: "due" }, { reset: true });
+    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId }, { reset: true });
     await this.keptConversation(trigger.id, key);
   }
 
@@ -1475,8 +1475,8 @@ export class Triggers {
     const handed: Handed | HookFailed = await handToHost(hook, sent, this.stopping.signal, () => this.clock.now()).catch((error: unknown) => (error instanceof HookFailed ? error : Promise.reject(error)));
     if (this.closed || "stopped" in handed) return;
     if (handed instanceof HookFailed && handed.retryable) return this.answered(trigger.id, firing.key, handed);
-    if (handed instanceof HookFailed) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: handed.hostCode ?? handed.message, from: "due" }));
-    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId, keepAttrs: true, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS, from: "due" }, { reset: true });
+    if (handed instanceof HookFailed) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: handed.hostCode ?? handed.message }));
+    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS }, { reset: true });
     if (conversation !== null) await this.keptConversation(trigger.id, conversation);
     this.deps.say({ condition: "trigger_handed", trigger: trigger.id, firing: firing.key, run: runId });
   }
@@ -1485,7 +1485,7 @@ export class Triggers {
    *  the store says a run of its trigger ended; behind an earlier event of its conversation (BEHIND_EARLIER), once that
    *  event is answered (the store's waiting, free). */
   private async wait(triggerId: string, key: string, on: string, reason: string): Promise<void> {
-    await this.store.triggers.settle(triggerId, key, { waitsOn: on, retryAt: null, reason, from: "due" });
+    await this.store.triggers.settle(triggerId, key, { waitsOn: on, retryAt: null, reason });
     this.waiting = true;
   }
 
@@ -1545,7 +1545,7 @@ export class Triggers {
       const attempts = firing.attempts + 1;
       if (attempts <= BACKOFF_MS.length) {
         const wait = Math.max(BACKOFF_MS[attempts - 1]!, error instanceof ApiError ? (error.extra.retry_after_ms ?? 0) : 0);
-        await this.store.triggers.settle(triggerId, key, { attempts, retryAt: this.clock.now() + wait, error: errorOf(error), reason: errorOf(error).message, waitsOn: null, from: "due" });
+        await this.store.triggers.settle(triggerId, key, { attempts, retryAt: this.clock.now() + wait, error: errorOf(error), reason: errorOf(error).message, waitsOn: null });
         return;
       }
       await this.failed(triggerId, key, errorOf(error), undefined, failedReason(error));
@@ -1589,7 +1589,7 @@ export class Triggers {
     if (linked) return void (await this.handedRan(trigger.id, firing.key, linked.run_id));
     if (handed instanceof HookFailed) return void (await this.answered(trigger.id, firing.key, handed));
     // Sent only while it is due: a host start between the read above and this write left it started with its run.
-    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", reason: HANDED_NO_RUN, keepAttrs: true, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS, from: "due" }, { reset: true });
+    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", reason: HANDED_NO_RUN, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS }, { reset: true });
     // The host may start the run right after its answer: one it started after this write is read again here.
     const after = await this.deps.runOf(firing.key);
     if (this.closed) return;
@@ -1740,9 +1740,11 @@ export class Triggers {
    *  conversation's event skipped in the words of `why`, a message_run's firing failed. Only while it is as it was read:
    *  still due, or still sent with the startBy read (another delivery of it, written meanwhile, cleared that). */
   private async undelivered(triggerId: string, firing: FiringRow, runId: string, conversation: string | undefined, why: string | Error): Promise<void> {
-    const from = { from: firing.status, ...("startBy" in firing.state ? { startByWas: firing.state.startBy } : {}) };
-    if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, ...from });
-    else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, from);
+    const state = firing.state;
+    if (state.kind !== "due" && state.kind !== "awaiting_host_delivery") return;
+    const receipt = state.kind === "awaiting_host_delivery" ? state : undefined;
+    if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
+    else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, receipt);
   }
 
   /** Firing `key`'s startBy, which a host start pushed out from `pushed.from` to `pushed.to` and then wrote no run, put
@@ -1750,7 +1752,7 @@ export class Triggers {
    *  past that start's beginning at most. */
   private async unpush(triggerId: string, key: string, reason: string | null, pushed: { from: number; to: number }): Promise<void> {
     try {
-      await this.store.triggers.settle(triggerId, key, { status: "sent", reason, keepAttrs: true, startBy: pushed.from, from: "sent", startByWas: pushed.to });
+      await this.store.triggers.settle(triggerId, key, { status: "sent", reason, startBy: pushed.from, startByWas: pushed.to });
     } catch (error) {
       this.deps.say({ condition: "trigger_start_by_kept", trigger: triggerId, firing: key, error: String((error as Error)?.message ?? error), level: "error" });
     }
@@ -1823,7 +1825,7 @@ export class Triggers {
       if (now > state.startBy) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(state.startBy)}).`);
       if (state.startBy >= now + START_WINDOW_MS) return { firing, ...this.startHold(trigger.id, key) };
       const to = now + START_WINDOW_MS;
-      const pushed = await this.store.triggers.settle(trigger.id, key, { status: "sent", reason: firing.reason, keepAttrs: true, startBy: to, from: "sent", holdsAt: now });
+      const pushed = await this.store.triggers.settle(trigger.id, key, { status: "sent", reason: firing.reason, startBy: to, startByWas: state.startBy, holdsAt: now });
       return pushed && { firing: pushed.firing, pushed: { from: state.startBy, to }, ...this.startHold(trigger.id, key) };
     }
     if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${minutes} minutes of its answer.`);
@@ -1841,8 +1843,10 @@ export class Triggers {
    *  it here. */
   async handedRan(triggerId: string, key: string, runId: string): Promise<boolean> {
     const firing = await this.store.triggers.firing(triggerId, key);
-    if (!firing || !(firing.state.kind === "due" ? firing.runId === null : firing.state.kind === "awaiting_host_start")) return false;
-    return this.started(triggerId, key, runId, { from: firing.status, noRun: true });
+    if (!firing || firing.runId !== null) return false;
+    const { kind } = firing.state;
+    if (kind !== "due" && kind !== "awaiting_host_start") return false;
+    return this.started(triggerId, key, runId, kind);
   }
 
   /** The refusal of a host start of firing `key` whose run's write found the firing moved (FiringMoved): released by
@@ -1890,7 +1894,7 @@ export class Triggers {
       // Written out of the room checks, as drive writes what its check found (a check never waits on a hook, and a failed
       // firing's trigger.failed and auto-pause call out): only while the firing is still sent with no run and its start_by
       // is the one read, so a start that moved it meanwhile leaves it as it is, and it is read again.
-      const failed = await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, { from: "sent", startByWas: found.startBy });
+      const failed = await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, { kind: "awaiting_host_start", startBy: found.startBy });
       if (!failed) continue;
       this.deps.say({ condition: "trigger_firing_released", trigger: triggerId, firing: key });
       // Its room is free now: a firing waiting on it is driven on the next tick, not at start_by.
@@ -1935,21 +1939,21 @@ export class Triggers {
     }
   }
 
-  /** Firing `key` started with run `runId`, as `only` allows (FiringChange's guards); said when written. Whether it was.
+  /** Firing `key` started with run `runId` while its state is still `from`. Say when written.
    *  A conversation's firing is linked to its run in that write (store.triggers.settle). */
-  private async started(triggerId: string, key: string, runId: string, only: Pick<FiringChange, "from" | "noRun"> = {}): Promise<boolean> {
-    if (!(await this.store.triggers.settle(triggerId, key, { status: "started", runId, ...only }, { reset: true }))) return false;
+  private async started(triggerId: string, key: string, runId: string, from: "due" | "awaiting_host_start" = "due"): Promise<boolean> {
+    if (!(await this.store.triggers.settle(triggerId, key, { status: "started", runId, from }, { reset: true }))) return false;
     this.deps.say({ condition: "trigger_fired", trigger: triggerId, firing: key, run: runId });
     return true;
   }
 
   /** A failed firing: one more in its trigger's streak, the trigger turned off at FAILURES_TO_PAUSE, and trigger.failed
    *  queued (after the firing is written: a start finds one not yet queued and queues it, under the same webhook-id).
-   *  Failed only while it is due (or as `only` says: a release's, while it is sent with no run and its start_by unmoved):
+   *  Failed only while it is due or still holds the host receipt that was read:
    *  one its host's run started meanwhile is left started, with no failure and no message. The firing as written, or
    *  undefined when nothing was. */
-  private async failed(triggerId: string, key: string, error: { code: string; message: string }, runId?: string, reason?: string, only: Pick<FiringChange, "from" | "startByWas"> = { from: "due" }): Promise<FiringRow | undefined> {
-    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), ...only }, { failure: true, pauseAt: FAILURES_TO_PAUSE });
+  private async failed(triggerId: string, key: string, error: { code: string; message: string }, runId?: string, reason?: string, receipt?: Extract<FiringChange, { status: "failed" }>["receipt"]): Promise<FiringRow | undefined> {
+    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), receipt }, { failure: true, pauseAt: FAILURES_TO_PAUSE });
     if (!settled) return undefined;
     await this.notifyFailed(triggerId, key);
     if (settled.paused) {

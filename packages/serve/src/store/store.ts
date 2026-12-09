@@ -1043,42 +1043,22 @@ export interface NewTrigger {
 /** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). */
 export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
-/** A firing's new state. Out of due, a firing keeps no retry, wait, payload, attrs (unless `keepAttrs`) nor the reason its
- *  last try gave (unless given), and no time but a sent firing's `startBy`. */
-export interface FiringChange {
-  readonly status?: FiringStatus;
-  readonly runId?: string;
-  readonly reason?: string | null;
-  readonly error?: { code: string; message: string };
-  readonly attempts?: number;
-  readonly retryAt?: number | null;
-  readonly waitsOn?: string | null;
-  readonly notified?: boolean;
-  /** Settled, the firing keeps its attrs: one its launch hook's host took with no run yet, whose run, started late
-   *  (triggers.ts handedStart), is tagged and titled from them as one started first is. */
-  readonly keepAttrs?: boolean;
-  /** Settled `sent`: the time until which its launch hook's host may still start its run (FiringRow.startBy). It is kept
-   *  in the firing's retry_at column, which only a due firing holds otherwise, and is never read back as a retry. Any
-   *  other status keeps none. */
-  readonly startBy?: number;
-  /** Written only while the firing's status is this one, read in the settle's own transaction: a firing whose host's run
-   *  started it meanwhile (triggers.ts handedRan) is left as it is, and nothing is written. */
-  readonly from?: FiringStatus;
-  /** Written only while the firing holds its trigger's room at this time (the triggers' clock): sent with no run, its
-   *  startBy not passed. Read in the settle's own transaction: a host start that pushes a startBy out (triggers.ts
-   *  handedStart) leaves a firing whose window closed, or whose run started, meanwhile as it is. */
-  readonly holdsAt?: number;
-  /** Written only while the firing is sent and its startBy is still this one, read in the settle's own transaction: a
-   *  host start that pushed a startBy out and wrote no run puts it back (triggers.ts handedStart), unless its run
-   *  started, or another start moved it, meanwhile; a host's delivery that the run refused ends a message firing only
-   *  while no other delivery of it was written (which clears its startBy: triggers.ts undelivered). A start firing that
-   *  is sent has no run, so for one this is also "with no run". */
-  readonly startByWas?: number;
-  /** Written only while the firing has no run, read in the settle's own transaction (with `from`, a firing's start by a
-   *  run written apart from it, triggers.ts handedRan): one a release failed, or another run started, meanwhile is left
-   *  as it is. */
-  readonly noRun?: true;
-}
+/** The receipt read by a host operation before it tried to act. */
+type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;
+
+/** A settlement event, applied while its trigger is locked. Host windows keep attrs for the eventual start or delivery.
+ *  The eval seeder links a run to its pre-recorded skipped history row. Live starts link a due firing or a host receipt. */
+export type FiringChange =
+  | { readonly status?: undefined; readonly retryAt?: number | null; readonly waitsOn?: string | null; readonly reason?: string | null; readonly attempts?: number; readonly error?: { code: string; message: string } }
+  | { readonly status?: undefined; readonly notified: true }
+  | ({ readonly status: "sent"; readonly reason?: string | null } & (
+    | { readonly runId: string; readonly startBy?: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
+  ))
+  | { readonly status: "started"; readonly runId: string; readonly from?: "due" | "awaiting_host_start" | "skipped" }
+  | { readonly status: "skipped"; readonly reason: string; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }> }
+  | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; readonly receipt?: HostFiringReceipt };
 /** What a settle does to the firing's trigger besides: `reset` its failure streak (a run started, a message sent), or
  *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused). */
 export type FiringStreak = { readonly reset: true } | { readonly failure: true; readonly pauseAt: number };
