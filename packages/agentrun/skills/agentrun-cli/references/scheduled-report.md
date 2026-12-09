@@ -14,7 +14,8 @@ not, a `reason`. For a search report:
 - `web_search` and `web_fetch` cover the open web. A `site:reddit.com` or `site:youtube.com` query reaches those sites
   through them.
 - `email_send` sends from the server's own email account. The person saves that account in the console; the token
-  can't.
+  can't. A server whose host sends its mail (`capabilities.features.email.mode` `host`) needs no account: step 6 says
+  how its sends differ.
 
 This report needs no shell. When an agent does, note that on AgentRun Cloud `bash`'s `available` in capabilities
 describes a run with no computer, and `places.boxes` lists where the agent's own process runs, not the computers it
@@ -214,6 +215,12 @@ This is a real run: it searches, spends and sends. Three things carry over from 
   Turn the trigger on only once this run has ended.
 
 ## 6. Email: approve the first send
+
+First read `capabilities.features.email.mode`. When it is `host`, the server's host sends each message and decides
+whom it may go to, and nothing below applies: no send asks a person, so there is nothing to approve and no Sent folder
+to build up. A send the host refuses ends the run `failed` (`details.reason` `refused`) in the host's words, with its
+`Fix:` when it gives one. Tell the person that refusal and its fix, do what the fix says, and fire again with a new key
+(step 5). When the mode is `account`, read on.
 
 With `email_send` allowed, a send still asks a person, whatever its setting and `approvals`, when:
 
