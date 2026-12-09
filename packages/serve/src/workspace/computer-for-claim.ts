@@ -90,6 +90,7 @@ import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../learn/secrets.js";
 import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
+import { ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 
 /** What the claim knows of the run: its id, the claim's epoch, and where its computer setting is (the launch's own, else
  *  the revision's, else the launch's place, its v2 view). */
@@ -386,6 +387,16 @@ export type Replaced = { readonly kind: MadeKind; readonly folderKept: boolean; 
 
 /** A computer that cannot be had, with the code the run fails with and the server's words. */
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
+
+/** The owner of the run's named volumes: its agent's workspace (a run is its agent's workspace's, store Runs.workspace),
+ *  null for an agent in none or a run of no agent (a computer POST /computers/held started). An agent the store no longer
+ *  has is refused: whose volumes they are can't be told, and none is mounted as anyone's. */
+async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents">): Promise<VolumeOwner> {
+  if (launch.agentId === undefined) return null;
+  const workspace = await store.agents.workspace(launch.agentId);
+  if (workspace === undefined) throw unavailable(`This agent's computer names volumes, and its agent ${launch.agentId} is gone, so whose they are can't be told: none is mounted.`);
+  return workspace;
+}
 /** The claim was lost (its live view's registration was fenced): the run's process holds it no more. */
 const claimLost = (words: string): Error => Object.assign(new Error(words), { code: "claim_lost" });
 /** What a call of a sandbox not made yet answers outside a tool call (the run's end, an owner's computer call): it starts
@@ -2141,7 +2152,9 @@ export async function computerForClaim(
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
-  const resolved = await resolveComputer(setting, deps.mode, kinds, side, { noFolder: deps.noFolder === true, ...(deps.servesOwner ? { servesOwner: deps.servesOwner } : {}) });
+  // Its named volumes as their owner's at the provider (volume-owner.ts): another owner's volume of a name is never its.
+  const owned = setting?.volumes === undefined ? setting : { ...setting, volumes: ownedVolumes(setting.volumes, await volumeOwnerOf(launch, store)) };
+  const resolved = await resolveComputer(owned, deps.mode, kinds, side, { noFolder: deps.noFolder === true, ...(deps.servesOwner ? { servesOwner: deps.servesOwner } : {}) });
   if ("refused" in resolved) throw unavailable(resolved.refused);
   if (resolved.kind === "none") return { computer: undefined, release: noop };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.

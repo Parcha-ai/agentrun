@@ -8555,7 +8555,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
-    intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume };
+    intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
+    // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
+    runOwner: (runId) => store.runs.workspace(runId) };
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {

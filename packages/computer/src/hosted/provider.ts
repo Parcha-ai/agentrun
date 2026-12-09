@@ -336,7 +336,13 @@ export const IMAGE_LABEL = `${COMPUTER_LABEL}.image`;
 export const MAX_LABEL = `${COMPUTER_LABEL}.max-deadline`;
 /** A GPU computer's GPUs, type:count: a retry and attach read them here, so no vendor need read them back. */
 export const GPU_LABEL = `${COMPUTER_LABEL}.gpu`;
-const NAME = /^computer-[0-9a-f]{12}$/;
+/** A computer's named volumes (ComputerSpec.volumes): a hash of its map, so a retry of its request held to other volumes,
+ *  or none, is refused rather than handed the computer that mounts these. Absent for none. */
+export const VOLUMES_LABEL = `${COMPUTER_LABEL}.volumes`;
+/** The hash VOLUMES_LABEL records: sha256 over the map's paths and names, sorted by path, cut to 16 hex. */
+const volumesHash = (volumes: Readonly<Record<string, string>>): string =>
+	createHash("sha256").update(JSON.stringify(Object.entries(volumes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))).digest("hex").slice(0, 16);
+const NAME =/^computer-[0-9a-f]{12}$/;
 const MACHINE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const USER = /^(\d+):(\d+)$/;
 /** A spec's user, where the host takes one: a uid, or uid:gid, in numbers (a uid alone is its own gid). */
@@ -987,6 +993,8 @@ export class HostedProvider implements ComputerProvider {
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
+		// Named volumes asked for none find a computer that mounts some too: the loop above reads only what was asked.
+		if (asked[VOLUMES_LABEL] === undefined && labels[VOLUMES_LABEL] !== undefined) differ.push(`volumes: asked none, ${seen} ${show(labels[VOLUMES_LABEL])}`);
 		return differ;
 	}
 
@@ -1290,6 +1298,7 @@ export class HostedProvider implements ComputerProvider {
 			...(network === "" ? {} : { [NETWORK_LABEL]: network }),
 			...(spec.mount?.kind === "archil" ? archilLabels(spec.mount) : spec.mount?.kind === "sync" ? SYNC_LABELS : {}),
 			...(typeof spec.gpu?.type === "string" && typeof spec.gpu.count === "number" ? { [GPU_LABEL]: `${spec.gpu.type}:${spec.gpu.count}` } : {}),
+			...(spec.volumes !== undefined && Object.keys(spec.volumes).length > 0 ? { [VOLUMES_LABEL]: volumesHash(spec.volumes) } : {}),
 		};
 	}
 

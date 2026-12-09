@@ -1796,7 +1796,11 @@ agentrun computers release "$ID"
   first alone is tried, and a name a start here used before pins the start to its provider. `GET /v2/computers/volumes`
   lists them with the computers that mount each; `DELETE /v2/computers/volumes/{name}` deletes one and its files on its
   provider, 409 `volume_in_use` while a computer not ended mounts it, 409 `volume_busy` (retryable) while a start
-  naming it is on its way; a start that names it while it is being deleted is `volume_busy` too.
+  naming it is on its way; a start that names it while it is being deleted is `volume_busy` too. A name is its
+  owner's: an agent's computer in a workspace (`AgentRun-Workspace`) mounts that workspace's volume of the name, and one
+  of no workspace (an agent in none, a held computer) the server's own, so the same name in two workspaces is two
+  volumes. At the provider each is named `ar-<owner tag>-<name>`, the tag a hash of the owner (never a workspace's name);
+  a name too long for 63 characters keeps its first 38 and a hash of the whole.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
   Before it does, it reads each command `/exec` started and keeps its end (killing one still running), listed under
   `processes` (`ended_by`: `itself` or `release`); `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a

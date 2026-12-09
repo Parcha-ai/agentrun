@@ -1271,6 +1271,23 @@ test("a retry is held to the GPUs its computer's label records, on a host that r
 	assert.equal(made(await after.create({ ...SPEC, gpu: H100 }, { requestId: "gpu-first" })).id, withGpu.id);
 });
 
+test("a retry is held to the named volumes its computer's label records: a fresh provider instance retrying the request with other volumes, or none, is refused as exists, never handed the computer that mounts the first", async () => {
+	const descriptor = { ...FAKE_DESCRIPTOR, capabilities: FAKE_DESCRIPTOR.capabilities.map((one) => (one.kind === "linux" ? { ...one, volumes: { via: "fake volumes" } } : one)) };
+	const { provider, fake } = setup({ descriptor }, { deleteVolume: async () => true });
+	const first = made(await provider.create({ ...SPEC, volumes: { "/data": "vol-a" } }, { requestId: "vols" }));
+	assert.equal(made(await provider.create({ ...SPEC, volumes: { "/data": "vol-a" } }, { requestId: "vols" })).id, first.id, "a retry with the same volumes gets it");
+	const fresh = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	for (const volumes of [{ "/data": "vol-b" }, { "/other": "vol-a" }, { "/data": "vol-a", "/more": "vol-c" }, undefined]) {
+		const again = await fresh.create({ ...SPEC, ...(volumes ? { volumes } : {}) }, { requestId: "vols" });
+		assert.equal(again.error?.code, "exists", `volumes ${JSON.stringify(volumes)} never get the computer that mounts /data: vol-a`);
+		assert.match(again.error.message, new RegExp(`${first.name} was made for this request with another spec, so it is not returned: .*volumes`));
+	}
+	const two = made(await fresh.create({ ...SPEC, volumes: { "/b": "vol-b", "/a": "vol-a" } }, { requestId: "two" }));
+	assert.equal(made(await new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }).create({ ...SPEC, volumes: { "/a": "vol-a", "/b": "vol-b" } }, { requestId: "two" })).id, two.id, "the same map in another order is the same computer");
+	assert.equal(made(await fresh.create({ ...SPEC, volumes: { "/data": "vol-a" } }, { requestId: "vols" })).id, first.id, "the same volumes still get it");
+	assert.equal(fake.creates(), 2, "never a second machine under one name");
+});
+
 test("a retry from a restarted provider, of a sized request, finds the computer the first made: the request carries the spec's sizes, and none is read back", async () => {
 	const fake = fakeHost();
 	const spec = { ...SPEC, cpus: 4, memoryMb: 8192 };
