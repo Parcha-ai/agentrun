@@ -102,6 +102,11 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["POST", "/v2/triggers/trg_1/firings/fir_1/release"],
     // An ended run's share bundle (`agentrun share`'s one request, its ?restore= on the same route), cut as the console's.
     ["GET", "/v2/runs/run_1/export"], ["HEAD", "/v2/runs/run_1/export"],
+    // The held computers (computers-held.ts), on the operator's provider keys: each workspace's own (api-only-held.test.mjs).
+    ["GET", "/v2/computers/providers"], ["POST", "/v2/computers/held"], ["GET", "/v2/computers/held"], ["GET", "/v2/computers/held/run_1"],
+    ["DELETE", "/v2/computers/held/run_1"], ["POST", "/v2/computers/held/run_1/call"], ["POST", "/v2/computers/held/run_1/exec"],
+    ["GET", "/v2/computers/held/run_1/exec/p1"], ["POST", "/v2/computers/held/run_1/push"], ["POST", "/v2/computers/held/run_1/ports"],
+    ["GET", "/v2/computers/volumes"], ["DELETE", "/v2/computers/volumes/cache"],
   ]) assert.equal(served(method, raw), true, `${method} ${raw}`);
   for (const [method, raw] of [
     ["GET", "/"], ["GET", "/assets/index.js"], ["GET", "/llms.txt"],
