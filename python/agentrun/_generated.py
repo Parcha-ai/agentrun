@@ -9996,6 +9996,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
     learn: bool
     model_key: str
