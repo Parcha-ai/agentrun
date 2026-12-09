@@ -807,13 +807,16 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [], ...looked() };
 }
 
-/** The variable that turns the check from logging what it would refuse (`log`, the default) to refusing it (`enforce`). */
+/** The variable that turns the check from refusing (`enforce`, the default) to logging what it would refuse (`log`), or off. */
 export const PEER_CHECK_ENV = "AGENTRUN_MODEL_PROXY_PEER_CHECK";
 
-/** What the check does with a connection it would refuse: `log` admits it and logs `would_refuse`; `enforce` refuses it. */
-export type PeerMode = "log" | "enforce";
+/** What the check does with a connection it would refuse: `enforce` refuses it; `log` admits it and logs `would_refuse`;
+ *  `off` checks nothing. */
+export type PeerMode = "enforce" | "log" | "off";
 
-/** The mode `env` asks for: `enforce` only when PEER_CHECK_ENV says exactly that, `log` otherwise. */
+/** The mode `env` asks for: `log` or `off` when PEER_CHECK_ENV says exactly that, `enforce` otherwise (unset, `enforce`,
+ *  or a value it doesn't know: a misspelt opt-out still refuses). */
 export function peerModeOf(env: Readonly<Record<string, string | undefined>>): PeerMode {
-  return env[PEER_CHECK_ENV] === "enforce" ? "enforce" : "log";
+  const asked = env[PEER_CHECK_ENV];
+  return asked === "log" || asked === "off" ? asked : "enforce";
 }

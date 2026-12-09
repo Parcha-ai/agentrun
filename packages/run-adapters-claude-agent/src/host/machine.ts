@@ -236,7 +236,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       },
       // The key is in the CLI's environment, which every process of its user can read: the proxy checks that it comes from
       // a process this machine started (the CLI, through the SDK's spawn hook), never from that process's children or from
-      // the host that runs the SDK. Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      // the host that runs the SDK. Enforced, unless the host's environment asks for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(from), session: ctx.runId },
     }, key);
     const lost = new AbortController();

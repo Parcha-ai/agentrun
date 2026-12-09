@@ -356,8 +356,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       onFiltered: (message) => ctx.halt?.(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => ctx.halt?.(new Error(message)),
-      // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Logged only,
-      // unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Enforced,
+      // unless the host's environment asks for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), session: ctx.runId },
     }, proxyKey);
     const mcpKey = randomBytes(32).toString("base64url");

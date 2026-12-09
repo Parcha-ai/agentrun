@@ -10,6 +10,10 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
+// Every request here comes from this test's own process, never agy's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file but for the test that enforces it.
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
 const RATES = { input: 2, output: 12, cacheRead: 0.2 };

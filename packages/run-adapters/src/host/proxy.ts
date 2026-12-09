@@ -930,9 +930,10 @@ export interface ModelProxyOptions {
   stallMs?: number;
   /** Check who sends the session's key: only the exact processes the host names (`ModelProxy.admitProcess`, the harness
    *  process that calls the provider), read from Linux's /proc by the connection's socket (peer.ts). The key alone can't
-   *  tell them from another process of the same user, which can read the harness's environment. `mode`: `log` (the
-   *  default, peerModeOf) admits and logs each connection it would refuse (`would_refuse`); `enforce` refuses it with a
-   *  403. Either way each such connection is logged once, with `session`, and never with a key. `runUid`: the user the
+   *  tell them from another process of the same user, which can read the harness's environment. `mode`: `enforce` (the
+   *  default, peerModeOf) refuses each connection the check refuses with a 403; `log` admits and logs it
+   *  (`would_refuse`); `off` checks nothing. Under `enforce` and `log` each such connection is logged once, with
+   *  `session`, and never with a key. `runUid`: the user the
    *  session's processes run as when the host starts them as another user than its own; a socket of that user is admitted
    *  on the key alone (its open files can't be read from here), and one of any other user but the host's is refused (under
    *  `log`, logged and admitted). A host that runs its proxy as one user and the harness as another must name that user
@@ -955,7 +956,7 @@ export const MODEL_STALL_MS = 240_000;
 export const OUTPUT_TOKENS_PER_SECOND_MOST = 3_000;
 
 /** Why a Linux host whose /proc can't be read starts no proxy that enforces the check of its callers. */
-export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /proc/self/net/tcp or /proc/self/stat, so it can't tell the session's process from another; it won't start without them";
+export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /proc/self/net/tcp or /proc/self/stat, so it can't tell the session's process from another; it won't start without them (AGENTRUN_MODEL_PROXY_PEER_CHECK=log or off runs it on the session's key alone)";
 
 /** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
 const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
@@ -1672,9 +1673,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   };
 
   /** With `peers`: the session's processes (admitProcess), each pinned once read, and the connections already checked. */
-  const peerCheck = options.peers !== undefined && (await peerCheckable());
+  // `off`: no check at all, as if the host named no peers.
+  const peers = options.peers?.mode === "off" ? undefined : options.peers;
+  const peerCheck = peers !== undefined && (await peerCheckable());
   // Enforcing on Linux, a /proc the check can't read is refused, not passed over. Log-only, the check is off (said below).
-  if (options.peers?.mode === "enforce" && !peerCheck && process.platform === "linux") throw new Error(PROC_UNREADABLE);
+  if (peers?.mode === "enforce" && !peerCheck && process.platform === "linux") throw new Error(PROC_UNREADABLE);
   const pins: Promise<ProcessPin | undefined>[] = [];
   const checked = new WeakMap<Socket, Promise<boolean>>();
   const accepted = new WeakMap<Socket, string | undefined>();
@@ -1683,8 +1686,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  `log` every connection is admitted at once: the check runs, and its line is said when its verdict lands, after its
    *  request may have been sent on; only the end of the answer, `res`, waits for it. */
   const fromSession = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
-    if (!peerCheck || !options.peers) return true;
-    const { mode, session, runUid } = options.peers;
+    if (!peerCheck || !peers) return true;
+    const { mode, session, runUid } = peers;
     const socket = req.socket;
     let admitted = checked.get(socket);
     if (!admitted) {
@@ -2915,7 +2918,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("agentrun-kernel: the model proxy has no port");
-  if (options.peers !== undefined && !peerCheck) say(`model proxy (${policy.id}): peer check off: this host's /proc can't be read for a caller; the session's key alone admits`);
+  if (peers !== undefined && !peerCheck) say(`model proxy (${policy.id}): peer check off: this host's /proc can't be read for a caller; the session's key alone admits`);
   return {
     url: `http://127.0.0.1:${address.port}`,
     key,
