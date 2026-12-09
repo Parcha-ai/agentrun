@@ -55,7 +55,7 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["jwt", "google-api-key", "slack-token", "webhook-secret", "url-password", "slack-app-token"]),
+  source: new Set(["url-password"]),
   archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
@@ -116,6 +116,20 @@ test("release credential gates name only the family when a boundary loses it", (
   }
 });
 
+test("new source gates name only their credential family", () => {
+  for (const id of ["google-api-key", "jwt", "slack-token", "webhook-secret"]) {
+    const value = samples.find(([sample]) => sample === id)?.[1];
+    assert.ok(value, id);
+    const finding = scanSourceContent("packages/example/src/index.js", value).findings[0];
+    assert.equal(finding.rule, id);
+    assert.ok(!JSON.stringify(finding).includes(value));
+    const without = CREDENTIAL_FAMILIES.map((family) => family.id === id
+      ? { ...family, release: { ...family.release, source: { off: "mutant" } } }
+      : family);
+    assert.deepEqual(scanSourceContent("packages/example/src/index.js", value, without).findings, []);
+  }
+});
+
 test("release credential gates accept ordinary text", () => {
   const text = "const title = 'Example session';";
   assert.deepEqual(scanSourceContent("packages/example/src/index.js", text).findings, []);
@@ -124,15 +138,18 @@ test("release credential gates accept ordinary text", () => {
 });
 
 test("source credential fixtures are reviewed by exact path, family and line", () => {
-  for (const path of [
-    "packages/serve/test/fixtures/scrub-negatives/code.txt",
-    "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt",
+  for (const { path, rule, reason, changed } of [
+    { path: "packages/serve/test/fixtures/scrub-negatives/code.txt", rule: "url-credential", reason: "Variable-reference negative fixture.", changed: (content) => content.replace("SERPAPI_API_KEY", "SERPAPI_API_KEY_CHANGED") },
+    { path: "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt", rule: "url-credential", reason: "Variable-reference negative fixture.", changed: (content) => content.replace("SEARCH_API_KEY", "SEARCH_API_KEY_CHANGED") },
+    { path: "packages/serve/test/fixtures/scrub-negatives/sweep-shapes.txt", rule: "google-api-key", reason: "Known-shape boundary negative fixture.", changed: (content) => content.replace("bm9yZ2NvcmdlUXV1eFp6eVdpZGdldHM=", "bm9yZ2NvcmdlUXV1eFp6eVdpZGdldHM-changed") },
+    { path: "packages/serve/test/fixtures/composio-webhook-vector.json", rule: "webhook-secret", reason: "Fixed webhook signature vector.", changed: (content) => content.replace("TestVectorOnly", "ChangedVector") },
+    { path: "packages/serve/test/fixtures/scrub-negatives/GRAY.md", rule: "slack-token", reason: "Gray credential-shape fixture.", changed: (content) => content.replace(["xoxb", "your-token"].join("-"), ["xoxb", "changed-token"].join("-")) },
   ]) {
     const content = readFileSync(path, "utf8");
     const scanned = scanSourceContent(path, content);
-    assert.ok(scanned.reviewed.some(({ rule, reason }) => rule === "url-credential" && reason === "Variable-reference negative fixture."), path);
-    const changed = scanSourceContent(path, content.replace("SERPAPI_API_KEY", "SERPAPI_API_KEY_CHANGED").replace("SEARCH_API_KEY", "SEARCH_API_KEY_CHANGED"));
-    assert.ok(changed.findings.some(({ rule }) => rule === "url-credential"), `${path}: a changed line is a finding`);
+    assert.ok(scanned.reviewed.some((review) => review.rule === rule && review.reason === reason), path);
+    const changedScan = scanSourceContent(path, changed(content));
+    assert.ok(changedScan.findings.some((finding) => finding.rule === rule), `${path}: a changed line is a finding`);
   }
 });
 

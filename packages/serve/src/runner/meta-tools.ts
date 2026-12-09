@@ -50,11 +50,14 @@ export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 /** What a script's call answers. */
 export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true };
 
-type SearchDocument = { readonly name: string; readonly text: string };
-type Rank = (query: string, documents: readonly SearchDocument[], limit: number) => string[];
-/** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools'), the same file its own tools rank with: the
- *  package exports its tools but not the ranker, so it is read from beside the package's entry. */
-const rankDocuments: Rank = ((await import(new URL("./search.js", import.meta.resolve("@earendil-works/pi-durable")).href)) as { rankDocuments: Rank }).rankDocuments;
+export type SearchDocument = { readonly name: string; readonly text: string };
+/** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools') and the words it reads a text as (stop
+ *  words left out, each in its singular form), the same file its own tools rank with: the package exports its tools but
+ *  not the ranker, so it is read from beside the package's entry. */
+export const { rankDocuments, tokenize } = (await import(new URL("./search.js", import.meta.resolve("@earendil-works/pi-durable")).href)) as {
+  rankDocuments: (query: string, documents: readonly SearchDocument[], limit: number) => string[];
+  tokenize: (text: string) => string[];
+};
 
 /** A tool as a search answers it: its name, what it does and its input's schema. */
 export interface FoundTool {
@@ -64,7 +67,7 @@ export interface FoundTool {
 }
 
 /** The words of a tool's schema a search reads beside its description: its arguments' names and their descriptions. */
-function schemaWords(schema: Record<string, unknown>): string {
+export function schemaWords(schema: Record<string, unknown>): string {
   const properties = (schema.properties ?? {}) as Record<string, { description?: unknown }>;
   return Object.entries(properties).map(([name, property]) => `${name} ${typeof property?.description === "string" ? property.description : ""}`).join(" ");
 }

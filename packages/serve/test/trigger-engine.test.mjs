@@ -2290,17 +2290,17 @@ test("with a launch hook, an opener its host took with no run yet holds its conv
 test("conversationState: none, opening or open from the row, its opener firing and its run's status alone", () => {
   const now = Date.parse("2026-06-01T00:00:00Z");
   const row = (fields) => ({ triggerId: "trg", key: "C", runId: null, opener: null, createdAt: now, lastAt: now, ...fields });
-  const firing = (fields) => ({ key: "fir_1", status: "due", runId: null, startBy: null, ...fields });
+  const firing = (state) => ({ state });
   const day = 86_400_000;
   const cases = [
     ["no row", undefined, undefined, undefined, "none"],
     ["a row with neither run nor opener", row({}), undefined, undefined, "none"],
     ["past its keep", row({ runId: "run-1", lastAt: now - 31 * day }), undefined, "working", "none"],
-    ["opener due", row({ opener: "fir_1" }), firing({}), undefined, "opening"],
-    ["opener handed, its host may still start it", row({ opener: "fir_1" }), firing({ status: "sent", startBy: now + 60_000 }), undefined, "opening"],
-    ["opener handed, its start_by passed", row({ opener: "fir_1" }), firing({ status: "sent", startBy: now - 1 }), undefined, "none"],
-    ["opener failed", row({ opener: "fir_1" }), firing({ status: "failed" }), undefined, "none"],
-    ["opener skipped", row({ opener: "fir_1" }), firing({ status: "skipped" }), undefined, "none"],
+    ["opener due", row({ opener: "fir_1" }), firing({ kind: "due", retryAt: null, waitsOn: null }), undefined, "opening"],
+    ["opener handed, its host may still start it", row({ opener: "fir_1" }), firing({ kind: "awaiting_host_start", startBy: now + 60_000 }), undefined, "opening"],
+    ["opener handed, its start_by passed", row({ opener: "fir_1" }), firing({ kind: "awaiting_host_start", startBy: now - 1 }), undefined, "none"],
+    ["opener failed", row({ opener: "fir_1" }), firing({ kind: "failed" }), undefined, "none"],
+    ["opener skipped", row({ opener: "fir_1" }), firing({ kind: "skipped" }), undefined, "none"],
     ["opener gone from the history", row({ opener: "fir_1" }), undefined, undefined, "none"],
     ["run working", row({ runId: "run-1" }), undefined, "working", "open"],
     ["run waiting for a person", row({ runId: "run-1" }), undefined, "input_required", "open"],

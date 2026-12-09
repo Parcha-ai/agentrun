@@ -23,7 +23,7 @@ import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeR
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, type JobEndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
-import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, endsTurn, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
+import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId } from "../run-view.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { absorbedProviders } from "../prices.js";
@@ -80,7 +80,7 @@ import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
 import { journalSessions } from "./sessions.js";
 import { CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { PORT_PROVIDER, portModels, type PortModels, tierProvider } from "../port-models.js";
+import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
  *  `beside`, what was spent beside the run's sessions on its behalf (learning-end.ts shadowBesideOf: its audit's shadow
@@ -95,7 +95,7 @@ export type RunCapConfig = Omit<RunCapOptions, "sessions"> & {
    *  grew the key with it. Undefined: a run on no key of its own. */
   keyOf?(limits: RunLimits): number;
 };
-import { bookedIn, type PaidBooking, stopRunWith } from "../paid-calls.js";
+import { bookedIn, type PaidBooking, type PaidCallRefused, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
 import { CODEMODE, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
@@ -543,6 +543,10 @@ export interface RunLedger {
    *  pause): its pause is journaled at once, as a refused request's is (pauseAtCap), and the run's next request is refused
    *  in its words, so the run parks there with the cap's figures. A take-over's refusal pauses nothing: it is not called. */
   pause(refusal: Refusal): Promise<void>;
+  /** A paid call of the agent's own its cap had no room for, on a run no raise will come to, which the run went on without
+   *  (paid-calls.ts Ledger.refused): kept on the run's root for its view (PAID_CALL_REFUSED). A native tool task (the
+   *  browser's) runs in no host tool call's ledger, so it is told here. Absent: none is kept. */
+  refused?(refusal: PaidCallRefused): Promise<void>;
   /** The store's flush (what the runner's flush before a side effect runs): a record a tool writes during its call that
    *  must be on disk before the call's next step leaves the box (a browser session's open, before its vendor is asked). */
   flush(): Promise<void>;
@@ -1515,6 +1519,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The turns the end booked cut: their own booking, should their answer still come, is never written beside it (a
    *  request is booked once). */
   const endCutTurns = new Set<number>();
+  /** Own bookings that took their turn out of openTurns and then failed: returned to the end's cut until that cut or a
+   *  retry books them. */
+  const returnedTurns = new Set<number>();
   /** Books every request in openTurns cut, at its hold, in the session's booking, with its end mark on the root for a pi
    *  run (cutAtEnd's body, bound to the open session's writer): how many it booked. Undefined before a session opens. */
   let cutOpenNow: ((on: Harness) => Promise<number>) | undefined;
@@ -2320,6 +2327,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const paidOf = () => (paidOpen ??= specSet.then(() => sessions.open(TOOL_SESSION)).then((w) => theCap().tools(w, flushed)).then((p) => (paidReady = p)));
         /** The pause of a paid call the cap refused (ledger.pause), set once the claim's booking is: below. */
         let pauseFor: ((refusal: Refusal) => Promise<void>) | undefined;
+        /** The keeping of a paid call the run went on without (ledger.refused), set once the claim's journal is: below. */
+        let refusedFor: ((refusal: PaidCallRefused) => Promise<void>) | undefined;
         const ledger: RunLedger = {
           decisions: {
             admit: async (request) => {
@@ -2363,6 +2372,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           models: (label, tier) => portModels(() => session?.port?.(label, tier), undefined, tier === undefined ? PORT_PROVIDER : tierProvider(tier)),
           pause: async (refusal) => {
             await pauseFor?.(refusal);
+          },
+          refused: async (refusal) => {
+            await refusedFor?.(refusal);
           },
           flush: () => deps.flush(),
           judges: () => capJudges,
@@ -3056,6 +3068,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           return words;
         };
+        // A paid call of the agent's own its cap had no room for, on a run no raise will come to (paid-calls.ts
+        // Ledger.refused): the run went on without it. Kept on the run's root as a PAID_CALL_REFUSED entry, its call, who
+        // charges for it and what its allowance lacked, for the run's view (run-view.ts paidCallsRefusedOf:
+        // `paid_calls_refused`). No wind-down for the cap: windDownOf never reads it. Not written once the journal is
+        // sealed; a write that fails throws to the call's ledger, which warns, and the call is refused all the same.
+        const paidCallRefused = async (refusal: PaidCallRefused): Promise<void> => {
+          if (gate?.sealed) return;
+          await wrapUpHarness.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind: PAID_CALL_REFUSED, data: { call: refusal.call, provider: refusal.provider, allowance: refusal.allowance } as unknown as JsonValue }), context);
+          await deps.flush();
+        };
+        refusedFor = paidCallRefused;
         const gateOf = preIntentGate(spec, hooks, wrapUpRefusal);
         // A CLI's run: the loop keeps its visible record (record: "loop"), every call a crash or a fault left open ended.
         const record = spec.record === "loop" ? await openCliRecord(harness, gate.journal, context, now, spec.cwd, false, spec.facts !== undefined && spec.facts.rerunsStarted !== false) : undefined;
@@ -3143,7 +3166,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 // will come to answers the call (Ledger.raises, the cap's `raises`).
                 // The computer protocol calls it makes, kept beside it on the run's root (COMPUTER_CALLS) for its result
                 // row's computer_calls, before its result is written.
-                route: () => bookedIn({ call: toolContext.callId, paid: paidUnder, pause: ledger.pause, ...(spec.cap?.raises ? { raises: spec.cap.raises } : {}) }, () => recordingCalls(
+                route: () => bookedIn({ call: toolContext.callId, paid: paidUnder, pause: ledger.pause, ...(spec.cap?.raises ? { raises: spec.cap.raises, refused: paidCallRefused } : {}) }, () => recordingCalls(
                   () => projectCall(() => tool.call(args, { ...toolContext, signal: toolContext.signal ? AbortSignal.any([toolContext.signal, stopAbort.signal]) : stopAbort.signal }), !!spec.projectCheckpoint),
                   (calls, dropped) => keepCalls(toolContext.callId, calls, dropped),
                 )),
@@ -3231,6 +3254,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         bookingsWriting = 0;
         openTurns.clear();
         endCutTurns.clear();
+        returnedTurns.clear();
         cutLate = false;
         // The conversation each request of this claim was asked in, by its turn, where its client named one.
         const askedIn = new Map<number, string>();
@@ -3335,7 +3359,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (!cutByEnd) {
                 await hooks.beforeBooking?.();
                 await port.afterRequest(usage, ticket, ended);
+                if (ticket) returnedTurns.delete(ticket.turn);
               }
+            } catch (error) {
+              // Its own booking did not land. Give the turn back to the end's cut; the cut that raced this write may have
+              // read while it was absent, so cutAtEnd checks returned turns again after every writer settles.
+              if (ticket && !endCutTurns.has(ticket.turn)) {
+                openTurns.add(ticket.turn);
+                returnedTurns.add(ticket.turn);
+              }
+              throw error;
             } finally {
               bookingsWriting = Math.max(0, bookingsWriting - 1);
               if (row) await row();
@@ -3417,6 +3450,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           });
           try {
             await sessionWriter.append(booked.map((one) => ({ kind: RUNNER_RECORDS.turn, data: one.data as unknown as SessionRecord["data"] })));
+            for (const turn of cut) returnedTurns.delete(turn);
           } catch (error) {
             // Not booked: an answer that still comes books itself.
             for (const turn of cut) endCutTurns.delete(turn);
@@ -4105,7 +4139,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
           else if (over) data = { state: "failed", summary: over, cause: "limit" };
-          else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: "refused" };
+          else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: stoppedBy.ends === "platform" ? "platform" : "refused" };
           else if (outcome.status !== "completed" && refused) {
             // A turn the host's check refused: what that does to the run is the cap's rule (parkOf), as on main. A refusal a
             // raise could fix parks the run on a raise; one no raise could fix (or a check with no cap) fails it, in the
@@ -4137,8 +4171,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const said = outcome.error?.trim();
             turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
             // Its class: a CLI's turn ended on its harness's own error; pi's, on its model's provider's (its last answer's
-            // error, the run's error row).
-            data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause: spec.record === "loop" ? "harness_error" : "model_error" };
+            // error, the run's error row), or on a limit of its own where that answer is a request its model's window
+            // kept from being sent (port-models.ts refusedForItsWindow): no provider was asked.
+            const cause = spec.record === "loop" ? "harness_error" : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
+            data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.
             if (said && spec.record === "loop") failedWith = deps.redact(said);
@@ -5255,26 +5291,32 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The run's end, once it can wait no longer (endSiblingsSettled, then bookingsSettled): each model request of the
    *  session still out is booked cut at its hold before the end reads the run's cost (cutOpenNow), so the run's cost is
    *  a bound that says so (`upper_bound`, `cut_at_end`), never an unpriced request left open with no word of why, nor $0.
-   *  A booking that fails (a lost claim's fence) leaves the request open, as before, read cut. Bounded as a booking's write
-   *  is (the spec's bookingWriteMs, BOOKING_WRITE_MS): past it the end goes on, and a cut not yet claimed is never written
-   *  (cutLate); one whose write is under way lands before the end or is fenced with the claim. */
+   *  A booking that fails returns its request to the cut, which checks again after the writers settle. Bounded as a
+   *  booking's write is (the spec's bookingWriteMs, BOOKING_WRITE_MS): past it the end goes on, and a cut not yet claimed
+   *  is never written (cutLate); one whose write is under way lands before the end or is fenced with the claim. */
   async function cutAtEnd(on: Harness): Promise<void> {
     if (openTurns.size === 0 || !cutOpenNow) return;
     const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
-    let timer: NodeJS.Timeout | undefined;
-    const cutting = cutOpenNow(on).then(
-      () => true,
-      (error: unknown) => (console.warn(`[runner] the requests still out at the run's end could not be booked cut: ${said(error)}`), true),
-    );
-    const done = await Promise.race([cutting, new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
-    clearTimeout(timer);
-    if (!done) {
-      cutLate = true;
-      console.warn(`[runner] the requests still out at the run's end not booked cut after ${boundMs / 1000} s; going on without them: the run's cost reads unknown`);
-    }
+    const cutWithinBound = async (): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      const cutting = cutOpenNow!(on).then(
+        () => true,
+        (error: unknown) => (console.warn(`[runner] the requests still out at the run's end could not be booked cut: ${said(error)}`), true),
+      );
+      const done = await Promise.race([cutting, new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
+      clearTimeout(timer);
+      if (!done) {
+        cutLate = true;
+        console.warn(`[runner] the requests still out at the run's end not booked cut after ${boundMs / 1000} s; going on without them: the run's cost reads unknown`);
+      }
+    };
+    await cutWithinBound();
     // A request that answered while the cut read the bookings was left to its own booking (cutOpenNow): its write is
     // waited for as any other.
     await bookingWritesSettled();
+    // A writer that failed after taking its turn out of openTurns returned it. The first cut may already have read past it;
+    // claim that returned turn now, before the end seals the journal.
+    if (!cutLate && returnedTurns.size > 0) await cutWithinBound();
   }
 
   /** The phase row naming a claim's runner and its build (HOST_PHASE, its data's `runner` and `version` kept beside the

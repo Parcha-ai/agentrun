@@ -108,6 +108,7 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
+import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
 import { agentlessCall, inProcess } from "./in-process.js";
@@ -262,6 +263,7 @@ import { permissionFrom, pinnedEffect, toolEffect } from "./tool-gate.js";
 import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
@@ -462,6 +464,9 @@ export type ServeOptions = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
+  /** The email hook (AGENTRUN_EMAIL_HOOK_URL and _SECRET, email-hook.ts): each email_send call of a run is handed to the
+   *  host, which sends it, and the tools that read a mailbox are not offered. None, the tools run on the server's account. */
+  emailHook?: LaunchHook;
   /** The outbound webhook the operator sets where the server starts (AGENTRUN_WEBHOOK_URL and _SECRET, webhooks.ts
    *  webhookFromEnv): the webhook while it is set, every message signed with its secret, and a PUT, a rotation or a
    *  removal of it refused. None, the webhook is the one /v2/settings/webhook keeps. */
@@ -925,7 +930,10 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
   { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/push$/, name: "pushHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
+  { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
+  { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -1421,6 +1429,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether the launch hook is set (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, launch-hook-off.ts): what the server hands
        *  its host goes there. False here, where no server's options are read; the server's own answer sets it (compose). */
       launch_hook: false as boolean,
+      /** Where the email tools' mail is (emailhook/1, email-hook.ts): `account`, the server's one email account (Settings →
+       *  Email); `host`, the email hook's host (AGENTRUN_EMAIL_HOOK_URL and _SECRET), which sends each email_send from its
+       *  own sender to the recipients it allows, with no mailbox here to read. `account` here, where no server's options
+       *  are read; the server's own answer sets it (compose). */
+      email: { mode: "account" as "account" | "host" },
     },
     /** A run's budgets (run-limits.ts): `allowances` is true because each provider's allowance is enforced (a charge
      *  draws its provider's allowance, then the run's pool); `limits` stays false while the pool's split between
@@ -1988,15 +2001,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Whether the host judges what this server's agents learn (learning-judge.ts): an API-only server's, asked over its
   // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
   // server: one beside it in this process, one apart through the store, which the relay answers.
-  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
+  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined, email: options.emailHook !== undefined });
   // An API-only server with no hook keeps nothing its agents learn: its start's launch_hook_off line names it
   // (launch-hook-off.ts), and capabilities.learning says it too (kept: false), for the console.
   // The same host answers a run's tool checks (tool-quotas.ts `check`) on any server with a launch hook, API-only or not:
   // its relay and its in-process answer are kept wherever there is a hook.
+  // The email hook's sends (email-hook.ts) go the same way, to that hook: the relay runs wherever there is either.
   let learningJudgeStop: (() => Promise<void>) | undefined;
-  if (options.launchHook) {
-    const unbeside = besideLearningJudge(data, options.launchHook);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+  if (options.launchHook || options.emailHook) {
+    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
@@ -2092,8 +2106,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const ids = (list: readonly string[]) => allowedOnly(offeredNow, list, (id) => id);
     return { ...made, features: { ...made.features, mcp_client: { ...made.features.mcp_client, harnesses: ids(made.features.mcp_client.harnesses) }, harness_keys: { ...made.features.harness_keys, harnesses: ids(made.features.harness_keys.harnesses) } } };
   };
-  /** `made` saying whether this server has its launch hook (features.launch_hook), which its start fixes. */
-  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, features: { ...made.features, launch_hook: options.launchHook !== undefined } });
+  /** `made` saying whether this server has its launch hook (features.launch_hook) and where its mail is (features.email,
+   *  with the tools no mailbox here serves unavailable: emailHookTools), both of which its start fixes. */
+  const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made, tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -7296,7 +7311,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "callHeldComputer":
       case "execHeldComputer":
       case "getHeldComputerExec":
-      case "openHeldComputerPort": {
+      case "pushHeldComputer":
+      case "openHeldComputerPort":
+      case "listComputerVolumes":
+      case "deleteComputerVolume": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "openHeldComputerPort") {
@@ -7324,6 +7342,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // release began first (computers-held.ts execStarted).
           if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
           return send(res, 200, started, { "cache-control": "no-store" });
+        }
+        if (found.name === "pushHeldComputer") {
+          // A tar unpacked by the computer's tar.push (computers-push.ts), each protocol call through that same handler.
+          // Past its limits.max_seconds it is refused as a call is, unchanged or not.
+          const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
+          const bytes = await bytesOf(req, MAX_PUSH_BYTES);
+          const client = { call: (method: string, params: Json) => heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }) };
+          return send(res, 200, await pushAnswer(client, store.settings, run.run_id, bytes, url.searchParams), { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];
@@ -7627,15 +7654,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A scoped request's: its workspace's files alone (get reads another's as none), counted from the newest before the
         // page is cut, so a page is never short of them and the cursor counts them alone. One read more says if one follows.
         // Its ids are its workspace's index where the store keeps a whole one (UploadStore.idsIn), else every file's, and the
-        // index is then made once, in the background. Records are read FILE_LIST_BATCH at a time in parallel (each may be a
-        // remote read), taken in order.
-        const indexed = await kept.idsIn?.(workspace);
+        // index is then made once, in the background: once that pass has listed the index, the ids are the workspace's names
+        // and the files the pass found unnamed. Records are read FILE_LIST_BATCH at a time in parallel (each may be a remote
+        // read), taken in order.
+        let indexed = await kept.idsIn?.(workspace);
         if (indexed === undefined && kept.index && !uploadsIndexing) {
           const index = kept.index.bind(kept);
           uploadsIndexing = outsideWorkspace(index)
             .then(() => void log?.(logLine("uploads_indexed", {})))
             .catch((error: Error) => void log?.(logLine("uploads_index_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })))
             .finally(() => (uploadsIndexing = undefined));
+          indexed = await kept.idsIn?.(workspace);
         }
         const ids = indexed ?? (await kept.ids());
         const files: UploadedFile[] = [];
@@ -8551,7 +8580,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
-    intervals: (runId) => store.computerIntervals.forRun(runId) };
+    intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
+    // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
+    runOwner: (runId) => store.runs.workspace(runId) };
+  /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
+  async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
+    const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
+      throw new ApiError("unavailable", `this server can't reach ${provider} to delete volume ${name}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (typeof made.deleteVolume !== "function") throw new ApiError("unsupported_here", `${provider} keeps no named volumes here`);
+    const done = await made.deleteVolume(name);
+    if (!done.ok) throw new ApiError("upstream_failed", `${provider} did not delete volume ${name}: ${done.error.message}`, { details: { provider, code: done.error.code } });
+    return done.value;
+  }
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });

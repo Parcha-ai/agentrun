@@ -11,7 +11,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { call, cookieOf, scratch, serve, withEnv } from "./support.mjs";
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
 const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS];
 /** The protocol versions the endpoint speaks, newest first. */
 const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -533,7 +533,7 @@ test("runs_start takes a spend cap: its schema lists max_cost_usd (a number abov
 
 /** The tool names a doc gives as a list: `a`, `b` and `c` (backticked) or a, b and c (plain). */
 const listed = (list) => list.split(/,\s*(?:and\s+)?|\s+and\s+/).map((name) => name.trim().replace(/^`|`$/g, "")).filter(Boolean);
-const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "twenty-one", "twenty-two"];
 /** Every backticked tool name in a Markdown table's first column, between `start` and the next heading. */
 function tableTools(markdown, start) {
   const from = markdown.indexOf(start);

@@ -121,6 +121,9 @@ export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd:
   /** The refusal's code, from a host that gives one (a spend cap's: `spend_cap_reached`): carried on the error that ends
    *  the node (HarnessRunError.refusal), so a reader knows the refusal by it, never by its words. */
   code?: string;
+  /** On a refusal for good that ends the run (a host tool's stop): the class of the run's failure when it is the
+   *  platform's, not the run's (`platform`); absent, the run was refused. */
+  ends?: "platform";
   waits?: true };
 
 /** A request admitted and not yet answered, as a budget holds it: at what its host held for it (`holdUsd`), when it held
