@@ -2769,7 +2769,10 @@ and starts without it otherwise, its record saying why (`GET /runs/{run_id}/brow
 never refused for a tool its agent did not ask for. A session opens at the browser's first call, so a run that never
 browses spends nothing on it. To turn it off for an agent, set its permission to deny
 (`"tool_settings": {"browser": {"permission": "deny"}}` in its definition); for every agent, deny it in the server's
-tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`). An agent that names `browser` keeps the
+tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`); for one run, start it with
+`"tool_settings": {"browser": {"permission": "deny"}}` (`POST /agents/{agent_id}/runs` or `POST /runs`, deny only), which
+that run reads as its definition's deny, its record saying why, the stored definition unchanged
+(`capabilities.features.run_tool_denies`). An agent that names `browser` keeps the
 explicit grant: a save warns where the server has no browser key, and a run is refused (`409`) until it does. A
 workflow's model nodes never get it, and an agent whose computer is a browser drives that browser instead. A sandbox
 place does not take the browser yet (`browser` is runner-only), so an agent in a box runs without it and its record says

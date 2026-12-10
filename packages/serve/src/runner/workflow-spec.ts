@@ -17,6 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { defineExtension, type Extension, type Harness, ROOT_CONVERSATION_ID, type ToolRegistration, wrapTool } from "@earendil-works/pi-durable";
 import type { Revision } from "../agent-rows.js";
+import { runRevision } from "../default-tools.js";
 import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailure, inspectWorkflow, type LoadImage, type Workflow, type WorkflowDeps } from "@parcha/agentrun-dsl";
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
@@ -1557,7 +1558,11 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<ClaimRe
   const read = readLaunchBody(launchRow.body);
   // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}), launch: read };
+  // Its own denies too (RunCreate tool_settings): read as none, a node would call a tool its start denied.
+  if (launch && (launch as { tool_settings?: unknown }).tool_settings !== undefined && !read) throw new Error(`run ${runId}: its launch's tool_settings could not be read`);
+  // As the run runs it (default-tools.ts runRevision): its start's denies over its definition's tool settings, which each
+  // call node's gate reads.
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: runRevision(revision, read) as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}), launch: read };
 }
 
 /** What a claim's work folder step gives the claim (claimFolderOf). */

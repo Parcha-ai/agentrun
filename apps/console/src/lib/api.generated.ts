@@ -722,6 +722,7 @@ export interface components {
     caller_revoke?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
+    run_tool_denies?: boolean;
     tool_quota_check?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
@@ -1442,6 +1443,9 @@ export interface components {
       check?: boolean;
       reason?: string;
     }[];
+    tool_settings?: Record<string, {
+      permission: "deny";
+    }>;
     pane?: "codex" | "pi" | "claude" | "agy";
     trigger_firing?: {
       trigger_id: string;
@@ -1493,6 +1497,9 @@ export interface components {
       check?: boolean;
       reason?: string;
     }[];
+    tool_settings?: Record<string, {
+      permission: "deny";
+    }>;
     pane?: "codex" | "pi" | "claude" | "agy";
   };
   RunError: {

@@ -21,6 +21,7 @@ import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewher
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
+import { runToolSettingsOf } from "./run-tool-settings.js";
 import type { BrowserSendLimits } from "./browser-sends.js";
 import { type Agentless, heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
@@ -48,7 +49,7 @@ import { canonical } from "./store/agent-body.js";
 import type { FiringStart } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
-import { defaultTools, runTools } from "./default-tools.js";
+import { defaultTools, runRevision, runTools } from "./default-tools.js";
 import { WEB_TOOLS } from "./web-search.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -1172,6 +1173,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
   // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
   if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
+  // Nor its own denies: they would be kept by nothing.
+  if (native && body.tool_settings !== undefined) throw invalid([{ field: "tool_settings", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_settings.", fix: "Remove tool_settings." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
@@ -1192,6 +1195,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const limits = runLimitsOf(body.limits);
   // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
   const toolQuotas = toolQuotasOf(body.tool_quotas);
+  // The run's own denies (run-tool-settings.ts), checked with the body's fields: kept in its launch, and read from here on
+  // as if its definition denied each (default-tools.ts runRevision), never written into the definition.
+  const runSettings = runToolSettingsOf(body.tool_settings);
+  const asRun = (one: Revision): Revision => runRevision(one, runSettings ? { toolSettings: runSettings } : undefined);
   // A run no runner here can claim is never taken to wait for good: refused in the runners' words, once the request reads
   // right and before anything is pinned or made for it (runner/presence.ts).
   const refused = await deps.runnersRefused?.();
@@ -1229,7 +1236,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     throw new ApiError("input_invalid", short.message, { fields: [{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short.message }], details });
   }
   // A computer held with no agent is checked as one that holds no run's folder (computer-held.ts NO_AGENT).
-  const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
+  const modelRefused = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it.
@@ -1246,8 +1253,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // grant would run, else left out with why, never refused. A native run's tools are its source's, a pane's its CLI's, and
   // a computer held with no agent runs none: none of them gets any.
   const planeEnv = withCarried(deps.planeEnv(), carried);
-  const defaults = native || pane !== undefined || agentless ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined });
-  const own = await toolingOf(revision);
+  const defaults = native || pane !== undefined || agentless ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined, ...(runSettings ? { runSettings } : {}) });
+  const own = await toolingOf(asRun(revision));
   const granted = defaults?.granted.length ? { ...own, tools: runTools(own.tools, { defaultTools: defaults.granted }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
   const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
@@ -1325,6 +1332,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).
     ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT, ...(agentless.cap ? { cap: agentless.cap } : {}) } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),
+    ...(runSettings ? { toolSettings: runSettings } : {}),
     ...(pane ? { pane } : {}),
   };
   return { launch, revision };

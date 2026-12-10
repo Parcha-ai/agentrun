@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client
+kind: feature
+---
+`POST /agents/{agent_id}/runs` and `POST /runs` take `tool_settings`, a deny per settings key for that run alone: `{"tool_settings": {"browser": {"permission": "deny"}}}`. The run reads each key as if its definition's `tool_settings` denied it. A tool on by default (the browser) is left out, and the run's launch says why (`GET /runs/{run_id}/browser` answers `off` with that `reason`). A tool the definition names is refused by the run's gate at each call, the same as a definition's deny. A computer every tool of which is denied is not started. The denies are kept on the run, so a resumed or reclaimed run reads the same ones. The stored definition is never changed and no revision is made. Only `permission: "deny"` is taken: another permission, another field or a value that is not an object is `422` under `tool_settings.<key>`. A native job takes none. `capabilities.features.run_tool_denies` says a server takes the field. A host that launches deployed agents can now turn the default browser off for one run, as an inline run's definition already could.

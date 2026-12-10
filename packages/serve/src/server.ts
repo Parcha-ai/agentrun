@@ -156,7 +156,7 @@ import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf,
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
-import { runTools } from "./default-tools.js";
+import { runRevision, runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
@@ -167,6 +167,7 @@ import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from 
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelFilter, labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
+import { runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { observationOf } from "./factory-activity.js";
 import { factoryRunsPage } from "./factory-runs.js";
@@ -1421,6 +1422,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  arguments, once it would run, and runs only on the host's allow. Only on a server with a launch hook, which its
        *  answer says (the capabilities route); false here, where no server's options are read. */
       tool_quota_check: false as boolean,
+      /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
+       *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
+       *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. */
+      run_tool_denies: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** DELETE /caller (caller/1): the key that carries the request revokes itself, as `agentrun logout` does. */
@@ -5664,9 +5669,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function withFileWarning(view: Record<string, unknown> | undefined, runId: string, fileIds: unknown): Promise<Record<string, unknown> | undefined> {
     if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
     const row = await store.runs.get(runId);
-    const revision = row ? await store.agents.revision(row.revisionId) : undefined;
+    const stored = row ? await store.agents.revision(row.revisionId) : undefined;
+    // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
+    const revision = stored ? runRevision(stored, await launchOf(store, runId)) : undefined;
     const body = revision?.body as { tools?: readonly unknown[]; harness?: string; toolSettings?: Parameters<typeof permissionFrom>[2] } | undefined;
-    // A reader whose permission in force is deny (the agent's setting or this server's) reads nothing, as the run's gate refuses it.
+    // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
     const server = settings.get() as Parameters<typeof permissionFrom>[1];
     const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
     if (!revision || opensFiles(revision.kind, body?.tools, harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate, denied)) return view;
@@ -5764,6 +5771,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     else if (body.learning !== undefined && body.learning !== RUN_LEARNING_USE) issues.push({ field: "learning", reason: "not_an_option", message: `learning is "${RUN_LEARNING_USE}" (the run starts from what its agent learned and keeps nothing), an object { settings } (the run learns for its agent with these loop numbers, on its own model_key inside its own max_cost_usd), or absent (its agent's own)` });
     issues.push(...labelsIssues(body.labels));
     issues.push(...toolQuotasIssues(body.tool_quotas));
+    // A run's own denies (run-tool-settings.ts): on every server, launch hook or not, as a deny only takes a tool away.
+    issues.push(...runToolSettingsIssues(body.tool_settings));
     // A quota's check is put to the launch hook's host: a server with none has no one to ask, and refuses it here rather
     // than refuse every call it covers.
     if (!options.launchHook && Array.isArray(body.tool_quotas)) {
