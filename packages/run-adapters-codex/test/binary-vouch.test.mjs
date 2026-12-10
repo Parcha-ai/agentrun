@@ -148,7 +148,7 @@ test("a code-mode host swapped since the pass is checked again in the run's proc
 });
 
 test('a target with no binary sha256 pinned, or its code-mode host unchecked (null) or unpinned, is vouched for by no one, and a pass handed for it is not kept', async () => {
-  for (const [why, change] of [['no binary sha256', { sha256: undefined }], ['host left unchecked', { hostSha256: null }], ['host unpinned', { hostSha256: undefined }]]) {
+  for (const [why, change] of [['no binary sha256', { sha256: undefined }], ['binary sha256 empty', { sha256: '' }], ['host sha256 empty', { hostSha256: '' }], ['host left unchecked', { hostSha256: null }], ['host unpinned', { hostSha256: undefined }]]) {
     const one = codexAt();
     const pins = { ...one.pins, ...change };
     assert.equal(await verify.codexBinaryVouch({ path: one.path }, pins), undefined, why);

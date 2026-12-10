@@ -105,8 +105,10 @@ const passed = (result: { path: string } | Error): boolean => !(result instanceo
 
 /** Whether a pass of a check against `pins` may be handed to another process: only where the binary's sha256 is pinned
  *  and so is its code-mode host's (not unpinned, which refuses the binary, and not `null`, which leaves the host
- *  unchecked). Elsewhere each process runs the check itself. */
-const vouchable = (pins: CodexPins): boolean => typeof pins.sha256 === "string" && typeof pins.hostSha256 === "string";
+ *  unchecked), each as a digest that is not empty: the check skips the binary's hash for an empty sha256, so a pass
+ *  then would rest on `--version` alone. Elsewhere each process runs the check itself. */
+const vouchable = (pins: CodexPins): boolean =>
+  typeof pins.sha256 === "string" && pins.sha256.length > 0 && typeof pins.hostSha256 === "string" && pins.hostSha256.length > 0;
 
 /** A host's check of Codex at `found` (verifyCodexBinaryAsync: its sha256 and each code-mode host's, then
  *  `codex --version`) for a process of its own to keep (keepCodexBinaryVouch): the binary's identity under the check's key
