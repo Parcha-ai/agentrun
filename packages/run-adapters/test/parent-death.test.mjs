@@ -3,7 +3,7 @@
 // SIGKILLed, so it runs no close; its child ignores the end of its stdin, as the pinned Claude Agent CLI does. The
 // process tree is read from /proc, so the behaviour tests run on Linux.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -287,4 +287,46 @@ test("the process to pin under the shim is the shim's child, the command it runs
   const started = Date.now();
   assert.equal(await watchedProcessOf(lone.pid, 'shim', 300), undefined, 'a process with no child names nothing');
   assert.ok(Date.now() - started >= 300, 'once the wait is over');
+});
+
+// A Linux host whose kernel keeps no task/<tid>/children list (it needs CONFIG_PROC_CHILDREN) finds the shim's child by
+// reading every process's parent. In a process of its own whose /proc reads of a children list each fail ENOENT, as there.
+const NO_CHILD_LISTS = `
+import fsp from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { spawn } from 'node:child_process';
+let refused = 0;
+const readFile = fsp.readFile;
+fsp.readFile = (path, ...rest) => {
+  if (/^\\/proc\\/\\d+\\/task\\/\\d+\\/children$/.test(String(path))) {
+    refused += 1;
+    return Promise.reject(Object.assign(new Error('ENOENT: no such file or directory, open ' + path), { code: 'ENOENT' }));
+  }
+  return readFile(path, ...rest);
+};
+syncBuiltinESMExports();
+const { parentWatched, watchedProcessOf } = await import('@parcha/agentrun-kernel/host');
+const run = parentWatched({ command: process.execPath, args: JSON.parse(process.env.STUBBORN) }, 'shim');
+const shim = spawn(run.command, run.args, { stdio: ['pipe', 'ignore', 'inherit'], detached: true });
+process.on('exit', () => { try { process.kill(-shim.pid, 'SIGKILL'); } catch {} });
+const child = await watchedProcessOf(shim.pid, 'shim');
+const stat = child === undefined ? '' : readFileSync('/proc/' + child + '/stat', 'utf8');
+const ppid = child === undefined ? undefined : Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+process.stdout.write(JSON.stringify({ shim: shim.pid, child, ppid, refused }));
+process.exit(0);
+`;
+
+test("on a host with no children lists, the process to pin under the shim is still the shim's child, found by every process's parent", { skip: !linux && 'needs /proc', timeout: 30_000 }, () => {
+  const out = spawnSync(process.execPath, ['--input-type=module', '-e', NO_CHILD_LISTS], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    encoding: 'utf8',
+    timeout: 25_000,
+    env: { ...process.env, STUBBORN: JSON.stringify(STUBBORN) },
+  });
+  assert.equal(out.status, 0, out.stderr);
+  const { shim, child, ppid, refused } = JSON.parse(out.stdout);
+  assert.ok(refused > 0, 'the children list was read, and failed as on such a host');
+  assert.equal(typeof child, 'number', 'found all the same');
+  assert.equal(ppid, shim, "the shim's child");
 });
