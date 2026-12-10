@@ -529,6 +529,18 @@ test("a price is read from get_pricing's answer for its own endpoint, in USD", a
   assert.equal(priceIn("prices", "a/b"), undefined);
 });
 
+test("fal's unit is read with the whitespace around it taken off: \"1000 characters \" is priced as 1000 characters", async () => {
+  const { priceIn, falQuote } = await load();
+  const endpoint = "fal-ai/minimax/speech-02-turbo";
+  const answer = { prices: [{ endpoint_id: endpoint, unit_price: 0.06, unit: "1000 characters ", currency: "USD" }] };
+  assert.deepEqual(priceIn(answer, endpoint), { unitPrice: 0.06, unit: "1000 characters" });
+  assert.equal(priceIn({ prices: [{ endpoint_id: "a/b", unit_price: 0.03, unit: "   ", currency: "USD" }] }, "a/b"), undefined, "a unit of whitespace alone is none");
+  // The quote route takes the unit as its caller read it from fal, untrimmed.
+  const quote = await falQuote(endpoint, { text: "x".repeat(2500) }, { unit: "1000 characters ", unitPrice: 0.06 });
+  assert.equal(quote.unit, "1000 characters");
+  near(quote.usd, 0.15, "2500 characters at $0.06 per 1000");
+});
+
 test("a media read sends AgentRun's User-Agent", async () => {
   const { publicMedia } = await load();
   const sent = [];
