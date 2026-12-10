@@ -135,9 +135,12 @@ test("an older bridge's failed turn: an end with no error, #1424's `{ key, statu
 
 test("a current CLI turn keeps its structured stop, including an explicit non-stop", () => {
   const first = [message(1, "a"), user(2, "hi"), sent(3, "a")];
-  const stop = { kind: "spend_cap_reached", limit: "usd", spentUsd: 0.01, needsUsd: 0.02, leastCapUsd: 0.04 };
+  const stop = { kind: "spend_cap_reached", limit: "usd", forGood: false, spentUsd: 0.01, needsUsd: 0.02, leastCapUsd: 0.04 };
   assert.deepEqual(read([...first, ended(4, { message: "a", status: "failed", answer: null, stop })]).end(), { status: "failed", answer: null, stop });
   assert.deepEqual(read([...first, ended(4, { message: "a", status: "failed", answer: null, error: REFUSAL, stop: null })]).end(), { status: "failed", answer: null, error: REFUSAL, stop: null });
+  for (const forGood of [undefined, "false"]) {
+    assert.equal(read([...first, ended(4, { message: "a", status: "failed", answer: null, stop: { ...stop, forGood } })]).end()?.stop, null);
+  }
 });
 
 test("guard: an older bridge's failed turn end takes no error that is not its turn's: with no error entry in the turn it has none (decide(): run_failed \"The run failed.\"), and an earlier turn's error, before a later send, is not the later turn's", () => {
