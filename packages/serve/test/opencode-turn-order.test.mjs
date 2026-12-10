@@ -17,7 +17,11 @@ const options = { timeout: 20_000 };
 const completed = { status: "completed" };
 const completedEvents = [{ type: "text", delta: "Done." }, { type: "turn_end", status: "completed" }];
 
-async function start(t, { reconnect = false, busy = false, refused = false, late = false, earlyIdle = false, staleBusy = false, statusFailures = 0, messageFailures = 0, throwOnText = false } = {}) {
+async function start(t, {
+  reconnect = false, busy = false, refused = false, late = false, earlyIdle = false, staleBusy = false,
+  statusFailures = 0, messageFailures = 0, throwOnText = false, eventConnectMs,
+  earlyStreamError = false, cut = false, omitRecoveredAnswer = false, holdStatus = false, gatedAbort = false,
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-turn-order-"));
   const trace = join(dir, "trace.jsonl");
   const abort = new AbortController();
@@ -26,9 +30,10 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
   const status = Promise.withResolvers();
   const lateStream = Promise.withResolvers();
   const messages = Promise.withResolvers();
+  const abortRequest = Promise.withResolvers();
   const markers = [Promise.withResolvers(), Promise.withResolvers()];
   const [firstMarker, secondMarker] = markers;
-  const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream], ["/messages", messages]]);
+  const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream], ["/messages", messages], ["/abort", abortRequest]]);
   const gate = createServer((req, res) => {
     const reached = req.method === "POST" ? gates.get(req.url) : undefined;
     if (!reached) return res.writeHead(404).end();
@@ -55,6 +60,7 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
     model: "gpt-test",
     provider: { origin: "https://provider.invalid", credential: () => "test-key" },
     sessionsDir: dir,
+    eventConnectMs,
     standIn: { command: process.execPath, args: [fake], env: {
       FAKE_OPENCODE_TRACE: trace,
       ...(reconnect ? { FAKE_OPENCODE_PROMPT_REPLY_GATE: `http://127.0.0.1:${gate.address().port}`, [staleBusy ? "FAKE_OPENCODE_DROP_BUSY" : "FAKE_OPENCODE_DROP_EVENTS_IN_TURN"]: "1" } : {}),
@@ -62,6 +68,10 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
       ...(refused ? { FAKE_OPENCODE_REJECT_PROMPT: "1" } : {}),
       ...(late ? { FAKE_OPENCODE_GATED_LATE_ANSWER: "1" } : {}),
       ...(earlyIdle ? { FAKE_OPENCODE_GATED_EARLY_IDLE: "1" } : {}),
+      ...(earlyStreamError ? { FAKE_OPENCODE_EARLY_STREAM_ERROR: "1" } : {}),
+      ...(omitRecoveredAnswer ? { FAKE_OPENCODE_OMIT_RECOVERED_ANSWER: "1" } : {}),
+      ...(holdStatus ? { FAKE_OPENCODE_HOLD_STATUS: "1" } : {}),
+      ...(gatedAbort ? { FAKE_OPENCODE_GATED_ABORT: "1" } : {}),
       FAKE_OPENCODE_STATUS_FAILURES: String(statusFailures),
       FAKE_OPENCODE_MESSAGE_FAILURES: String(messageFailures),
     } },
@@ -70,7 +80,10 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
       if (busy) await answer.promise;
       return new Response([
         { type: "response.output_text.delta", item_id: "m1", output_index: 0, content_index: 0, delta: "Done." },
-        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 12, output_tokens: 3 } } },
+        { type: cut ? "response.incomplete" : "response.completed", response: {
+          id: "r1", object: "response", usage: { input_tokens: 12, output_tokens: 3 },
+          ...(cut ? { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } : { status: "completed" }),
+        } },
       ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
     },
     log: (message) => {
@@ -91,8 +104,10 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
     },
   });
   await session.send("Answer once.");
+  const requests = () => readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   return {
     abort, events, logs, answer, status: status.promise, messages: messages.promise, idleDelivered: secondMarker.promise, session,
+    abortRequest: abortRequest.promise,
     async transcript() { return transcriptOf(foldSession(writer.key, await writer.read())).map(({ data }) => data); },
     async heldReply() {
       const [reply] = await Promise.all([prompt.promise, firstMarker.promise]);
@@ -103,8 +118,9 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
       return resume;
     },
     paid() { return { sent, admitted, booked: booked.map(({ turn }) => turn) }; },
+    aborts() { return requests().filter(({ method, path }) => method === "POST" && /^\/session\/[^/]+\/abort$/.test(path)).length; },
     reads() {
-      const gets = readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter(({ method }) => method === "GET");
+      const gets = requests().filter(({ method }) => method === "GET");
       return {
         status: gets.filter(({ path }) => path === "/session/status").length,
         messages: gets.filter(({ path }) => /^\/session\/[^/]+\/message$/.test(path)).length,
@@ -117,7 +133,7 @@ const onePayment = { sent: 1, admitted: 1, booked: [1] };
 const noReads = { status: 0, messages: 0 };
 const endWithin = (s) => Promise.race([
   s.session.turnEnd(),
-  new Promise((resolve) => AbortSignal.timeout(5_000).addEventListener("abort", () => resolve("no turn end"), { once: true })),
+  new Promise((resolve) => AbortSignal.timeout(7_000).addEventListener("abort", () => resolve("no turn end"), { once: true })),
 ]);
 
 test("a completed prompt is recovered when the stream reconnects before the prompt reply", options, async (t) => {
@@ -209,11 +225,16 @@ test("idle delivered during a stale busy read prompts a fresh status read", opti
   assert.deepEqual(s.reads(), { status: 2, messages: 1 });
 });
 
-test("three failed catch-up status reads fail the turn by name", options, async (t) => {
-  const s = await start(t, { reconnect: true, statusFailures: 3 });
+test("persistent catch-up read failures abort the busy turn before failing it", options, async (t) => {
+  const s = await start(t, { reconnect: true, busy: true, statusFailures: 100, gatedAbort: true, eventConnectMs: 1_000 });
   (await s.heldReply())();
+  const releaseAbort = await Promise.race([s.abortRequest, endWithin(s).then(() => undefined)]);
+  assert.equal(typeof releaseAbort, "function", "the abort must reach OpenCode before the turn ends");
+  assert.ok(s.reads().status > 3, "the retry budget must outlast brief read failures");
+  assert.deepEqual(s.events, []);
+  releaseAbort();
   assert.deepEqual(await endWithin(s), { status: "failed", error: "OpenCode's status could not be read after its event stream reconnected" });
-  assert.deepEqual(s.reads(), { status: 3, messages: 0 });
+  assert.equal(s.aborts(), 1);
 });
 
 test("a transient catch-up message read failure is retried without resending the prompt", options, async (t) => {
@@ -230,4 +251,51 @@ test("an exception while delivering a recovered delta is handled", options, asyn
   assert.deepEqual(await endWithin(s), { status: "failed", error: "OpenCode's answer could not be recovered after its event stream reconnected" });
   assert.ok(s.logs.includes("opencode: event stream catch-up failed"));
   assert.ok(s.logs.every((message) => !message.includes("fixture rejected a recovered delta")));
+});
+
+for (const statusFailures of [1, 3]) {
+  test(`catch-up completes after ${statusFailures} transient status failures`, options, async (t) => {
+    const s = await start(t, { reconnect: true, statusFailures });
+    (await s.heldReply())();
+    assert.deepEqual(await endWithin(s), completed);
+    assert.deepEqual(s.reads(), { status: statusFailures + 1, messages: 1 });
+    assert.equal(s.aborts(), 0);
+  });
+}
+
+test("a stream error before acceptance survives a successful read-back", options, async (t) => {
+  const s = await start(t, { reconnect: true, earlyIdle: true, earlyStreamError: true });
+  (await s.heldReply())();
+  (await s.messages)();
+  const failed = { status: "failed", error: "503 stream refused" };
+  assert.deepEqual(await endWithin(s), failed);
+  assert.deepEqual((await s.transcript()).at(-1), { type: "turn", ...failed });
+  assert.deepEqual(s.events, [{ type: "text", delta: "Done." }, { type: "turn_end", status: "failed" }]);
+});
+
+test("an output cut in read-back survives a completed stream end before acceptance", options, async (t) => {
+  const s = await start(t, { reconnect: true, earlyIdle: true, cut: true });
+  (await s.heldReply())();
+  (await s.messages)();
+  assert.deepEqual(await endWithin(s), completed);
+  const end = { status: "completed", stopReason: "length", outputTokens: 3 };
+  assert.deepEqual((await s.transcript()).at(-1), { type: "turn", ...end });
+  assert.deepEqual(s.events, [{ type: "text", delta: "Done." }, { type: "turn_end", ...end }]);
+});
+
+test("an unfinished read-back uses the stream end held before acceptance", options, async (t) => {
+  const s = await start(t, { reconnect: true, earlyIdle: true, omitRecoveredAnswer: true });
+  (await s.heldReply())();
+  (await s.messages)();
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual(s.events, [{ type: "turn_end", status: "completed" }]);
+});
+
+test("a hung catch-up GET times out and a fresh read recovers the turn", options, async (t) => {
+  const s = await start(t, { reconnect: true, holdStatus: true });
+  (await s.heldReply())();
+  await s.status;
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual(s.reads(), { status: 2, messages: 1 });
+  assert.equal(s.aborts(), 0);
 });

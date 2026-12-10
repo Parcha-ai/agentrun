@@ -51,10 +51,13 @@ const turnGate = process.env.FAKE_OPENCODE_PROMPT_REPLY_GATE;
 const gatedBusy = process.env.FAKE_OPENCODE_GATED_BUSY === "1";
 const gatedLateAnswer = process.env.FAKE_OPENCODE_GATED_LATE_ANSWER === "1";
 const gatedEarlyIdle = process.env.FAKE_OPENCODE_GATED_EARLY_IDLE === "1";
+const earlyStreamError = process.env.FAKE_OPENCODE_EARLY_STREAM_ERROR === "1";
+const omitRecoveredAnswer = process.env.FAKE_OPENCODE_OMIT_RECOVERED_ANSWER === "1";
+const gatedAbort = process.env.FAKE_OPENCODE_GATED_ABORT === "1";
 const gatedStaleBusy = gatedBusy && dropBusy;
 let statusFailures = Number(process.env.FAKE_OPENCODE_STATUS_FAILURES ?? 0);
 let messageFailures = Number(process.env.FAKE_OPENCODE_MESSAGE_FAILURES ?? 0);
-let gateStatus = gatedBusy;
+let gateStatus = gatedBusy || process.env.FAKE_OPENCODE_HOLD_STATUS === "1";
 let holdPromptReply = Boolean(turnGate);
 let markReconnect = false;
 let replayAnswer;
@@ -308,6 +311,10 @@ const server = createServer(async (req, res) => {
         const sid = sessions.keys().next().value;
         status(sid, "busy");
         status(sid, "idle");
+        if (earlyStreamError) {
+          emit("session.error", { sessionID: sid, error: { name: "APIError", data: { statusCode: 503, message: "stream refused" } } });
+          status(sid, "idle");
+        }
       }
       marker();
     }
@@ -381,9 +388,10 @@ const server = createServer(async (req, res) => {
       if (messageFailures > 0) return json(res, 503, { failuresLeft: --messageFailures });
       if (gatedLateAnswer) replayAnswer = s;
       if (gatedEarlyIdle) await reachGate("/messages");
-      return json(res, 200, s.messages);
+      return json(res, 200, omitRecoveredAnswer ? s.messages.filter((m) => m.info.role === "user") : s.messages);
     }
     if (action === "abort" && req.method === "POST") {
+      if (gatedAbort) await reachGate("/abort");
       if (process.env.FAKE_OPENCODE_IGNORE_ABORT !== "1") running.get(sid)?.abort();
       return json(res, 200, true);
     }
