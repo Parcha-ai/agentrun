@@ -6,6 +6,7 @@
 // and a stand-in sandbox: a computer client whose processes run on this machine. Nothing is rented or downloaded.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
@@ -14,8 +15,28 @@ import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
+// Observe work starting even while other work is alive, so a receipt can wait for the next admission in the retry test.
+const paneLoopUrl = new URL("../dist/runner/pane-loop.js", import.meta.url).href;
+const clockUrl = new URL("../dist/runner/activity-clock.js", import.meta.url).href;
+const workStarted = "agentrun.test.pane.workStarted";
+const observedClock = `data:text/javascript,${encodeURIComponent(`
+  import { channel } from "node:diagnostics_channel";
+  import { activityClock as create } from ${JSON.stringify(clockUrl)};
+  export function activityClock(...args) {
+    const clock = create(...args);
+    return { ...clock, work: { ...clock.work, start() { clock.work.start(); channel(${JSON.stringify(workStarted)}).publish(); } } };
+  }
+`)}`;
+const clockHook = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL === paneLoopUrl && specifier === "./activity-clock.js") return { url: observedClock, shortCircuit: true };
+    return next(specifier, context);
+  },
+});
 const { openSqliteStore, openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
@@ -24,6 +45,7 @@ const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+clockHook.deregister();
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
@@ -1340,7 +1362,7 @@ test("an agy pane's run reads working while its turn asks its model and between 
   await done;
 });
 
-storeTest("a pane retries a busy turn whose journal commit failed before the next turn, on either store", { timeout: 120_000 }, async (t) => {
+async function retriesBusyPublication(t, requests) {
   const schema = onPostgres ? await freshSchema() : undefined;
   const storeOpen = (options) => openStore({
     ...options,
@@ -1348,6 +1370,11 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
     env: { ...process.env, ...(schema ? { AGENTRUN_STORE_SCHEMA: schema } : {}) },
   });
   let failed = 0;
+  let started = 0;
+  let overlapped = false;
+  const onWork = () => { started += 1; };
+  channel(workStarted).subscribe(onWork);
+  t.after(() => channel(workStarted).unsubscribe(onWork));
   const journalOf = (real) => new Proxy(real, {
     get(target, key) {
       if (key === "commit") {
@@ -1357,6 +1384,11 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
             failed = 1;
             throw new Error("the busy turn write was refused");
           }
+          const firstReceipt = batches.flat().some((write) => write.type === "entry" && write.value.kind === RUNNER_RECORDS.turn && write.value.data?.turn === 1);
+          if (requests === 2 && firstReceipt) {
+            await until(() => started === 2, "the second request starts before the first receipt commits", 5_000);
+            overlapped = true;
+          }
           return target.commit(batches, ...rest);
         };
       }
@@ -1364,18 +1396,16 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  let releaseSecond;
-  const held = new Promise((resolve) => (releaseSecond = resolve));
-  let sawSecond;
-  const second = new Promise((resolve) => (sawSecond = resolve));
+  const held = Promise.withResolvers();
+  const active = Promise.withResolvers();
   let asked = 0;
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
     asked += 1;
-    if (asked === 2) {
-      sawSecond();
-      await held;
+    if (asked === requests) {
+      active.resolve(true);
+      await held.promise;
     }
     const chunks = [
       { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: asked === 1 ? "one" : "two" }, finish_reason: null }] },
@@ -1384,17 +1414,25 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
     ];
     return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
-  t.after(() => { globalThis.fetch = real; });
+  t.after(() => { held.resolve(); globalThis.fetch = real; });
   const { routeOf } = await import("../dist/runner/model-route.js");
+  let binary = FAKE_AGY_ASKS;
+  if (requests === 1) {
+    binary = join(scratch(t, "one-request-agy"), "agy.mjs");
+    writeFileSync(binary, `#!/usr/bin/env node
+process.env.FAKE_AGY_REQUESTS = "1";
+await import(${JSON.stringify(pathToFileURL(FAKE_AGY_ASKS).href)});
+`, { mode: 0o755 });
+  }
   let pane;
   try {
     pane = await paneRun(t, {
       storeOpen,
       journalOf,
-      turnSettleMs: 5_000,
+      turnSettleMs: 200,
       launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
       hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
-      hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+      hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true },
     });
   } catch (error) {
     if (schema) await dropSchema(schema);
@@ -1412,15 +1450,26 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
   let input;
   const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
   const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  await Promise.race([second, new Promise((_, reject) => setTimeout(() => reject(new Error(`the second request did not start: ${said()}`)), 10_000))]);
+  await Promise.race([active.promise, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error(`the held request did not start: ${said()}`)), 10_000);
+    t.after(() => clearTimeout(timer));
+  })]);
+  assert.equal(overlapped, requests === 2, "the first receipt was held across the second admission in the overlap case");
   assert.equal(failed, 1, "the first busy write was refused once");
-  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the second turn reads busy", 5_000).catch(statusOf), "working/working");
-  releaseSecond();
+  assert.equal(asked, requests);
+  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the held request reads busy", 5_000).catch(statusOf), "working/working");
+  held.resolve();
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
-  assert.deepEqual((await pane.entries()).filter((entry) => entry.kind === PANE_TURN).map((entry) => entry.data.busy), [true, false], "the successful start and end are each committed once, in order");
+  const entries = await pane.entries();
+  assert.deepEqual(entries.filter((entry) => entry.kind === PANE_TURN).slice(-2).map((entry) => entry.data.busy), [true, false], "activity ends with the successful start and idle marker in order");
+  assert.deepEqual(entries.filter((entry) => entry.kind === RUNNER_RECORDS.turn).map((entry) => entry.data.turn), requests === 1 ? [1] : [1, 2]);
   input(Buffer.from([0x1d]));
   await done;
-});
+}
+
+for (const [scenario, requests] of [["overlapping requests", 2], ["one long request", 1]]) {
+  storeTest(`a pane retries a failed busy publication during ${scenario}, on either store`, { timeout: 120_000 }, (t) => retriesBusyPublication(t, requests));
+}
 
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
