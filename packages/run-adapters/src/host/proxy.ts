@@ -1688,6 +1688,53 @@ function readEarlyBooking(
   return { usage, usd, own, tableUsd, erredIn };
 }
 
+function bookingEndOf(evidence: {
+  seen: { readonly ok: boolean; readonly status: number } | undefined;
+  answered: boolean;
+  failedCode: string | undefined;
+  routeAnsweredError: boolean;
+  refusedIn: string | undefined;
+  erredIn: string | undefined;
+  filtered: boolean;
+  usd: number | null;
+  tableUsd: number | null | undefined;
+  noUsage: boolean;
+  stoppedByClient: boolean;
+  streamed: number;
+  hiddenTokens: number;
+  reasonedBytes: number;
+  contentSeen: boolean;
+  openMs: number | undefined;
+  wholeBody: boolean | undefined;
+  rate: number;
+  stopInput: InputRead | undefined;
+}) {
+  const {
+    seen, answered, failedCode, routeAnsweredError, refusedIn, erredIn, filtered, usd, tableUsd, noUsage,
+    stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
+  } = evidence;
+  // Only streamed answers contribute measured content. A whole JSON body keeps its budget and its hold.
+  const bounded = openMs !== undefined && wholeBody !== true;
+  const unseen = Math.max(0, hiddenTokens - reasonedBytes);
+  // A millisecond more than the clock read keeps the bound above what could have streamed. Once content arrived,
+  // use its measured bytes without adding part of the model's hidden reasoning budget.
+  const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
+  const stopped = stoppedByClient && usd === null ? {
+    stoppedAfterBytes: streamed,
+    ...(hiddenTokens > 0 ? {
+      stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted),
+      stoppedReasoningBytes: reasonedBytes,
+    } : {}),
+  } : {};
+  const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
+    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted, ...(stopInput === undefined ? {} : { input: stopInput }) }
+    : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
+    : !seen.ok ? (routeAnsweredError ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(seen.status) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
+    : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
+    : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filtered ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
+  return { stopped, ended };
+}
+
 export async function startModelProxy(options: ModelProxyOptions, key: string): Promise<ModelProxy> {
   const { policy, hooks, model } = options;
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
@@ -2853,24 +2900,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // With the reasoning it never streamed, which the provider can have billed too.
       // What it streamed: its content where the policy reads it, never the provider's framing; else the bytes as sent.
       const streamed = policy.contentBytesOf ? sentOf.bytes("content") : sentBytes;
-      // The part of its hidden reasoning budget that did not stream, max(0, budget - the reasoning sent): at most what its
-      // model can stream in the time it was open (its policy's speed, else OUTPUT_TOKENS_PER_SECOND_MOST, any model's), so
-      // an Esc a second in counts a second's reasoning, never the whole budget.
       const reasonedBytes = sentOf.bytes("reasoning");
-      const unseen = Math.max(0, hiddenTokens - reasonedBytes);
       const stated = policy.outputTokensPerSecondMost?.(body);
       const rate = typeof stated === "number" && Number.isFinite(stated) && stated > 0 ? stated : OUTPUT_TOKENS_PER_SECOND_MOST;
       const sentAt = result?.read.sentAt;
       const openMs = sentAt === undefined ? undefined : Math.max(0, (finish.delivery.kind === "left" ? finish.delivery.at : clock()) - sentAt);
-      // Only for a streamed answer: a whole JSON body's content is not counted from it (contentBytesOf reads events), so
-      // one cut or with no usage keeps its budget and its hold.
-      const bounded = openMs !== undefined && wholeBody !== true;
-      // A millisecond more than the clock read: it counts whole milliseconds, so a stop that reads 0 ms open was open up
-      // to one, and the bound stays the most it can have streamed.
-      // Once the model's content streamed (where the policy reads it), the stop counts that content and nothing of the
-      // budget: the model was writing, and the time it was open is no price for what it wrote (a long answer stopped 12 s
-      // in is its text, never 12 s at the fastest speed). The time bound counts only for a stop with no content seen (an
-      // Esc during thinking that never streams), and there it is the most it counts, never more than the budget.
       const contentSeen = policy.contentBytesOf !== undefined && wholeBody !== true && streamed > 0;
       // The input a stopped answer reported at its start (its route's word, else the policy's reading of what was kept):
       // the stop's input is priced by it, its cache reads at their rate, never its whole bound uncached.
@@ -2882,19 +2916,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
       }
-      const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
-      // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
-      // part, bounded as above.
-      const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
-      // How it ended, for the runner to book it by (booking.ts). A stop counts what the stop fields above say of it: its
-      // content, and the part of its hidden reasoning budget counted above. A streamed answer that said no usage says the
-      // same of itself, so it is priced by them, never more than its hold.
-      const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
-        : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted, ...(stopInput === undefined ? {} : { input: stopInput }) }
-        : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
-        : !seen.ok ? (answeredErrorRead !== undefined ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
-        : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
-        : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : finish.filter.kind !== "none" ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
+      const { stopped, ended } = bookingEndOf({
+        seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
+        refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
+        stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
+      });
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
       const { reasoning: _reasoning, ...tokens } = usage;
       await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...stopped }, ticket, ended);
