@@ -173,17 +173,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let sequence = Promise.resolve();
           // `entries` in one commit: all of them or none (a state take's pieces and its files' records, and the words its
           // mirror said of it). The patch and the command taken are the last entry's.
-          const commitEntries = (entries: readonly { readonly kind: string; readonly data: unknown }[], patch?: RunPatch, take?: number) => {
+          const commitEntries = (entries: readonly { readonly kind: string; readonly data: unknown }[], patch?: RunPatch, take?: number, checkActivity?: () => void) => {
             const write = async () => {
+              checkActivity?.();
               const writes: StorageWrite[] = [];
-              if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
+              if (!rooted && !(await journal.conversation(ROOT, checkActivity ? ctx : writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
               let id: Awaited<ReturnType<typeof journal.mintId>> | undefined;
               for (const { kind, data } of entries) {
                 id = await journal.mintId();
                 writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
               }
+              checkActivity?.();
               if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
-              const result = await journal.commit([writes], () => {}, writeCtx);
+              const result = await journal.commit([writes], () => {}, checkActivity ? ctx : writeCtx);
               if (result.kind === "refused" && !result.stored) throw result.refused;
               rooted = true;
             };
@@ -599,18 +601,29 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The turn, told to the run's view (PANE_TURN): busy as its work starts, idle once nothing has worked for the
             // settle time. A pane let go mid-turn (parked, its runner lost) said busy last: it starts between turns.
             const settleMs = host.paneTimes?.turnSettleMs ?? PANE_TURN_SETTLE_MS;
+            const superseded = Symbol("pane activity write superseded");
             const turnActivity = paneActivity(
               (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true,
-              (busy) => append(PANE_TURN, { busy }),
+              (busy, allowed) => commitEntries([{ kind: PANE_TURN, data: { busy } }], undefined, undefined, () => {
+                if (!allowed()) throw superseded;
+              }).catch((error: unknown) => {
+                if (error === superseded) return false as const;
+                throw error;
+              }),
               (busy, error) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`),
+              deps.signal,
             );
             turnActivity.want(false);
-            stopTelling = clock.onWork((working) => {
+            const unwatch = clock.onWork((working) => {
               clearTimeout(settling);
               if (working) return turnActivity.want(true);
               settling = setTimeout(() => turnActivity.want(false), settleMs);
               settling.unref?.();
             });
+            stopTelling = () => {
+              unwatch();
+              turnActivity.close();
+            };
 
             // Each model request judged by the cap's one rule, through the run's booking (runCap, below): its input bound and
             // the output it asks priced at the session's model, beside what the run spent and what its requests in flight
