@@ -29,6 +29,7 @@ const PAGE_CODE = `return await page.evaluate(() => ({
   title: document.title,
   text: document.body ? document.body.innerText : "",
   html: document.documentElement ? document.documentElement.outerHTML : "",
+  contentType: document.contentType,
 }));`;
 
 type Facade = { snapshot(options?: { includeIframes?: boolean }): Promise<string>; run(code: string): Promise<unknown> };
@@ -37,6 +38,6 @@ type Facade = { snapshot(options?: { includeIframes?: boolean }): Promise<string
 export function documentReads(facade: Facade, waitForDocument: () => Promise<unknown>) {
   return {
     snapshot: (options?: { includeIframes?: boolean }) => readOnNewDocument(() => facade.snapshot(options), waitForDocument),
-    page: async () => await readOnNewDocument(() => facade.run(PAGE_CODE), waitForDocument) as { url: string; title: string; text: string; html: string },
+    page: async () => await readOnNewDocument(() => facade.run(PAGE_CODE), waitForDocument) as { url: string; title: string; text: string; html: string; contentType?: string },
   };
 }

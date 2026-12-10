@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { storeOn, T0 } from "./store-helpers.mjs";
+import { ANSWER_IS_REPORT, storeOn, T0 } from "./store-helpers.mjs";
 
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 
@@ -69,7 +69,7 @@ test("a claude-agent run reads the same rows and final answer over the store as 
   // The run read's final answer is the last model message. Its model worked with no request booked (this record has no
   // runner.request or runner.turn), so its cost reads unknown from its usage row, never a total its booking can't show.
   const view = await viewOverStore(store, "cli", deps);
-  assert.deepEqual(view.result, { output: null, final_answer: "There are two files." });
+  assert.deepEqual(view.result, { output: null, final_answer: "There are two files.", artifact: ANSWER_IS_REPORT });
   assert.equal(view.status, "completed");
   assert.deepEqual(view.cost, { usd: null, basis: "unpriced", charge_state: null, cap_usd: null, so_far_usd: 0, unpriced: 1 });
 });
@@ -388,7 +388,7 @@ test("a workflow whose only bookings are decisions has a graph model-node cost o
     { type: "entry", value: { id: turn, conversationId: dec, kind: "runner.turn", data: { turn: 1, usd: 0.01 } } },
   ], context);
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Decided.", costUsd: 0.01, endedAt: T0 + 9 });
-  const facts = { kind: "workflow", status: "completed", agentId: "agent-w", revision: "rev-w", createdAt: new Date(T0).toISOString(), endedAt: new Date(T0 + 9).toISOString(), unshown: false };
+  const facts = { kind: "workflow", status: "completed", pause: { requested: "none", applied: "running" }, agentId: "agent-w", revision: "rev-w", createdAt: new Date(T0).toISOString(), endedAt: new Date(T0 + 9).toISOString(), unshown: false };
   const graph = await runGraphView(store, "run-w", { env: {}, runWorkspace: async () => null, runFacts: async () => facts, withheld: async () => false, cutValues: async () => ({ values: [] }), context });
   // No receipt here, so the graph's total is its model-node part alone: 0, never the decisions' $0.01 again.
   assert.equal(graph.totals.cost_usd, 0, `the graph's model-node cost leaves the decisions out: ${JSON.stringify(graph.totals)}`);

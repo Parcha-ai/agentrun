@@ -940,7 +940,11 @@ __all__ = [
     "ListRevisionsResponseRevisionsItem",
     "ListRevisionsResponseRevisionsItemMcpPinValue",
     "ListRevisionsResponseRevisionsItemMcpPinValueToolsItem",
+    "ListRolloutsResponse",
+    "ListRolloutsResponseRunsItem",
     "ListRunFilesResponse",
+    "ListRunRolloutsResponse",
+    "ListRunRolloutsResponseRolloutsItem",
     "ListRunningComputersResponse",
     "ListRunsResponse",
     "ListSlackDeliveriesResponse",
@@ -1203,6 +1207,7 @@ __all__ = [
     "RevokeRemoteConnectorResponse",
     "RevokeRemoteConnectorResponseConnector",
     "RevokeRemoteConnectorResponseConnectorCapabilities",
+    "RolloutsResource",
     "RotateComposioSecretResponse",
     "RotateTriggerSecretResponse",
     "RotateWebhookSecretResponse",
@@ -1285,6 +1290,9 @@ __all__ = [
     "RunPlace2",
     "RunRecordingsItem",
     "RunResult",
+    "RunResultArtifact",
+    "RunResultArtifactMain",
+    "RunResultArtifactProblem",
     "RunResultCut",
     "RunReview",
     "RunSdk",
@@ -3853,7 +3861,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
-    unknown: Literal["booking_unread"]
+    unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
     tokens: CostTokens
@@ -7305,12 +7313,37 @@ class _RunResultRequired(TypedDict):
 class RunResult(_RunResultRequired, total=False):
     output_error: str
     cut: RunResultCut
+    artifact: RunResultArtifact
 
 
 class RunResultCut(TypedDict):
     reason: Literal["output_limit"]
     output_tokens: int | None
     message: str
+
+
+class RunResultArtifact(TypedDict):
+    main: RunResultArtifactMain | None
+    embeds: list[str]
+    problem: RunResultArtifactProblem | None
+
+
+class _RunResultArtifactMainRequired(TypedDict):
+    kind: Literal["report", "html", "video", "audio", "image", "pdf", "slides", "file"]
+    field: str
+
+
+class RunResultArtifactMain(_RunResultArtifactMainRequired, total=False):
+    path: str
+    content_type: str
+    size_bytes: int
+    title: str
+
+
+class RunResultArtifactProblem(TypedDict):
+    code: Literal["unset", "outside_workspace", "input_file", "missing"]
+    field: str
+    path: str | None
 
 
 class RunSdk(TypedDict):
@@ -9397,6 +9430,21 @@ class GetRevisionSkillsResponse(TypedDict):
     skills: dict[str, str]
 
 
+class ListRolloutsResponse(TypedDict):
+    runs: list[ListRolloutsResponseRunsItem]
+    cursor: str | None
+    has_more: bool
+
+
+class ListRolloutsResponseRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    harness: str
+    state: str
+    started_at: str
+    ended_at: str | None
+
+
 class _AnswerApprovalBodyRequired(TypedDict):
     decision: Literal["allow", "deny"]
 
@@ -9998,6 +10046,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
     learn: bool
     model_key: str
@@ -10083,6 +10132,20 @@ class ResumeRunResponse(TypedDict):
     run_id: str
     paused: bool
     status: RunStatus
+
+
+class ListRunRolloutsResponse(TypedDict):
+    run_id: str
+    harness: str
+    rollouts: list[ListRunRolloutsResponseRolloutsItem]
+    cursor: str
+    has_more: bool
+
+
+class ListRunRolloutsResponseRolloutsItem(TypedDict):
+    entry_id: int
+    path: str
+    text: str
 
 
 CreateRunBody: TypeAlias = "RunCreate"
@@ -10828,6 +10891,7 @@ class _FeaturesMessagesRequired(TypedDict):
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
     learn: bool
+    expect_mode: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):
@@ -14697,6 +14761,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRevisions": Operation(method="GET", path="/agents/{agent_id}/revisions", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setCurrent": Operation(method="POST", path="/agents/{agent_id}/current", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRevisionSkills": Operation(method="GET", path="/agents/{agent_id}/revisions/{revision}/skills", path_params=("agent_id", "revision"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listRollouts": Operation(method="GET", path="/rollouts", path_params=(), multi_segment=(), query=("after", "limit", "agent", "since"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14722,6 +14787,7 @@ OPERATIONS: dict[str, Operation] = {
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -15498,6 +15564,14 @@ class RevisionsResource(Group):
         return self._call("getRevisionSkills", (agent_id, revision), None, None, timeout=timeout)
 
 
+class RolloutsResource(Group):
+    """client.rollouts: one method per operation."""
+
+    def list(self, *, after: str | None = None, limit: int | None = None, agent: str | None = None, since: str | None = None, timeout: float | None = None) -> ListRolloutsResponse:
+        """EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts)."""
+        return self._call("listRollouts", (), None, {"after": after, "limit": limit, "agent": agent, "since": since}, timeout=timeout)
+
+
 class RunsResource(Group):
     """client.runs: its generated methods (the client adds wait and follow)."""
 
@@ -15588,6 +15662,10 @@ class RunsResource(Group):
     def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
         return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+    def rollouts(self, run_id: str, *, after: str | None = None, limit: int | None = None, timeout: float | None = None) -> ListRunRolloutsResponse:
+        """EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts)."""
+        return self._call("listRunRollouts", (run_id,), None, {"after": after, "limit": limit}, timeout=timeout)
 
     def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, agent_run_browser_sends: str | None = None, agent_run_browser_sends_note: str | None = None, timeout: float | None = None) -> CreateRunResponse:
         """Start a run (POST /agents/{agent_id}/runs)."""
@@ -15844,6 +15922,7 @@ class Resources:
     mcp_servers: McpServersResource
     observations: ObservationsResource
     revisions: RevisionsResource
+    rollouts: RolloutsResource
     sdk_runs: SdkRunsResource
     server: ServerResource
     slack: SlackResource
@@ -15871,6 +15950,7 @@ class Resources:
         self.mcp_servers = McpServersResource(call)
         self.observations = ObservationsResource(call)
         self.revisions = RevisionsResource(call)
+        self.rollouts = RolloutsResource(call)
         self.sdk_runs = SdkRunsResource(call)
         self.server = ServerResource(call)
         self.slack = SlackResource(call)

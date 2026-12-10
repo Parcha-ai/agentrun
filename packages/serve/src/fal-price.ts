@@ -79,7 +79,11 @@ const oneOf = (unit: string): string => ONE[unit] ?? unit;
 const AFTER_ONLY = new Set(["compute seconds", "1m tokens"]);
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
 /** An image's megapixels as billed: rounded up to a whole one. */
-const megapixels = (width: number, height: number): number => Math.ceil((width * height) / 1e6);
+/** fal's megapixel: 1024 x 1024 pixels. Its model pages bill per megapixel "by rounding up to the nearest megapixel"
+ *  and price a 1024x1024 image at one megapixel's rate (FLUX 3 Klein's: "$0.035 per megapixel of output. A 1024x1024
+ *  image costs $0.035"; read 2026-12-09), so a million pixels would count that image twice. */
+const MEGAPIXEL = 1024 * 1024;
+const megapixels = (width: number, height: number): number => Math.ceil((width * height) / MEGAPIXEL);
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** A job's billed units before it runs: `units` and where the number came from (`from`); `media`, the audio and video

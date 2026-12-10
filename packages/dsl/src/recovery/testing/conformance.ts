@@ -267,6 +267,22 @@ export function registerStoreConformance(name: string, create: () => RecoverySto
     await second.close();
   });
 
+  it("retract with replacement parts that still list the effect leaves no item record listing it", async (store) => {
+    const first = await store.open(BOUND);
+    if (!keeps(first) || typeof first.retract !== "function") { await first.close(); return; }
+    const owned = (ids: string[]) => () => ({ items: { [ITEM]: { effects: ids } } });
+    await first.admit("e1", "lookup", "args-1", { n: 1 }, "run-1", undefined, undefined, owned(["e1"]), ITEM);
+    await first.admit("e2", "pages", "args-2", { n: 2 }, "run-1", undefined, undefined, owned(["e1", "e2"]), ITEM);
+    // The parts a driver computes while e2 is still admitted list it: the retraction must not put it back.
+    await first.retract("e2", { id: "e2", why: "abandoned" }, { n: 3 }, owned(["e1", "e2"]));
+    assert.deepEqual(await first.items!([ITEM]), [{ effects: ["e1"] }]);
+    await first.close();
+    const second = await store.open(BOUND);
+    assert.deepEqual(await second.items!([ITEM]), [{ effects: ["e1"] }]);
+    assert.deepEqual(second.effects().map((effect) => effect.id), ["e1"]);
+    await second.close();
+  });
+
   it("an effect admitted with an owner is listed by the owner's record, and by effects() once that record is read", async (store) => {
     const first = await store.open(BOUND);
     if (!keeps(first)) { await first.close(); return; }

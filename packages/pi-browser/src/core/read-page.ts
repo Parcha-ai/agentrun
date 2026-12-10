@@ -66,9 +66,7 @@ export async function readPage(html: string, url: string, { deadlineMs = READ_DE
   signal?.throwIfAborted();
   // What the page hides from everyone who reads it (a help pop-up until its link is clicked, a closed dialog) is not
   // its text: what its own live style elements declare is read from those the inert drop took out.
-  const inert = new InertDrop(html);
-  await stepsOnLoop(inert, signal);
-  const kept = await dropHiddenOnLoop(inert.result(), pageHidingOf(inert.styles()), signal);
+  const kept = await shownOnLoop(html, signal);
   const read = cutHtml(kept, READ_MAX_CHARS);
   const cut = read.length < kept.length ? { truncated: true as const, html_chars: html.length } : {};
   await yieldToLoop();
@@ -121,6 +119,14 @@ export async function dropOnLoop(html: string, signal?: AbortSignal): Promise<st
   const drop = new InertDrop(html);
   await stepsOnLoop(drop, signal);
   return drop.result();
+}
+
+/** `html` as a reader sees it: without its inert blocks and comments (dropOnLoop) and without the elements it hides from
+ *  everyone (HiddenDrop, with what its own live styles declare), each pass STEP_CHARS at a time with the loop yielded. */
+export async function shownOnLoop(html: string, signal?: AbortSignal): Promise<string> {
+  const inert = new InertDrop(html);
+  await stepsOnLoop(inert, signal);
+  return await dropHiddenOnLoop(inert.result(), pageHidingOf(inert.styles()), signal);
 }
 
 /** Runs `pass` STEP_CHARS at a time, the loop yielded between steps, to its end. */

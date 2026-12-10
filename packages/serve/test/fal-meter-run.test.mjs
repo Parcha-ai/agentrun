@@ -51,14 +51,16 @@ test("a run's fal job: a Tool cost row, tools_usd and a /usage tools line at fal
 });
 
 /** A run whose one script sends a flux/schnell job asked at 1000x1000 (1 megapixel at $0.50, its hold) that states a
- *  1008x1008 image (2 megapixels, $1), then a call that costs nothing, under a cap of `cap`. `childRuns`: the run in a
- *  process of its own, its MCP the runner's (run-child-host.ts heldFor), as the CLI's start runs it. */
+ *  1040x1040 image (2 megapixels, $1), then a call that costs nothing, under a cap of `cap`. fal's megapixel is
+ *  1024x1024 pixels: 1040x1040 is 1.03 of them, billed as 2 (a 1008x1008 image, 2 by a million pixels, is 1 by
+ *  fal's). `childRuns`: the run in a process of its own, its MCP the runner's (run-child-host.ts heldFor), as the CLI's
+ *  start runs it. */
 async function overHold(t, cap, { childRuns } = {}) {
   const { api } = await serve(t, { faux: FAUX, ...(childRuns ? { childRuns } : {}) });
   const fake = await startFakeMcp({});
   t.after(() => fake.close());
   fake.tools.get_pricing = { description: "fal's price for an endpoint.", input: { type: "object", properties: { endpoint_id: { type: "string" } }, required: ["endpoint_id"], additionalProperties: false }, run: ({ endpoint_id }) => ({ content: [{ type: "text", text: JSON.stringify({ prices: [{ endpoint_id, unit_price: 0.5, unit: "megapixels", currency: "USD" }], next_cursor: null, has_more: false }) }] }) };
-  fake.tools.run_model = { description: "Run a fal model.", input: { type: "object", properties: {} }, run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ status: "completed", submission_replayed: false, endpoint_id: args.endpoint_id, request_id: "r1", result: { images: [{ url: "https://v3.fal.media/1.png", width: 1008, height: 1008 }] }, has_result: true }) }] }) };
+  fake.tools.run_model = { description: "Run a fal model.", input: { type: "object", properties: {} }, run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ status: "completed", submission_replayed: false, endpoint_id: args.endpoint_id, request_id: "r1", result: { images: [{ url: "https://v3.fal.media/1.png", width: 1040, height: 1040 }] }, has_result: true }) }] }) };
   fake.tools.get_model_schema = { description: "A fal model's schema.", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: "{}" }] }) };
   assert.equal((await api("PUT", "/settings/mcp-servers/fal", { url: fake.url, auth: { type: "none" }, toolkit: "fal" })).status, 200);
   const SCHEMA = "mcp:fal/get_model_schema";

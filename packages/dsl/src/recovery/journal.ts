@@ -136,12 +136,18 @@ export async function openJournal(backend: JournalBackend, bound: RecoveryBindin
       if (!known) throw new RecoveryError(`Effect ${id} retracts without an admission`);
       if (known.status === "completed") throw new RecoveryError(`Effect ${id} is completed: a receipt is never retracted`);
       const entry = { kind: "effect_retracted" as const, detail: json(detail), at: new Date().toISOString() };
+      const unlisted = (listed: string[]) => listed.filter((other) => other !== id);
+      // The driver's parts are computed while the effect is still admitted: no item record they write lists it again.
+      const laid = parts && ((revision: number): RecoveryParts => {
+        const out = parts(revision);
+        return out.items ? { ...out, items: Object.fromEntries(Object.entries(out.items).map(([path, item]) => [path, { ...item, effects: unlisted(item.effects ?? []) }])) } : out;
+      });
       const committed = await commit((record, next) => {
         record.effects = record.effects.filter((effect) => effect.id !== id);
-        for (const item of Object.values(record.items ?? {})) item.effects = item.effects.filter((listed) => listed !== id);
+        for (const item of Object.values(record.items ?? {})) item.effects = unlisted(item.effects);
         record.notes.push({ revision: next, ...entry });
         record.state = json(state);
-      }, parts);
+      }, laid);
       effects.delete(id);
       notes.push({ revision: committed, ...entry });
     }),
