@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { geminiPolicy } from '@parcha/agentrun-harness-acp';
 import { LOCAL_COUNT_MARGIN, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 test('a Gemini cap cut with a retained note prices the original prompt for retry', { timeout: 8_000 }, async (t) => {
+  const key = randomBytes(24).toString('base64url');
   const model = 'gemini-4-neon';
   const path = `/v1beta/models/${model}:generateContent`;
   const prompt = { role: 'user', parts: [{ text: 'Écris la suite. '.repeat(32) }] };
@@ -35,10 +37,10 @@ test('a Gemini cap cut with a retained note prices the original prompt for retry
       forwarded.push(JSON.parse(init.body));
       return Response.json(upstream);
     },
-  }, 'fixture-session');
+  }, key);
   t.after(() => proxy.close());
   const response = await fetch(new URL(path, proxy.url), {
-    method: 'POST', headers: { 'x-goog-api-key': 'fixture-session', 'content-type': 'application/json' },
+    method: 'POST', headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
   assert.equal(response.status, 200);
