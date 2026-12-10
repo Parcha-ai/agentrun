@@ -795,8 +795,28 @@ const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (
 };
 /** One priced setting of a rate table: the input `field`, the `values` its model page names a rate for, its OpenAPI
  *  `default`, and `default_unknown` when none is stated (a job that leaves it out is held at its dearest value).
- *  `present`: priced by whether the job gives the field at all (true or false), not by its value. */
-type RateSetting = { field: string; default: unknown; values: readonly unknown[]; default_unknown: boolean; present?: boolean };
+ *  `present`: priced by whether the job gives the field at all (true or false), not by its value. `area`: a size given
+ *  as { width, height }, from `min` to `max` pixels (its OpenAPI's range), is priced at the first of `tiers` whose
+ *  `most` pixels it fits, at that tier's `key` in `rates`. */
+type RateSetting = {
+  field: string;
+  default: unknown;
+  values: readonly unknown[];
+  default_unknown: boolean;
+  present?: boolean;
+  area?: { min: number; max: number; tiers: readonly { most: number; key: string }[] };
+};
+/** The rate key of a size given as { width, height } for a setting priced by its `area`, or why it has none. */
+function areaKey(setting: RateSetting, value: unknown): { key: string; words: string } | { why: string } | undefined {
+  if (!setting.area || !isObject(value) || !("width" in value || "height" in value)) return undefined;
+  const { width, height } = value as { width?: unknown; height?: unknown };
+  if (!Number.isInteger(width) || !Number.isInteger(height) || (width as number) <= 0 || (height as number) <= 0) return { why: `names ${setting.field} ${jsonOf(value)}, not a whole width and height` };
+  const pixels = (width as number) * (height as number);
+  if (pixels < setting.area.min || pixels > setting.area.max) return { why: `names ${setting.field} ${width}×${height}, ${pixels} pixels, outside the ${setting.area.min} to ${setting.area.max} its OpenAPI allows` };
+  const tier = setting.area.tiers.find((one) => pixels <= one.most);
+  if (!tier) return { why: `names ${setting.field} ${width}×${height}, ${pixels} pixels, which fal's model page names no rate for` };
+  return { key: tier.key, words: `${setting.field} ${width}×${height} (${pixels} pixels, up to ${tier.most})` };
+}
 /** A model's rates from its fal model page and OpenAPI (fal-rate-tables.ts): `rates` in USD per `per` (a job, an output,
  *  a second), keyed by each setting's value as JSON writes it, joined with "|" in `settings` order, and the length last
  *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names; `extras`, what it adds for each
@@ -835,8 +855,13 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   for (const setting of table.settings) {
     const value = setting.present ? named(input[setting.field]) : input[setting.field];
     const listed = (one: unknown) => setting.values.some((each) => jsonOf(each) === jsonOf(one));
+    const sized = areaKey(setting, value);
     let options: string[];
-    if (value !== undefined && (value !== null || listed(null))) {
+    if (sized) {
+      if ("why" in sized) return sized;
+      options = [sized.key];
+      words.push(sized.words);
+    } else if (value !== undefined && (value !== null || listed(null))) {
       if (!listed(value)) return { why: `names ${setting.field} ${jsonOf(value)}, which fal's model page names no rate for` };
       options = [jsonOf(value)];
       words.push(setting.present ? `${setting.field} ${value ? "given" : "not given"}` : `${setting.field} ${jsonOf(value)}`);

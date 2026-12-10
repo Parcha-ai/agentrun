@@ -71,10 +71,13 @@
     "https://example.com/ref-8.png",
     "https://example.com/ref-9.png"
    ],
-   "image_size": "auto_2K",
+   "image_size": {
+    "width": 3840,
+    "height": 2160
+   },
    "num_images": 6
   },
-  "worst_usd": 1.035
+  "worst_usd": 1.431
  },
  {
   "id": "bytedance/seedream/v5.5/layerize",
@@ -99,10 +102,13 @@
   "fal_list_usd": 0.0525,
   "worst": {
    "prompt": "example prompt",
-   "image_size": "auto_2K",
+   "image_size": {
+    "width": 3840,
+    "height": 2160
+   },
    "num_images": 6
   },
-  "worst_usd": 0.315
+  "worst_usd": 0.711
  },
  {
   "id": "bytedance/seedream/v5/pro/edit",

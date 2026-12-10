@@ -143,13 +143,32 @@ export const RATE_TABLES: readonly RateTable[] = [
      "auto_1.5K",
      "auto_2K"
     ],
-    "default_unknown": false
+    "default_unknown": false,
+    "area": {
+     "min": 921600,
+     "max": 8294400,
+     "tiers": [
+      {
+       "most": 2601123,
+       "key": "\"auto_1.5K\""
+      },
+      {
+       "most": 4624220,
+       "key": "\"auto_2K\""
+      },
+      {
+       "most": 8294400,
+       "key": "\"4K\""
+      }
+     ]
+    }
    }
   ],
   "rates": {
    "\"auto_1K\"": 0.03,
    "\"auto_1.5K\"": 0.03,
-   "\"auto_2K\"": 0.0525
+   "\"auto_2K\"": 0.0525,
+   "\"4K\"": 0.1185
   },
   "per": "output",
   "count": {
@@ -233,13 +252,32 @@ export const RATE_TABLES: readonly RateTable[] = [
      "auto_1.5K",
      "auto_2K"
     ],
-    "default_unknown": false
+    "default_unknown": false,
+    "area": {
+     "min": 921600,
+     "max": 8294400,
+     "tiers": [
+      {
+       "most": 2601123,
+       "key": "\"auto_1.5K\""
+      },
+      {
+       "most": 4624220,
+       "key": "\"auto_2K\""
+      },
+      {
+       "most": 8294400,
+       "key": "\"4K\""
+      }
+     ]
+    }
    }
   ],
   "rates": {
    "\"auto_1K\"": 0.03,
    "\"auto_1.5K\"": 0.03,
-   "\"auto_2K\"": 0.0525
+   "\"auto_2K\"": 0.0525,
+   "\"4K\"": 0.1185
   },
   "per": "output",
   "count": {
@@ -268,7 +306,21 @@ export const RATE_TABLES: readonly RateTable[] = [
      "auto_1.5K",
      "auto_2K"
     ],
-    "default_unknown": false
+    "default_unknown": false,
+    "area": {
+     "min": 921600,
+     "max": 4624220,
+     "tiers": [
+      {
+       "most": 2359296,
+       "key": "\"auto_1.5K\""
+      },
+      {
+       "most": 4194304,
+       "key": "\"auto_2K\""
+      }
+     ]
+    }
    }
   ],
   "rates": {
@@ -314,7 +366,21 @@ export const RATE_TABLES: readonly RateTable[] = [
      "auto_1.5K",
      "auto_2K"
     ],
-    "default_unknown": false
+    "default_unknown": false,
+    "area": {
+     "min": 921600,
+     "max": 4624220,
+     "tiers": [
+      {
+       "most": 2359296,
+       "key": "\"auto_1.5K\""
+      },
+      {
+       "most": 4194304,
+       "key": "\"auto_2K\""
+      }
+     ]
+    }
    }
   ],
   "rates": {
@@ -349,7 +415,21 @@ export const RATE_TABLES: readonly RateTable[] = [
      "auto_1.5K",
      "auto_2K"
     ],
-    "default_unknown": false
+    "default_unknown": false,
+    "area": {
+     "min": 921600,
+     "max": 4624220,
+     "tiers": [
+      {
+       "most": 2359296,
+       "key": "\"auto_1.5K\""
+      },
+      {
+       "most": 4194304,
+       "key": "\"auto_2K\""
+      }
+     ]
+    }
    }
   ],
   "rates": {
@@ -395,7 +475,21 @@ export const RATE_TABLES: readonly RateTable[] = [
      "auto_1.5K",
      "auto_2K"
     ],
-    "default_unknown": false
+    "default_unknown": false,
+    "area": {
+     "min": 921600,
+     "max": 4624220,
+     "tiers": [
+      {
+       "most": 2359296,
+       "key": "\"auto_1.5K\""
+      },
+      {
+       "most": 4194304,
+       "key": "\"auto_2K\""
+      }
+     ]
+    }
    }
   ],
   "rates": {

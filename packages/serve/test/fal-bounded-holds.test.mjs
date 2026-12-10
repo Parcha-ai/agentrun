@@ -140,6 +140,11 @@ const unitsHeld = [
   ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2 }, 0.4],
   ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2, image_urls: [A] }, 0.64],
   ["krea/v2/medium/text-to-image", { prompt: "a fox", image_style_references: [A, A, A] }, 0.035],
+  // A size given as { width, height } is priced by its pixels, at the tier its page states for that area.
+  ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 3840, height: 2160 }, num_images: 2 }, 0.237],
+  ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 1600, height: 1600 } }, 0.03],
+  ["bytedance/seedream/v5.5/edit", { prompt: "a fox", image_urls: [A, A], image_size: { width: 2048, height: 2048 } }, 0.0765],
+  ["bytedance/seedream/v5/pro/text-to-image", { prompt: "a fox", image_size: { width: 1536, height: 1536 }, num_images: 2 }, 0.135],
 ];
 for (const [endpoint, input, want] of unitsHeld) {
   test(`${endpoint} ${JSON.stringify(input)} is held at the settings it names and booked at that hold`, async () => {
@@ -165,6 +170,9 @@ const unitsRefused = [
   ["fal-ai/minimax/hailuo-2.3/standard/text-to-video", { prompt: "a fox", duration: "8" }, /duration "8"/],
   ["fal-ai/vidu/q4/image-to-video", { prompt: "a fox", duration: 17 }, /duration 17/],
   ["kling/v4/image-to-image", { prompt: "a fox", elements: "x" }, /elements is not a list/],
+  ["bytedance/seedream/v5/pro/text-to-image", { prompt: "a fox", image_size: { width: 2048, height: 2100 } }, /4300800 pixels, which fal's model page names no rate for/],
+  ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 512, height: 512 } }, /outside the 921600 to 8294400/],
+  ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 1600.5, height: 1600 } }, /not a whole width and height/],
 ];
 for (const [endpoint, input, why] of unitsRefused) {
   test(`${endpoint} ${JSON.stringify(input)} is refused unsent: no bound`, async () => {
