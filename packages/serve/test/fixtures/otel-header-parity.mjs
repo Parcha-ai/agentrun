@@ -1,7 +1,7 @@
 // Fingerprints cover the exact bytes and order of the old reader's outputs.
 // Capture from the baseline with node test/fixtures/otel-header-parity.mjs.
 import { createHash } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../../../scripts/is-main.mjs";
 import { otlpEndpointValues, otlpHeaderCut, otlpHeaderValues } from "../../dist/secrets.js";
 
 const relayWithUser = (userinfo) => `https://${userinfo}@relay.invalid`;
@@ -66,6 +66,6 @@ export function fingerprints() {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta)) {
   process.stdout.write(JSON.stringify(fingerprints(), null, 2) + "\n");
 }
