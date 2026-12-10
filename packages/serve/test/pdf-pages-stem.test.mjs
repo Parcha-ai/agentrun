@@ -110,3 +110,19 @@ test("pdf_pages passes no image into work/ once its signal is aborted", async (t
   await assert.rejects(pdfPages({ path: "company-a/scan.png" }, { work: watched, documents, signal: controller.signal }), (error) => error?.name === "AbortError");
   assert.deepEqual(written, [], `nothing written: ${JSON.stringify(written)}`);
 });
+
+test("an image too large to pass as is, cut while it is scaled, ends as the cut it is, not as an image ffmpeg could not scale", async (t) => {
+  const { documents, ws } = await layout(t);
+  // A PNG's signature and IHDR (2000x2000): over the side pdf_pages passes as is, so ffmpeg is asked to scale it.
+  const header = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0);
+  header.writeUInt32BE(13, 8);
+  header.write("IHDR", 12, "latin1");
+  header.writeUInt32BE(2000, 16);
+  header.writeUInt32BE(2000, 20);
+  header.set([8, 2, 0, 0, 0], 24);
+  await writeFile(join(documents, "company-a", "big.png"), header);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(pdfPages({ path: "company-a/big.png" }, { work: ws, documents, signal: controller.signal }), (error) => error?.name === "AbortError" && !/did not scale/.test(error.message));
+});

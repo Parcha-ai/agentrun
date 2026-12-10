@@ -136,9 +136,10 @@ const recordedValue = (tool: string, recorded: Recorded): { value: unknown } | u
 export type Skipped = { readonly tool: string; readonly step: string; readonly unmarked?: true };
 
 /** A replay's call nodes (learned-workflow.ts runLearned's `run.replay`): `call` runs each by the rules above. `skipped`:
- *  the write that stopped it, once one did; `stop` aborts the workflow's run there. `live`: how many reads ran live. */
+ *  the write that stopped it, once one did; `stop` aborts the workflow's run there. `live`: how many reads ran live.
+ *  `signal`: the attempt's own (its deadline, a sibling's failure); a read cut before it answered is not shared. */
 export interface ReplayCalls {
-  call(node: { readonly label: string; readonly tool: string }, args: unknown, live: () => Promise<unknown>): Promise<unknown>;
+  call(node: { readonly label: string; readonly tool: string }, args: unknown, live: () => Promise<unknown>, signal?: AbortSignal): Promise<unknown>;
   readonly skipped: Skipped | undefined;
   readonly stop: AbortSignal;
   readonly live: number;
@@ -163,7 +164,7 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded>, classOf: (t
     get live() {
       return live;
     },
-    async call(node, args, run) {
+    async call(node, args, run, signal) {
       const key = callKey(node.tool, args);
       const said = recorded.get(key);
       const kind = classOf(node.tool);
@@ -186,8 +187,12 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded>, classOf: (t
       live += 1;
       const running = run();
       cache.set(key, running);
-      // A read that failed is not kept: the next call of it runs live again.
-      running.catch(() => cache.delete(key));
+      // A read that failed is not kept, nor one cut before it answered (a read cut at its deadline is retried while the
+      // cut attempt may still run): the next call of it runs live again, never waiting on the cut attempt.
+      const drop = () => void (cache.get(key) === running && cache.delete(key));
+      signal?.addEventListener("abort", drop, { once: true });
+      if (signal?.aborted) drop();
+      running.then(() => signal?.removeEventListener("abort", drop), () => { signal?.removeEventListener("abort", drop); drop(); });
       return running;
     },
   };
