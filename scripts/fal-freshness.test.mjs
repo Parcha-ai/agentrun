@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, UNCOUNTED_SHOWN, uncountedOffers, withLengths } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, UNCOUNTED_SHOWN, UNCOUNTED_UNITS, uncountedOffers, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -332,14 +332,27 @@ test('offers fal prices in a unit serve can\'t count are grouped by unit, most f
   ]);
 });
 
-test('the report lists uncounted offers by unit, the first few inline and the rest collapsed', () => {
+test('the report lists uncounted offers by unit, each capped, and counts offers with no price serve can hold', () => {
   const table = { endpoints: [], families: [], countedBefore: ['images'] };
   const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
   const many = Array.from({ length: UNCOUNTED_SHOWN + 2 }, (_, i) => `fal-ai/u${String(i).padStart(2, '0')}`);
-  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted: [{ unit: 'units', ids: many }, { unit: 'minutes', ids: ['fal-ai/m1'] }] });
-  assert.match(text, new RegExp(`fal prices ${many.length + 1} of them in a unit serve can't count before a job runs`));
+  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted: [{ unit: 'units', ids: many }, { unit: 'minutes', ids: ['fal-ai/m1'] }], noPriceOffers: 3 });
+  assert.match(text, new RegExp(`fal prices ${many.length + 1} of them in a unit serve can't count before a job runs: a job on one is refused under a cap, and booked at an unknown cost without one`));
   assert.match(text, /- "units": 10: `fal-ai\/u00`, .*`fal-ai\/u07`, and 2 more\./);
-  assert.match(text, /<details><summary>The other 2<\/summary>`fal-ai\/u08`, `fal-ai\/u09`<\/details>/);
+  assert.doesNotMatch(text, /fal-ai\/u08|<details>/);
   assert.match(text, /- "minutes": 1: `fal-ai\/m1`\./);
-  assert.doesNotMatch(report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [] }).text, /can't count before a job runs/);
+  assert.match(text, /3 of them have no price serve can hold a job at/);
+  assert.doesNotMatch(report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [] }).text, /can't count before a job runs|no price serve can hold/);
+});
+
+test('however many uncounted offers fal adds, the report stays far inside an issue body\'s 65,536 characters', () => {
+  const table = { endpoints: [], families: [], countedBefore: ['images'] };
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
+  const uncounted = Array.from({ length: UNCOUNTED_UNITS + 30 }, (_, u) => ({
+    unit: `unit ${u} ${'x'.repeat(200)}`,
+    ids: Array.from({ length: 2000 }, (_, i) => `fal-ai/some-long-vendor-name/model-${u}-${i}/text-to-video`),
+  }));
+  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted });
+  assert.ok(text.length < 20_000, `${text.length} characters`);
+  assert.match(text, /- 30 more units, 60000 models\./);
 });
