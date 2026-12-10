@@ -551,7 +551,8 @@ export function falRateDecided(endpoint: string): boolean {
 
 /** How a job of `endpoint` can be priced before it runs, as unitsBefore counts it, without fal's pricing: `{ length }`,
  *  where serve names what sets the length fal bills it by (NAMED_LENGTH's field, BY_INPUT_MEDIA's media, a talking head's
- *  voice, compose's timeline); `count`, for any other whose rate is decided, priced only where fal bills it per image,
+ *  voice, compose's timeline), or where it is held at the most its input lets it cost (BOUNDED: BOUNDED_BY); `count`,
+ *  for any other whose rate is decided, priced only where fal bills it per image,
  *  megapixel, audio or 1000 characters and its input states how many (billed by a length, per video or another unit,
  *  its every job is refused, but one billed per second whose length fal's OpenAPI gives a rule for, read when a job is
  *  priced: derivesLength); undefined where its rate is not decided (falRateDecided). */
@@ -560,6 +561,7 @@ export function falPricedBy(endpoint: string): { length: string } | "count" | un
   if (TALKING_HEADS.has(endpoint)) return { length: "the voice at its audio_url" };
   if (BY_INPUT_MEDIA.has(endpoint)) return { length: "its input media" };
   if (endpoint === COMPOSE) return { length: "its timeline" };
+  if (BOUNDED.has(endpoint)) return { length: BOUNDED_BY };
   const field = NAMED_LENGTH.get(endpoint);
   return field ? { length: field } : "count";
 }
@@ -774,6 +776,151 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
+/** fal's "units" are $1 each: a job's bound is the most USD it can cost, in words, or why it has none. */
+type Dollars = { usd: number; words: string } | { why: string };
+/** A "units" endpoint held at `of`, its most USD (BOUNDED). */
+const dollars = (of: (input: Record<string, unknown>) => Dollars): Bound => ({
+  unit: TOKEN_UNIT,
+  base: 1,
+  of: (input) => {
+    const held = of(input);
+    return "why" in held ? held : { units: micro(held.usd), rate: 1, words: held.words };
+  },
+});
+/** $`usd` a job: the highest tier fal's model page states for it. */
+const perJob = (usd: number) => dollars(() => ({ usd, words: `$${usd} a job, its highest tier` }));
+/** $`each` per output, as many as `field` asks (`min` to `max`, `fallback` when left out), plus `perImage` for each
+ *  input image it sends in `images` (per output when `perOutput`), and `perJob` once. */
+const perOutput = (each: number, [field, fallback, max, min = 1]: readonly [string, number, number, number?], extra: { images?: (input: Record<string, unknown>) => Counted; perImage?: number; perOutput?: boolean; perJob?: number } = {}) =>
+  dollars((input) => {
+    const count = boundedOf(input, field, min, max, fallback);
+    if ("why" in count) return count;
+    const images = extra.images ? extra.images(input) : NONE;
+    if ("why" in images) return images;
+    const imageUsd = (extra.perImage ?? 0) * images.n * (extra.perOutput ? count.n : 1);
+    const usd = each * count.n + imageUsd + (extra.perJob ?? 0);
+    return { usd, words: `$${each} each for ${count.from}${images.n && extra.perImage ? `, $${extra.perImage} for each of ${images.from}${extra.perOutput ? " per output" : ""}` : ""}${extra.perJob ? `, $${extra.perJob} a job` : ""}` };
+  });
+/** The seconds a job names in `field`, from `min` to `max`, written as a number or a string of digits, held in whole
+ *  seconds (rounded up); `fallback` when left out; "auto" (or a fallback of "auto") held at `max`. */
+function secondsOf(input: Record<string, unknown>, field: string, min: number, max: number, fallback: number | "auto"): Counted {
+  const given = input[field] ?? fallback;
+  const named = typeof given === "string" && /^\d+$/.test(given) ? Number(given) : given;
+  if (given === "auto") return { n: max, from: `${field} "auto", held at the longest, ${max} s` };
+  if (typeof named !== "number" || !Number.isFinite(named) || named < min || named > max) return { why: `its ${field} ${JSON.stringify(input[field])} is not "auto" or a number of seconds from ${min} to ${max}` };
+  return { n: Math.ceil(named), from: `${field} ${named} s${input[field] === undefined || input[field] === null ? ", its default" : ""}` };
+}
+/** $`each` per second of the length a job names (secondsOf), billed for at least `least` seconds, plus `perImage` for
+ *  each input image `images` counts. */
+const perSecond = (each: number, [field, fallback, max, min]: readonly [string, number | "auto", number, number], extra: { images?: (input: Record<string, unknown>) => Counted; perImage?: number; least?: number; refuse?: string } = {}) =>
+  dollars((input) => {
+    if (extra.refuse && input[extra.refuse] !== undefined && input[extra.refuse] !== null && input[extra.refuse] !== "") return { why: `names ${extra.refuse}: fal bills that media's length then, which is not read here` };
+    const seconds = secondsOf(input, field, min, max, fallback);
+    if ("why" in seconds) return seconds;
+    const images = extra.images ? extra.images(input) : NONE;
+    if ("why" in images) return images;
+    const billed = Math.max(seconds.n, extra.least ?? 0);
+    return { usd: each * billed + (extra.perImage ?? 0) * images.n, words: `$${each} a second for ${seconds.from}${billed > seconds.n ? `, billed at least ${billed} s` : ""}${images.n && extra.perImage ? `, $${extra.perImage} for each of ${images.from}` : ""}` };
+  });
+/** A price for each length `field` names (`prices`, `fallback` when left out), at its highest resolution, plus `plus`
+ *  for the paid switches its page names, held on. */
+const byLength = (field: string, prices: Readonly<Record<string, number>>, fallback: string, plus = 0) =>
+  dollars((input) => {
+    const given = input[field] ?? fallback;
+    const key = typeof given === "number" ? String(given) : given;
+    if (typeof key !== "string" || !Object.hasOwn(prices, key)) return { why: `its ${field} ${JSON.stringify(input[field])} is not one of ${Object.keys(prices).map((one) => JSON.stringify(one)).join(", ")}` };
+    return { usd: prices[key]! + plus, words: `$${prices[key]} for ${field} ${JSON.stringify(key)} at its highest resolution${plus ? `, $${plus} for its paid switches` : ""}` };
+  });
+/** Kling v4's images: series_amount of them for result_type "series" (4 when left out, 10 for "auto"), else num_images;
+ *  each reference image and element billed. */
+const klingV4 = (each: number, perImage = 0) =>
+  dollars((input) => {
+    const series = input.result_type === "series";
+    const count = series && input.series_amount === "auto" ? { n: 10, from: 'series_amount "auto", held at 10' } : series ? boundedOf(input, "series_amount", 2, 10, 4) : boundedOf(input, "num_images", 1, 9, 1);
+    if ("why" in count) return count;
+    const references = itemsIn(["image_urls", "elements"])(input);
+    if ("why" in references) return references;
+    const refs = references.n;
+    return { usd: each * count.n + perImage * refs, words: `$${each} each for ${count.from}${perImage && refs ? `, $${perImage} for each of ${plural(refs, "reference")}` : ""}` };
+  });
+/** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
+const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
+  let n = 0;
+  for (const field of lists) {
+    const given = input[field];
+    if (given === undefined || given === null) continue;
+    if (!Array.isArray(given)) return { why: `its ${field} is not a list` };
+    n += given.length;
+  }
+  for (const field of singles) if (typeof input[field] === "string" && input[field] !== "") n += 1;
+  return n ? { n, from: plural(n, "input") } : NONE;
+};
+const SEEDREAM_EDIT = imagesIn(["image_urls"], []);
+/** Seedream v5 pro's edit bills each input image past the first. */
+const pastFirst = (input: Record<string, unknown>): Counted => {
+  const images = SEEDREAM_EDIT(input);
+  return "why" in images || images.n < 2 ? images : { n: images.n - 1, from: `${plural(images.n - 1, "input image")} past the first` };
+};
+const PIXVERSE_55 = { "5": 0.533, "8": 1.067, "10": 0.587 };
+const PIXVERSE_56 = { "5": 0.333, "8": 0.667, "10": 0.44 };
+/** The models fal bills in "units" ($1 each), each held at the most its input lets it cost: its count, its length and
+ *  the input images it bills, at the highest tier of every other setting its model page prices (each page and fal
+ *  OpenAPI read 2026-12-10). None reports a cost in its output, so each job is booked at its hold. */
+const UNITS_BOUNDED: readonly (readonly [string, Bound])[] = [
+  // One price a job, at its highest tier.
+  ...([
+    ["bria/upscale/image/exact", 0.24], ["fal-ai/kandinsky6-pro/image-to-video", 1.98], ["fal-ai/kandinsky6-pro/text-to-video", 1.91],
+    ["fal-ai/minimax/hailuo-2.3/pro/image-to-video", 0.49], ["fal-ai/minimax/hailuo-2.3/pro/text-to-video", 0.49], ["fal-ai/minimax/voice-clone", 1.8],
+    ["fal-ai/sam-3-1/image", 0.01], ["fal-ai/sam-3-1/image-rle", 0.01], ["fal-ai/sam-3/image", 0.005], ["fal-ai/sam-3/image-rle", 0.005],
+    ["fal-ai/void-video-inpainting", 0.15], ["ideogram/vector/image-to-vector", 0.1],
+    ["krea/v2/large/text-to-image", 0.065], ["krea/v2/medium/text-to-image", 0.035], ["krea/v2/medium/turbo/text-to-image", 0.0175],
+    ["mureka/api/song/stem", 0.7], ["mureka/v8/generate/instrumental", 0.045], ["mureka/v8/generate/song", 0.3], ["mureka/v8/song/remix", 0.2],
+    ["mureka/v9.5/generate/instrumental", 0.15], ["mureka/v9.5/generate/song", 0.5], ["mureka/v9.5/song/remix", 0.5],
+    ["mureka/v9/generate/instrumental", 0.045], ["mureka/v9/generate/song", 0.3],
+  ] as const).map(([endpoint, usd]) => [endpoint, perJob(usd)] as const),
+  ["kling/v4/long-image", dollars((input) => {
+    const references = imagesIn(["image_urls"], ["subject_image_url", "style_image_url"])(input);
+    if ("why" in references) return references;
+    return { usd: 0.862 + 0.003 * references.n, words: `$0.862 a job at its highest tier${references.n ? `, $0.003 for each of ${references.from}` : ""}` };
+  })],
+  // Per output, as many as the job asks.
+  ["alibaba/qwen-image-3/edit", perOutput(0.075, ["num_images", 1, 6])],
+  ["alibaba/qwen-image-3/text-to-image", perOutput(0.075, ["num_images", 1, 6])],
+  ["bytedance/seedream/v5.5/edit", perOutput(0.1185, ["num_images", 1, 6], { images: SEEDREAM_EDIT, perImage: 0.012, perOutput: true })],
+  ["bytedance/seedream/v5.5/layerize", perOutput(0.0405, ["max_images", 30, 100, 2], { perJob: 0.012 })],
+  ["bytedance/seedream/v5.5/text-to-image", perOutput(0.1185, ["num_images", 1, 6])],
+  ...["bytedance/seedream/v5/pro/edit", "bytedance/seedream/v5/pro/us/edit"].map((endpoint) => [endpoint, perOutput(0.135, ["num_images", 1, 6], { images: pastFirst, perImage: 0.0045, perOutput: true })] as const),
+  ...["bytedance/seedream/v5/pro/text-to-image", "bytedance/seedream/v5/pro/us/text-to-image"].map((endpoint) => [endpoint, perOutput(0.135, ["num_images", 1, 6])] as const),
+  ...["fal-ai/phota", "fal-ai/phota/edit"].map((endpoint) => [endpoint, perOutput(0.18, ["num_images", 1, 4])] as const),
+  ["ideogram/vector/text-to-vector", perOutput(0.32, ["num_images", 1, 8])],
+  ["kling/v4/image-to-image", klingV4(0.157, 0.003)],
+  ["kling/v4/text-to-image", klingV4(0.157)],
+  ...["speridlabs/iris-z", "speridlabs/iris-z/small"].map((endpoint) => [endpoint, perOutput(0.01, ["ensemble_size", 1, 10])] as const),
+  ["xai/grok-imagine-image/quality/edit", perOutput(0.07, ["num_images", 1, 4], { images: imagesIn(["image_urls"], []), perImage: 0.01 })],
+  ["xai/grok-imagine-image/quality/text-to-image", perOutput(0.07, ["num_images", 1, 4])],
+  ["xai/grok-imagine-image/v2.0/edit", perOutput(0.08, ["num_images", 1, 10], { images: imagesIn(["image_urls"], []), perImage: 0.01 })],
+  ["xai/grok-imagine-image/v2.0/text-to-image", perOutput(0.08, ["num_images", 1, 10])],
+  // Per second of the length the job names.
+  ["alibaba/happy-horse/image-to-video", perSecond(0.28, ["duration", 5, 15, 3])],
+  ...["fal-ai/vidu/q4/image-to-video", "fal-ai/vidu/q4/reference-to-video"].map((endpoint) => [endpoint, perSecond(0.39, ["duration", 5, 16, 3])] as const),
+  ...["lightricks/ltx-2.5/image-to-video/fast", "lightricks/ltx-2.5/text-to-video/fast"].map((endpoint) => [endpoint, perSecond(0.3, ["duration", "auto", 20, 6])] as const),
+  ...["lightricks/ltx-2.5/image-to-video/pro", "lightricks/ltx-2.5/text-to-video/pro"].map((endpoint) => [endpoint, perSecond(0.17, ["duration", "auto", 10, 6])] as const),
+  ["wan/v2.6/reference-to-video/flash", perSecond(0.15, ["duration", 5, 10, 5])],
+  ["xai/grok-imagine-video/v1.5/lite/image-to-video", perSecond(0.14, ["duration", 6, 15, 1], { images: itemsIn(["keyframes"], ["image_url", "end_image_url"]), perImage: 0.01 })],
+  ["xai/grok-imagine-video/v1.5/lite/text-to-video", perSecond(0.14, ["duration", 6, 15, 1])],
+  ...["fal-ai/motion-to-code/glsl", "fal-ai/motion-to-code/gsap"].map((endpoint) => [endpoint, perSecond(0.3, ["duration", 6, 15, 1], { least: 5, refuse: "video_url" })] as const),
+  // A price for each length, at the highest resolution and with the paid switches on.
+  ["fal-ai/minimax/hailuo-2.3-fast/standard/image-to-video", byLength("duration", { "6": 0.19, "10": 0.32 }, "6")],
+  ...["fal-ai/minimax/hailuo-2.3/standard/image-to-video", "fal-ai/minimax/hailuo-2.3/standard/text-to-video"].map((endpoint) => [endpoint, byLength("duration", { "6": 0.28, "10": 0.56 }, "6")] as const),
+  ["fal-ai/pixverse/v5.5/effects", byLength("duration", PIXVERSE_55, "5")],
+  ...["fal-ai/pixverse/v5.5/image-to-video", "fal-ai/pixverse/v5.5/text-to-video"].map((endpoint) => [endpoint, byLength("duration", PIXVERSE_55, "5", 0.178)] as const),
+  ["fal-ai/pixverse/v5.5/transition", byLength("duration", PIXVERSE_55, "5", 0.044)],
+  ...["fal-ai/pixverse/v5.6/image-to-video", "fal-ai/pixverse/v5.6/text-to-video", "fal-ai/pixverse/v5.6/transition"].map((endpoint) => [endpoint, byLength("duration", PIXVERSE_56, "5", 0.2)] as const),
+];
+
+/** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
+ *  lets a job cost. */
+export const BOUNDED_BY = "the most its input lets it cost";
 /** The endpoints held at a bounded maximum, each with its bound. Seedance 2.5's draft/complete names no duration (it
  *  completes a draft of unknown length) and is not here. */
 const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
@@ -782,6 +929,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
+  ...UNITS_BOUNDED,
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length

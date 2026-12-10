@@ -83,11 +83,66 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  assert.equal(bounded.length, 15);
-  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens"]));
+  assert.equal(bounded.length, 82);
+  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
-  assert.equal(decidedRates().bounded.length, 15);
+  assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
+  assert.equal(decidedRates().bounded.length, 82);
 });
+
+// fal's "units" ($1 each): each job held at the most its input lets it cost, at the highest tier of every other
+// setting its model page prices. None of these reports a cost, so each books its hold.
+const UNITS = { unit: "units", unitPrice: 1 };
+const usd = (n) => Math.round(n * 1e6) / 1e6;
+const A = "https://v3.fal.media/files/a.png";
+const unitsHeld = [
+  ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox" }, 0.075],
+  ["alibaba/qwen-image-3/edit", { prompt: "a fox", image_urls: [A], num_images: 3 }, 0.225],
+  ["bytedance/seedream/v5.5/edit", { prompt: "a fox", image_urls: [A, A], num_images: 2 }, 2 * (0.1185 + 2 * 0.012)],
+  ["bytedance/seedream/v5/pro/us/edit", { prompt: "a fox", image_urls: [A, A, A] }, 0.135 + 2 * 0.0045],
+  ["bytedance/seedream/v5.5/layerize", { image_url: A }, 30 * 0.0405 + 0.012],
+  ["kling/v4/image-to-image", { prompt: "a fox", image_urls: [A, A], elements: [{ frontal_image_url: A }], result_type: "series" }, 4 * 0.157 + 3 * 0.003],
+  ["kling/v4/text-to-image", { prompt: "a fox", result_type: "series", series_amount: "auto" }, 10 * 0.157],
+  ["kling/v4/long-image", { prompt: "a fox", subject_image_url: A }, 0.865],
+  ["alibaba/happy-horse/image-to-video", { prompt: "a fox", image_url: A }, 1.4],
+  ["fal-ai/vidu/q4/reference-to-video", { prompt: "a fox", duration: 16 }, 6.24],
+  ["lightricks/ltx-2.5/text-to-video/fast", { prompt: "a fox" }, 6],
+  ["lightricks/ltx-2.5/image-to-video/pro", { prompt: "a fox", image_url: A, duration: 8 }, 1.36],
+  ["xai/grok-imagine-video/v1.5/lite/image-to-video", { prompt: "a fox", image_url: A, keyframes: [{}, {}], duration: 10 }, 1.4 + 3 * 0.01],
+  ["fal-ai/motion-to-code/glsl", { prompt: "a fox", duration: 2 }, 1.5],
+  ["fal-ai/motion-to-code/gsap", { prompt: "a fox", duration: 6.5 }, 2.1],
+  ["fal-ai/minimax/hailuo-2.3/standard/text-to-video", { prompt: "a fox" }, 0.28],
+  ["fal-ai/minimax/hailuo-2.3/standard/image-to-video", { prompt: "a fox", image_url: A, duration: "10" }, 0.56],
+  ["fal-ai/pixverse/v5.5/image-to-video", { prompt: "a fox", image_url: A, duration: "8" }, 1.067 + 0.178],
+  ["fal-ai/pixverse/v5.6/transition", { prompt: "a fox" }, 0.333 + 0.2],
+  ["mureka/v9.5/generate/song", { prompt: "a song" }, 0.5],
+  ["fal-ai/sam-3/image", { image_url: A }, 0.005],
+];
+for (const [endpoint, input, expected] of unitsHeld) {
+  test(`${endpoint} ${JSON.stringify(input)} is held at $${usd(expected)} and booked at it`, async () => {
+    const { falQuote, falMeter } = await load();
+    const quote = await falQuote(endpoint, input, UNITS);
+    assert.ok("usd" in quote, JSON.stringify(quote));
+    assert.equal(quote.usd, usd(expected), quote.words);
+    const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(1, "units"), signal);
+    assert.equal(metered.chargeOf(text({ request_id: "00000000-0000-4000-8000-0000000000b3", status: "completed", result: { video: { url: A } } })), usd(expected), "booked at its hold");
+  });
+}
+
+const unitsRefused = [
+  ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox", num_images: 7 }, /num_images 7/],
+  ["fal-ai/motion-to-code/glsl", { video_url: "https://v3.fal.media/files/v.mp4" }, /video_url/],
+  ["fal-ai/minimax/hailuo-2.3/standard/text-to-video", { prompt: "a fox", duration: "8" }, /duration "8"/],
+  ["fal-ai/vidu/q4/image-to-video", { prompt: "a fox", duration: 17 }, /duration 17/],
+  ["kling/v4/image-to-image", { prompt: "a fox", elements: "x" }, /elements is not a list/],
+];
+for (const [endpoint, input, why] of unitsRefused) {
+  test(`${endpoint} ${JSON.stringify(input)} is refused unsent: no bound`, async () => {
+    const { falQuote } = await load();
+    const quote = await falQuote(endpoint, input, UNITS);
+    assert.match(quote.unpriceable ?? "", why, JSON.stringify(quote));
+  });
+}
 
 // Nano Banana 3 reports fal's list-price cost of each request in its output's usage.cost.
 const NB3 = "google/nano-banana-3";
@@ -107,4 +162,13 @@ test("a Nano Banana 3 job whose output reports no cost, or a cost over its hold,
   assert.equal(quote.chargeOf(nb3Done()), quote.holdUsd, "no usage: the hold");
   assert.equal(quote.chargeOf(nb3Done({ cost: "0.01" })), quote.holdUsd, "a cost that is not a number: the hold");
   assert.equal(quote.chargeOf(nb3Done({ cost: quote.holdUsd + 1 })), quote.holdUsd, "over the hold: the hold, never more");
+});
+
+test("a bounded video model is offered in the catalog, priced by the most its input lets it cost", async () => {
+  const { offerOf } = await import("../dist/fal-catalog.js");
+  const { falPricedBy, BOUNDED_BY } = await load();
+  assert.deepEqual(falPricedBy(`${S20}/fast/text-to-video`), { length: BOUNDED_BY });
+  assert.deepEqual(offerOf({ id: `${S20}/fast/text-to-video`, name: "Seedance 2.0 Fast", category: "text-to-video" })?.priced_by, "length");
+  assert.deepEqual(offerOf({ id: "fal-ai/vidu/q4/image-to-video", name: "Vidu Q4", category: "image-to-video" })?.priced_by, "length");
+  assert.equal(offerOf({ id: `${S25}/us/draft/complete`, name: "Seedance 2.5 draft", category: "video-to-video" }), undefined, "no bound: not offered");
 });
