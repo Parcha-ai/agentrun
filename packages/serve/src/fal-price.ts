@@ -312,7 +312,10 @@ type Counted = { n: number; from: string } | { why: string };
  *  (or cutouts, layers, maps) the job makes, each held as one image; `inputImages`, how many images it sends, each held
  *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at one token per 2 characters; `resolutions`,
  *  the resolutions it takes (all of the table's by default); `defaults`, its own defaults where they are not the
- *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends. */
+ *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends;
+ *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its thinking and its input text are
+ *  held once for the job and only the image tokens per output (else each output is a round of its own, as num_images
+ *  is with limit_generations, and holds all three). */
 type TokenEndpoint = {
   table: TokenBilled;
   outputs: (input: Record<string, unknown>) => Counted;
@@ -321,6 +324,7 @@ type TokenEndpoint = {
   resolutions?: readonly string[];
   defaults?: Partial<TokenBilled["defaults"]>;
   fixedThinking?: boolean;
+  oneRequest?: boolean;
 };
 const perMillion = (usd: number): number => usd / 1e6;
 /** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
@@ -396,6 +400,7 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
   }],
   [`${NB3}/upsample`, {
     table: NANO_BANANA_3,
+    oneRequest: true,
     outputs: (input) => {
       const urls = urlsOf(input, "image_urls");
       if (!Array.isArray(urls) || !urls.length) return { why: "names no image_urls, and it makes one output per input image" };
@@ -409,6 +414,7 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
   }],
   [`${NB3}/segment`, {
     table: NANO_BANANA_3,
+    oneRequest: true,
     outputs: (input) => {
       const objects = input.objects;
       if (!Array.isArray(objects) || !objects.length || !objects.every((one) => typeof one === "string" && one !== "")) return { why: "names no objects, and the cutouts it makes of the objects it finds can't be counted before it runs: it is priced only with objects named" };
@@ -420,6 +426,7 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
   }],
   [`${NB3}/layer-decomposition`, {
     table: NANO_BANANA_3,
+    oneRequest: true,
     outputs: (input) => {
       if (input.layers !== undefined && input.layers !== null) {
         const layers = input.layers;
@@ -435,6 +442,7 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
   }],
   [`${NB3}/dense-perception`, {
     table: NANO_BANANA_3,
+    oneRequest: true,
     outputs: () => ({ n: 1, from: "1 map" }),
     inputImages: imagesIn([], ["image_url"]),
     texts: ["prompt", "target"],
@@ -449,7 +457,7 @@ const charactersOf = (input: Record<string, unknown>, fields: readonly string[])
  *  level's cap and its input, each at fal's rate; or why it can't be quoted. A web or image search is billed per search,
  *  and the searches a job makes can't be counted before it runs; limit_generations false lets its prompt ask for more
  *  images than num_images, each one billed. */
-function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string } | { why: string } {
+function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string; tokens: { image: number; thinking: number; input: number }; settings: string } | { why: string } {
   const { table } = endpoint;
   const defaults = { ...table.defaults, ...endpoint.defaults };
   for (const search of ["enable_web_search", "enable_image_search"]) {
@@ -468,7 +476,12 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   const thinkingTokens = table.thinkingTokens[thinking.value as string]!;
   // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
   const usd = Math.ceil(Math.round((imageTokens * table.rates.image + thinkingTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
-  return { usd, words: `$${usd} an image: ${imageTokens} image tokens for ${resolution.words}, up to ${thinkingTokens} thinking tokens for ${thinking.words}, and up to ${inputTokens} input tokens` };
+  return {
+    usd,
+    words: `$${usd} an image: ${imageTokens} image tokens for ${resolution.words}, up to ${thinkingTokens} thinking tokens for ${thinking.words}, and up to ${inputTokens} input tokens`,
+    tokens: { image: imageTokens, thinking: thinkingTokens, input: inputTokens },
+    settings: `${resolution.words}, ${thinking.words}`,
+  };
 }
 
 const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
@@ -707,9 +720,19 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     if ("why" in images) return refused(images.why);
     const quote = tokenQuote(tokens, input);
     if ("why" in quote) return refused(quote.why);
-    // Each input image is sent once, so held once, at the input rate, rounded up to the micro-dollar.
-    const imagesUsd = Math.ceil(Math.round(images.n * INPUT_IMAGE_TOKENS * tokens.table.rates.input * 1e9) / 1e3) / 1e6;
-    return { units: micro(quote.usd * count.n + imagesUsd), from: `${count.from} at ${quote.words}${images.n ? `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each` : ""}` };
+    const { rates } = tokens.table;
+    const sent = images.n ? `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each` : "";
+    // Rounded up to the micro-dollar, so a quote is never a hair under the tokens it holds.
+    const upMicro = (perMillionUsd: number) => Math.ceil(Math.round(perMillionUsd * 1e3) / 1e3) / 1e6;
+    if (tokens.oneRequest) {
+      // One request makes every output: its thinking and input are held once, each output's image tokens apart.
+      const { image, thinking, input: text } = quote.tokens;
+      const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + images.n * INPUT_IMAGE_TOKENS) * rates.input) * 1e6);
+      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${image} image tokens each, up to ${thinking} thinking tokens and ${text} input tokens once${sent}` };
+    }
+    // Each input image is sent once, so held once, at the input rate.
+    const imagesUsd = upMicro(images.n * INPUT_IMAGE_TOKENS * rates.input * 1e6);
+    return { units: micro(quote.usd * count.n + imagesUsd), from: `${count.from} at ${quote.words}${sent}` };
   }
   // limit_generations holds a job to num_images, and is true by default in each fal OpenAPI read with it (Nano Banana
   // Pro, 2, 2.1 and lite, the Gemini image previews, Ideogram v3 layerize-text, their edits; 2026-11-23 13:13Z); false
