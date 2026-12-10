@@ -3,7 +3,7 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
-import { ANSWER_BODY_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
+import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS } from "./runner/meta-tools.js";
 import { SCRIPT_JAIL_ENV } from "./runner/script-jail.js";
 import { MAX_SCRIPTS } from "./script-places.js";
@@ -3906,7 +3906,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           calls: { type: "array", minItems: 1, maxItems: MAX_CALLS, description: "The script's API: each call it may make, by name, which a call line names.", items: {
             type: "object", additionalProperties: false, required: ["name"],
             properties: {
-              name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The call's name, a JavaScript identifier: `tools.<name>(args)`." },
+              name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The call's name, a JavaScript identifier: `tools.<name>(args)`. Not codemode, tools_call or tools_search, which the codemode engine keeps for its own tools (422 not_allowed)." },
               description: { type: "string", maxLength: 8192, description: "What the call does, in words." },
               input_schema: { type: "object", description: "The JSON Schema of its argument (default an object)." },
             },
@@ -3930,7 +3930,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/scripts/{script_id}/answers": {
     post: {
       operationId: "answerScript", tags: ["local"], summary: "Answer one call a script made",
-      description: `One call's answer, by the \`n\` its call line said: \`{n, ok: true, value}\`, the call's value as the script reads it (with \`images\`, base64, beside it), or \`{n, ok: false, message}\`, which the script's call throws in those words. At most ${ANSWER_BODY_MAX} bytes (413, the call still waiting). 409 script_call_unasked for a call the script has not made, or one already answered: nothing changes. 404 for a script that ended or was stopped, and for another workspace's. The caller that started it alone (startScript's).`,
+      description: `One call's answer, by the \`n\` its call line said: \`{n, ok: true, value}\`, the call's value as the script reads it (with \`images\`, base64, beside it), or \`{n, ok: false, message}\`, which the script's call throws in those words. At most ${ANSWER_BODY_MAX} bytes (413, the call still waiting). A script takes at most ${ANSWERS_MAX} bytes of answers in all: the answer that passes it is 413 and stops the script, its stream ending in words that say so. 409 script_call_unasked for a call the script has not made, or one already answered: nothing changes. 404 for a script that ended or was stopped, and for another workspace's. The caller that started it alone (startScript's).`,
       parameters: [{ name: "script_id", in: "path", required: true, description: "The script's id, from its stream's first line.", schema: { type: "string" } }],
       requestBody: { required: true, content: { "application/json": { schema: {
         type: "object", additionalProperties: false, required: ["n", "ok"],

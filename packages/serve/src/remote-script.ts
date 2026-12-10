@@ -21,7 +21,7 @@ import type { ServerResponse } from "node:http";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import { BODY_FIELDS } from "./body-fields.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
-import { CODEMODE_LANGUAGES, CODEMODE_MS, runScript, type ScriptAnswer, type ScriptBinding } from "./runner/meta-tools.js";
+import { CODEMODE_LANGUAGES, CODEMODE_MS, META_TOOLS, runScript, type ScriptAnswer, type ScriptBinding } from "./runner/meta-tools.js";
 import { SCRIPT_JAIL_ENV, scriptJailOf } from "./runner/script-jail.js";
 import { freeScriptPlace, takeScriptPlace } from "./script-places.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
@@ -32,6 +32,10 @@ export const SCRIPTS_PER_WORKSPACE = 2;
 export const CODE_MAX = 256 << 10;
 /** The most bytes one answer's body is. */
 export const ANSWER_BODY_MAX = 4 << 20;
+/** The most bytes of answers one script takes in all: the codemode engine keeps every answered call's result until the
+ *  script ends (its words if it stops at a call), in this process, past the jail's memory bound. MAX_SCRIPTS of them
+ *  hold at most MAX_SCRIPTS times this. */
+export const ANSWERS_MAX = 32 << 20;
 /** The most calls a script's API has, and the most images one answer carries. */
 export const MAX_CALLS = 64;
 export const MAX_ANSWER_IMAGES = 16;
@@ -66,6 +70,7 @@ export const SCRIPT_JAIL_OFF = `This server runs a backend's script jailed or no
 const STOPPED = (id: string) => `The script was stopped (DELETE /v2/scripts/${id}): nothing more of it runs, and a call it made that is still out gets no use of its answer.`;
 export const SCRIPT_BACKEND_ONLY = "A script is a backend's: it takes this server's own token (AGENTRUN_TOKENS), sent for no person (no AgentRun-Caller). A key made in the console and the console's session are refused.";
 const GONE ="No script here has this id: it ended, or it was never started here.";
+const OVER_ANSWERS = `The script's answers passed ${ANSWERS_MAX} bytes in all, so it was stopped: nothing more of it runs, and the answer that passed it went to no call. A script that needs more asks for less in each call, or runs as more than one script.`;
 
 type Script = {
   readonly id: string;
@@ -74,7 +79,10 @@ type Script = {
   readonly asked: Map<number, (result: NestedResult) => void>;
   readonly stop: AbortController;
   next: number;
-  stopped: boolean;
+  /** The bytes of the answers it took (ANSWERS_MAX). */
+  answered: number;
+  /** Why it was stopped, its end line's words: a DELETE, or its answers past ANSWERS_MAX. */
+  stopped: string | undefined;
 };
 
 const scripts = new Map<string, Script>();
@@ -102,6 +110,7 @@ function started(body: Json): { code: string; language: (typeof CODEMODE_LANGUAG
       if (extra.length) return at(`${field}.${extra[0]}`, "not_allowed", `A call keeps no field ${extra[0]}.`);
       const { name, description = "", input_schema: schema = { type: "object" } } = call;
       if (typeof name !== "string" || !NAME.test(name)) return at(`${field}.name`, "wrong_type", "A call's name is a JavaScript identifier of at most 64 characters.");
+      if (META_TOOLS.has(name)) return at(`${field}.name`, "not_allowed", `${name} is a name the codemode engine keeps for its own tools (${[...META_TOOLS].join(", ")}), which a script never calls: name the call otherwise.`);
       if (tools.some((tool) => tool.name === name)) return at(`${field}.name`, "duplicate", `Two calls are named ${name}.`);
       if (typeof description !== "string" || description.length > 8192) return at(`${field}.description`, "wrong_type", "A call's description is text of at most 8192 characters.");
       if (!isObject(schema)) return at(`${field}.input_schema`, "wrong_type", "A call's input_schema is a JSON Schema object.");
@@ -162,7 +171,7 @@ export async function startScript(body: Json, res: ServerResponse, workspace: st
   if ((byWorkspace.get(place) ?? 0) >= SCRIPTS_PER_WORKSPACE) throw new ApiError("too_many_scripts", `A workspace runs ${SCRIPTS_PER_WORKSPACE} scripts at once here, and this one's are running: start it again once one ends.`);
   if (!takeScriptPlace()) throw new ApiError("too_many_scripts", "This server runs as many scripts as it takes at once: start it again in a few seconds.");
   byWorkspace.set(place, (byWorkspace.get(place) ?? 0) + 1);
-  const script: Script = { id: `scr_${randomBytes(16).toString("base64url")}`, workspace, asked: new Map(), stop: new AbortController(), next: 0, stopped: false };
+  const script: Script = { id: `scr_${randomBytes(16).toString("base64url")}`, workspace, asked: new Map(), stop: new AbortController(), next: 0, answered: 0, stopped: undefined };
   scripts.set(script.id, script);
   let ended = false;
   const write = (line: Json) => {
@@ -184,7 +193,7 @@ export async function startScript(body: Json, res: ServerResponse, workspace: st
       : await runScript(asked.code, asked.tools, nested, script.stop.signal, { ...options, concurrent: true });
     write(endLine(answer));
   } catch (error) {
-    if (script.stopped) write(endLine({ text: STOPPED(script.id), isError: true }));
+    if (script.stopped !== undefined) write(endLine({ text: script.stopped, isError: true }));
     else if (!script.stop.signal.aborted) write(endLine({ text: `The script failed: ${error instanceof Error ? error.message : String(error)}`, isError: true }));
   } finally {
     ended = true;
@@ -225,6 +234,13 @@ export function answerScript(id: string, body: Json, workspace: string | undefin
   if (issues.length) throw invalid(issues);
   const settle = script.asked.get(n as number);
   if (!settle) throw new ApiError("script_call_unasked", `The script has no call ${n} waiting for its answer: it made no such call, or that call was answered.`);
+  const bytes = Buffer.byteLength(JSON.stringify(body));
+  if (script.answered + bytes > ANSWERS_MAX) {
+    script.stopped = OVER_ANSWERS;
+    script.stop.abort(new Error(OVER_ANSWERS));
+    throw new ApiError("payload_too_large", OVER_ANSWERS);
+  }
+  script.answered += bytes;
   script.asked.delete(n as number);
   const shown: ToolImage[] = (images as Json[]).map((image) => ({ data: String(image.data), mimeType: String(image.mime_type) }));
   settle(ok
@@ -235,6 +251,6 @@ export function answerScript(id: string, body: Json, workspace: string | undefin
 /** DELETE /v2/scripts/{id}: kills the script; its stream ends with its end line, saying so. */
 export function stopScript(id: string, workspace: string | undefined): void {
   const script = scriptOf(id, workspace);
-  script.stopped = true;
-  script.stop.abort(new Error(STOPPED(id)));
+  script.stopped = STOPPED(id);
+  script.stop.abort(new Error(script.stopped));
 }
