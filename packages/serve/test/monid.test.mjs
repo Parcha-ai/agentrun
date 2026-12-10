@@ -292,6 +292,19 @@ test("a Monid sleep that leaves the clock unchanged returns after one wait", asy
   assert.deepEqual(waits, [700]);
 });
 
+test("a recording Monid sleep is called once when the clock ticks during the call", async (t) => {
+  const start = 1_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const pace = monidPace({ windowMs: 1_000, limit: 1 });
+  const waits = [];
+  const sleep = async (ms) => {
+    waits.push(ms);
+    t.mock.timers.tick(waits.length === 1 ? 1 : ms);
+  };
+  assert.equal(await pace.slot(start + 5_000, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+});
+
 test("a ticking clock preserves the retry delay and full-window wait", async (t) => {
   let now = 1_000_000;
   const end = now + 5_000;
