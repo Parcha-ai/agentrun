@@ -294,6 +294,11 @@ test('a later cut\'s archives are taken from that cut\'s own jobs, under its own
   const time = clock();
   assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api, ...time, deadline: 6 * 60_000, every: 15_000 }), FOUND_ALONE);
   assert.equal(time.now(), 0);
+  // The first cut still packing is not waited for once the alone cut's jobs passed, even with no poll left before the deadline.
+  const packing = fake({ jobs: [{ status: 'in_progress' }], more, sign: [null], smoke: [null], status: ['in_progress'], artifacts: [keptAlone, receiptsAlone] });
+  const unwaited = clock();
+  assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api: packing.api, ...unwaited, deadline: 10_000, every: 15_000 }), FOUND_ALONE);
+  assert.equal(unwaited.now(), 0, 'taken on the first read');
   // Its smoke still running is waited for, and its receipts taken once it kept them; the first cut's receipts of the tree are not its.
   const smoking = { ...more, [ALONE.smoke]: [SMOKING, SMOKING, SMOKED_ALONE] };
   const late = fake({ more: smoking, status: ['in_progress'], artifacts: [keptAlone, receiptsAlone], receiptFrom: 2 });

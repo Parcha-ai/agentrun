@@ -155,7 +155,8 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
         if (pack.conclusion !== 'success') { failed ??= `${each.pack} in the merge queue run ${run} of ${parent} concluded ${pack.conclusion}`; continue; }
         const kept = await keptBy(artifactName(tree, each), each.pack, undefined, { to: pack.completed_at });
         if (kept.reason) return { found: false, reason: kept.reason };
-        if (kept.artifact) { cut = each; packed = kept; break; }
+        // Another cut's pack job still running is not this cut's to wait for.
+        if (kept.artifact) { cut = each; packed = kept; waiting = undefined; break; }
       }
       if (!cut) {
         if (unlisted) {
