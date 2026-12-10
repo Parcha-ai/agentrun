@@ -108,10 +108,12 @@ test("a save warns of a fal tool held to its listed models (only_listed) that li
   for (const env of [{ AGENT_MODEL_BASE_URL: "https://gw.example" }, { FAL_KEY: "fal-server-key-1" }, {}]) {
     const none = falSaveWarnings({ fal: { only_listed: true } }, env);
     assert.deepEqual(none.map((w) => [w.field, w.reason]), [["definition.tool_settings.fal.only_listed", "not_an_option"]]);
-    assert.match(none[0].message, /lists none \(definition\.tool_settings\.fal\.models\): every fal job is refused unsent, and the agent's package can't be exported\./);
+    assert.match(none[0].message, /lists none \(definition\.tool_settings\.fal\.models\): every fal job is refused unsent, and the agent's package can't be exported while it grants fal\./);
   }
   assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "models listed: nothing to say");
   assert.deepEqual(falSaveWarnings({ fal: { permission: "ask" } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "neither: nothing to say");
+  assert.deepEqual(falSaveWarnings({ fal: { only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }, ["bash"]), [], "fal not granted: its settings make no job anyway, and the export is not blocked");
+  assert.equal(falSaveWarnings({ fal: { only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }, ["bash", "fal"]).length, 1, "fal granted: warned");
 });
 
 test("bound on every harness from the claim's tool environment: its description names the agent's models at the operator's prices where set, else fal's, never the agent's", async () => {
