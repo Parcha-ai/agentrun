@@ -101,6 +101,32 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
   return Number.isInteger(n) && (n as number) > 0 ? { n: n as number, from: field } : undefined;
 }
 
+/** The endpoints whose input asks for images in a second count that multiplies num_images (countOf, 1 where it has
+ *  none): `field`, a whole number from 1 to `max`, 1 by default, the most images each generation returns. Every endpoint
+ *  of fal's catalog whose OpenAPI takes such a field (all read 2026-12-10): Seedream v4's and v4.5's text-to-image and
+ *  edit, max_images 1 to 6, "the model will potentially return up to max_images images every generation, and in total,
+ *  num_images generations will be carried out ... between num_images and max_images*num_images"; Seedream v5 lite's
+ *  text-to-image and edit, max_images 1 to 15, "maximum images per generation in sequential mode" (held at it even
+ *  where sequential mode leaves it unused); Wan 2.6 text-to-image, max_images 1 to 5 and no num_images, "maximum number
+ *  of images to generate ... actual count may be less". fal bills each image, so a job is held at the counts
+ *  multiplied, and booked, as any per-image job, at the images its output returns. Seedream v5 pro, v5 flash and v5.5
+ *  take no max_images; v5.5 layerize's is its one count, read by its rate table. */
+const PER_GENERATION: ReadonlyMap<string, { field: string; max: number }> = new Map([
+  ...["fal-ai/bytedance/seedream/v4/text-to-image", "fal-ai/bytedance/seedream/v4/edit", "fal-ai/bytedance/seedream/v4.5/text-to-image", "fal-ai/bytedance/seedream/v4.5/edit"].map((endpoint) => [endpoint, { field: "max_images", max: 6 }] as const),
+  ...["bytedance/seedream/v5/lite/text-to-image", "bytedance/seedream/v5/lite/edit"].map((endpoint) => [endpoint, { field: "max_images", max: 15 }] as const),
+  ["wan/v2.6/text-to-image", { field: "max_images", max: 5 }],
+]);
+/** The images per generation a job of `endpoint` asks for (PER_GENERATION), or why its input does not say; undefined
+ *  for an endpoint that takes none. */
+function perGeneration(endpoint: string, input: Record<string, unknown>): { n: number; from: string } | { why: string } | undefined {
+  const each = PER_GENERATION.get(endpoint);
+  if (!each) return undefined;
+  const given = input[each.field];
+  if (given === undefined || given === null) return { n: 1, from: `${each.field} 1, its default` };
+  if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > each.max) return { why: `${each.field} ${JSON.stringify(given)} is not a whole number from 1 to ${each.max} (the images each generation returns, multiplying its num_images)` };
+  return { n: given as number, from: `${each.field} ${given}` };
+}
+
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
  *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
  *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
@@ -589,6 +615,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const endpoint of BILLING_STEP.keys()) add(endpoint, "BILLING_STEP", length);
   add(COMPOSE, "COMPOSE", length);
   for (const [endpoint, count] of CALL_COUNTS) add(endpoint, "CALL_COUNTS", [count.unit]);
+  for (const endpoint of PER_GENERATION.keys()) add(endpoint, "PER_GENERATION", ["images", "megapixels"]);
   for (const [endpoint, bound] of BOUNDED) add(endpoint, "BOUNDED", [bound.unit], bound.base);
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
@@ -963,16 +990,21 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   if ((unit === "images" || unit === "megapixels") && input.limit_generations !== undefined && input.limit_generations !== true) {
     return { unknown: `${bills}, and this job's limit_generations ${JSON.stringify(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
   }
+  // Images per generation multiply the count where the endpoint takes them (PER_GENERATION): never num_images alone.
+  const each = unit === "images" || unit === "megapixels" ? perGeneration(endpoint, input) : undefined;
+  if (each && "why" in each) return { unknown: `${bills}, and this job's ${each.why}` };
+  const times = each?.n ?? 1;
+  const also = each ? ` × ${each.from}` : "";
   if (unit === "images" || unit === "audios") {
     const count = countOf(input, unit);
-    return count ? { units: count.n, from: count.from } : { unknown: `${bills}, and this job's input does not say how many as a whole number above 0` };
+    return count ? { units: count.n * times, from: `${count.from}${also}` } : { unknown: `${bills}, and this job's input does not say how many as a whole number above 0` };
   }
   if (unit === "megapixels") {
     const count = countOf(input, unit);
     const size = input.image_size;
     const pixels = typeof size === "string" && Object.hasOwn(SIZES, size) ? SIZES[size] : isObject(size) && positive(size.width) && positive(size.height) ? ([size.width, size.height] as const) : undefined;
     if (!count || !pixels) return { unknown: `${bills}, and this job's input names no image_size (a preset such as landscape_4_3, or a width and height) and count to work them out from` };
-    return { units: megapixels(pixels[0], pixels[1]) * count.n, from: `image_size ${typeof size === "string" ? size : `${pixels[0]}x${pixels[1]}`}, ${plural(count.n, "image")}` };
+    return { units: megapixels(pixels[0], pixels[1]) * count.n * times, from: `image_size ${typeof size === "string" ? size : `${pixels[0]}x${pixels[1]}`}, ${plural(count.n, "image")}${also}` };
   }
   if (PER_CALL_UNITS.includes(unit)) {
     const count = CALL_COUNTS.get(endpoint);
