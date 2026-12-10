@@ -69,7 +69,7 @@ const line = (command) => new Promise((resolve) => {
 await line('connect ' + server.address().port);
 const [how, ms] = process.env.PEER_CHILD.split(' ');
 const child = Number((await line((how === 'keep' ? 'exec-keep ' : 'exec-keep-cloexec ') + ms)).split(' ')[1]);
-// The child has exec'd (keep: its program is the shell's) and holds the socket (let-go: marked close-on-exec again).
+// The child has exec'd (keep: its program is sleep) and holds the socket (let-go: marked close-on-exec again).
 const ready = () => {
   try {
     if (how === 'keep') return fs.readlinkSync('/proc/' + child + '/exe') !== fs.readlinkSync('/proc/' + pin.pid + '/exe');
@@ -99,8 +99,7 @@ function checked(child, stall = 0) {
 }
 
 test("the check reads the pin's own processes before any other process of the user", { skip }, () => {
-  // One process keeps the socket: exec-keep <ms> runs a shell that forks its sleep, and a walk that reads that fork
-  // before it closes its copy finds a third holder.
+  // One process keeps the socket (exec-keep keep forks nothing), so the holders are exactly the pin and its child.
   const { pin, child, self, listed, step, holders } = checked('keep keep');
   assert.equal(step, 'pid-chain', "the child that kept the socket across exec is no pin: refused");
   assert.deepEqual([...holders].sort(), [pin, child].sort(), 'both holders read');
