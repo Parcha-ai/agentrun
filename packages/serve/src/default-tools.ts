@@ -6,6 +6,7 @@
 // default on its next run, and one that names the tool keeps the explicit grant's checks (a warning at its save, a 409 at
 // a run where it cannot run). A run's own denies (RunCreate `tool_settings`, run-tool-settings.ts) reach every one of those
 // readers the same way: runRevision lays them over the definition's tool settings, and the start's decision here reads them.
+import { browserPrice } from "./browser-cost.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { onAdapter } from "./harness-table.js";
 import { permissionOf } from "./tool-gate.js";
@@ -38,7 +39,11 @@ function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, p
   if (!(PICKABLE as readonly string[]).includes(tool)) return undefined;
   const { body } = revision;
   const resolved = planeFor(env, { tools: [...(body.tools ?? []), tool], harness, ...(body.model ? { model: body.model } : {}), ...(body.toolSettings ? { overrides: body.toolSettings as ToolSettingsMap } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
-  return isUnavailable(resolved) ? whyUnavailable(resolved) : undefined;
+  if (isUnavailable(resolved)) return whyUnavailable(resolved);
+  // Under a dollar cap, a browser whose session time has no price is refused at its first call, for good, which ends the
+  // run (browser-cost.ts capped): a run that did not ask for it starts without it instead.
+  if (capped && tool === "browser" && resolved !== undefined && browserPrice(resolved, env).usdPerHour === null) return `${resolved}'s session time has no price here, and this run has a dollar cap`;
+  return undefined;
 }
 
 /**
