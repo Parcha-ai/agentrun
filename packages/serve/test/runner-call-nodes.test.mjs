@@ -260,7 +260,7 @@ test("the net: an llm call whose answer costs more than its hold fails in the ca
   assert.match(await row.journalText(), /its answer cost \$[\d.]+, above the \$[\d.]+ it held before it ran/, "the call's failure in the cap's words");
 });
 
-test("a call node's hold is taken only once the driver has admitted its effect: a runner that dies at the write of its hold never leaves a hold the next claim counts beside running the call again", async (t) => {
+test("an llm call node's hold a runner died holding, nothing sent under it, is given back by the next claim: the call sent again once, the run costs its one answer", async (t) => {
   // The stores' clock is real time plus `skew`, so the dead runner's claim is run out by moving it, never by waiting.
   let skew = 0;
   const now = () => Date.now() + skew;
@@ -320,15 +320,13 @@ test("a call node's hold is taken only once the driver has admitted its effect: 
     await sleep(20);
   }
   const holds = await paidRequestsOf(server);
-  // A's hold kept before the admission was counted cut by B beside B's own hold and its sent request: $0.002 for one
-  // $0.001 call. Held only inside the admission, A's hold is the admitted effect's: B never runs it again (the driver
-  // refuses an admitted effect it cannot know), and the run counts that one hold.
-  assert.equal(holds.length, 1, `one hold, never a dead runner's beside a second: ${JSON.stringify(holds.map((hold) => hold.model))}`);
-  // The call counted once, at its one hold: the booking's (the cap counts it there). The admitted effect's outcome is
-  // unknown and a paid call cut with no answer has no figure of its own (runner.ts bookCut: its hold is its fee as
-  // admitted, never a bound on what its provider charged), so the run's cost is unknown: never its hold read as spend.
-  assert.equal(eight(holds[0].heldUsd), eight(PER_ANSWER), `the call counted once, at its hold: ${JSON.stringify(holds)}`);
+  // A's hold and B's, each the call's reserve before its model request: B's handed over to its request, A's given back by
+  // B's claim (nothing went under it: an llm call's request is written and flushed after its hold is given back). Never
+  // A's booked cut at its hold beside B's request: $0.002 counted for one $0.001 call.
+  assert.equal(holds.length, 2, `A's hold and B's: ${JSON.stringify(holds.map((hold) => hold.model))}`);
   const cost = { state: row.state, costUsd: row.costUsd, costAtMostUsd: row.costAtMostUsd, summary: row.summary };
-  assert.deepEqual([row.costUsd, row.costAtMostUsd], [null, null], `a hold is never read as the run's cost: ${JSON.stringify(cost)}`);
-  assert.ok(origin.counts["CALL-ONE"] <= 1, `sent at most once: ${JSON.stringify(origin.counts)}`);
+  assert.equal(row.state, "ended", `the read sent again completes the run: ${JSON.stringify(cost)}`);
+  assert.deepEqual(origin.counts, { "CALL-ONE": 1 }, "sent once, by runner B");
+  assert.equal(eight(row.costUsd), eight(PER_ANSWER), `the run costs its one answer, A's hold given back: ${JSON.stringify(cost)}`);
+  for (const hold of holds) assert.equal(hold.reserve, true, `an llm call's hold is a reserve its request takes over: ${JSON.stringify(hold)}`);
 });
