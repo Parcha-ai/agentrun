@@ -129,9 +129,21 @@ export interface Drive extends DriveContext {
   submit(submission: Omit<Submission, "receivedAt"> & { receivedAt?: Date }): Promise<void>;
 }
 
-/** The most records the appends queued behind one commit put in the next: a burst of large outputs stays within what one
- *  store transaction takes. An append larger than this goes as a commit of its own. */
+/** The most records, and the most characters of their serialized data, that the appends queued behind one commit put
+ *  in the next: a burst of large outputs stays within what one store transaction takes. An append larger than either
+ *  goes as a commit of its own, as every append did before appends were grouped. */
 const GROUP_RECORDS = 64;
+const GROUP_CHARS = 1024 * 1024;
+
+/** The size of records as a store that serializes them would write them; one that cannot be serialized counts as too
+ *  large to share a commit, so its own commit gets the writer's answer for it alone. */
+function serializedChars(records: readonly SessionRecord[]): number {
+  try {
+    return records.reduce((total, record) => total + (JSON.stringify(record)?.length ?? 0), 0);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 
 /** Open the session's drive: fold its records and resolve whatever a dead process left open. */
 export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
@@ -152,33 +164,66 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   };
   // Appends go to the writer one commit at a time, in call order, so the state folds records in the order the log holds
   // them even when a submit's input and an effect's intent are written at once and a writer resolves them out of order.
-  // The appends that arrive while a commit is in flight join the next one, up to GROUP_RECORDS records: calls running
-  // side by side share a round trip instead of each waiting for its own. A commit the writer refuses fails every append
-  // in it with the writer's error, and none is written again: only a fence promises that nothing was written, and any
-  // other refusal (a lost answer from the store) may have written them all.
+  // The appends that arrive while a commit is in flight join the next one, up to GROUP_RECORDS records and GROUP_CHARS
+  // of serialized data: calls running side by side share a round trip instead of each waiting for its own. A failed
+  // commit fails no append for a neighbour's sake and is never written again blindly. A fence refuses every append in
+  // it. Any other refusal is read back from the store: the whole commit there (its answer was lost) is a success for
+  // every append in it, and the drive takes the store's log; none of it there is written again one append at a time, so
+  // each append fails only for its own records, as a lone append always has. Anything else (part of it there, or a read
+  // that fails) restarts the drive, which rebuilds from what the store holds. A halted drive writes nothing again.
+  const controller = new AbortController();
   type Part = { readonly records: SessionRecord[]; readonly resolve: () => void; readonly reject: (error: unknown) => void };
+  type Group = { parts: Part[]; size: number; chars: number };
   let queue: Promise<unknown> = Promise.resolve();
-  let open: { parts: Part[]; size: number } | undefined;
-  const commit = async (group: { parts: Part[] }): Promise<void> => {
-    if (open === group) open = undefined;
+  let open: Group | undefined;
+  const heldBack = async (known: number, sent: number): Promise<"all" | "none" | undefined> => {
+    let log: SessionRecord[];
     try {
-      await appendNow(group.parts.flatMap((part) => part.records));
-    } catch (error) {
-      for (const part of group.parts) part.reject(error);
-      return;
+      log = await writer.read();
+    } catch {
+      return undefined;
     }
-    for (const part of group.parts) part.resolve();
+    if (log.length === known) return "none";
+    if (log.length !== known + sent) return undefined;
+    records = log;
+    state = foldSession(key, records);
+    return "all";
+  };
+  const commit = async (parts: Part[]): Promise<void> => {
+    const known = records.length;
+    const written = parts.flatMap((part) => part.records);
+    let failure: unknown;
+    try {
+      await appendNow(written);
+    } catch (error) {
+      failure = error;
+    }
+    if (failure === undefined) return void parts.forEach((part) => part.resolve());
+    if (failure instanceof Restart) return void parts.forEach((part) => part.reject(failure));
+    const held = await heldBack(known, written.length);
+    if (held === "all") return void parts.forEach((part) => part.resolve());
+    if (held === undefined) {
+      const restart = new Restart(`agentrun-kernel: the store's answer to a commit was lost (${failure instanceof Error ? failure.message : String(failure)})`);
+      return void parts.forEach((part) => part.reject(restart));
+    }
+    if (parts.length === 1 || controller.signal.aborted || options.signal.aborted) return void parts.forEach((part) => part.reject(failure));
+    for (const part of parts) await commit([part]);
   };
   const append = (written: SessionRecord[]): Promise<void> =>
     new Promise<void>((resolve, reject) => {
       const part: Part = { records: [...written], resolve, reject };
-      if (open && open.size + part.records.length <= GROUP_RECORDS) {
+      const chars = serializedChars(part.records);
+      if (open && open.size + part.records.length <= GROUP_RECORDS && open.chars + chars <= GROUP_CHARS) {
         open.parts.push(part);
         open.size += part.records.length;
+        open.chars += chars;
         return;
       }
-      const group = (open = { parts: [part], size: part.records.length });
-      queue = queue.then(() => commit(group));
+      const group: Group = (open = { parts: [part], size: part.records.length, chars });
+      queue = queue.then(() => {
+        if (open === group) open = undefined;
+        return commit(group.parts);
+      });
     });
   // One drive holds the session: an intent with no outcome belongs to a process that is gone.
   const abandoned = state.effectOrder.filter((e) => e.status === "running");
@@ -187,7 +232,6 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
       ? { kind: KERNEL_RECORDS.retry, data: { stepId: e.stepId } }
       : { kind: KERNEL_RECORDS.end, data: { stepId: e.stepId, status: "failed", error: { message: INTERRUPTED_TEXT, interrupted: true } } }));
   }
-  const controller = new AbortController();
   const signal = AbortSignal.any([options.signal, controller.signal]);
   const hints = new Set<(hint: { eventType: "hook_received" | "reconnect" }) => void>();
 
