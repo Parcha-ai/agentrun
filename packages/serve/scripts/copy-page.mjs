@@ -34,6 +34,13 @@ if (existsSync(join(built, "index.html"))) {
     if (problems.length) throw new Error(`apps/console/dist/${name} has ${problems.join(", ")}: the server's CSP or path would refuse it`);
     cpSync(join(built, name), join(root, "dist", "console", name));
   }
+  // The page a run's own HTML runs inside (public/artifact-frame.html, served at /artifact-frame.html under its own CSP,
+  // src/page.ts ARTIFACT_FRAME_CSP): its one inline script is that policy's to allow, so the console's checks above are
+  // not its. A console build without it is refused: the Report would frame a page the server does not have.
+  const frame = join(built, "artifact-frame.html");
+  if (!existsSync(frame)) throw new Error("apps/console/dist has no artifact-frame.html: build apps/console again (its public/ folder holds it)");
+  if (/\s(?:src|href)\s*=/i.test(readFileSync(frame, "utf8"))) throw new Error("apps/console/dist/artifact-frame.html loads a file: its CSP loads none");
+  cpSync(frame, join(root, "dist", "console", "artifact-frame.html"));
   // The licenses of the third-party code the console bundles (apps/console/third-party-notices.mjs), which NOTICE points
   // to. A console build without them is refused: this package would ship that code without its notices.
   const notices = join(built, "THIRD-PARTY-NOTICES.txt");

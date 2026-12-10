@@ -646,6 +646,13 @@ test("a parameter is an input: the inputs' grammar and rule (required unless req
     ["parameters.topic", "missing", "parameters.topic is required"],
     ["parameters.words", "invalid", "parameters.words must be >= 50"],
   ], "a blank declared one is missing, a blank undeclared one is still refused; the rest as a run's input is refused");
+  // A parameter with a default given empty is refused, never filled with its default in silence: left out, it takes the
+  // default. One with no default given empty is still left out (a package may say what blank means).
+  const empty = await api("POST", "/templates/nightly/apply", { parameters: { topic: "payments", words: "" } });
+  assert.equal(empty.status, 422, JSON.stringify(empty.body));
+  assert.deepEqual(empty.body.error.fields.map((f) => [f.field, f.reason, f.message]), [["parameters.words", "too_short", "parameters.words is empty: give it a value, or leave it out to take its default (200)"]]);
+  const left = await api("POST", "/templates/nightly/apply", { parameters: { topic: "payments" }, dry_run: true });
+  assert.equal(left.status, 200, JSON.stringify(left.body));
   for (const [to, said] of [
     ["focus: { type: string, default: x, description: x }", /parameters\.focus is required and has a default: a default is for one that may be left out \(required: false\)/],
     ["focus: { type: integer, required: false, format: cron }", /parameters\.focus\.format is one of uri, email, hostname, date, date-time, uuid, cron, timezone, on a string/],

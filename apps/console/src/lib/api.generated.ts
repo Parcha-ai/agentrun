@@ -359,7 +359,7 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
-    unknown?: "booking_unread";
+    unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
     tokens?: {
@@ -685,6 +685,7 @@ export interface components {
       steer_workflow_runs: boolean;
       said?: boolean;
       learn?: boolean;
+      expect_mode?: boolean;
     };
     timeline: {
       long_poll: boolean;
@@ -919,6 +920,7 @@ export interface components {
   MessageCreate: {
     content: string;
     question_asked_at?: string;
+    expect_mode?: "steer" | "answer" | "follow_up";
     said?: string;
     learn?: boolean;
     model_key?: string;
@@ -1544,6 +1546,22 @@ export interface components {
       reason: "output_limit";
       output_tokens: number | null;
       message: string;
+    };
+    artifact?: {
+      main: {
+        kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+        path?: string;
+        content_type?: string;
+        size_bytes?: number;
+        field: string;
+        title?: string;
+      } | null;
+      embeds: string[];
+      problem: {
+        code: "unset" | "outside_workspace" | "input_file" | "missing";
+        field: string;
+        path: string | null;
+      } | null;
     };
   };
   RunState: "working" | "waiting" | "idle";
@@ -6474,6 +6492,21 @@ export interface operations {
       next_cursor: string | null;
     };
   };
+  listRollouts: {
+    body: never;
+    answer: {
+      runs: {
+        run_id: string;
+        agent_id: string;
+        harness: string;
+        state: string;
+        started_at: string;
+        ended_at: string | null;
+      }[];
+      cursor: string | null;
+      has_more: boolean;
+    };
+  };
   listRunFiles: {
     body: never;
     answer: components["RunFileList"];
@@ -6482,6 +6515,20 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRollouts: {
+    body: never;
+    answer: {
+      run_id: string;
+      harness: string;
+      rollouts: {
+        entry_id: number;
+        path: string;
+        text: string;
+      }[];
+      cursor: string;
+      has_more: boolean;
     };
   };
   listRuns: {

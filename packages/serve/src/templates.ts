@@ -229,7 +229,8 @@ export type Package = {
   needs?: string[];
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
-   *  job of each (fal-gateway.ts) as fal's `models`, the only models its fal tool makes jobs on. */
+   *  job of each (fal-gateway.ts) as fal's `models`, the models its fal tool lists (on the gateway it also runs any other
+   *  model fal's catalog has that the server can price; on a server's own fal key, only these). */
   toolPolicy?: { bash?: BashPolicy; fal?: { models: string[] } };
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
@@ -1361,10 +1362,17 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
   }
   const given = body.parameters ?? {};
   if (!isObject(given)) issues.push({ field: "parameters", reason: "wrong_type", message: "parameters is an object of the package's parameters, by name" });
-  // A parameter left blank (left out, or "") takes its default; then they are checked as a run's input is (the same
-  // compiler, the same words), so a blank required one is missing.
-  // A declared parameter given blank is left out (its default filled); an undeclared one stays, for the check to refuse.
+  // A parameter left out takes its default; then they are checked as a run's input is (the same compiler, the same
+  // words). A required one given "" is left out too, so it is missing. One with a default given "" is refused, never
+  // filled with its default in silence: left out, it takes it. One with no default given "" is left out, as before (a
+  // package may say what blank means, as kyb's "Empty: none"). An undeclared one stays, for the check to refuse.
   const fields = fieldsOf(p.parameters);
+  const required = new Set(Array.isArray(p.parameters?.required) ? p.parameters.required as string[] : []);
+  for (const [key, spec] of Object.entries(fields)) {
+    if (!isObject(given) || !Object.hasOwn(given, key) || given[key] !== "" || required.has(key) || spec.default === undefined) continue;
+    issues.push({ field: `parameters.${key}`, reason: "too_short", message: `parameters.${key} is empty: give it a value, or leave it out to take its default (${asText(spec.default)})` });
+  }
+  // Blank for the fill below, "" included: the refusal above is the one issue an optional "" gets.
   const blank = (key: string) => !isObject(given) || givenOf(given, key) === undefined || given[key] === "";
   const parameters: Json = Object.fromEntries([
     ...Object.entries(isObject(given) ? given : {}).filter(([key]) => !blank(key) || !Object.hasOwn(fields, key)),
@@ -1600,7 +1608,8 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   // A tool's policy (bash's read-only), written as its setting, whatever its permission: never one an apply grants. With
   // a picked computer, only where the agent's tools hold bash: none for a bash the computer dropped, or never gave.
   if (p.toolPolicy?.bash && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
-  // fal's models, where the agent's tools hold fal: the only models its fal tool makes jobs on.
+  // fal's models, where the agent's tools hold fal: the models its fal tool lists (on the gateway, beside any other model
+  // fal's catalog has that the server can price; on a server's own fal key, the only ones).
   if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models] };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {

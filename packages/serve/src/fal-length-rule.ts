@@ -17,6 +17,8 @@
 // The job must then name the length (a job that leaves it to the model's default is not priced, as with NAMED_LENGTH),
 // as one of the enum's values where there is an enum, within the schema's minimum and maximum, and whole where it is an
 // integer. Anything else is unpriceable with words that say which condition failed; refusing is always safe.
+// The same reading gives the endpoint's default image_size (falImageSizeDefaultOf): a job that names none, refused as
+// unpriceable, is quoted once more with that size named in it (fal-gateway.ts falJob), so the size priced is the size made.
 // The OpenAPI is fal's public one (no key), read on fal's own host over https with no redirect followed, under a byte
 // cap and a deadline, and each endpoint's reading (a rule, or why none) is kept FAL_SCHEMA_TTL_MS. A read that fails is
 // kept for no time: that job is unpriceable, and the next one reads again.
@@ -103,9 +105,9 @@ function partsWithLength(schema: Json, schemas: Json): boolean {
   });
 }
 
-/** The length rule fal's OpenAPI `document` for `endpoint` gives, or why it gives none. Pure: the document is read as
- *  data, and only its submit request (POST /<endpoint>) and the schemas it refers to. */
-export function falLengthRuleOf(document: unknown, endpoint: string): FalDerived {
+/** The input schema of `endpoint`'s submit request (POST /<endpoint>) in fal's OpenAPI `document`, its properties, the
+ *  schemas its refs name and the endpoint's category; or why the document gives none. */
+function submitInputOf(document: unknown, endpoint: string): { properties: [string, Json][]; schemas: Json; category?: string } | { why: string } {
   if (!isObject(document) || !isObject(document.paths)) return { why: "is not an OpenAPI document with paths" };
   const meta = isObject(document.info) && isObject(document.info["x-fal-metadata"]) ? document.info["x-fal-metadata"] : {};
   if (meta.endpointId !== undefined && meta.endpointId !== endpoint) return { why: `describes ${quoted(String(meta.endpointId))}, not this endpoint` };
@@ -116,6 +118,37 @@ export function falLengthRuleOf(document: unknown, endpoint: string): FalDerived
   const input = isObject(body) ? resolved(body.schema, schemas) : undefined;
   if (!input || !isObject(input.properties)) return { why: `states no input schema with properties for its submit request (POST /${endpoint})` };
   const properties = Object.entries(input.properties).filter((entry): entry is [string, Json] => isObject(entry[1]));
+  return { properties, schemas, ...(category ? { category } : {}) };
+}
+
+/** The field whose default size fal renders a job at when its input names none. */
+const SIZE_FIELD = "image_size";
+
+/** An endpoint's default image size as its OpenAPI states it: a preset's name (`square_hd`, `landscape_4_3`) or a width
+ *  and height in whole pixels; or why it states none. */
+export type FalSizeDefault = { size: string | { width: number; height: number } } | { why: string };
+
+/** The default image_size fal's OpenAPI `document` gives `endpoint`'s submit request, or why it gives none. Pure, as
+ *  falLengthRuleOf. fal renders a job whose input leaves image_size out at this size, and the defaults differ by model
+ *  (FLUX.1's landscape_4_3, FLUX 3 Klein's square_hd; read 2026-12-09), so none is assumed. */
+export function falImageSizeDefaultOf(document: unknown, endpoint: string): FalSizeDefault {
+  const read = submitInputOf(document, endpoint);
+  if ("why" in read) return read;
+  const field = read.properties.find(([name]) => name === SIZE_FIELD)?.[1];
+  if (!field) return { why: `gives its input no ${SIZE_FIELD} field` };
+  const given = field.default;
+  if (typeof given === "string" && given.trim() !== "") return { size: given };
+  const whole = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value > 0;
+  if (isObject(given) && whole(given.width) && whole(given.height)) return { size: { width: given.width, height: given.height } };
+  return { why: given === undefined ? `states no default for its input's ${SIZE_FIELD}` : `states ${SIZE_FIELD}'s default as ${quoted(JSON.stringify(given))}, neither a preset's name nor a width and height in whole pixels` };
+}
+
+/** The length rule fal's OpenAPI `document` for `endpoint` gives, or why it gives none. Pure: the document is read as
+ *  data, and only its submit request (POST /<endpoint>) and the schemas it refers to. */
+export function falLengthRuleOf(document: unknown, endpoint: string): FalDerived {
+  const read = submitInputOf(document, endpoint);
+  if ("why" in read) return read;
+  const { properties, schemas, category } = read;
 
   const length = properties.find(([name]) => name === LENGTH_FIELD);
   if (!length) return { why: `gives its input no ${LENGTH_FIELD} field naming the length in seconds` };
@@ -187,12 +220,14 @@ export type FalSchemaReader = (endpoint: string, signal: AbortSignal) => Promise
 
 /** fal's public OpenAPI for `endpoint`, read on fal's host alone: https, no redirect followed, under
  *  FAL_SCHEMA_MAX_BYTES and FAL_SCHEMA_TIMEOUT_MS, no key sent. */
-export const readFalOpenApi = (fetchFn: typeof fetch = fetch): FalSchemaReader => async (endpoint, signal) => {
+export const readFalOpenApi = (fetchFn?: typeof fetch): FalSchemaReader => async (endpoint, signal) => {
   const issue = falModelIdIssue(endpoint);
   if (issue) throw new Error(`the endpoint id ${issue}`);
   const url = new URL(FAL_OPENAPI);
   url.searchParams.set("endpoint_id", endpoint);
-  const response = await fetchFn(url, { headers: { accept: "application/json", "user-agent": FETCH_USER_AGENT }, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(FAL_SCHEMA_TIMEOUT_MS)]) });
+  // The fetch named, else the global one as it is at this read (not as it was when the module loaded), as every other
+  // fal read here takes it.
+  const response = await (fetchFn ?? globalThis.fetch)(url, { headers: { accept: "application/json", "user-agent": FETCH_USER_AGENT }, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(FAL_SCHEMA_TIMEOUT_MS)]) });
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`fal's OpenAPI answered ${response.status}`);
@@ -221,8 +256,9 @@ export const readFalOpenApi = (fetchFn: typeof fetch = fetch): FalSchemaReader =
   }
 };
 
-/** The length rules read from fal's OpenAPI, kept per endpoint. */
-export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived> };
+/** The length rules read from fal's OpenAPI, kept per endpoint, and (`sizeFor`) each endpoint's default image size from
+ *  the same reading. */
+export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived>; sizeFor?(endpoint: string, signal: AbortSignal): Promise<FalSizeDefault> };
 
 /** Length rules over `read`, each endpoint's reading (a rule or why none) kept `ttlMs`, at most `max` endpoints (the
  *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. Jobs that ask
@@ -230,13 +266,15 @@ export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): P
  *  own job is live, reads again with its own signal. A job cancelled while it waits stops waiting at once and is handed
  *  no rule, whatever the read gives the others. */
 export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs = FAL_SCHEMA_TTL_MS, max = FAL_SCHEMA_CACHE_MAX }: { read?: FalSchemaReader; now?: () => number; ttlMs?: number; max?: number } = {}): FalLengthRules {
-  type Read = { derived: FalDerived; failed: boolean };
-  const kept = new Map<string, { derived: FalDerived; at: number }>();
+  /** One endpoint's readings of one OpenAPI document: its length rule and its default image size, each or why none. */
+  type Readings = { derived: FalDerived; size: FalSizeDefault };
+  type Read = Readings & { failed: boolean };
+  const kept = new Map<string, Readings & { at: number }>();
   /** The reads under way, by endpoint, with the signal of the job that sent each. */
   const reading = new Map<string, { read: Promise<Read>; signal: AbortSignal }>();
-  const known = (endpoint: string): FalDerived | undefined => {
+  const known = (endpoint: string): Readings | undefined => {
     const hit = kept.get(endpoint);
-    return hit && now() - hit.at < ttlMs ? hit.derived : undefined;
+    return hit && now() - hit.at < ttlMs ? hit : undefined;
   };
   /** One read and its reading, kept unless the read failed. Never throws. */
   const readOnce = async (endpoint: string, signal: AbortSignal): Promise<Read> => {
@@ -244,17 +282,20 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
     try {
       document = await read(endpoint, signal);
     } catch (error) {
-      return { derived: { why: `could not be read (${(error instanceof Error ? error.message : String(error)).slice(0, 200)})` }, failed: true };
+      const why = `could not be read (${(error instanceof Error ? error.message : String(error)).slice(0, 200)})`;
+      return { derived: { why }, size: { why }, failed: true };
     }
     const derived = falLengthRuleOf(document, endpoint);
+    const size = falImageSizeDefaultOf(document, endpoint);
     kept.delete(endpoint);
-    kept.set(endpoint, { derived, at: now() });
+    kept.set(endpoint, { derived, size, at: now() });
     while (kept.size > max) kept.delete(kept.keys().next().value as string);
-    return { derived, failed: false };
+    return { derived, size, failed: false };
   };
   /** `read`, or a refusal as soon as `signal` (the asking job's own) ends: a job that stops waiting is handed no rule,
    *  and the read goes on for any other job waiting on it. */
-  const cancelled: Read = { derived: { why: "could not be read (this job was cancelled while it was read)" }, failed: true };
+  const stopped = { why: "could not be read (this job was cancelled while it was read)" };
+  const cancelled: Read = { derived: stopped, size: stopped, failed: true };
   const until = (read: Promise<Read>, signal: AbortSignal): Promise<Read> => {
     if (signal.aborted) return Promise.resolve(cancelled);
     return new Promise((resolve) => {
@@ -266,27 +307,30 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
       });
     });
   };
+  /** The readings for `endpoint`: kept, shared with a read under way, or read now. */
+  const readingsOf = async (endpoint: string, signal: AbortSignal): Promise<Readings> => {
+    for (;;) {
+      const hit = known(endpoint);
+      if (hit) return hit;
+      if (signal.aborted) return cancelled;
+      const shared = reading.get(endpoint);
+      if (!shared) break;
+      const result = await until(shared.read, signal);
+      // A read that failed after its own job was cancelled says nothing of the endpoint: a live job reads again.
+      if (!result.failed || !shared.signal.aborted || signal.aborted) return result;
+      if (reading.get(endpoint) === shared) reading.delete(endpoint);
+    }
+    const mine = { read: readOnce(endpoint, signal), signal };
+    reading.set(endpoint, mine);
+    // Kept as under way until the read itself ends, not until this job stops waiting for it.
+    void mine.read.then(() => {
+      if (reading.get(endpoint) === mine) reading.delete(endpoint);
+    });
+    return until(mine.read, signal);
+  };
   return {
-    async ruleFor(endpoint, signal) {
-      for (;;) {
-        const hit = known(endpoint);
-        if (hit) return hit;
-        if (signal.aborted) return cancelled.derived;
-        const shared = reading.get(endpoint);
-        if (!shared) break;
-        const result = await until(shared.read, signal);
-        // A read that failed after its own job was cancelled says nothing of the endpoint: a live job reads again.
-        if (!result.failed || !shared.signal.aborted || signal.aborted) return result.derived;
-        if (reading.get(endpoint) === shared) reading.delete(endpoint);
-      }
-      const mine = { read: readOnce(endpoint, signal), signal };
-      reading.set(endpoint, mine);
-      // Kept as under way until the read itself ends, not until this job stops waiting for it.
-      void mine.read.then(() => {
-        if (reading.get(endpoint) === mine) reading.delete(endpoint);
-      });
-      return (await until(mine.read, signal)).derived;
-    },
+    ruleFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).derived,
+    sizeFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).size,
   };
 }
 

@@ -17,7 +17,7 @@ import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
 import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
-import { GRAPH_TERMINAL } from "./run-status.js";
+import { graphPaused } from "./run-pause-state.js";
 import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
@@ -281,14 +281,8 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   // servedPart, and every other field (its workflow, its structure, any added later) whole.
   const cut = await deps.cutValues(store, runId);
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  // Paused as the last pause or resume asked (POST /runs/{id}/pause and /resume answer `paused` so): the runner takes it at
-  // its next step, so the run's status moves up to a step later, and a graph read in between agrees with the answer. A run
-  // asked neither reads paused by its status. A finished one never does, by its end or its status (a status can read
-  // finished a moment before its end is written): a pause that raced the end is taken by no step. A refused pause or
-  // resume writes no command (runs-over-store.ts pauseOrResume), so only an accepted one counts.
-  const finished = ended || GRAPH_TERMINAL.has(status);
-  const asked = finished ? undefined : (await store.commands(runId, 0)).filter((command) => command.kind === "pause" || command.kind === "resume").at(-1);
-  const paused = !finished && (asked ? asked.kind === "pause" : status === "paused");
+  // Requested and applied pause come from the same run snapshot as status. A finish masks both in factsOverStore.
+  const paused = graphPaused(facts.pause);
   return servedGraphView(await runGraph({
     run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused, startedAt: facts.createdAt, endedAt: facts.endedAt },
     ended,

@@ -513,3 +513,38 @@ test("with max_active_runs, a message the host took for an ended run holds the t
   const handed = await firingOnce(api, id, second, (f) => f.status === "sent", "B's event handed once the room is free");
   assert.equal(handed.run_id, runs[B]);
 });
+
+test("a host's delivery of a conversation's event that names expect_mode steer never opens a completed run again: 412 mode_not_expected, nothing written; delivered as the follow-up it is, it opens the run", { timeout: 240_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const clock = fakeClock(new Date().toISOString());
+  const secret = mintSecret();
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === undefined) {
+      const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+      return answerJson(res, run.status < 300 ? 202 : 500, {});
+    }
+    return answerJson(res, 202, {});
+  });
+  const served = await serve(t, { triggerClock: clock, launchHook: { url: hook.url, secret } });
+  api = served.api;
+  await made(api, "threads");
+  const { id, signing_secret: signing } = (await api("POST", "/triggers", conversational("threads"))).body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "What changed in the deploy?" }, signing);
+  const runId = (await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started")).run_id;
+  await follow(api, runId, ["completed"]);
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
+  await firingOnce(api, id, next.body.key, (f) => f.status === "sent", "the host took the message");
+  const hand = handOf(hook, next.body.key);
+  const firing = { trigger_id: id, firing_id: next.body.key };
+
+  const steered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: firing, expect_mode: "steer" });
+  assert.deepEqual([steered.status, steered.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }], JSON.stringify(steered.body));
+  assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed", "not opened again");
+  assert.deepEqual(saying((await follow(api, runId, ["completed"])).rows, "And the rollback?"), [], "nothing written");
+
+  const followed = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: firing, expect_mode: "follow_up" });
+  assert.equal(followed.status, 202, JSON.stringify(followed.body));
+  const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  assert.equal(saying(after.rows, "And the rollback?").length, 1);
+});
