@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from '@parcha/agentrun-kernel/host';
+import { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV, watchedProcessOf } from '@parcha/agentrun-kernel/host';
 
 const HOST = fileURLToPath(new URL('./fixtures/parent-host.mjs', import.meta.url));
 const SPAWN_HELD = fileURLToPath(new URL('./fixtures/spawn-held.mjs', import.meta.url));
@@ -253,4 +253,38 @@ test('parentWatched throws a RangeError at the call for a grace the shim would r
   for (const termGraceMs of [1, 2_147_483_647]) {
     assert.deepEqual(await run(parentWatched({ command: process.execPath, args: ['-e', 'process.exit(5)'] }, 'shim', { termGraceMs })), { code: 5, err: '' }, `the shim refused a grace of ${termGraceMs} parentWatched passed on`);
   }
+});
+
+test('the process to pin under setpriv is the pid the watch was started as, given back at once: the same number, never a promise, and no /proc read', () => {
+  for (const pid of [1, 4242, 4_194_304, 999_999_999]) assert.equal(watchedProcessOf(pid, 'pdeathsig'), pid);
+});
+
+/** The parent of `pid` and its command line, read from /proc. */
+function processOf(pid) {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  return { ppid: Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]), argv: readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0') };
+}
+
+test("the process to pin under the shim is the shim's child, the command it runs; none for a shim that has ended, or for a process with no child once the wait is over", { skip: !linux && 'needs /proc', timeout: 30_000 }, async (t) => {
+  const run = parentWatched({ command: process.execPath, args: STUBBORN }, 'shim');
+  const shim = spawn(run.command, run.args, { stdio: ['pipe', 'ignore', 'inherit'], detached: true });
+  const ended = new Promise((resolve) => shim.once('exit', resolve));
+  t.after(() => { try { process.kill(-shim.pid, 'SIGKILL'); } catch {} });
+  const pending = watchedProcessOf(shim.pid, 'shim');
+  assert.ok(pending instanceof Promise, 'looked for: the shim forks it');
+  const child = await pending;
+  assert.equal(typeof child, 'number');
+  assert.equal(processOf(child).ppid, shim.pid, "the shim's child");
+  // Found as soon as it shows, maybe before its exec; the same process runs the command once it has exec'd.
+  const deadline = Date.now() + 10_000;
+  while (!processOf(child).argv.includes(STUBBORN[1]) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(processOf(child).argv.slice(1, 3), STUBBORN, 'it runs the command');
+  process.kill(-shim.pid, 'SIGKILL');
+  await ended;
+  assert.equal(await watchedProcessOf(shim.pid, 'shim', 200), undefined, 'a shim that has ended names nothing');
+  const lone = spawn(process.execPath, STUBBORN, { stdio: ['pipe', 'ignore', 'inherit'] });
+  t.after(() => lone.kill('SIGKILL'));
+  const started = Date.now();
+  assert.equal(await watchedProcessOf(lone.pid, 'shim', 300), undefined, 'a process with no child names nothing');
+  assert.ok(Date.now() - started >= 300, 'once the wait is over');
 });
