@@ -169,7 +169,6 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
       const window = spec.contextWindow ?? options.contextWindow;
       let control: DriveControl | undefined;
       const harness = openCodeHarness({
-        hardSignal: io.signal,
         tools: tools.map((tool) => bridgeTool(tool)),
         model: modelFor(spec),
         ...(instructions ? { instructions } : {}),

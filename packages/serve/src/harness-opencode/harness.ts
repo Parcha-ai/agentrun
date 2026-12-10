@@ -59,8 +59,6 @@ const READ_STALL_MS = 30_000;
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {
-  /** The host's fence/stop signal. A local drive halt can still checkpoint under this signal. */
-  hardSignal?: AbortSignal;
   /** The kernel's tools: exactly the host's (and `read_skill_file` with skills). */
   tools: HostTool[];
   /** The provider's model id. */
@@ -322,12 +320,6 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let driveDir: string | undefined;
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
-    const hardSignal = options.hardSignal ?? ctx.signal;
-    const startup = new AbortController();
-    const stopStartup = () => startup.abort(signal.reason);
-    if (signal.aborted) stopStartup();
-    else signal.addEventListener("abort", stopStartup, { once: true });
-    const childSignal = AbortSignal.any([hardSignal, startup.signal]);
     let server: OpenCodeServer | undefined;
 
     // The mirror: OpenCode's events for the session since the last mirror, into the log. One at a time.
@@ -355,7 +347,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       await journal.flush();
     };
     const checkpoint = async (window: AbortSignal): Promise<boolean> => {
-      const cleanup = AbortSignal.any([childSignal, window]);
+      const cleanup = AbortSignal.any([signal, window]);
       if (cleanup.aborted || !server?.alive() || !sessionID) return false;
       let stop!: () => void;
       const expired = new Promise<false>((resolve) => { stop = () => resolve(false); });
@@ -441,10 +433,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
     let retiring = false;
-    let checkpointStarted = false;
     let closingChild: Promise<unknown> | undefined;
     const closeChild = (child: OpenCodeServer) => closingChild ??= (async () => {
-      child.kill();
+      if (!signal.aborted) child.kill();
       await Promise.race([child.exited, sleep(5_000)]);
     })();
     const finish = (current: ActiveTurn, outcome: Outcome) => {
@@ -458,7 +449,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       if (current.phase.kind === "ended") return Promise.resolve();
       const child = server;
       const id = sessionID;
-      if (!child || !id || childSignal.aborted || !child.alive()) {
+      if (!child || !id || signal.aborted || !child.alive()) {
         finish(current, outcome);
         return Promise.resolve();
       }
@@ -469,21 +460,17 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       const phase: Extract<TurnPhase, { kind: "aborting" }> = { kind: "aborting", accepted, idle: false, confirm, done: Promise.resolve() };
       current.phase = phase;
       const left = ctx.deadline === undefined ? ms : Math.min(ms, Math.max(0, ctx.deadline - Date.now()));
-      const window = AbortSignal.any([childSignal, AbortSignal.timeout(left)]);
-      checkpointStarted = true;
+      const window = AbortSignal.any([signal, AbortSignal.timeout(left)]);
       const saved = checkpoint(window);
       phase.done = (async () => {
-        // A local halt already chose to close this drive. Preserve that path's mirror and kill without an abort POST.
-        if (!signal.aborted) {
-          const response = await child.request("POST", `/session/${id}/abort`, undefined, window).catch(() => undefined);
-          if (response && response.status < 300) await Promise.race([idle, child.exited, wait(left, undefined, { signal: window }).catch(() => {})]);
-        }
+        const response = await child.request("POST", `/session/${id}/abort`, undefined, window).catch(() => undefined);
+        if (response && response.status < 300) await Promise.race([idle, child.exited, wait(left, undefined, { signal: window }).catch(() => {})]);
         const beforeAbort = await saved;
-        // Idle can follow the final assistant update. Read that tail before returning to the caller.
-        const confirmed = phase.idle && child.alive() && !childSignal.aborted;
-        if (confirmed) current.abortMirrored = await checkpoint(window.aborted ? AbortSignal.timeout(INTERRUPT_MS) : window);
-        const mirrored = beforeAbort && (!confirmed || current.abortMirrored);
-        if (child.alive() && !childSignal.aborted && !phase.idle) {
+        // Read updates written during the abort wait, including when idle was never confirmed.
+        const reachable = child.alive() && !signal.aborted;
+        if (reachable) current.abortMirrored = await checkpoint(window.aborted ? AbortSignal.timeout(INTERRUPT_MS) : window);
+        const mirrored = beforeAbort && (!reachable || current.abortMirrored);
+        if (child.alive() && !signal.aborted && !phase.idle) {
           retiring = true;
           await closeChild(child);
         }
@@ -609,7 +596,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         args: options.command.args,
         cwd: driveDir,
         password,
-        signal: childSignal,
+        signal,
         log,
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
@@ -801,7 +788,6 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const id = messageId(submission);
         // A stop that landed after the prompt was placed: it is never sent, and no mark says it was (the settle carries it).
         if (signal.aborted) throw signal.reason;
-        signal.removeEventListener("abort", stopStartup);
         // The id it is sent under, in the log first: a recovery knows whether OpenCode recorded it, and a settle that it was
         // sent (its send mark, sentSubmissions): a crash between the two reads "marked, maybe sent", never sent twice.
         // A recovery's send carries placed prompts' words (`covers`): marked with it, so no settle, and no later recovery
@@ -905,8 +891,6 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
     } finally {
       control?.(undefined);
-      signal.removeEventListener("abort", stopStartup);
-      if (!checkpointStarted && ctx.signal.aborted && !childSignal.aborted) await checkpoint(AbortSignal.timeout(INTERRUPT_MS));
       stopped.abort(new Error("the drive ended"));
       if (server) await closeChild(server);
       // The host's tool calls still running settle before the drive ends, as codex's do: the next drive reads their real
