@@ -359,7 +359,7 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
-    unknown?: "booking_unread";
+    unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
     tokens?: {
