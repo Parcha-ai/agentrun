@@ -1514,6 +1514,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let admissionsPending = 0;
   let admissionsDrained: (() => void) | undefined;
   let admissionClosed: Error | undefined;
+  let modelBooking: ModelBooking | undefined;
   /** Of those, the ones whose booking has begun (the request answered or ended, its runner.turn on its way to the
    *  store), and who waits for none: a booking under way is waited for past CLOSE_MS (bookingsSettled), so a busy store
    *  never lets the end, or an answer's cost, go ahead of it. */
@@ -2945,6 +2946,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The rule before a side effect for every paid model request, on the path every adapter's requests take: the
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
         // makes that record and everything before it durable first (each send, a retry's included).
+        const startedRequests = new Set<number>();
         const booking = await modelPortFor(writer, {
           key: spec.session.key,
           label: spec.session.label,
@@ -2976,6 +2978,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
               await cliRecord?.flushSaid().catch(() => undefined);
+              if (admissionClosed) return;
               // A pi run's answers are its own entries, so a request that leaves is marked on the root before it does: one
               // with no answer by the time the run settles (a stop or cancel cut it mid-answer) was cut, and a cut request's
               // cost is unknown, never the $0 an unmarked one reads (timeline REQUEST_STARTED). The other harnesses' requests
@@ -2984,26 +2987,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (spec.record !== "loop" && event.host === undefined && event.label === spec.session.label && harness && gate && !gate.sealed) {
                 const on = harness;
                 const conversation = root ?? (await on.root(context));
+                if (admissionClosed) return;
                 await on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_STARTED, data: {} as unknown as JsonValue }), context);
+                startedRequests.add(event.turn);
               }
               await deps.flush();
-              // Refresh the cap's other sessions before the kernel's final stop check, while this request can still be
-              // withdrawn without a send.
-              if (!admissionClosed) {
-                try {
-                  capNote.restUsd = await restOf();
-                } catch (error) {
-                  capNote.restUsd = null;
-                  console.warn(`[runner] the run's other sessions' spend was not read; no wrap-up until it is: ${said(error)}`);
-                }
-              }
             }
+            const started = event.type === "request_end" && startedRequests.delete(event.turn);
             // Its end, when the request did not answer at a price: the stream ended with no answer or none priced (a stop cut
             // it), which reads cut and unknown once the run's answer entries are counted; or it never left (a stop landed as it was marked), which withdraws the mark (`unsent`), at no cost.
             if (event.type === "request_end" && event.ended && (event.ended.end !== "answered" || event.ended.usd === null) && spec.record !== "loop" && event.host === undefined && event.label === spec.session.label && harness && gate && !gate.sealed) {
               const on = harness;
               const conversation = root ?? (await on.root(context));
               const unsent = event.ended.end === "nothing" && event.ended.label === "never_left";
+              if (unsent && !started) return;
               // One on a free model (`free`: booked a known $0) is no cost unknown: its mark says so, and the usage row counts
               // it at $0, never cut.
               // One cut with no answer and booked at its hold (bookCut's CUT_AT_HOLD) is that figure, the most it can have
@@ -3019,12 +3016,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           },
           stopped: () => admissionClosed,
-          onRequestReady: (turn) => {
-            unbooked += 1;
-            openTurns.add(turn);
-          },
+          deferRequestReady: true,
         });
         bookingNow = booking;
+        modelBooking = booking;
         // A paid request an earlier claim admitted and never saw answered (its runner lost while the request was out): the
         // provider may have billed it, so it is booked once, as cut, at its hold and bound, and told as any answered request
         // is, before this claim sends anything (the harness runner's bookCut, main's cut booking).
@@ -3302,16 +3297,36 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // The request holds its note until it ends. A refusal or a dropped note gives it back.
               taken = (request as { noted?: boolean }).noted === true && carried?.turn === undefined ? carried : undefined;
               ticket = await port.beforeRequest(request);
+              if (taken && carried === taken) {
+                if (ticket && !(ticket as { noteDropped?: true }).noteDropped) taken.turn = ticket.turn;
+                else carried = undefined;
+              }
+              // Refresh the wrap-up's reading outside serialized admission, before the last check and registration.
+              if (!request.side && request.host === undefined) {
+                const figures = figuresOf(request.model, request);
+                if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort });
+              }
+              try {
+                capNote.restUsd = await restOf();
+              } catch (error) {
+                capNote.restUsd = null;
+                console.warn(`[runner] the run's other sessions' spend was not read; no wrap-up until it is: ${said(error)}`);
+              }
+              if (admissionClosed) {
+                if (ticket) await booking.withdrawRequest(ticket.turn);
+                throw admissionClosed;
+              }
+              unbooked += 1;
+              if (ticket) {
+                booking.requestReady(ticket.turn);
+                openTurns.add(ticket.turn);
+              }
             } catch (error) {
               if (taken && carried === taken) carried = undefined;
               throw error;
             } finally {
               admissionsPending -= 1;
               if (admissionsPending === 0) admissionsDrained?.();
-            }
-            if (taken && carried === taken) {
-              if (ticket && !(ticket as { noteDropped?: true }).noteDropped) taken.turn = ticket.turn;
-              else carried = undefined;
             }
             // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
             // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
@@ -3345,11 +3360,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 markOnce("loop.tool.result", resultAt);
                 resultAt = undefined;
               }
-            }
-            // The main model's request as the cap prices it: what the run keeps back to answer is priced on it (wrapUp).
-            if (!(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) {
-              const figures = figuresOf(request.model, request);
-              if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort });
             }
             return ticket;
           },
@@ -5285,8 +5295,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   }
 
   /** After admission closes, let pending requests withdraw their durable records while the journal is still writable. */
-  async function admissionsSettled(): Promise<boolean> {
-    if (admissionsPending === 0) return true;
+  async function admissionsSettled(): Promise<void> {
+    if (admissionsPending === 0) return;
     specNow?.endWaitForAdmissions?.();
     const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
     let timer: NodeJS.Timeout | undefined;
@@ -5300,7 +5310,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       clearTimeout(timer);
     }
     if (admissionsPending > 0) console.warn(`[runner] model request admission did not settle within the booking bound (${boundMs / 1000} s)`);
-    return admissionsPending === 0;
+  }
+
+  async function withdrawAdmissions(): Promise<boolean> {
+    if (!modelBooking) return true;
+    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        modelBooking.withdrawPending(),
+        new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs))),
+      ]);
+    } catch (error) {
+      console.warn(`[runner] an unsent model request could not be withdrawn at the run's end: ${said(error)}`);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** The run's end, before it reads the run's cost: every model request of the session still out beside the last answer
@@ -5412,7 +5438,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
     await endSiblingsSettled();
-    const [, admissionsComplete] = await Promise.all([bookingsSettled(), admissionsSettled()]);
+    await Promise.all([bookingsSettled(), admissionsSettled()]);
+    const admissionsComplete = await withdrawAdmissions();
     await cutAtEnd(on);
     let projectCheckpoint: ProjectCheckpoint | undefined;
     if (specNow?.projectCheckpoint) {
