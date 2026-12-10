@@ -170,6 +170,50 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
 });
 
+test("the fake disk enumerates its keys once per listing index generation", async (t) => {
+  const disk = new FakeArchilDisk();
+  disk.files.set("desk/a.txt", Buffer.from("a"));
+  disk.files.set("desk/c.txt", Buffer.from("c"));
+  disk.links.set("desk/link", "a.txt");
+  disk.dirs.add("desk/parts");
+  const scans = t.mock.method(disk.files, "keys");
+  const list = async (prefix) => {
+    let token;
+    const keys = [];
+    do {
+      const page = await disk.listPage(prefix, { token });
+      keys.push(...page.objects.map(({ key }) => key), ...page.commonPrefixes);
+      token = page.next;
+    } while (token !== undefined);
+    return keys;
+  };
+  assert.deepEqual(await list("desk/"), ["desk/a.txt", "desk/c.txt", "desk/link", "desk/parts/"]);
+  assert.deepEqual(await list("other/"), []);
+  assert.equal(scans.mock.callCount(), 1, "one key enumeration across pages and prefixes");
+
+  disk.files.set("desk/a.txt", Buffer.from("edited"));
+  const page = await disk.listPage("desk/");
+  assert.equal(page.objects[0].size, 6);
+  assert.equal(scans.mock.callCount(), 1, "replacing file contents keeps the key index");
+
+  const changes = [
+    [() => disk.files.set("desk/b.txt", Buffer.from("b")), ["desk/a.txt", "desk/b.txt", "desk/c.txt", "desk/link", "desk/parts/"]],
+    [() => disk.files.delete("desk/c.txt"), ["desk/a.txt", "desk/b.txt", "desk/link", "desk/parts/"]],
+    [() => disk.dirs.add("desk/new"), ["desk/a.txt", "desk/b.txt", "desk/link", "desk/new/", "desk/parts/"]],
+    [() => disk.dirs.delete("desk/parts"), ["desk/a.txt", "desk/b.txt", "desk/link", "desk/new/"]],
+    [() => disk.links.set("desk/alias", "a.txt"), ["desk/a.txt", "desk/alias", "desk/b.txt", "desk/link", "desk/new/"]],
+    [() => disk.links.delete("desk/link"), ["desk/a.txt", "desk/alias", "desk/b.txt", "desk/new/"]],
+    [() => disk.links.clear(), ["desk/a.txt", "desk/b.txt", "desk/new/"]],
+    [() => disk.dirs.clear(), ["desk/a.txt", "desk/b.txt"]],
+    [() => disk.files.clear(), []],
+  ];
+  for (const [i, [change, names]] of changes.entries()) {
+    change();
+    assert.deepEqual(await list("desk/"), names);
+    assert.equal(scans.mock.callCount(), i + 2, "one new enumeration per key change");
+  }
+});
+
 // A disk with more agent files than a list holds (FILE_LIST_CAP, 2,000): desk/ is walked and listed first, so the cut
 // falls on agents/ and desk/AGENTS.md is still listed. One sort over both roots once put agents/ first and cut desk/ away.
 /** `send`'s answer, sent again after the wait it names while the server sheds it because its loop is behind (load-shed.ts,
