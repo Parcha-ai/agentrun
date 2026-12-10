@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { type ComputerOwner, type ComputerProvider, type ComputerSettingKind, configurationOf, PROVIDERS, type Result, serves } from "@parcha/agentrun-computer";
 import { agentComputerHoldKey as holdKey, agentComputerRecordKey as recordKey, type AgentComputerRecordChange, type Store } from "../store/store.js";
 import { asOwnWords, ownWords } from "./provider-error-words.js";
-import { computerOfDefinition } from "../computer-setting.js";
+import { computerKeptBefore, computerOfDefinition } from "../computer-setting.js";
 
 export { agentComputerHoldKey } from "../store/store.js";
 
@@ -279,11 +279,13 @@ export function agentComputerSize(computer: { readonly cpus?: unknown; readonly 
 
 /** The persistent setting the agent's current revision asks for (its provider, the image of the configuration it
  *  selects, and its size), or undefined when it asks for none (or the agent is archived, or this store has no such
- *  agent). */
-async function wantedSetting(store: Agents, agentId: string): Promise<({ readonly provider: string; readonly image?: string } & AgentComputerSize) | undefined> {
+ *  agent). "unread" where its revision keeps a setting this server does not read (computerKeptBefore: `computer`,
+ *  saved before `computers`): whatever it asked for is not known, so it is never a reason to delete a computer. */
+async function wantedSetting(store: Agents, agentId: string): Promise<({ readonly provider: string; readonly image?: string } & AgentComputerSize) | "unread" | undefined> {
   const agent = await store.agents.get(agentId);
   if (!agent || agent.archivedAt != null || agent.currentRevision === null) return undefined;
   const body = (await store.agents.revision(agent.currentRevision))?.body as { computers?: unknown } | undefined;
+  if (computerKeptBefore(body) !== undefined) return "unread";
   // The run's computer (computer-setting.ts computerOfList): a browser beside a shell is the run's browser tool, kept by none.
   const computer = body ? (computerOfDefinition(body) as { kind?: string; provider?: string; image?: string; persistent?: boolean; cpus?: number; memory_mb?: number } | undefined) : undefined;
   if (computer?.persistent !== true || typeof computer.provider !== "string" || typeof computer.kind !== "string" || computer.kind === "none") return undefined;
@@ -292,9 +294,10 @@ async function wantedSetting(store: Agents, agentId: string): Promise<({ readonl
 }
 
 /** Whether the agent still has a use for `computer` (its provider, image and size): it is here, not archived, and its
- *  current setting is persistent on that provider and image, at that size. */
+ *  current setting is persistent on that provider and image, at that size, or is one this server does not read. */
 export async function wantsComputer(store: Agents, agentId: string, computer: Pick<AgentComputerRecord, "provider" | "image" | "cpus" | "memory_mb">): Promise<boolean> {
   const wanted = await wantedSetting(store, agentId);
+  if (wanted === "unread") return true;
   return wanted !== undefined && wanted.provider === computer.provider && wanted.image === computer.image && wanted.cpus === computer.cpus && wanted.memory_mb === computer.memory_mb;
 }
 
@@ -321,9 +324,11 @@ export function ownerGoneOf(store: Agents & Holding & Runs, serverId: string, pr
   };
 }
 
-/** Whether the agent still has a use for a computer of `provider`: it is here, not archived, and persistent there. */
+/** Whether the agent still has a use for a computer of `provider`: it is here, not archived, and persistent there, or
+ *  its setting is one this server does not read. */
 export async function wantsOn(store: Agents, agentId: string, provider: string): Promise<boolean> {
-  return (await wantedSetting(store, agentId))?.provider === provider;
+  const wanted = await wantedSetting(store, agentId);
+  return wanted === "unread" || wanted?.provider === provider;
 }
 
 /**

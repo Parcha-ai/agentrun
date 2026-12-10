@@ -21,7 +21,7 @@ import {
 } from "./store/index.js";
 import { canonicalToolSettings, settingsIssues, type ToolSettingsMap } from "./tool-plane.js";
 import { settingOfDefinition } from "./computer-setting.js";
-import { type DefinitionBody, type Json, skillIssues, skillNames } from "./validate.js";
+import { browserBesideIssues, type DefinitionBody, type Json, skillIssues, skillNames } from "./validate.js";
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -321,6 +321,12 @@ export async function commitAgent(
     if (tries > 1) entry = held((await getAgent(store, agent.id)) ?? entry);
     // A template applied onto the agent (apply with agent_id) keeps its package on the revision it writes, as a create does.
     const made = editOn(entry, definition, skills, note, fromPackage);
+    // Tool settings given with the computers an edit keeps (it names none): the validator saw only the definition, so the
+    // browser beside a kept shell and a tool_settings.browser naming its provider or a deny are checked together here.
+    if (definition.computers === undefined && definition.tool_settings !== undefined) {
+      const beside = browserBesideIssues((made.body as { computers?: unknown }).computers, definition.tool_settings, "definition.computers");
+      if (beside.length) throw invalid(beside);
+    }
     const edit = template ? { ...made, package: template } : made;
     const revision = stamped(edit, await check?.(edit, entry.revision));
     const base = entry.revision?.id ?? null;

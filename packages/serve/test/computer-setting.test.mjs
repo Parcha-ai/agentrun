@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { browserBeside, computerIssues, computerKeptBefore, computerOfPlace, computersIssues, placeOfComputer, settingConflict, settingOfDefinition, withBrowserPick } from "../dist/computer-setting.js";
 import { definitionIssues } from "../dist/validate.js";
 import { bodyOf } from "../dist/store/agent-body.js";
+import { wantsComputer, wantsOn } from "../dist/workspace/agent-computer.js";
 import { agent, serve } from "./support.mjs";
 
 test("the setting and its place map one to one where a place can say it; a desktop, phone or browser reads runner", () => {
@@ -304,4 +305,27 @@ test("a revise naming only place replaces the computers the old one said; only c
   assert.equal(two.status, 422, JSON.stringify(two.body));
   assert.deepEqual(two.body.error.fields.map((f) => [f.field, f.message]), [["definition.place", "computers and place say two settings: give one (place is the run's computer's v2 view)"]]);
   assert.deepEqual((await api("GET", "/agents/swap")).body.definition.computers, [{ kind: "sandbox", provider: "docker" }]);
+});
+
+test("an edit naming tool_settings and not computers is checked with the computers it keeps: a browser provider beside a kept browser entry is 422, nothing written", async (t) => {
+  const { api } = await serve(t);
+  const both = [{ kind: "sandbox", provider: "docker" }, { kind: "browser", provider: "kernel" }];
+  assert.equal((await api("POST", "/agents", agent("both", { computers: both }))).status, 201);
+  const before = (await api("GET", "/agents/both")).body.revision;
+  const edit = await api("PUT", "/agents/both/definition", { definition: { instructions: "Answer again.", tool_settings: { browser: { provider: "browserbase" } } } });
+  assert.equal(edit.status, 422, JSON.stringify(edit.body));
+  assert.deepEqual(edit.body.error.fields.map((one) => one.field), ["definition.computers[1].provider"]);
+  assert.equal((await api("GET", "/agents/both")).body.revision, before, "nothing written");
+  const fine = await api("PUT", "/agents/both/definition", { definition: { instructions: "Answer again.", tool_settings: { bash: { permission: "ask" } } } });
+  assert.equal(fine.status, 200, JSON.stringify(fine.body));
+  assert.deepEqual(fine.body.definition.computers, both, "the kept computers, carried");
+});
+
+test("the janitor never reads a revision kept with computer as wanting no computer: its persistent machine is kept", async (t) => {
+  const { store } = await serve(t);
+  await store.agents.create({ id: "desk", name: "desk" }, { id: "desk-1", kind: "agentic", body: { instructions: "Answer.", skills: {}, tools: [], computer: { kind: "desktop", provider: "orgo", persistent: true }, place: { mode: "runner" } } });
+  await store.agents.create({ id: "plain", name: "plain" }, { id: "plain-1", kind: "agentic", body: { instructions: "Answer.", skills: {}, tools: [], computers: [{ kind: "sandbox", provider: "docker" }], place: { mode: "sandbox", box: "docker" } } });
+  assert.equal(await wantsOn(store, "desk", "orgo"), true, "unread: kept");
+  assert.equal(await wantsComputer(store, "desk", { provider: "orgo" }), true, "unread: kept");
+  assert.equal(await wantsOn(store, "plain", "docker"), false, "a setting read as not persistent wants none");
 });

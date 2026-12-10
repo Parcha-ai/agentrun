@@ -61,7 +61,7 @@ import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage,
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
 import { epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
-import { computerOfDefinition, computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
+import { computerKeptBefore, computerOfDefinition, computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
@@ -2196,6 +2196,11 @@ export async function computerForClaim(
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
+  // A run accepted before this server read `computers` whose revision keeps only `computer` (computerKeptBefore): its
+  // start was not refused, and its setting is not read here, so a claim would start it on its place alone, without its
+  // image, GPUs, size or needs (or with no computer for a desktop or a phone). Refused before anything is rented.
+  const unread = launch.computer || !launch.revisionId ? undefined : computerKeptBefore((await store.agents.revision(launch.revisionId))?.body);
+  if (unread) throw unavailable(unread);
   const setting = await settingOf(launch, store);
   // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
   // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).

@@ -85,8 +85,9 @@ export const skillNames = (files: Iterable<string>): string[] => [...files].filt
 /** What is wrong with a browser `computers` names beside its shell, the run's browser tool (computer-setting.ts
  *  browserBeside), with the agent's `toolSettings`: its provider is one the tool plane picks from (tool-plane.ts
  *  PROVIDERS.browser), and the entry is the one place that says the browser's provider and that the agent has one, so
- *  tool_settings.browser naming a provider, or a deny, beside it is two settings. */
-function browserBesideIssues(computers: unknown, toolSettings: unknown, field: string): InputIssue[] {
+ *  tool_settings.browser naming a provider, or a deny, beside it is two settings. An edit that names tool_settings and not
+ *  computers is checked again with the computers it keeps (agents-store.ts editAgent). */
+export function browserBesideIssues(computers: unknown, toolSettings: unknown, field: string): InputIssue[] {
   if (!Array.isArray(computers) || computersIssues(computers, field).length) return [];
   const index = computers.findIndex((one) => (one as { kind: string }).kind === "browser");
   if (index < 0 || computers.length < 2) return [];
