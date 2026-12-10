@@ -97,6 +97,19 @@ test("the step's cost facts tell the run's booking apart only while its newest r
   assert.equal(stepCostOf(ended, submissions).apart, undefined);
 });
 
+test("a CLI run's booked requests are told apart as any run's; a CLI's model work with no request booked is not", () => {
+  // A CLI harness's record (its model's message), its compile turn's input at entry 10, its requests booked by its proxy.
+  const submissions = [{ type: "input", requestId: "learn-reflect-run-1:compile-1", entry: 10 }];
+  const said = { id: 5, conversationId: 1, kind: "agentrun.message", data: { role: "model", text: "ok" } };
+  const entries = [request(1, 1), booked(2, 1, 1), request(3, 2), said, { id: 10, conversationId: 1, kind: "pi.user", model: [] }, request(11, 3), booked(12, 3, COMPILE)];
+  assert.deepEqual(stepCostOf(entries, submissions).apart, { job: null, jobOpen: 1, turn: COMPILE, turnOpen: 0 });
+  // Its job's request books during the turn: the job is known from the journal.
+  assert.ok(near(stepCostOf([...entries, booked(13, 2, JOB - 1)], submissions).apart?.job, JOB));
+  // Model work with no request booked at all: no side can be told, and the run's cost is unknown.
+  const unbooked = [said, { id: 10, conversationId: 1, kind: "pi.user", model: [] }];
+  assert.deepEqual(stepCostOf(unbooked, submissions), { costUsd: null, open: 0 });
+});
+
 test("a job whose request is still out past the step's wait keeps the compile turn's own figure and is kept `job_pending`; the run's ledger settles the job at the end that knows the run's cost", async () => {
   const { run } = hookWith({ before: OUT, after: [{ learns: true, costUsd: null, open: 1, apart: { job: null, jobOpen: 1, turn: COMPILE, turnOpen: 0 } }] });
   const proposal = await run();

@@ -62,7 +62,7 @@ import { inLogOrder, isCliRecord, runEntries, runTimeline, withoutFeedbackRounds
 import { reflectRanges } from "./end-of-run.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -131,13 +131,15 @@ async function judgedProblems(deps: Pick<LearningEndDeps, "store" | "data" | "ju
  *  the job's and the compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it
  *  ends. `open`: its requests still out (admitted, not booked yet), an unknown cost the step waits on, as it may still
  *  land. `apart`: while the round's compile turn is open (its end not written yet), the booking told apart at the turn's
- *  first entry (end-of-run.ts reflectRanges, metrics.ts runCostApart); none for a CLI's model work no booking read, of
- *  which no side can be told. */
+ *  first entry (end-of-run.ts reflectRanges, metrics.ts runCostApart); none for a CLI's model work that booked no model
+ *  request at all (runCostOf's `unbooked` rule: its requests went past its model proxy), of which no side can be told. A
+ *  CLI run whose requests are booked is told apart as any run is. */
 export function stepCostOf(entries: readonly EntryLike[], submissions: Parameters<typeof reflectRanges>[0]): { costUsd: number | null; open: number; apart?: CostApart } {
   const unbooked = isCliRecord(entries) && cliModelWorked(entries);
   const booked = runCostOf(entries, { unbooked });
   const newest = reflectRanges(submissions, entries).at(-1);
-  const apart = newest && newest.until === undefined && !unbooked ? runCostApart(entries, newest.from) : undefined;
+  const unread = unbooked && bookedSpend(entries, "model").requests === 0;
+  const apart = newest && newest.until === undefined && !unread ? runCostApart(entries, newest.from) : undefined;
   return { costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries), ...(apart ? { apart } : {}) };
 }
 
