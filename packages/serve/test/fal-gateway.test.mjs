@@ -609,3 +609,36 @@ test("a caller passing models as anything but a list of ids gets a refusal, neve
     assert.equal(gw.calls.length, 0, "nothing sent");
   }
 });
+
+// only_listed (an agent's own, tool_settings.fal.only_listed): its fal tool makes jobs on its listed models alone, on
+// the gateway too, where a model it does not list would otherwise be looked up in fal's catalog and made. A package that
+// promises one cheap model (a starter held to FLUX.1 schnell) keeps that promise on a hosted server.
+test("gateway, only_listed: a model the agent does not list is refused unsent, fal's catalog never asked, nothing booked; a listed one still makes its job", async () => {
+  const env = { AGENT_MODEL_BASE_URL: BASE, AGENT_FAL_PRICES: JSON.stringify({ [MODEL]: 0.003, "fal-ai/flux/dev": 0.025 }) };
+  layGatewayRunKey(env, { origin: BASE, key: () => KEY });
+  const bound = (settings) => falToolOf({ env, toolSettings: { fal: settings } }, () => work().ws, async () => png().guard);
+  const callWith = async (tool, args) => {
+    const gw = gateway(completes());
+    const book = ledger();
+    const was = globalThis.fetch;
+    globalThis.fetch = gw.fetch;
+    try {
+      const out = await bookedIn({ call: "call-1", paid: book.paid }, () => tool.execute(args, undefined, {}));
+      return { answer: out.details, book, gw };
+    } finally {
+      globalThis.fetch = was;
+    }
+  };
+  const strict = bound({ models: ["fal-ai/flux/dev"], only_listed: true });
+  for (const args of [{ model: MODEL, input: { prompt: "a zebra" } }, { model: MODEL, request_id: REQ }]) {
+    const { answer, book, gw } = await callWith(strict, args);
+    assert.equal(answer.ok, false, JSON.stringify(answer));
+    assert.equal(answer.refused, `refused: ${MODEL} is not one of this agent's fal models: fal-ai/flux/dev. Nothing was sent.`);
+    assert.equal(gw.calls.length, 0, "nothing sent, the catalog never asked");
+    assert.equal(book.admits.length, 0, "nothing booked");
+  }
+  assert.match(strict.description, /only these models/);
+  const listed = await callWith(bound({ models: [MODEL], only_listed: true }), { model: MODEL, input: { prompt: "a zebra" } });
+  assert.equal(listed.answer.ok, true, JSON.stringify(listed.answer));
+  assert.equal(listed.book.admits.length, 1);
+});
