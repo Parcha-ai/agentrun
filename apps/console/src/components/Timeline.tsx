@@ -200,8 +200,9 @@ type SavedPreview = { path: string; kind: "image" | "video" | "audio"; src: stri
 /** How the step's saved file at `path` previews: none unless it is one of the run's `files` and the page hands its route
  *  (`fileUrl`; a share's run hands none, so nothing loads there). An image, a video or a sound draws from the route; any
  *  other file is opened in the run's viewer (`onOpen`), so a page runs in its frame there and never in the timeline. */
-function savedPreview(path: string, files: readonly RunFile[] | undefined, fileUrl: ((path: string) => string | undefined) | undefined, onOpen: ((file: RunFile) => void) | undefined): SavedPreview | undefined {
-  const file = fileUrl && files?.find((f) => f.path === path);
+function savedPreview(saved: string, files: readonly RunFile[] | undefined, fileUrl: ((path: string) => string | undefined) | undefined, onOpen: ((file: RunFile) => void) | undefined): SavedPreview | undefined {
+  const path = workspacePath(saved);
+  const file = path !== undefined && fileUrl ? files?.find((f) => f.path === path) : undefined;
   if (!file) return undefined;
   const kind = embedKind(path);
   if (kind === "image" || kind === "video" || kind === "audio") {
@@ -209,6 +210,19 @@ function savedPreview(path: string, files: readonly RunFile[] | undefined, fileU
     return src === undefined ? undefined : { path, kind, src };
   }
   return onOpen ? { path, kind: "open", open: () => onOpen(file) } : undefined;
+}
+
+/** A saved path in the form the run's file list uses (`./out/chart.png` and `out/./chart.png` are `out/chart.png`), or
+ *  undefined for one that is not inside the workspace: a path from the root, a URL, a backslash, or a `..` above it. */
+function workspacePath(saved: string): string | undefined {
+  if (saved.startsWith("/") || saved.includes("\\") || /^[a-z][a-z\d+.-]*:/i.test(saved)) return undefined;
+  const names: string[] = [];
+  for (const name of saved.split("/")) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") { if (!names.length) return undefined; names.pop(); continue; }
+    names.push(name);
+  }
+  return names.length ? names.join("/") : undefined;
 }
 
 /** A step's saved file under its line: its path, and the file drawn small (an image held to a thumbnail's height, a

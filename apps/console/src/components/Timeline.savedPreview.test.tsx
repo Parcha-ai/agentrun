@@ -77,3 +77,23 @@ describe("Timeline, a saved file's preview", () => {
     expect(host.textContent).toContain("saved out/chart.png");
   });
 });
+
+// Catches a step that saved `./out/chart.png` (listed as `out/chart.png`) drawing no preview, and a path outside the
+// workspace that shares the listed file's name drawing it.
+describe("Timeline, a saved path in another spelling", () => {
+  it("previews a file saved as ./out/chart.png or out/./chart.png from its listed path", () => {
+    for (const spelled of ["./out/chart.png", "out/./chart.png", "out//chart.png", "out/tmp/../chart.png"]) {
+      const host = draw(spelled, { files: [file("out/chart.png")], fileUrl: url, onOpen: () => {} });
+      expect(host.querySelector("img")?.getAttribute("src")).toBe("/v2/runs/r1/files/out/chart.png");
+      act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+    }
+  });
+  it("previews nothing for a path outside the workspace that names a listed file", () => {
+    for (const spelled of ["../out/chart.png", "/out/chart.png", "https://cdn.example/out/chart.png", "out\\chart.png"]) {
+      const host = draw(spelled, { files: [file("out/chart.png")], fileUrl: url, onOpen: () => {} });
+      expect(host.querySelector('[data-testid="saved-preview"]')).toBeNull();
+      expect(host.querySelector("img")).toBeNull();
+      act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+    }
+  });
+});
