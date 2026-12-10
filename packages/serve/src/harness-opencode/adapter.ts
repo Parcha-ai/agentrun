@@ -15,7 +15,7 @@ import type { AdapterEvent, AdapterSession, AgentAdapter, GateCall, HostTool, Se
 import { abortedOutcome, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
-import { openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { ConfineChild } from "./host/server.js";
 import { verifyOpenCode } from "./verify.js";
@@ -24,9 +24,6 @@ import { learnedFront } from "../learn/workflow-draft.js";
 /** A name OpenCode keeps whole for an MCP tool (it turns anything else into `_`), short enough that `hands_<name>` is a
  *  function name the Responses API takes (at most 64). */
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_-]{1,${64 - TOOL_PREFIX.length}}$`);
-
-/** How long a stop waits for OpenCode to end the turn itself before the drive is halted. */
-const INTERRUPT_MS = 3_000;
 
 /** `opencode serve` on this machine only, on a port of its choosing (its listening line says which). */
 const SERVE_ARGS = ["serve", "--hostname", "127.0.0.1", "--port", "0"]; // key-gate: loopback-rule opencode serve listens on 127.0.0.1 only, on a port of its choosing
@@ -226,11 +223,12 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           // The turn's answer cut at the model's output limit, as its end in the records says: told on its turn_end.
           let cut: { stopReason: "length"; outputTokens?: number } | undefined;
           try {
-            await harness.drive(current);
+            const driveEnd = await harness.drive(current);
             const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: unknown; outputTokens?: unknown } | undefined;
             if (ended?.stopReason === "length") cut = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}) };
             // A turn its interrupt stopped has no end in the records (it stays open): interrupted.
-            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted || driveEnd === "interrupted" ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            if (driveEnd === "interrupted" && holdsTurn(current.state())) state = "open_turn";
           } catch (error) {
             // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why.
             outcome = current.signal.aborted

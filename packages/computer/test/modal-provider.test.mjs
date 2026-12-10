@@ -13,7 +13,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { AttachHub, checkLifetime, computerNameFor, kindRefusals, MemoryMachineTokens, mountsOf, recordedMount, sweep } from "../dist/index.js";
+import { AttachHub, checkLifetime, computerNameFor, kindRefusals, MemoryMachineTokens, mountsOf, recordedMount, runLabels, sweep } from "../dist/index.js";
 import { fakeObjects } from "./fake-archil.mjs";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -580,14 +580,16 @@ test("Modal's 512 bytes of tags: qa36's Archil computer and one of the longest a
 	assert.deepEqual(rec.calls, [], "no SDK call");
 });
 
-test("a hosted Modal computer with the server's labels (an Archil mount for the longest agent id, a network list, a run and its epoch, the deadlines) is made: its tags go to Modal packed within 10 tags and 512 bytes, and read back exactly", async () => {
+test("Modal's packed tags fit a UUIDv7 run, its server and start, and an Archil mount for a long agent id", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 7) });
 	const { unpackLabels } = await import("../dist/hosted/values.js");
 	const agent = "a".repeat(128);
+	const scope = runLabels(RUN, 1, "a1d0b93e8b73", Date.UTC(2026, 11, 7));
 	const spec = {
 		...SPEC,
 		image: BOX_IMAGE,
 		network: { allow: ["api.anthropic.com", "registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "github.com"] },
-		labels: { "agentrun.run": RUN, "agentrun.epoch": "1" },
+		labels: scope,
 		mount: { ...MOUNT, folder: `agents/${agent}/runs/${RUN}/work` },
 	};
 	const { provider, rec } = setup();
@@ -600,10 +602,11 @@ test("a hosted Modal computer with the server's labels (an Archil mount for the 
 	const labels = unpackLabels(tags);
 	assert.ok(labels !== undefined, "the tags hold a packed map");
 	assert.ok(Object.entries(labels).reduce((sum, [key, value]) => sum + key.length + value.length, 0) > 512, "as given, the labels pass Modal's 512 bytes");
-	assert.equal(labels["agentrun.run"], RUN);
+	for (const [key, value] of Object.entries(scope)) assert.equal(labels[key], value);
 	assert.match(labels["agentrun.computer.network"], /^allow:.*registry\.npmjs\.org/);
 	assert.equal(recordedMount(labels).folder, spec.mount.folder);
 	noToken(tags, "the tags");
+	t.diagnostic(`packed scope: ${Object.keys(tags).length} tags, ${bytesOf(tags)} bytes`);
 });
 
 test("a sandbox made before Modal's tags were packed, its labels as tags, is still the adapter's: list finds it by a label and by its name, attach by its id reads it, a reap by its run's label ends it, and a create of its name finds it and makes none", async () => {

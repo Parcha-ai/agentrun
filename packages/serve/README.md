@@ -2968,6 +2968,16 @@ them. None of them goes around the run's tool settings:
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
   none. Unset or `off` (the default) runs scripts in the run's process, as before.
+  The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
+  run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under
+  `agentrun-jail` with no environment, no socket but one AF_UNIX pair, and Landlock to the host alone. With the setting
+  required, a session on a code-mode model opens only when the wrapper and the jail are there, and when the run user
+  can't change Codex, the wrapper, the host or the jail (none its own or writable by it, nor any folder or link on the
+  way to them, walked link by link; the jail and the host then run by the real paths checked, not their names). A
+  Codex the run user could change runs no code-mode model: each such session is refused before Codex starts. Its
+  classic models still run (Codex runs as the run user, so a swapped one runs nothing the run user can't already). A run
+  that shares the server's uid runs code-mode models only from a root-owned install, baked into the image, not the
+  first-use install under the data. With Codex out of reach, a classic model's session still opens. With it off, the host runs as Codex starts it, and the run logs that once.
 
 A paid call made through `tools_call` or a script is held at its price before it is sent and settled once, as a direct
 call is, so the cap holds it. A run with a desktop or a phone has this same `codemode`, its computer's tools among
@@ -4305,8 +4315,10 @@ route with no token. Its view carries that address as `hook_url`, at the server'
 with, so a sender uses any of its libraries: `webhook-id` (1 to 255 printable ASCII characters, no space), `webhook-timestamp` (Unix seconds, within 5 minutes of this
 server's clock either way) and `webhook-signature: v1,<base64 HMAC-SHA256 of "{id}.{timestamp}.{body}">` under the
 secret's bytes (several, space-separated, and any one may match). The signature is checked on the raw body, as sent and whatever its content type, before
-anything else. A bad signature, a stale timestamp, an unknown trigger, one that is off and one that is not a webhook's all
-answer the same `401`, so no trigger id can be found by asking; a body past 256 KiB is `413`.
+anything else. A bad signature, a stale timestamp, an unknown trigger, one that is off signed by any secret but its own, and
+one that is not a webhook's all answer the same `401`, so no trigger id can be found by asking; a body past 256 KiB is `413`.
+A request signed by the secret of a trigger that is off answers `409 trigger_off`, which says how to turn it on, and fires
+nothing: only a sender that holds the secret learns that the trigger is off.
 
 The secret, `whsec_` and 32 random bytes in base64, is made with the trigger and shown in the `201` once; no `GET`
 shows it. It is kept sealed under `AGENTRUN_SEAL_KEY` in the server's store, with each trigger source's other sealed settings.
@@ -5143,9 +5155,9 @@ serves these routes alone:
     it), and keeps an account it found there, which was never its own.
 
   The names route above is the listing: there is no list or read of a server's address, auth or tools here. The
-  generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at,
-  so by default the token saves no server at an address or with headers of its own. The preview is a `404` on the same
-  terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
+  generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at
+  or the server names a model gateway (below), so by default the token saves no server at an address or with headers of
+  its own. The preview is a `404` on the same terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
   is `403`, as `api_key` is: the owner's session saves a Composio server there either way;
 - a per_run MCP server's save at an origin the operator names: `AGENTRUN_API_ONLY_MCP_ORIGINS`, comma-separated
   http(s) origins (`https://mcp.example.com`), a plain setting. With it, the token's `PUT /settings/mcp-servers/{name}`
@@ -5161,6 +5173,16 @@ serves these routes alone:
   session with API-only off; the start names the servers off the list in one log line (`api_only_mcp_off_list`), never
   their addresses. A server the owner's session saved is not governed by the list, and its runs' `mcp_auth` still
   goes there;
+- an MCP server on the model gateway, when the server names one (`AGENT_MODEL_BASE_URL`): the token's
+  `PUT /settings/mcp-servers/{name}` saves `"auth": {"type": "gateway"}` with its path on the gateway as `url`
+  (`/mcp/<server>`), and the preview lists the same body, whatever `AGENTRUN_API_ONLY_MCP_ORIGINS` lists. Its url can
+  only be a path on the operator's own gateway, which already carries every model request, and it keeps no
+  credential: `auth.headers` only list its tools at the save, and each run calls it with its own model key. A save may
+  declare the server's tools instead (`tools`, each `{name, input_schema, ...}` by its own name): with no
+  `auth.headers` nothing is sent to the gateway and the declared tools are kept as a listing's, except over a server
+  at the same `url` a listing filled, whose listed tools it declares are kept as listed; with headers the listing is
+  kept and a tool it lists that is not declared refuses the save. A server with no gateway refuses such a save, `422`
+  under `url`;
 - a workspace's `per_run` MCP server at any public https origin: `AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1`
   (off by default; `1` or `true` on, `0`, `false` or unset off, any other value stops the start). With it, a
   workspace's token (the `AgentRun-Workspace` header) saves and previews `"auth": {"type": "per_run"}` at an https

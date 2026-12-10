@@ -39,6 +39,7 @@ import { saveOnce } from "./save-once.js";
 import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
 import { metaToolOf } from "./mcp-meta.js";
+import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./learn/secrets.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
@@ -60,7 +61,7 @@ export const ADMIT_WAIT_MS = 60_000;
  *  the meter that prices its other calls (`fal`: fal-price.ts). */
 export type McpPin = Record<string, { url: string; tools: McpTool[]; prices?: Record<string, number>; meter?: FalMeterName }>;
 /** Each granted server's URL now, and its credential's headers when that URL is the pinned one (the claim step's). */
-export type McpCredentials = Record<string, { url: string; headers?: Record<string, string>; /** What every request to it adds to its address's query for this run alone: a per-run Composio server's Composio user and connected account (the run's mcp_auth binding), never stored, held for the scrub as headers are. */ query?: Record<string, string>; /** Why its saved credential did not open: its calls are refused unsent. */ unopened?: string; /** When its credential ends (ms): a token minted for the run's launch (a github_app server's), whose calls past it are refused unsent, in words. */ expires_at?: number }>;
+export type McpCredentials = Record<string, { url: string; /** The address a gateway server (auth `gateway`, its url a path on the model gateway) is called at now: its path on the runner's gateway (mcp-probe.ts gatewayAddress). Set only for one, with `gateway`. */ at?: string; /** A gateway server's entry: its requests go to the model gateway the runner names, as its model requests do (the claim's reach). */ gateway?: true; /** The prefix a gateway server's gateway adds to each tool name it lists: each call sends it before the recorded name (mcp-probe.ts prefixedName). Set only with `gateway`. */ tool_prefix?: string; headers?: Record<string, string>; /** What every request to it adds to its address's query for this run alone: a per-run Composio server's Composio user and connected account (the run's mcp_auth binding), never stored, held for the scrub as headers are. */ query?: Record<string, string>; /** Why its saved credential did not open: its calls are refused unsent. */ unopened?: string; /** When its credential ends (ms): a token minted for the run's launch (a github_app server's), whose calls past it are refused unsent, in words. */ expires_at?: number }>;
 
 /** The servers a save pins from: each one's URL, its tools as it lists them now, its owner's prices, and either its
  *  owner's toolkit for it or, for a pin carried over, the meter it was pinned with. */
@@ -443,6 +444,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return capped(response);
   };
 
+  /** Where a request to `server`, pinned at `url`, goes: a gateway server's path on the runner's gateway (its entry's `at`),
+   *  any other server's url as pinned. */
+  const dialOf = (server: string, url: string): string => credentials.get(server)?.at ?? url;
+
   const connect = (server: string, url: string, headers: Record<string, string>): Promise<Upstream> => {
     const query = queryOf(server);
     const key = JSON.stringify(query);
@@ -451,7 +456,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const status: Answered = {};
     statuses.set(server, status);
     const upstream = (async () => {
-      const { client, transport } = mcpClient(await import("@modelcontextprotocol/client"), { name: "agentrun", version: "1.0.0", url: new URL(url), fetch: guarded(server, () => credentials.get(server)?.headers ?? {}, status, query) as never });
+      const { client, transport } = mcpClient(await import("@modelcontextprotocol/client"), { name: "agentrun", version: "1.0.0", url: new URL(dialOf(server, url)), fetch: guarded(server, () => credentials.get(server)?.headers ?? {}, status, query) as never });
       await client.connect(transport, { timeout: options.bounds?.connectMs ?? CONNECT_MS });
       return client as unknown as Upstream;
     })();
@@ -591,6 +596,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"]): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
+    // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
+    const entry = credentials.get(server);
+    const sentName = entry?.gateway ? prefixedName(tool.name, entry.tool_prefix) : tool.name;
     const boundedSignal = operation ? AbortSignal.any([signal, AbortSignal.timeout(options.bounds?.callMs ?? CALL_MS)]) : signal;
     // Read at each use: a token refreshed while the call is out, and sent, is scrubbed with the one it took.
     const held = callSet(server);
@@ -615,7 +623,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // server, as its own listing would have it do.
       const result = await answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
-        : (await upstream.callTool({ name: tool.name, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: tool.name, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
+        : (await upstream.callTool({ name: sentName, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
@@ -796,7 +804,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       let release: (() => void) | undefined;
       const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, leaving) : leaving, signal, async () => {
         // Its host's room first, so a call the budget refuses spends no approval; it is never booked.
-        const admitted = await admittedTo(url, signal);
+        const admitted = await admittedTo(dialOf(server, url), signal);
         if (admitted.refused !== undefined) return admitted.refused;
         release = admitted.release;
         // One that waited is checked again, as before its wait, since its wait let the owner disconnect or replace a

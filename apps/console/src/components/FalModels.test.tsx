@@ -89,6 +89,37 @@ describe("FalModels", () => {
     expect(page.button("fal-ai/flux/schnell is listed").disabled).toBe(true);
   });
 
+  it("says which models a job can be made on: on the gateway any priceable one unless only_listed, on the server's own key the listed alone", async () => {
+    const reach = (page: { host: HTMLElement }) => page.host.querySelector("[data-fal-reach]")!.textContent!;
+    const open = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings);
+    expect(reach(open)).toContain("still made when fal's catalog has it");
+    expect(reach(open)).not.toContain("A model not listed is refused unsent.");
+    act(() => root!.unmount());
+    const held = await render({ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } } as unknown as ToolSettings);
+    expect(reach(held)).toContain("A model not listed is refused unsent.");
+    expect(reach(held)).not.toContain("still made");
+    act(() => root!.unmount());
+    const direct = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings, [{ route: "direct", models: [] }]);
+    expect(reach(direct)).toContain("A model not listed is refused unsent.");
+    act(() => root!.unmount());
+    const none = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings, [{ route: "none", models: [] }]);
+    expect(reach(none)).toContain("makes no job here");
+    expect(reach(none)).not.toContain("still made");
+  });
+
+  it("with no models listed, says every call is refused only where the listed models bind; on the gateway, that a job is still made", async () => {
+    const empty = (page: { host: HTMLElement }) => page.host.querySelector("[data-fal-empty]")!.textContent!;
+    const open = await render({ fal: { permission: "ask" } } as ToolSettings);
+    expect(empty(open)).toContain("still makes a job on any model fal's catalog has");
+    expect(empty(open)).not.toContain("every fal call is refused");
+    act(() => root!.unmount());
+    const held = await render({ fal: { only_listed: true } } as unknown as ToolSettings);
+    expect(empty(held)).toContain("every fal call is refused");
+    act(() => root!.unmount());
+    const direct = await render({ fal: { permission: "ask" } } as ToolSettings, [{ route: "direct", models: [] }]);
+    expect(empty(direct)).toContain("every fal call is refused");
+  });
+
   it("on the gateway, a listed model the operator does not price is priced when it runs, never marked refused", async () => {
     const page = await render({ fal: { models: ["fal-ai/flux/schnell", "fal-ai/unpriced"] } } as ToolSettings);
     expect(page.listed("fal-ai/unpriced")!.textContent).toContain("priced when it runs");

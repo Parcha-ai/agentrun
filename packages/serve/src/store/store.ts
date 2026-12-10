@@ -41,6 +41,8 @@ export interface Claim {
   readonly epoch: number;
   readonly until: number;
   readonly from: RunState;
+  /** The run row's start when this claim took it. Some external stores do not provide it. */
+  readonly startedAt?: number;
   /** The runner that held the run when this claim took it over: its lease ran out with the run still running (that
    *  runner was lost, or lost its claim). Its loop says so on the run's timeline. Absent for any other claim. */
   readonly lost?: { readonly runner: string };
@@ -2532,6 +2534,9 @@ export interface Store {
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
+  /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
+   *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
+  refusedMessages(runId: string): Promise<Command[]>;
   /** The newest pause or resume request accepted for the run, without reading its command history. */
   pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run

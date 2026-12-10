@@ -4,7 +4,8 @@
 // order, the same for every source: its headers, before a byte of the body is read; its body, cut at the source's
 // maxBodyBytes (413); its check against its key, or against the kernel's one decoy when there is none, so an unknown
 // trigger costs what a known one does; its handshake; its parse; its firing. Every refusal is the one 401, so nothing is
-// learned by asking. A request that passes its check and does not parse, names no trigger of its source, or is an event
+// learned by asking, but one: a request signed by the secret of a webhook trigger that is off is told so (409
+// trigger_off), as only a sender that holds its secret can be. A request that passes its check and does not parse, names no trigger of its source, or is an event
 // its trigger does not take (`{ok: "ignored"}`), is answered 200 and said: the sender is who it says, and sending it
 // again changes nothing.
 import { randomBytes } from "node:crypto";
@@ -57,6 +58,9 @@ export type PushDeps = {
   adapters: readonly TriggerAdapter[];
   /** The source of trigger `id`, when it is a trigger of a pushed source that is on. */
   hooked(id: string): Promise<Source | undefined>;
+  /** The source of trigger `id`, when it is a trigger of a pushed source that is off: a request its own key signs is told
+   *  so, and any other is the one 401. */
+  off?(id: string): Promise<Source | undefined>;
   /** How long a hook's body has to arrive, whole (default HOOK_BODY_MS): a test's seam. */
   bodyMs?: number;
   /** A request trigger `id` ignored, under the key its event would have (triggers.ts ignored): kept for its day. */
@@ -103,7 +107,11 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
   const own = deps.adapters.find((a) => a.id === name && a.push && a.settings?.scope === "server");
   // Only a source that keeps its key per scope has paths under its own: any other path with a second segment names no hook.
   if (scoped !== undefined && !own?.push?.scoped) throw refuse("no_hook");
-  const named = own || !ID.test(name) ? undefined : await deps.hooked(name);
+  const on = own || !ID.test(name) ? undefined : await deps.hooked(name);
+  // One that is off is checked against its own key too, the same work as one that is on: signed by it, the request is
+  // told the trigger is off (its sender holds the secret, so learns nothing it did not know); any other, the one 401.
+  const off = own || on || !ID.test(name) ? undefined : await deps.off?.(name);
+  const named = on ?? off;
   const trigger = named && deps.adapters.find((a) => a.id === named.kind && a.push && a.settings?.scope === "trigger");
   const adapter = own ?? trigger ?? deps.adapters.find((a) => a.push && a.settings?.scope === "trigger");
   const push = adapter?.push;
@@ -120,6 +128,10 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
   // Checked against the clock now the body has arrived: a timestamp at the tolerance's edge never passes by a slow body.
   const refusal = push.verify(key ?? DECOY, req.headers as Headers, body, Date.now(), key ? source : undefined);
   if (!key || refusal) throw refuse(key ? refusal! : own ? "no_key" : "no_webhook_trigger");
+  if (off && pathTrigger) {
+    deps.say({ condition: "hook_trigger_off", source: adapter.id, route, trigger: pathTrigger });
+    throw new ApiError("trigger_off", `the webhook trigger ${pathTrigger} is turned off, so this request fired nothing: turn it on (PATCH /v2/triggers/${pathTrigger} with enabled: true) to take its requests`);
+  }
   const scope = own ? ownScope! : pathTrigger!;
   const ctx: PushContext = {
     setting: (field) => deps.setting(adapter.id, scope, field),

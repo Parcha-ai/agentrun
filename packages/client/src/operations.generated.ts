@@ -899,6 +899,11 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
+  }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -1747,7 +1752,7 @@ export type Features = {
   };
   mcp_client?: {
     transports: Array<"streamable-http">;
-    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run">;
+    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway">;
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
@@ -5376,8 +5381,10 @@ export type SaveComposioServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5809,8 +5816,10 @@ export type GetMcpServerResponse = {
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -5861,8 +5870,10 @@ export type ListMcpServersResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5914,10 +5925,11 @@ export type McpOAuthClientResponse = Record<string, unknown>;
 export type PreviewMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
+  tool_prefix?: string | null;
   name?: string;
 } | {
   name: string;
@@ -5961,8 +5973,10 @@ export type RefreshMcpServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -6011,20 +6025,31 @@ export type RefreshMcpServerResponse = {
 export type SaveMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
   prices?: Record<string, number>;
   toolkit?: string | null;
+  tool_prefix?: string | null;
+  tools?: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    output_schema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>;
 };
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
