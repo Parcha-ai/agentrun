@@ -77,7 +77,7 @@ cat > report-agent.json <<'EOF'
 {"definition": {
   "id": "morning-report",
   "name": "Morning report",
-  "instructions": "Search Reddit, YouTube and the web for posts about X from the last day. Leave out every URL the previous result lists in seen_urls. Email what is new to person@example.com in one message; if nothing is new, or the searches failed, send nothing. Answer with the items you sent (none if you sent nothing), and with seen_urls: the previous seen_urls (none if you were handed none), then the URL of each item you sent. Never report an item or a send that no tool result shows.",
+  "instructions": "Search Reddit, YouTube and the web for posts about X from the last day. Leave out every URL the previous result lists in seen_urls. Email what is new to person@example.com in one message; if nothing is new, or the searches failed, send nothing. Answer with the items you sent (none if you sent nothing), and with seen_urls: the previous seen_urls (none if you were handed none), then the URL of each item you sent. Never report an item or a send that no tool result shows. Do not stop to announce a plan or ask a question: a turn that ends without a tool call is read as your answer.",
   "tools": ["web_search", "web_fetch", "email_send"],
   "tool_settings": {"email_send": {"permission": "allow"}},
   "output_schema": {
