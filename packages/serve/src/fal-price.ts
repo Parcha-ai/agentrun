@@ -1331,11 +1331,15 @@ export const FAL_ESTIMATE_ENV = "AGENT_FAL_ESTIMATE";
 export const falEstimating = (env: NodeJS.ProcessEnv): boolean => env[FAL_ESTIMATE_ENV]?.trim().toLowerCase() !== "off";
 /** The units an estimate holds of a unit of time, in seconds; one of any other unit. */
 const ESTIMATE_SECONDS = 10;
-/** fal's units of time, by the seconds in one. */
-const SECONDS_IN: ReadonlyMap<string, number> = new Map([
-  ["second", 1], ["seconds", 1], ["compute second", 1], ["compute seconds", 1],
-  ["minute", 60], ["minutes", 60], ["hour", 3600], ["hours", 3600],
-]);
+/** fal's units of time as its pricing API states them ("seconds", "compute seconds", "input seconds", "5 seconds",
+ *  "minutes", "hours"): their count and their word. */
+const TIME_UNIT = /^(?:(\d+) )?(?:compute |input )?(second|minute|hour)s?$/;
+const SECONDS_OF: Readonly<Record<string, number>> = { second: 1, minute: 60, hour: 3600 };
+/** The seconds in one of fal's `unit`, or undefined for a unit that is not one of time. */
+const secondsIn = (unit: string): number | undefined => {
+  const match = TIME_UNIT.exec(unit.trim().toLowerCase());
+  return match ? Number(match[1] ?? 1) * SECONDS_OF[match[2]!]! : undefined;
+};
 
 /** A job exactJob can't price from its input (`unpriced`), held at an estimate: fal's own unit price for it times
  *  ESTIMATE_SECONDS of a unit of time, or one of any other unit. Booked at that hold whatever its output states
@@ -1343,7 +1347,7 @@ const SECONDS_IN: ReadonlyMap<string, number> = new Map([
  *  token is no estimate of a job. */
 function estimatedJob(unpriced: Unpriced, endpoint: string, price: { unitPrice: number; unit: string; at: number }): Priced | Unpriced {
   if (price.unit === TOKEN_UNIT || !(price.unitPrice > 0)) return unpriced;
-  const seconds = SECONDS_IN.get(price.unit.toLowerCase());
+  const seconds = secondsIn(price.unit);
   const units = seconds === undefined ? 1 : ESTIMATE_SECONDS / seconds;
   const why = unpriced.why.length > 300 ? `${unpriced.why.slice(0, 300)}...` : unpriced.why;
   const words = `estimated: fal's price for ${endpoint} is $${price.unitPrice} per ${oneOf(price.unit)}, and its units can't be worked out from its input (${why}), so it is held and booked at ${shown(units)} ${seconds === undefined ? oneOf(price.unit) : price.unit}`;

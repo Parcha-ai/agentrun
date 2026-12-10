@@ -36,6 +36,10 @@ test("an estimate holds ten seconds of any unit of time and one of every other u
   const cases = [
     { unit: "minutes", unitPrice: 0.6, usd: 0.1 },
     { unit: "compute seconds", unitPrice: 0.001, usd: 0.01 },
+    { unit: "input seconds", unitPrice: 0.02, usd: 0.2 },
+    { unit: "5 seconds", unitPrice: 0.5, usd: 1 },
+    { unit: "30 seconds", unitPrice: 0.3, usd: 0.1 },
+    { unit: "16 frames", unitPrice: 0.04, usd: 0.04 },
     { unit: "videos", unitPrice: 0.5, usd: 0.5 },
     { unit: "1000 characters", unitPrice: 0.3, usd: 0.3 },
   ];
