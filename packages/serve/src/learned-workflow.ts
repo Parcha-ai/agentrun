@@ -459,12 +459,23 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // (`answered`), so an attempt that recorded nothing (a throw of `fixed`'s work) leaves its key to the next attempt, and
   // a rerun, reading the same answers in the same order, reaches the same keys. Only one node runs at one place, so no
   // other node's runs move the count.
+  // An attempt cut before it answered (`signal`: its deadline, a sibling's failure, the call's stop) records nothing and
+  // moves no count, whatever it answers after: a read cut at its deadline is retried at the same key while the cut
+  // attempt may still be running, and the retry's answer is the one recorded, and the one a rerun reads.
   const seen = new Map<string, number>();
   const at = (key: string): string => (seen.get(key) ? `${key}-${seen.get(key)}` : key);
   const answered = (key: string): void => void seen.set(key, (seen.get(key) ?? 0) + 1);
-  const fixed = async <T>(key: string, work: () => Promise<T>): Promise<T> => {
+  const cut = (signal: AbortSignal | undefined): void => {
+    if (signal?.aborted) throw signal.reason ?? new Error("The operation was aborted");
+  };
+  const fixed = async <T>(key: string, work: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     if (!nested) return work();
-    const box = (await nested.memo(at(key), async () => JSON.parse(JSON.stringify({ value: await work() })) as JsonValue)) as { value?: T };
+    const box = (await nested.memo(at(key), async () => {
+      const value = await work();
+      cut(signal);
+      return JSON.parse(JSON.stringify({ value })) as JsonValue;
+    })) as { value?: T };
+    cut(signal);
     answered(key);
     return box.value as T;
   };
@@ -472,7 +483,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   const runJudge = judged && nested
     ? (async (params: Parameters<typeof judged>[0]) => {
         const at = params as { label?: string; executionPath?: string; item?: { index: number }; decisionId?: string };
-        return fixed(`judge:${at.decisionId ?? nestedKey(String(at.label ?? ""), at.executionPath, at.item)}`, () => judged(params));
+        return fixed(`judge:${at.decisionId ?? nestedKey(String(at.label ?? ""), at.executionPath, at.item)}`, () => judged(params), (params as { signal?: AbortSignal }).signal);
       }) as typeof judged
     : judged;
   // The host runner loads @earendil-works/pi-coding-agent and pi-agent-core, serve's own dependencies (package.json).
@@ -505,7 +516,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     if (user === undefined) throw new Error(`${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`);
     const sent = user === request.user ? request : { ...request, user };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
-    return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
+    return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent), (request as { signal?: AbortSignal }).signal);
   };
   type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; executionPath?: string; item?: { index: number } };
   const liveEffect = async ({ node, input: given, signal: own, executionPath, item }: EffectRequest) => {
@@ -552,7 +563,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   const runEffect = async (request: EffectRequest) => {
     const tool = request.node.via === "tool" ? request.node.tool : undefined;
     const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request)) : liveEffect(request));
-    return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work);
+    return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work, request.signal);
   };
   // A replay's write with no recording stops the whole workflow there: nothing after it runs.
   const stopped = replay ? (signal ? AbortSignal.any([signal, replay.stop]) : replay.stop) : signal;

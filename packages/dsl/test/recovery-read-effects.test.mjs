@@ -95,6 +95,29 @@ test('a write left unknown, or a read on a journal without retract, is still ref
   }
 });
 
+test('on a journal without retract a read is no read: cut beside a failing sibling, the run says it is uncertain, as its resume refuses it', async () => {
+  const both = { v: 2, name: 'reads', schemas: SCHEMAS, output: { schemaId: 'Any', path: 'saved' }, root: { node: 'parallel', label: 'both', branches: [
+    pages(), { node: 'call', label: 'save', via: 'tool', tool: 'web_save', args: {}, out: 'Any', as: 'saved', deadline_s: 5 },
+  ] } };
+  for (const [name, wrap, retracts] of [['with retract', (store) => store, true], ['without retract', withoutRetract, false]]) {
+    const store = wrap(memoryStore());
+    const driver = await openRecovery(store, both, { key: KEY });
+    try {
+      assert.equal(driver.retracts, retracts, `${name}: the driver says whether its journal can take back a read`);
+      let began; const inFlight = new Promise((resolve) => { began = resolve; });
+      const runEffect = async ({ node, signal }) => {
+        // The read settles 20 ms after it is cut (an adapter that does not stop at once), so it is cut in flight.
+        if (node.tool === 'pdf_pages') { began(); return new Promise((_, reject) => signal.addEventListener('abort', () => setTimeout(() => reject(signal.reason), 20), { once: true })); }
+        await inFlight; throw new Error('the save failed');
+      };
+      const failed = await runWorkflow(both, {}, withRecovery(driver, { effectOf: readsOnly, runEffect })).then(() => undefined, (error) => error);
+      assert.match(String(failed?.message), /the save failed/, name);
+      if (retracts) assert.doesNotMatch(String(failed.message), /uncertain/, `${name}: the read is taken back, nothing to reconcile`);
+      else assert.match(String(failed.message), /uncertain/, `${name}: the read stays an effect of unknown outcome, as its resume reads it`);
+    } finally { await driver.close(); }
+  }
+});
+
 test('a journal retracts an effect not completed, in one commit with a note, and refuses to retract a completed one', async () => {
   for (const store of [memoryStore(), fileStore(mkdtempSync(join(scratch, 'run-')))]) {
     const journal = await store.open({ binding: 'b' });
