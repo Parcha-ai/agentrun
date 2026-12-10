@@ -654,6 +654,9 @@ test("a model request still reading spend is withdrawn when the run ends", { tim
   const held = holdRequestSpend(t, 4);
   const got = await endedRun(t, {
     storeOf: held.tapStore, waitForCompaction: false, answer: never,
+    // The run's last answer waits for the compaction to be reading spend: else the end can close admission before the
+    // compaction asks, which refuses it at the door and leaves nothing in flight to withdraw.
+    beforeLast: () => withinAdmissionTest(held.entered, "the compaction to enter its spend read before the last answer"),
     afterEnd: async () => {
       held.release();
       await withinAdmissionTest(held.result, "the delayed admission to finish");
