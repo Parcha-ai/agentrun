@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
+import { NativeJournal } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { serialWriter } from '@parcha/agentrun-kernel/host';
 
@@ -208,4 +209,71 @@ test('a shared commit refused by a fence is not written again: every append in i
   assert.deepEqual(results.map((r) => r.status), ['rejected', 'rejected']);
   assert.match(String(results[1].reason?.message), /agentrun-kernel/, 'each caller is told to rebuild the drive');
   assert.deepEqual(commits, [2], 'one commit, not retried');
+});
+
+for (const [mode, name] of [
+  ['live', 'a checkpoint commits apart from ordinary appends queued behind the writer'],
+  ['owner', 'owner abort drops checkpoint history held behind the writer'],
+  ['expired', 'an expired checkpoint writes no history after the writer unblocks'],
+]) {
+  test(name, async (t) => {
+    const sessions = memorySessionStore();
+    const raw = await sessions.open('s');
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const commits = [];
+    const writer = { ...raw, async append(rows) {
+      commits.push(rows.map((r) => r.kind));
+      if (commits.length === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      await raw.append(rows);
+    } };
+    const owner = new AbortController();
+    const drive = await openDrive({ writer, signal: owner.signal });
+    const first = drive.submit({ id: 'first', kind: 'prompt', text: 'first' });
+    await entered.promise;
+    const next = drive.submit({ id: 'next', kind: 'prompt', text: 'next' });
+    const closed = new Error('closed');
+    drive.halt(closed);
+    const journal = new NativeJournal(drive, { inlineMaxBytes: 16 });
+    const checkpoint = { signal: new AbortController().signal, deadline: Date.now() + 3_000 };
+    const tail = 'OpenCode history written once';
+    journal.checkpointOnClose(checkpoint);
+    journal.append('history', tail);
+    const flushed = Promise.allSettled([journal.flush()]);
+    await new Promise(setImmediate);
+    if (mode === 'owner') owner.abort(new Error('owner fenced'));
+    if (mode === 'expired') t.mock.method(Date, 'now', () => checkpoint.deadline);
+    release.resolve();
+    await first;
+    await next;
+    const [result] = await flushed;
+    if (mode !== 'live') {
+      assert.equal(result.status, 'rejected');
+      assert.match(String(result.reason), mode === 'expired' ? /checkpoint expired/ : /fenced/);
+      assert.deepEqual((await raw.read()).map((row) => row.kind), ['kernel.submission', 'kernel.submission']);
+      assert.deepEqual(commits, [['kernel.submission'], ['kernel.submission']]);
+      return;
+    }
+    assert.deepEqual(result, { status: 'fulfilled', value: undefined });
+    assert.deepEqual(commits, [['kernel.submission'], ['kernel.submission'], ['kernel.blob'], ['kernel.start'], ['kernel.end']]);
+    assert.deepEqual((await journal.read('history')).map((row) => row.data), [tail]);
+    await assert.rejects(drive.effect('tool:late', { name: 'tool.late', replay: 'safe', input: null }, async () => assert.fail('closed tool ran')), closed);
+  });
+}
+
+test('a new writer fences a close checkpoint', async () => {
+  const sessions = memorySessionStore();
+  const writer = await sessions.open('s');
+  const owner = new AbortController();
+  const drive = await openDrive({ writer, signal: owner.signal });
+  const current = await sessions.open('s');
+  drive.halt(new Error('closed'));
+  const journal = new NativeJournal(drive);
+  journal.checkpointOnClose({ signal: owner.signal, deadline: Date.now() + 3_000 });
+  journal.append('history', 'checkpoint');
+  await assert.rejects(journal.flush(), { name: 'Restart' });
+  assert.deepEqual(await current.read(), []);
 });

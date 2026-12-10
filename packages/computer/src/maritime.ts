@@ -29,7 +29,7 @@ import { boxRecipeHash } from "./box-image.js";
 import { MARITIME } from "./descriptors/maritime.js";
 import { show } from "./drift.js";
 import { BACKSTOP_MARGIN_MS, type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { codeOfError, orThrow, pause, seconds } from "./hosted/process.js";
+import { codeOfError, orThrow, pause, seconds, statusOfError, withStatusOf } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, mayHaveMade, timeoutsOf } from "./hosted/provider.js";
 import { allPages, httpsBase, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
@@ -372,7 +372,7 @@ class MaritimeHost implements MachineHost {
 		} catch (failed) {
 			outcome = `the VM ${id} it made could not be ended (${failed instanceof Error ? failed.message : String(failed)}); Maritime ends it at its time limit`;
 		}
-		return new HostError(error.code, `${error.message}; ${outcome}`);
+		return new HostError(error.code, `${error.message}; ${outcome}`, error.status);
 	}
 
 	/**
@@ -508,7 +508,7 @@ class MaritimeHost implements MachineHost {
 		if (vm !== undefined && why !== undefined) {
 			const left = `its build VM ${vm} was not deleted (${why}): Maritime ends it at its ${seconds(BUILD_TTL_S * 1000)} time limit, and a later prepareImage deletes it`;
 			if (failed === undefined) this.#onNote?.({ computer: vm, note: `the box snapshot ${name} was saved, and ${left}` });
-			else failed = { error: new HostError(codeOfError({}, failed.error),`${failed.error instanceof Error ? failed.error.message : String(failed.error)}; ${left}`) };
+			else failed = { error: new HostError(codeOfError({}, failed.error), `${failed.error instanceof Error ? failed.error.message : String(failed.error)}; ${left}`, statusOfError(failed.error)) };
 		}
 		if (failed !== undefined) throw failed.error;
 		return name;
@@ -600,7 +600,7 @@ export class MaritimeProvider extends HostedProvider {
 		try {
 			return ok(await (this.host as MaritimeHost).boxSnapshot(name, () => context.onWait?.("build", name), context.signal));
 		} catch (error) {
-			return fail(codeOfError(this.host, error), `the box image ${name} as a Maritime snapshot: ${error instanceof Error ? error.message : String(error)}`);
+			return withStatusOf(fail(codeOfError(this.host, error), `the box image ${name} as a Maritime snapshot: ${error instanceof Error ? error.message : String(error)}`), error);
 		}
 	}
 

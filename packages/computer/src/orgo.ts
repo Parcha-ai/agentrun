@@ -88,7 +88,7 @@ import {
 	runLifetimeMs,
 } from "./provider.js";
 import { noDaemonWords } from "./daemon-fix.js";
-import { type ComputerError, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
 
@@ -695,7 +695,7 @@ export class OrgoProvider implements ComputerProvider {
 		const { packed } = waited;
 		const uploaded = await this.#channel.upload(ref.id, staging, packed, { timeoutMs: uploadMs, ...(signal ? { signal } : {}) });
 		marked(mark, "upload", at);
-		if (!uploaded.ok) return fail(uploaded.error.code, `the daemon's upload into ${ref.name} failed: ${uploaded.error.message}`);
+		if (!uploaded.ok) return failAs({ ...uploaded.error, vendor: uploaded.error.vendor ?? "orgo" }, `the daemon's upload into ${ref.name} failed: ${uploaded.error.message}`);
 		const commands = childCommands({ staging, deadline: init.deadline, user: `${this.#uid}:${this.#gid}`, display: this.#display, maxDeadline: init.maxDeadline });
 		at = performance.now();
 		const install = await this.#channel.run(ref.id, ["sh", "-c", commands.install], { timeoutMs: execMs, ...(signal ? { signal } : {}) });
@@ -969,7 +969,7 @@ export class OrgoProvider implements ComputerProvider {
 	async #abandon(ref: ComputerRef, error: ComputerError): Promise<Result<never>> {
 		this.#requests.end(requestOf(ref.name));
 		const deleted = await this.#delete(ref);
-		return fail(error.code, `the computer ${ref.name} ${deleted.ok ? "was deleted" : `could not be deleted (${deleted.error.message}); Orgo ends it at its end`}: ${error.message}`);
+		return failAs({ ...error, vendor: error.vendor ?? "orgo" }, `the computer ${ref.name} ${deleted.ok ? "was deleted" : `could not be deleted (${deleted.error.message}); Orgo ends it at its end`}: ${error.message}`);
 	}
 
 	/** Every computer of this workspace with the name create gave: for a create whose answer never came. Best effort, in words. */

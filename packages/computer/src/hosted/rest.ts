@@ -255,7 +255,7 @@ export function rest(options: RestOptions): Rest {
 				asked = retryable ? retryAfterMs(response.headers.get("retry-after")) : undefined;
 				const text = decoder.decode(bytes).replace(/\s+/g, " ").slice(0, 300);
 				const said = options.explain?.({ status: response.status, bytes, text, what }) ?? {};
-				failure = errorOf(said.code ?? httpCode(response.status, init.named), said.message ?? `${what}: ${response.status} ${text}`, options.vendor);
+				failure = { ...errorOf(said.code ?? httpCode(response.status, init.named), said.message ?? `${what}: ${response.status} ${text}`, options.vendor), status: response.status };
 			} catch (cause) {
 				if (signal?.aborted) return fail("aborted", `${what} was aborted`);
 				// A body past the caller's cap is an answer, not a lost one: sending again would fetch the same.

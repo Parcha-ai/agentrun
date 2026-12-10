@@ -93,7 +93,7 @@ test("a run error's details.reason names an answer cut at the model's output lim
   const { baseUrl } = await serve(t);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   const details = doc.components.schemas.RunError.properties.details;
-  assert.deepEqual(details.properties.reason.enum, ["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]);
+  assert.deepEqual(details.properties.reason.enum, ["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "internal"]);
   assert.equal(details["x-agentrun-serve"], "failurecause/1");
   assert.ok(!doc.components.schemas.RunError.required.includes("details"), "optional: a run error without it reads as before");
   assert.ok(doc.components.schemas.RunErrorCode.enum.includes("run_failed"), "an output-limit or a cap cut keeps the code run_failed");

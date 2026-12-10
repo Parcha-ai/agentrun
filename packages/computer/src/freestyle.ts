@@ -30,7 +30,7 @@ import { boxRecipeHash } from "./box-image.js";
 import { FREESTYLE } from "./descriptors/freestyle.js";
 import { show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { codeOfError, orThrow, pause, seconds } from "./hosted/process.js";
+import { codeOfError, orThrow, pause, seconds, statusOfError, withStatusOf } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, mayHaveMade, timeoutsOf } from "./hosted/provider.js";
 import { allPages, httpsBase, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
@@ -336,7 +336,7 @@ class FreestyleHost implements MachineHost {
 		} catch (failed) {
 			outcome = `the VM ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)}); Freestyle deletes it at its ttlSeconds`;
 		}
-		return new HostError(mayHaveMade(code) ? code : "vendor", hidden(`${error instanceof Error ? error.message : String(error)}; ${outcome}`, env));
+		return new HostError(mayHaveMade(code) ? code : "vendor", hidden(`${error instanceof Error ? error.message : String(error)}; ${outcome}`, env), statusOfError(error));
 	}
 
 	/**
@@ -561,7 +561,7 @@ export class FreestyleProvider extends HostedProvider {
 		try {
 			return ok(await (this.host as FreestyleHost).boxSnapshot(name, () => context.onWait?.("build", name), context.signal));
 		} catch (error) {
-			return fail(codeOfError(this.host, error), `the box image ${name} as a Freestyle snapshot: ${error instanceof Error ? error.message : String(error)}`);
+			return withStatusOf(fail(codeOfError(this.host, error), `the box image ${name} as a Freestyle snapshot: ${error instanceof Error ? error.message : String(error)}`), error);
 		}
 	}
 

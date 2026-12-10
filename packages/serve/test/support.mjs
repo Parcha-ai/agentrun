@@ -10,6 +10,7 @@ import dnsPromises from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { codexTarget } from "../../run-adapters-codex/dist/binary.js";
@@ -698,6 +699,27 @@ export function client(baseUrl, token, { owner = false } = {}) {
     if (raiseCheck && method === "PATCH" && answer.status === 200 && answer.body?.resumed === true) await raisedReadsQueued(baseUrl, token, path);
     return answer;
   };
+}
+
+/** The outbound delivery log, read again if Serve briefly sheds the request. */
+export async function webhookDeliveryLog(api, wait = delay) {
+  // The in-flight delivery has its own 45 s bound. Keep read retries inside that window.
+  let remainingMs = 30_000;
+  for (let attempt = 1; ; attempt++) {
+    const { status, headers, body } = await api("GET", "/settings/webhook/deliveries");
+    const answer = `GET /settings/webhook/deliveries returned ${status}: ${JSON.stringify(body)}`;
+    if (status >= 200 && status < 300) {
+      assert.ok(Array.isArray(body?.attempts), answer);
+      return body;
+    }
+    const error = body?.error;
+    const retry = headers.get("retry-after");
+    const ms = /^\d+$/.test(retry ?? "") ? Number(retry) * 1000 : NaN;
+    const transient = status === 503 && (error?.code === "unavailable" || error?.details?.reason === "loop_behind");
+    if (!transient || attempt === 3 || !(ms <= remainingMs)) assert.fail(answer);
+    remainingMs -= ms;
+    await wait(ms);
+  }
 }
 
 /** The owner's session on the server at `baseUrl` (its /v2), for the client's secret writes. With accounts on, the client

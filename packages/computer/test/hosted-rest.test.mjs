@@ -79,7 +79,7 @@ test("httpCode maps a status to one code", () => {
 test("a 409 on a named call (a create by the machine's name) is exists; on any other call it stays invalid", async () => {
 	const conflict = () => answers({ status: 409, body: '{"error":"name taken"}' }).fetch;
 	const named = await client(conflict()).api.call("POST", "https://api.example.test/machines", { json: { name: "computer-0123456789ab" }, named: true });
-	assert.deepEqual(named, { ok: false, error: { code: "exists", message: 'POST /machines: 409 {"error":"name taken"}' } });
+	assert.deepEqual(named, { ok: false, error: { code: "exists", message: 'POST /machines: 409 {"error":"name taken"}', status: 409 } });
 	const unnamed = await client(conflict()).api.call("PATCH", "https://api.example.test/machines/m1", { json: { ttl: 60 } });
 	assert.equal(unnamed.error.code, "invalid");
 });
@@ -94,7 +94,7 @@ test("a call carries the header, a JSON Content-Type, and never follows a redire
 	assert.deepEqual(calls[0].init.headers, { Authorization: "Bearer k", "Content-Type": "application/json" });
 	const bad = answers({ status: 404, body: "no   such\nthing" });
 	const failed = await client(bad.fetch).api.call("GET", "https://api.example.test/y?secret=1");
-	assert.deepEqual(failed, { ok: false, error: { code: "not_found", message: "GET /y: 404 no such thing" } });
+	assert.deepEqual(failed, { ok: false, error: { code: "not_found", message: "GET /y: 404 no such thing", status: 404 } });
 	const redirect = await client(answers(new TypeError("fetch failed", { cause: new Error("unexpected redirect") })).fetch).api.call("GET", "https://api.example.test/z");
 	assert.equal(redirect.error.code, "vendor");
 	assert.match(redirect.error.message, /redirect, which is never followed/);
@@ -129,7 +129,7 @@ test("a real fetch answered 303 is refused unfollowed and marked: the key never 
 
 test("an answer that is not a 2xx keeps its status when its words break off; a 2xx whose body breaks is no answer", async () => {
 	const broken = (status) => async () => new Response(new ReadableStream({ start: (controller) => controller.error(new Error("socket hang up")) }), { status });
-	assert.deepEqual(await client(broken(401)).api.call("GET", "https://api.example.test/a"), { ok: false, error: { code: "denied", message: "GET /a: 401 " } });
+	assert.deepEqual(await client(broken(401)).api.call("GET", "https://api.example.test/a"), { ok: false, error: { code: "denied", message: "GET /a: 401 ", status: 401 } });
 	assert.deepEqual(await client(broken(404)).api.call("GET", "https://api.example.test/a", { accept: () => true }), { ok: true, value: { status: 404, bytes: new Uint8Array() } });
 	assert.deepEqual(await client(broken(200)).api.call("GET", "https://api.example.test/a"), { ok: false, error: { code: "vendor", vendor: "acme", message: "GET /a: socket hang up" } });
 });
@@ -214,7 +214,7 @@ test("accept makes a status a value, and explain gives the vendor's code and wor
 	const { api } = client(fetch);
 	assert.deepEqual(await api.call("GET", "https://api.example.test/a", { accept: (s) => s === 404 }), { ok: true, value: { status: 404, bytes: new TextEncoder().encode("x") } });
 	const own = client(answers({ status: 400, body: "quota hit" }).fetch, { explain: ({ text, what }) => (/quota/.test(text) ? { code: "limit", message: `${what} over quota` } : {}) });
-	assert.deepEqual((await own.api.call("GET", "https://api.example.test/a")).error, { code: "limit", message: "GET /a over quota" });
+	assert.deepEqual((await own.api.call("GET", "https://api.example.test/a")).error, { code: "limit", message: "GET /a over quota", status: 400 });
 });
 
 test("an aborted signal and a timeout are told apart", async () => {
@@ -297,4 +297,15 @@ test("allPages reads every page, refuses a repeated cursor, and refuses a listin
 	assert.equal(long.error.message, "list ran past 3 pages");
 	const cut = await allPages(async () => (n++ === 0 ? { ok: true, value: { items: [1], next: "x" } } : { ok: false, error: { code: "timeout", message: "slow" } }), 5, { vendor: "acme", what: "list" });
 	assert.equal(cut.error.message, "slow");
+});
+
+// A caller reads whether the vendor's own server answered (a 500) or a gateway did for it (a 502) from this field, never
+// from the words, which a vendor's body or a gateway can fill with any status.
+test("a failure that is the vendor's answer carries its HTTP status; one with no answer (a socket, a bound) carries none", async () => {
+	const answered = await client(answers({ status: 500, body: '{"message":"upstream answered 502"}' }).fetch).api.call("POST", "https://api.example.test/sandbox");
+	assert.deepEqual(answered.error, { code: "vendor", vendor: "acme", message: 'POST /sandbox: 500 {"message":"upstream answered 502"}', status: 500 });
+	const gateway = await client(answers({ status: 502, body: "upstream answered 500" }).fetch).api.call("POST", "https://api.example.test/sandbox");
+	assert.equal(gateway.error.status, 502);
+	const dropped = await client(answers(new TypeError("socket hang up")).fetch).api.call("POST", "https://api.example.test/sandbox");
+	assert.equal(Object.hasOwn(dropped.error, "status"), false, JSON.stringify(dropped.error));
 });
