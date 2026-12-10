@@ -8,12 +8,12 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
 const { openSqliteStore, openStore } = await import("../dist/store/index.js");
@@ -49,6 +49,7 @@ const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
 const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
+const FAKE_AGY_ESC = fileURLToPath(new URL("./fixtures/fake-agy-esc.mjs", import.meta.url));
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -1052,7 +1053,7 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   };
   t.after(() => { globalThis.fetch = real; });
   const { server, logged, entries } = await paneRun(t, {
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
     hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
     hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
   });
@@ -1081,6 +1082,140 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
 });
 
+// A person's Esc on an agy pane on OpenRouter, measured on a live run: the stopped request was booked at the bound of
+// what it can have streamed, which counts the unseen thinking at the fastest speed, where OpenRouter charged about a
+// quarter of that (an Esc 8 s into Gemini's thinking: $0.081 booked, about $0.021 charged). OpenRouter keeps a record of
+// each request (GET /api/v1/generation?id=), which says what it charged: the stopped request is booked at that.
+const STOPPED_GEN = "gen-1765396800-StoppedByEscAbCdEf";
+/** An agy pane on OpenRouter whose first request a person stops once its first piece came, OpenRouter answering its
+ *  generation record as `generation(n)` does on the n-th ask (a Response). The second turn is asked once `askAgain()`. */
+async function escPane(t, { generation, maxCostUsd = 2, generationWaitMs = 10_000 }) {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const asks = [];
+  let chats = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url);
+    if (!href.startsWith("https://openrouter.ai/")) return real(url, init);
+    if (href.startsWith("https://openrouter.ai/api/v1/generation?")) {
+      asks.push({ id: new URL(href).searchParams.get("id"), auth: new Headers(init.headers).get("authorization") });
+      return generation(asks.length);
+    }
+    chats += 1;
+    const piece = (c) => `data: ${JSON.stringify(c)}\n\n`;
+    if (chats === 1) {
+      // The first turn: its first piece, then the stream held open, as Gemini thinks on, until the Esc's abort ends it.
+      return new Response(new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(piece({ id: STOPPED_GEN, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] })));
+          init.signal?.addEventListener("abort", () => c.error(new Error("aborted")), { once: true });
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    const chunks = [
+      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "two" }, finish_reason: "stop" }] },
+      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100, cost: 0.0075 } },
+    ];
+    return new Response(`${chunks.map(piece).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  // A pane's agy gets an env of its own, none of the server's: the file the second turn waits for is named in a launcher.
+  const esc = scratch(t, "esc-again");
+  const againFile = join(esc, "again");
+  const binary = join(esc, "agy.mjs");
+  writeFileSync(binary, `#!/usr/bin/env node\nprocess.env.FAKE_AGY_AGAIN = ${JSON.stringify(againFile)};\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGY_ESC).href)});\n`);
+  chmodSync(binary, 0o755);
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: maxCostUsd },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true, paneTimes: { idleMs: 60_000, mirrorMs: 50, generationWaitMs } },
+  });
+  const said = () => logged.join("\n");
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  const screen = { columns: 100, rows: 30, written: "", start: () => undefined, stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await until(() => /STOPPED 200 /.test(screen.written), `the first turn stopped: ${JSON.stringify(screen.written)} ${said()}`);
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+  const askAgain = async () => {
+    writeFileSync(againFile, "");
+    return until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written)?.[0], `the second turn asked: ${JSON.stringify(screen.written)} ${said()}`);
+  };
+  return { server, asks, turns, askAgain, said, entries };
+}
+
+const notYet = () => new Response(JSON.stringify({ error: { code: 404, message: "Generation not found" } }), { status: 404 });
+const record = (data) => new Response(JSON.stringify({ data: { id: STOPPED_GEN, ...data } }), { status: 200 });
+
+test("an agy pane on OpenRouter: a request a person stopped is booked at what OpenRouter's record of it says it cost, asked again until the record comes, its bound kept beside it; the run's next request is judged on that", { timeout: 120_000 }, async (t) => {
+  const { asks, turns, askAgain, said } = await escPane(t, { generation: (n) => (n < 3 ? notYet() : record({ total_cost: 0.0004, is_byok: false })) });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.deepEqual(asks.map((a) => a.id), [STOPPED_GEN, STOPPED_GEN, STOPPED_GEN], "asked by OpenRouter's id of the answer, again until its record came");
+  assert.ok(asks.every((a) => a.auth === `Bearer not-a-secret-openrouter`), "on the server's OpenRouter key");
+  assert.equal(first.rule, "stopped");
+  assert.equal(first.usd, 0.0004, `booked at OpenRouter's figure: ${JSON.stringify(first)}`);
+  assert.equal(first.bookedUsd, 0.0004);
+  assert.ok(first.tableUsd > first.usd, `the stop's bound kept beside it, above what was charged: ${JSON.stringify(first)}`);
+  assert.equal(first.estimated, undefined, "a reported figure, not an estimate");
+  assert.equal(first.streamed, undefined);
+  assert.match(await askAgain(), /ASKED AGAIN 200 two/);
+  const both = await until(async () => ((await turns()).length >= 2 ? await turns() : undefined), `the second turn booked: ${said()}`);
+  assert.equal(both[1].usd, 0.0075, "the second turn at what OpenRouter stated in its answer");
+});
+
+for (const [why, generation] of [
+  ["its record never comes in the wait", () => notYet()],
+  ["its record states no cost", () => record({ total_cost: null })],
+  ["OpenRouter fails each ask", () => new Response("upstream error", { status: 502 })],
+  ["OpenRouter refuses the key", () => new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 })],
+]) {
+  test(`an agy pane on OpenRouter: a stopped request whose cost OpenRouter does not say (${why}) is booked at its bound, as before, never $0`, { timeout: 120_000 }, async (t) => {
+    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+    const { asks, turns, said, entries } = await escPane(t, { generation, generationWaitMs: 1_500 });
+    const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+    const held = (await entries()).find((e) => e.kind === RUNNER_RECORDS.request && e.data.turn === 1)?.data.heldUsd;
+    assert.ok(asks.length >= 1, "OpenRouter was asked");
+    if (why.includes("refuses")) assert.equal(asks.length, 1, "a refused key is asked no more");
+    assert.equal(first.rule, "stopped");
+    assert.equal(first.usd, null);
+    assert.equal(first.tableUsd, undefined, "no figure of OpenRouter's beside it");
+    // The stop's bound: what it can have streamed, else its hold (`atMost`), as every stop is booked.
+    assert.ok(first.bookedUsd > 0 && first.bookedUsd <= held, `at the stop's bound, never $0: ${JSON.stringify(first)} held ${held}`);
+    assert.ok(first.streamed === true || first.atMost === true, `booked as a stop is: ${JSON.stringify(first)}`);
+  });
+}
+
+test("an agy pane on OpenRouter: a stopped request OpenRouter says cost more than its bound is booked at that, and a cap it passes refuses the next request for room", { timeout: 120_000 }, async (t) => {
+  const { turns, askAgain, said } = await escPane(t, { maxCostUsd: 0.5, generation: () => record({ total_cost: 0.75 }) });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.equal(first.usd, 0.75, "what OpenRouter charged, above the bound and the cap");
+  assert.ok(first.tableUsd < first.usd);
+  const again = await askAgain();
+  assert.doesNotMatch(again, /ASKED AGAIN 200/, `the next request is refused, unsent: ${again}`);
+  assert.equal((await turns()).length, 1, "nothing more booked");
+  assert.match(said() + again, /cap|budget/i, "refused for the cap");
+});
+
+test("an agy pane on OpenRouter stopped by a person while a stopped request waits for OpenRouter's record: the run ends without the whole wait, the request booked at its bound in the run's cost", { timeout: 120_000 }, async (t) => {
+  const { server, asks, turns, said } = await escPane(t, { generation: () => notYet(), generationWaitMs: 120_000 });
+  await until(() => asks.length >= 1, `the stopped request's booking asks OpenRouter: ${said()}`);
+  assert.equal((await turns()).length, 0, "not booked while it waits");
+  const asked = Date.now();
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now;
+  }, `the stop ends the pane: ${said()}`, 40_000);
+  assert.ok(Date.now() - asked < 30_000, "the end waited at most its settle, never the record's whole wait");
+  const first = (await turns()).find((d) => d.turn === 1);
+  assert.ok(first, `the stopped request booked before the end: ${said()}`);
+  assert.equal(first.usd, null);
+  assert.ok(first.bookedUsd > 0);
+  assert.equal(row.costUsd, first.bookedUsd, "the run's cost counts it at its bound");
+});
+
 for (const [stated, usd, basis, why] of [
   [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
   [{}, (4000 * 2 + 300 * 10) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
@@ -1107,7 +1242,7 @@ for (const [stated, usd, basis, why] of [
     };
     const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter);
     const { server, logged, entries } = await paneRun(t, {
-      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, maxCostUsd: 2 },
+      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, max_cost_usd: 2 },
       hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ASKS } },
     });
     const said = () => logged.join("\n");
@@ -1170,7 +1305,7 @@ test("an agy pane's run reads working while its turn asks its model and between 
   const { routeOf } = await import("../dist/runner/model-route.js");
   const { server, logged } = await paneRun(t, {
     turnSettleMs: 200,
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
     hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
     hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
   });
@@ -1247,7 +1382,7 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
       storeOpen,
       journalOf,
       turnSettleMs: 5_000,
-      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
       hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
       hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
     });

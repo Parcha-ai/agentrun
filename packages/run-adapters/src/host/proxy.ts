@@ -309,6 +309,10 @@ export interface ModelUsageReport extends ProxyUsage {
    *  `reasoningBytesOf`), set with `stoppedHiddenTokens`. The host counts the budget less these, max(0, budget - these),
    *  beside `stoppedAfterBytes`. */
   stoppedReasoningBytes?: number;
+  /** A stopped response's id at OpenRouter (`openRouterGenerationOf`, read from the start of its body, which the proxy
+   *  keeps to read its usage), on an origin whose answers state their cost (`statesUsageCost`): the host may ask
+   *  OpenRouter what the stopped request cost by it. Set only with `stoppedAfterBytes`. */
+  stoppedGeneration?: string;
 }
 
 /** The longest a response's text may run with no event boundary before the reasoning count lets it go (a body that is
@@ -1286,6 +1290,16 @@ export function usageCostOf(text: string): number | undefined {
   const completion = part(details.upstream_inference_completions_cost);
   const upstream = part(details.upstream_inference_cost) ?? (prompt !== undefined && completion !== undefined ? prompt + completion : undefined);
   return upstream === undefined ? undefined : usageFigure(cost + upstream);
+}
+
+/** An OpenRouter generation id (`gen-` and its time and letters), as every answer OpenRouter serves names itself. */
+const GENERATION_ID = /"(?:id|responseId)"\s*:\s*"(gen-[A-Za-z0-9_-]{4,120})"/;
+
+/** The id OpenRouter gave an answer, from the start of its body (`text`): a chat completion's chunks and a Responses
+ *  stream's `response` name it `id`, and serve's translation onto Gemini's API passes it on as `responseId`
+ *  (gemini-chat-fetch.ts). The first one found; undefined when none is there. Only an id of OpenRouter's form is taken. */
+export function openRouterGenerationOf(text: string): string | undefined {
+  return GENERATION_ID.exec(text)?.[1];
 }
 
 /** A provider's error inside a stream it began with a 200: its words, and whether it is a rate limit. */
@@ -2868,7 +2882,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
       // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
       // part, bounded as above.
-      const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
+      // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start
+      // of its body (kept to read its usage, nothing more): the host may ask OpenRouter what it cost by it.
+      const generation = stoppedByClient && usd === null && costStated ? openRouterGenerationOf(head) : undefined;
+      const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}), ...(generation ? { stoppedGeneration: generation } : {}) } : {};
       // How it ended, for the runner to book it by (booking.ts). A stop counts what the stop fields above say of it: its
       // content, and the part of its hidden reasoning budget counted above. A streamed answer that said no usage says the
       // same of itself, so it is priced by them, never more than its hold.
