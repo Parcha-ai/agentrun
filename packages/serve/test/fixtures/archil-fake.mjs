@@ -96,8 +96,51 @@ for (const file of workerData.files) {
 parentPort.postMessage({ done: true });
 `;
 
+/** Collections are also mutated directly by tests, so their key changes invalidate the listing index here. */
+class ListingMap extends Map {
+  #changed;
+  constructor(changed) {
+    super();
+    this.#changed = changed;
+  }
+  set(key, value) {
+    if (!this.has(key)) this.#changed();
+    return super.set(key, value);
+  }
+  delete(key) {
+    const removed = super.delete(key);
+    if (removed) this.#changed();
+    return removed;
+  }
+  clear() {
+    if (this.size) this.#changed();
+    super.clear();
+  }
+}
+
+class ListingSet extends Set {
+  #changed;
+  constructor(changed) {
+    super();
+    this.#changed = changed;
+  }
+  add(key) {
+    if (!this.has(key)) this.#changed();
+    return super.add(key);
+  }
+  delete(key) {
+    const removed = super.delete(key);
+    if (removed) this.#changed();
+    return removed;
+  }
+  clear() {
+    if (this.size) this.#changed();
+    super.clear();
+  }
+}
+
 /** A Map that keeps the time each key was last set: a file's S3 lastModified, as a listing gives it. */
-class StampedMap extends Map {
+class StampedMap extends ListingMap {
   times = new Map();
   set(key, value) { this.times?.set(key, Date.now()); return super.set(key, value); }
   delete(key) { this.times.delete(key); return super.delete(key); }
@@ -105,12 +148,14 @@ class StampedMap extends Map {
 
 export class FakeArchilDisk {
   id = "dsk-00000000000fa4e0";
+  #listing;
+  #listingChanged = () => { this.#listing = undefined; };
   /** key -> bytes, each with its last set's time (`files.times`) */
-  files = new StampedMap();
+  files = new StampedMap(this.#listingChanged);
   /** directory keys (no trailing "/") */
-  dirs = new Set();
+  dirs = new ListingSet(this.#listingChanged);
   /** key -> link target */
-  links = new Map();
+  links = new ListingMap(this.#listingChanged);
   calls = [];
   pageSize = 2;
   /** While set, a put or an append waits on it before it is committed. */
@@ -357,11 +402,18 @@ export class FakeArchilDisk {
     return errors;
   }
 
-  async listPage(prefix, { recursive = false, token } = {}) {
-    this.#record({ op: "listPage", prefix, recursive, token });
-    const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
-    // A link is an object; a folder is a "<key>/" entry (one level down, or every one, flat, when recursive).
-    const keys = [...this.files.keys(), ...this.links.keys(), ...[...this.dirs].map((d) => `${d}/`)].sort(byBytes);
+  /** The keys are sorted once per disk state. Each listing builds its delimiter view before taking pages from it. */
+  #listingEntries(prefix, recursive) {
+    if (this.#listing === undefined) {
+      const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+      const keys = [...this.files.keys(), ...this.links.keys(), ...[...this.dirs].map((d) => `${d}/`)].sort(byBytes);
+      this.#listing = { keys, byPrefix: new Map() };
+    }
+    const { keys, byPrefix } = this.#listing;
+    const query = `${recursive ? "flat" : "children"}:${prefix}`;
+    const cached = byPrefix.get(query);
+    if (cached !== undefined) return cached;
+
     const entries = [];
     const seen = new Set();
     for (const key of keys) {
@@ -372,13 +424,23 @@ export class FakeArchilDisk {
         if (!seen.has(common)) { seen.add(common); entries.push({ prefix: common }); }
         continue;
       }
-      entries.push({ key, size: this.files.get(key)?.length ?? this.links.get(key)?.length ?? 0 });
+      entries.push({ key });
     }
+    byPrefix.set(query, entries);
+    return entries;
+  }
+
+  async listPage(prefix, { recursive = false, token } = {}) {
+    this.#record({ op: "listPage", prefix, recursive, token });
+    const entries = this.#listingEntries(prefix, recursive);
     const start = token === undefined ? 0 : Number(token);
     const page = entries.slice(start, start + this.pageSize);
     const next = start + this.pageSize < entries.length ? String(start + this.pageSize) : undefined;
     return {
-      objects: page.filter((e) => e.key !== undefined).map(({ key, size }) => ({ key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}) })),
+      objects: page.filter((e) => e.key !== undefined).map(({ key }) => {
+        const size = this.files.get(key)?.length ?? this.links.get(key)?.length ?? 0;
+        return { key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}) };
+      }),
       commonPrefixes: page.filter((e) => e.prefix !== undefined).map((e) => e.prefix),
       ...(next === undefined ? {} : { next }),
     };
