@@ -149,6 +149,17 @@ def connect(args, state):
         return _connect(args, state)
 
 
+def unnamed_workspace(state, api_origin, identity):
+    """The destination workspace when connect names none: the one this machine last connected to at this origin, else
+    the identity's default, else its only workspace; each only while the identity lists it. None asks."""
+    workspaces = identity["workspace_ids"]
+    saved = state.data.get("workspace_id") if state.data.get("origin") == api_origin else None
+    for candidate in (saved, identity.get("default_workspace_id")):
+        if candidate in workspaces:
+            return candidate
+    return workspaces[0] if len(workspaces) == 1 else None
+
+
 def _connect(args, state):
     if not 1 <= args.queue_limit <= 10000 or not 1024 <= args.queue_byte_limit <= 10_000_000 or not 0 <= args.refresh_seconds <= 120:
         raise ValueError("invalid_queue_limits")
@@ -170,13 +181,10 @@ def _connect(args, state):
     token = enrollment_credential(args, api_origin)
     identity = request(api_origin, token, "GET", "/identity")
     workspaces = identity["workspace_ids"]
-    workspace = args.workspace_id
+    workspace = args.workspace_id or unnamed_workspace(state, api_origin, identity)
     if not workspace:
-        if len(workspaces) == 1:
-            workspace = workspaces[0]
-        else:
-            print(json.dumps({"workspaces": workspaces}))
-            workspace = input("Destination workspace ID: ").strip()
+        print(json.dumps({"workspaces": workspaces}))
+        workspace = input("Destination workspace ID: ").strip()
     if workspace not in workspaces:
         raise ValueError("workspace_not_authorized")
     if state.data.get("connector_id") and not state.data.get("disconnected") and state.data["workspace_id"] != workspace:

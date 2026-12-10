@@ -191,6 +191,8 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   // An SDK's or a native job's calls are made past the run's gate, which alone keeps its tool quotas (tool-quotas.ts): a
   // launch holding both (written by hand; a start refuses them) never runs.
   if (launch.toolQuotas?.length && (launch.sdk || launch.cli_learning || launch.native)) throw new Error("This run's tool quotas are kept by its gate, which its calls would not pass: it was not run.");
+  // Nor its own denies (RunCreate tool_settings): kept by the same gate, they would deny nothing.
+  if (launch.toolSettings && Object.keys(launch.toolSettings).length && (launch.sdk || launch.cli_learning || launch.native)) throw new Error("This run's own tool denies are kept by its gate, which its calls would not pass: it was not run.");
   if (launch.sdk || launch.cli_learning) {
     const [{ createSdkLoop }, { askRouteOf }] = await Promise.all([import("./sdk-loop.js"), import("./sdk-ask.js")]);
     return createSdkLoop(launch, deps, async (claim) => {

@@ -45,6 +45,8 @@ agentrun-connector connect --origin https://your-console.example --workspace-id 
 ```
 
 The OSS workspace is `local`; hosted destinations use the workspace returned by their authenticated identity.
+Without `--workspace-id`, `connect` takes the workspace this machine last connected to at that origin, else the
+identity's `default_workspace_id`, else its only workspace, and asks only when none applies.
 The CLI securely prompts for the destination's API key, exchanges it for a connector-scoped credential, and
 retains only that scoped credential. OSS uses API-key enrollment, not hosted device sign-in. An unattended
 installation may use `--credential-file` with a mode-0600, source-user-owned JSON file containing `origin` and
