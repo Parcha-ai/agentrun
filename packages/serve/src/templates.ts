@@ -818,7 +818,7 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   let toolPolicy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...]}}, at least one`;
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}}, at least one`;
     if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
     else {
       const policy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } = {};

@@ -779,10 +779,10 @@ export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<F
       type: "object",
       additionalProperties: false,
       properties: {
-        model: { type: "string", description: "The fal model id: one this tool lists, or on the model gateway one a search found, e.g. fal-ai/flux/schnell. Required to make or collect a job." },
+        model: { type: "string", description: `The fal model id: one this tool lists${route === "gateway" && !onlyListed ? ", or on the model gateway one a search found" : ""}, e.g. fal-ai/flux/schnell. Required to make or collect a job.` },
         input: { type: "object", description: "The model's input as fal documents it, e.g. {\"prompt\": \"...\"}. Required to make a job." },
         request_id: { type: "string", description: "To collect a job this run made before (an answer's request_id): no new job, no new charge. Leave out to make one." },
-        search: { type: "string", description: "Words to search fal's catalog for (a model's name or id), in place of model: lists the models this server can price, with no job and no charge. Empty lists them all." },
+        search: { type: "string", description: `Words to search fal's catalog for (a model's name or id), in place of model: lists the models this server can price, with no job and no charge${route === "gateway" && !onlyListed ? "" : " (a job is made only on a model this tool lists)"}. Empty lists them all.` },
         category: { type: "string", description: "With search: one fal category, such as text-to-image, image-to-video or text-to-speech." },
         cursor: { type: "string", description: "With search: an earlier search answer's next_cursor, for the page after it." },
       },

@@ -414,13 +414,16 @@ test("an agent with the fal tool exports its fal models as tool_policy.fal, ids 
 
 test("an agent whose fal tool is held to its models (only_listed) exports tool_policy.fal.only_listed, and the package applied elsewhere holds it again", { timeout: 120_000 }, async (t) => {
   const fal = { models: ["fal-ai/flux/schnell"], only_listed: true };
-  const manifestOf = (settings) => parseYaml(agentPackage({
+  const exportOf = (settings) => agentPackage({
     agent: { id: "agent-fal", name: "Fal images", description: "Makes images on fal." },
     definition: { version: 1, harness: "pi", model: "anthropic/claude-sonnet-4-6", tools: ["read", "fal"], tool_settings: { fal: settings }, instructions: "Make it." },
     skills: {}, template: null, origin: undefined, servers: new Map(), triggers: [], signIns: [], now: Date.now(),
-  }).files.find((f) => f.path === "agent.md").content.split("---\n")[1]);
+  });
+  const manifestOf = (settings) => parseYaml(exportOf(settings).files.find((f) => f.path === "agent.md").content.split("---\n")[1]);
   assert.deepEqual(manifestOf(fal).tool_policy, { fal }, "the export writes it beside the models");
   assert.deepEqual(manifestOf({ models: fal.models }).tool_policy, { fal: { models: fal.models } }, "left out, as before: the models alone");
+  // Held to no models, the fal tool makes no job here; a package without models would make jobs on any priceable model.
+  assert.deepEqual(exportOf({ only_listed: true }).report.blocked.map((entry) => [entry.kind, entry.name]), [["tool_policy", "fal"]], "held to none: blocked, never exported looser");
   // Through the server: saved, read back, exported, and applied on another server.
   const a = await serve(t);
   const own = await a.api("POST", "/agents", { definition: { name: "Cheap images", description: "Makes one cheap image.", instructions: "Make the image you are asked for.", harness: "pi", tools: ["read", "fal"], tool_settings: { fal }, learning: false } });
@@ -433,7 +436,7 @@ test("an agent whose fal tool is held to its models (only_listed) exports tool_p
   const dir = await scratch(t);
   writeOut(dir, exported.body);
   const b = await serve(t, { templates: dir });
-  const applied = await b.api("POST", `/templates/${exported.body.name}/apply`, { grants: ["read", "fal"] });
+  const applied = await b.api("POST", `/templates/${exported.body.name}/apply`, {});
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   assert.deepEqual((await agentOn(b.api, applied.body.agent_id)).definition.tool_settings.fal, fal, "applied there, its fal tool is held to its models again");
 });
