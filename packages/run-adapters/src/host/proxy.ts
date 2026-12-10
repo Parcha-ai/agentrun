@@ -1989,6 +1989,62 @@ function retryAndCacheMeasurement({ policy, route, body, host, answering, earlie
   return { inputTokensAgain, inputTokensCached, inputTokensCachedUntil };
 }
 
+type RequestBody = { readonly body: Record<string, unknown>; readonly sent: string };
+
+/** Prepare the note on the same bounds that admission reads. Keep the plain request for a ticket that drops the note. */
+function prepareNote({
+  policy, hooks, asked, eligible, body, sent, measuring, byteBound, inputTokensMax, inputTokensCached,
+  inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, taken, say,
+}: {
+  policy: ProviderPolicy;
+  hooks: ModelProxyHooks;
+  asked: string;
+  eligible: boolean;
+  body: Record<string, unknown>;
+  sent: string;
+  measuring: boolean;
+  byteBound: number | undefined;
+  inputTokensMax: number | undefined;
+  inputTokensCached: number | undefined;
+  inputTokensCachedUntil: number | undefined;
+  outputTokensAsked: number | undefined;
+  outputTokensLeast: number | undefined;
+  taken: { note?: string };
+  say: MeasureLog;
+}) {
+  if (!eligible || !policy.addNote || !hooks.note) return undefined;
+  const note = hooks.note(asked, {
+    ...(inputTokensMax === undefined ? {} : { inputTokensMax }),
+    ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }),
+    ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
+    ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
+  });
+  if (!note) return undefined;
+  // Until admission takes it, the request wrapper returns the note if the request leaves.
+  taken.note = note;
+  try {
+    const withNote = policy.addNote(body, note);
+    const withNoteSent = JSON.stringify(withNote);
+    let inputTokensMaxWithoutNote: number | undefined;
+    // A host with a cap adds the note's byte growth to the bound it already measured.
+    if (measuring) {
+      const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
+      if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
+      if (inputTokensMax !== undefined) {
+        inputTokensMaxWithoutNote = inputTokensMax;
+        inputTokensMax += grown - byteBound;
+      }
+    }
+    return { body: withNote, sent: withNoteSent, plainPair: { body, sent }, inputTokensMax, inputTokensMaxWithoutNote };
+  } catch (error) {
+    say(`model proxy (${policy.id}): the host's note could not be placed; the request goes without it`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    // Clear the wrapper's copy before invoking the hook, which can throw.
+    taken.note = undefined;
+    try { hooks.noteReturned?.(note); } catch { /* the host's to say */ }
+    return undefined;
+  }
+}
+
 export async function startModelProxy(options: ModelProxyOptions, key: string): Promise<ModelProxy> {
   const { policy, hooks, model } = options;
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
@@ -2353,58 +2409,22 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const { inputTokensAgain, inputTokensCached, inputTokensCachedUntil } = retryAndCacheMeasurement({
       policy, route, body, host, answering, earlier, inputTokensMax, clock, say,
     });
-    // A note the host has for the session's next main-model request (the spend cap's wrap-up): a paid request on the
-    // session's model whose policy can place it takes it, once, now that it is measured as its admission reads it
-    // (NoteRequest: the input bound above, a count where there is one, the cache it is expected to read, and the output it
-    // asks for and needs), so the note comes due on the figures the cap admits it by, never on its bytes where it was
-    // counted. Only the turn's own request (ProviderPolicy.answers): a side call on the session's model (a title, a summary,
-    // when the client has no small model) takes none, nor does the host's own (`host`): the note is for the harness's
-    // model, in its own conversation. One the
-    // policy fails to place, or whose body it cannot measure, is given back, said once; the request goes as the client sent
-    // it. The noted request's bound is that figure and the note's own bytes (what the body grows by, with what its policy
-    // says the provider adds for it): a token covers at least a byte, so it is never under what the noted request bills.
-    // The body as the client sent it is kept (`plain`): a request the cap admits only without the note's bytes goes as
-    // that (ModelTicket.noteDropped).
-    let noted = false;
-    /** The note went with the request (placed, and not dropped at its admission): the body billed is `plain` and the note. */
-    let noteSent = false;
-    let plain: Record<string, unknown> | undefined;
-    let plainSent: string | undefined;
+    /** The original body and bytes while the request carries a note. */
+    let plainPair: RequestBody | undefined;
     let inputTokensMaxWithoutNote: number | undefined;
-    if (!route.free && asked === model && host === undefined && answering && policy.addNote && hooks.note) {
-      const note = hooks.note(asked, { ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }) });
-      if (note) {
-        // Taken: given back (serve) unless this request brings it to its admission, below.
-        taken.note = note;
-        try {
-          const withNote = policy.addNote(body, note);
-          const withNoteSent = JSON.stringify(withNote);
-          // Measured only for a host with a cap (`measuring`): without one the note goes as it is, unmeasured.
-          if (measuring) {
-            const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
-            if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
-            if (inputTokensMax !== undefined) {
-              inputTokensMaxWithoutNote = inputTokensMax;
-              inputTokensMax += grown - byteBound;
-            }
-          }
-          plain = body;
-          plainSent = sent;
-          body = withNote;
-          sent = withNoteSent;
-          noted = true;
-          noteSent = true;
-        } catch (error) {
-          say(`model proxy (${policy.id}): the host's note could not be placed; the request goes without it`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-          taken.note = undefined;
-          try { hooks.noteReturned?.(note); } catch { /* the host's to say */ }
-        }
-      }
+    {
+      // A note is for the harness's own paid answer, after measuring its request.
+      const prepared = prepareNote({
+        policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering,
+        body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
+        outputTokensAsked, outputTokensLeast, taken, say,
+      });
+      if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
     }
     // This request's own admission, handed back to its booking (requests may be in flight together).
     let ticket: unknown;
     // The note, if this request carries it, is its admission's from here: given back by a refusal, else told if it is answered.
-    if (noted) taken.note = undefined;
+    if (plainPair) taken.note = undefined;
     // A client that goes while its request waits for room under the run's cap (runBooking) takes it out of the line: it
     // is never admitted, nothing is held or booked for it.
     const left = new AbortController();
@@ -2418,7 +2438,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // the session's model that is no answer of the turn (a title, a summary, a child's: `answering`, the policy's
         // answers) is `unanswered`: booked as any request, but no answer the host keeps its reserve back for.
         model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
-        ...(noted ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
+        ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
@@ -2491,10 +2511,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (res.destroyed || req.socket.destroyed) return release(499, "the client left before its request was sent");
     // Admitted only without the note (its bytes did not fit what is left of the cap): the body as the client sent it.
     if (typeof ticket === "object" && ticket !== null && (ticket as { noteDropped?: unknown }).noteDropped === true) {
-      if (!plain || plainSent === undefined) return release(500, "the request was admitted without its note, which this proxy cannot take back out");
-      body = plain;
-      sent = plainSent;
-      noteSent = false;
+      if (!plainPair?.body || plainPair.sent === undefined) return release(500, "the request was admitted without its note, which this proxy cannot take back out");
+      ({ body, sent } = plainPair);
+      plainPair = undefined;
     }
     // Admitted with an output limit (what is left of a spend cap can buy): written into the body, which is never sent
     // unlimited, nor longer than the body its input bound was measured on.
@@ -2651,7 +2670,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
             const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
             say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
           };
-          upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plain ?? body, cutSaid });
+          upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plainPair?.body ?? body, cutSaid });
         } catch (error) {
           say(`model proxy (${policy.id}): the cap's cut could not be put in the client's words; the answer goes as it came`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -2962,7 +2981,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       if (measuring && answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
-        billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(noteSent && plain ? { clientBody: plain } : {}) });
+        billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body } : {}) });
         if (billed.size > BILLED_KEPT) billed.delete(billed.keys().next().value as string);
       }
       // The reasoning an answer of the session's model reported: the most one answer reasoned is what a later request's
