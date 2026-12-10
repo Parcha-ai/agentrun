@@ -47,7 +47,10 @@ test("a listing build of a long working run yields at least once per TIMELINE_YI
   const [{ mark }] = await store.runs.behind({ limit: 1 });
   const schedule = globalThis.setImmediate;
   let yields = 0;
-  t.mock.method(globalThis, "setImmediate", (callback, ...args) => (yields++, schedule(callback, ...args)));
+  t.mock.method(globalThis, "setImmediate", (callback, ...args) => schedule((...callbackArgs) => {
+    yields++;
+    callback(...callbackArgs);
+  }, ...args));
   // Leave the elapsed-time path dormant: this assertion pins the independent work-unit bound.
   t.mock.method(performance, "now", () => 0);
   const { listing, written } = await lister.build("run-long", mark, deps());
