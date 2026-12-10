@@ -1138,6 +1138,11 @@ export interface components {
       allowance: "none" | "short" | null;
       calls: number;
     }[];
+    refused_messages?: {
+      message_id: string;
+      reason: string;
+      refused_at: string;
+    }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {

@@ -1282,6 +1282,7 @@ __all__ = [
     "RunPlace1",
     "RunPlace2",
     "RunRecordingsItem",
+    "RunRefusedMessagesItem",
     "RunResult",
     "RunResultCut",
     "RunReview",
@@ -7274,6 +7275,7 @@ class Run(_RunRequired, total=False):
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
     paid_calls_refused: list[RunPaidCallsRefusedItem]
+    refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -7463,6 +7465,12 @@ class RunPaidCallsRefusedItem(TypedDict):
     provider: str
     allowance: Literal["none", "short"] | None
     calls: int
+
+
+class RunRefusedMessagesItem(TypedDict):
+    message_id: str
+    reason: str
+    refused_at: str
 
 
 class RunRecordingsItem(TypedDict):

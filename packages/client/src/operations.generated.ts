@@ -898,6 +898,11 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
+  }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
