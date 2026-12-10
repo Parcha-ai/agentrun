@@ -11,14 +11,14 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { CODEX_BINARY_SHA256, CODEX_NPM_INTEGRITY, CODEX_VERSION } from "@parcha/agentrun-harness-codex";
 import { installDirOf, installMarkOf } from "../dist/harness-install.js";
 import { codexTarget, findCodex } from "../../run-adapters-codex/dist/binary.js";
-import { codeModeHostOf, verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { agent, follow, scratch, serve } from "./support.mjs";
 import { descendants, fakeNpmRegistry, npmOn, npmTarball, until } from "./fake-npm.mjs";
@@ -56,8 +56,9 @@ const launcher = (version) => ({ name: CODEX, version, bin: { codex: "bin/codex.
 const platformManifest = { name: CODEX, version: `${PIN}-${TARGET?.pkg}`, os: [process.platform], cpu: [process.arch] };
 const STUB = "#!/bin/sh\necho codex-cli 0.174.0\n";
 /** The pinned binary's code-mode host beside it, as the published package has it (the adapter checks its sha256 too):
- *  this checkout's, put in whole. A stub binary gets none. */
-const hostBeside = (binary) => typeof binary === "string" ? {} : { [`vendor/${TARGET.target}/bin/codex-code-mode-host`]: { link: codeModeHostOf(binary.link) } };
+ *  this checkout's, put in whole: the real host in bin/, never a jail wrapper an install put where Codex looks first.
+ *  A stub binary gets none. */
+const hostBeside = (binary) => typeof binary === "string" ? {} : { [`vendor/${TARGET.target}/bin/codex-code-mode-host`]: { link: join(dirname(realpathSync(binary.link)), "codex-code-mode-host") } };
 const packageSets = new Map();
 const packagesWith = (binary) => {
   if (!TARGET) return {};
