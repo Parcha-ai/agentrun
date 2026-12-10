@@ -167,11 +167,26 @@ export function memoryLedger(): PhoneLedger {
 	};
 }
 
+type PhoneLedgerRow =
+	| { readonly kind: "pending"; readonly entry: PhoneLedgerEntry; readonly request: string }
+	| { readonly kind: "active"; readonly entry: PhoneLedgerEntry }
+	| { readonly kind: "released"; readonly entry: PhoneLedgerEntry };
+
+function ledgerRow(entry: PhoneLedgerEntry): PhoneLedgerRow {
+	if (entry.request !== undefined) return { kind: "pending", entry, request: entry.request };
+	return { kind: entry.released === undefined ? "active" : "released", entry };
+}
+
+type PhoneLedgerChange =
+	| { readonly kind: "claim-request" | "claim-session"; readonly entry: PhoneLedgerEntry }
+	| { readonly kind: "record-session" | "refresh-session" | "mark-released"; readonly entry: PhoneLedgerEntry }
+	| { readonly kind: "forget"; readonly id: string };
+
 /** A ledger call that threw: the store could not be read or written. */
 class LedgerFailure extends Error {}
 
 /** The ledger with every throw, sync or async, made a LedgerFailure in words. */
-function guardedLedger(ledger: PhoneLedger): PhoneLedger {
+function guardedLedger(ledger: PhoneLedger) {
 	const guard =
 		<A extends unknown[], T>(how: "read" | "written", call: (...args: A) => T | Promise<T>) =>
 		async (...args: A): Promise<T> => {
@@ -182,11 +197,21 @@ function guardedLedger(ledger: PhoneLedger): PhoneLedger {
 			}
 		};
 	return {
-		put: guard("written", (entry: PhoneLedgerEntry) => ledger.put(entry)),
-		claim: guard("written", (entry: PhoneLedgerEntry) => ledger.claim(entry)),
 		get: guard("read", (id: string) => ledger.get(id)),
 		list: guard("read", () => ledger.list()),
-		remove: guard("written", (id: string) => ledger.remove(id)),
+		move: guard("written", (change: PhoneLedgerChange): void | boolean | Promise<void | boolean> => {
+			switch (change.kind) {
+				case "claim-request":
+				case "claim-session":
+					return ledger.claim(change.entry);
+				case "record-session":
+				case "refresh-session":
+				case "mark-released":
+					return ledger.put(change.entry);
+				case "forget":
+					return ledger.remove(change.id);
+			}
+		}),
 	};
 }
 
@@ -496,7 +521,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	/** The API's client (hosted/rest.ts); a call with headers of its own (a create's Idempotency-Key) gets one of its own. */
 	readonly #rest: Rest;
 	readonly #adb: AdbTransport;
-	readonly #ledger: PhoneLedger;
+	readonly #ledger: ReturnType<typeof guardedLedger>;
 	/** Each create in flight, and the names of the phones this provider ended (create-requests.ts). Past this process, the
 	 *  ledger's released entry is what holds, until the service has ended the phone. */
 	readonly #requests = new CreateRequests();
@@ -673,11 +698,11 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const read = await this.#session(id);
 			const entry = await this.#ledger.get(id);
 			if (!(!read.ok && read.error.code === "gone") && entry !== undefined) {
-				await this.#ledger.put({ ...entry, released: entry.released ?? new Date(this.#now()).toISOString() });
+				await this.#ledger.move({ kind: "mark-released", entry: { ...entry, released: entry.released ?? new Date(this.#now()).toISOString() } });
 				return ok(undefined);
 			}
 		}
-		await this.#ledger.remove(id);
+		await this.#ledger.move({ kind: "forget", id });
 		return ok(undefined);
 	}
 
@@ -687,7 +712,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	 */
 	async #forget(entry: PhoneLedgerEntry): Promise<void> {
 		this.#requests.end(entry.name);
-		await this.#ledger.remove(entry.id);
+		await this.#ledger.move({ kind: "forget", id: entry.id });
 	}
 
 	#deadlineOf(session: Session, fallback: number): string {
@@ -710,7 +735,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 				const key = requestKeyOf(request);
 				const name = computerNameFor(request);
 				const legacy = this.#requests.ended(name) ||
-					(await this.#ledger.list()).some((one) => one.id === pendingId(key) || (one.request === undefined && one.name === name));
+					(await this.#ledger.list()).some((one) => one.id === pendingId(key) || (ledgerRow(one).kind !== "pending" && one.name === name));
 				if (legacy) {
 					const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
 					spec = { ...spec, labels };
@@ -734,7 +759,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	 */
 	async #held(spec: ComputerSpec, name: string, requestKey: string, signal?: AbortSignal): Promise<Result<CreatedComputer> | undefined> {
 		const entries = await this.#ledger.list();
-		let entry = entries.find((one) => one.name === name && one.request === undefined);
+		let entry = entries.find((one) => one.name === name && ledgerRow(one).kind !== "pending");
 		const pending = entries.find((one) => one.id === pendingId(requestKey));
 		if (entry === undefined && pending !== undefined) {
 			const recovered = await this.#api("GET", `/sessions/requests/${requestKey}`);
@@ -744,8 +769,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			// Claimed, never put over an entry another create recorded while the service answered: that one, and its release
 			// marker, stand. One already forgotten was released and is gone.
 			const found: PhoneLedgerEntry = { id: session.value.id, name, labels: { ...pending.labels }, image: pending.image, deadline: this.#deadlineOf(session.value, Date.parse(pending.deadline)) };
-			entry = (await this.#ledger.claim(found)) ? found : await this.#ledger.get(found.id);
-			await this.#ledger.remove(pending.id);
+			entry = (await this.#ledger.move({ kind: "claim-session", entry: found })) ? found : await this.#ledger.get(found.id);
+			await this.#ledger.move({ kind: "forget", id: pending.id });
 			if (entry === undefined) return fail("exists", endedWords(name));
 		}
 		if (entry === undefined) return undefined;
@@ -838,7 +863,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		for (;;) {
 			const held = await this.#held(spec, name, requestKey, signal);
 			if (held !== undefined) return held;
-			if (await this.#ledger.claim({ id: pending, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: new Date(this.#now() + runLifetimeMs(spec)).toISOString(), request: requestKey })) break;
+			if (await this.#ledger.move({
+				kind: "claim-request",
+				entry: { id: pending, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: new Date(this.#now() + runLifetimeMs(spec)).toISOString(), request: requestKey },
+			})) break;
 			const other = await this.#ledger.get(pending);
 			// Gone since: that create has ended, with a phone or none; look again.
 			if (other === undefined) continue;
@@ -867,7 +895,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			if (!first.ok) return fail(cancelled ? "aborted" : "vendor",`${why}; and its recovery answered no session: ${first.error.message}; ${kept}`);
 		} else if (!posted.ok) {
 			// The phone harness refused the request: nothing was made, and the key is forgotten.
-			await this.#ledger.remove(pending);
+			await this.#ledger.move({ kind: "forget", id: pending });
 			this.#claimed.delete(requestKey);
 			return posted;
 		}
@@ -886,8 +914,11 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			}
 		};
 		const named = await record(async () => {
-			await this.#ledger.put({ id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: this.#deadlineOf(first.value, from + runLifetimeMs(spec)) });
-			await this.#ledger.remove(pending);
+			await this.#ledger.move({
+				kind: "record-session",
+				entry: { id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: this.#deadlineOf(first.value, from + runLifetimeMs(spec)) },
+			});
+			await this.#ledger.move({ kind: "forget", id: pending });
 			this.#claimed.delete(requestKey);
 		});
 		if (!named.ok) return named;
@@ -908,7 +939,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const kept = await record(async () => {
 			const now = await this.#ledger.get(id);
 			released = now === undefined || now.released !== undefined;
-			if (!released) await this.#ledger.put({ ...now, id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline });
+			if (!released) await this.#ledger.move({
+				kind: "refresh-session",
+				entry: { ...now, id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline },
+			});
 		});
 		if (!kept.ok) return kept;
 		if (released) return fail("exists", endedWords(name));
@@ -928,7 +962,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		} else {
 			// A pending entry is a create not answered yet, not a phone: list() adopts it once its phone is seen. A released
 			// one is ending.
-			const found = (await this.#ledger.list()).filter((one) => one.request === undefined && one.released === undefined && carries(one.labels, ref.labels));
+			const found = (await this.#ledger.list()).filter((one) => ledgerRow(one).kind === "active" && carries(one.labels, ref.labels));
 			if (found.length === 0) return fail("not_found", `no phone of this provider carries the labels ${show(ref.labels)}`);
 			if (found.length > 1) return fail("invalid", `${found.length} phones of this provider (${found.map((one) => one.id).join(", ")}) carry the labels ${show(ref.labels)}: attach takes one`);
 			entry = found[0];
@@ -966,26 +1000,29 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		}
 		const out: ComputerInfo[] = [];
 		for (const listed of entries) {
-			let entry = listed;
-			if (entry.request !== undefined) {
+			let row = ledgerRow(listed);
+			if (row.kind === "pending") {
+				const request = row.request;
 				// A create not answered yet: its phone is the account's session whose request_key is exactly its key.
-				const made = [...live.values()].find((session) => session.request_key === entry.request);
+				const made = [...live.values()].find((session) => session.request_key === request);
 				if (made === undefined) {
 					// Still being made, or never made: after its deadline nothing of it can be alive, and it is forgotten.
-					if (this.#now() > Date.parse(entry.deadline)) await this.#ledger.remove(entry.id);
+					if (this.#now() > Date.parse(listed.deadline)) await this.#ledger.move({ kind: "forget", id: listed.id });
 					continue;
 				}
 				if (entries.some((one) => one.id === made.id)) {
 					// create has put the session's own entry and not yet removed its key: that entry is the phone, listed
 					// in its turn (and kept as it is, released or not), and the key is only dropped.
-					await this.#ledger.remove(listed.id);
+					await this.#ledger.move({ kind: "forget", id: listed.id });
 					continue;
 				}
-				entry = { id: made.id, name: entry.name, labels: { ...entry.labels }, image: entry.image, deadline: this.#deadlineOf(made, Date.parse(entry.deadline)) };
-				await this.#ledger.put(entry);
-				await this.#ledger.remove(listed.id);
+				const entry = { id: made.id, name: listed.name, labels: { ...listed.labels }, image: listed.image, deadline: this.#deadlineOf(made, Date.parse(listed.deadline)) };
+				await this.#ledger.move({ kind: "record-session", entry });
+				await this.#ledger.move({ kind: "forget", id: listed.id });
+				row = { kind: "active", entry };
 			}
-			if (entry.released !== undefined) {
+			const { entry } = row;
+			if (row.kind === "released") {
 				// Released, and being ended: never listed. Forgotten once the listing leaves it out and its own GET is a 404,
 				// or once its deadline has passed.
 				if (this.#now() > Date.parse(entry.deadline)) await this.#forget(entry);
@@ -1037,7 +1074,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			// forgotten; a phone the service still holds running is sent its DELETE again.
 			const read = await this.#session(ref.id);
 			if (!read.ok && read.error.code === "gone") {
-				await this.#ledger.remove(ref.id);
+				await this.#ledger.move({ kind: "forget", id: ref.id });
 				return ok(undefined);
 			}
 			if (!read.ok) return read;

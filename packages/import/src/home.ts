@@ -13,7 +13,7 @@ import { type Env, type Locator, locatorKey, type ReadResult, type SessionRead }
 import { READERS, SOURCES, type Source } from "./readers/index.js";
 import { LINE_READERS } from "./readers/line-readers.js";
 import { addRequest, atOf, type Counts, counts, HAS_LONG, HAS_REASONING, HAS_USAGE, STRIDE, trimmed, USAGE_FIELDS } from "./counts.js";
-import { DROPS_CURSOR, type InternalReadOptions } from "./internal.js";
+import { DROPS_CURSOR, type InternalReadOptions, REQUIRE_NEWLINE } from "./internal.js";
 import { defaultThreads, MIN_OLD_MB, OLD_MB, type PoolRead, ReadPool, readAheadBytes } from "./pool.js";
 import { addDisjoint, addNew, addRecord, anyIn, dropOwner, locatorNumber, type Mark, markOf, ownAll, ownerOf, type RecordIndex, recordIndex, undoTo } from "./record-index.js";
 import { packed, packInto } from "./record-key.js";
@@ -568,10 +568,10 @@ export async function readSource(home: string, source: string, readers: Readers,
         const made = await pooled();
         if (writer.moveLocator({ kind: "worker", attempt, result: made }) && made.ok) return made.sessions;
       }
-      // With no state the cursor is dropped: the read makes no copy for it. A pass that reads chains (`each`) reads each
-      // file with its turns and its chain; with no state it keeps no cursor, so a last line with no newline yet is in
-      // `seen` like any other, and its copy in a later file counts once.
-      const options: InternalReadOptions = each ? { seen, chain: true, lookups, keepsCursor: kept !== undefined } : { turns: false, totals: true, seen, lookups, [DROPS_CURSOR]: !kept };
+      // Cache reads (`each`) keep the chain and the reader's preview. Home totals wait for newlines.
+      const options: InternalReadOptions = each
+        ? { seen, chain: true, lookups, keepsCursor: kept !== undefined }
+        : { turns: false, totals: true, seen, lookups, [DROPS_CURSOR]: !kept, [REQUIRE_NEWLINE]: true };
       let result: ReadResult | undefined;
       try {
         result = await reader.read(locator, cursor, options);
