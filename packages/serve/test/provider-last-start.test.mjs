@@ -15,6 +15,12 @@ import { ownWords, providerError } from "../dist/workspace/provider-error-words.
 import { byProvider, clearLastStart, KEEP_WAIT_MS, lastStartKey, lastStartsOf, noteStart, readLastStart } from "../dist/workspace/provider-last-start.js";
 import { fakeFactories, KINDS, PROVIDERS, tools } from "./fixtures/computer-kinds.mjs";
 import { storeOn } from "./store-helpers.mjs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
+import { KINDS as CLAIM_KINDS } from "./workspace-kinds-fixture.mjs";
 
 const AT = Date.parse("2026-12-09T17:07:29.000Z");
 const DOWN = "Orgo couldn't be reached. Try again, or pick another place in Settings.";
@@ -335,3 +341,48 @@ test("through the routes: a clear the store refuses leaves the save and the test
   assert.deepEqual(await routes.test("e2b"), { ok: true, detail: "e2b: 2 computers" }, "the test answers");
   assert.equal(warned.mock.calls.filter((call) => /last start could not be cleared/.test(call.arguments[0])).length, 2);
 });
+
+test("a run's browser: each session its claim opens is a start of the provider's, kept; one whose open was cut is not", async (t) => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-last-start-browser-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const settings = settingsOf();
+  const key = lastStartKey("local-chrome");
+  // A browser provider whose creates answer in turn: refused, then made.
+  const answers = [{ ok: false, error: { code: "denied", message: "POST /sessions: 401 {\"error\":\"bad key\"}" } }, { ok: true, value: { id: "chrome-1", name: "chrome-1" } }];
+  let hold;
+  const provider = {
+    id: "local-chrome",
+    version: "0",
+    capabilities: () => ({ lifetime: "vendor", maxLifetimeMs: 3_600_000, network: ["open"], groups: ["cdp"] }),
+    check: () => [],
+    list: async () => ({ ok: true, value: [] }),
+    create: async () => (await hold, answers.shift() ?? { ok: true, value: { id: "chrome-2", name: "chrome-2" } }),
+    release: async () => ({ ok: true, value: undefined }),
+  };
+  const store = { settings, agents: { revision: async () => undefined }, sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] }, computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} } };
+  const claim = await computerForClaim(
+    { runId: "run-1", epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "browser", provider: "local-chrome" } },
+    store,
+    { mode: 1, kinds: CLAIM_KINDS, sealKey: Buffer.alloc(32, 7), providers: { "local-chrome": () => provider }, spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } },
+  );
+  t.after(() => claim.release());
+  assert.equal(settings.rows.get(key), undefined, "no session opened yet: nothing kept");
+  await assert.rejects(claim.computer.browser.open("ar-run-1-1", 600));
+  const refused = settings.rows.get(key);
+  assert.equal(refused?.ok, false, JSON.stringify(refused));
+  assert.equal(refused.class, "key");
+  assert.doesNotMatch(refused.words, /POST|bad key/, "serve's words, never the provider's");
+  assert.equal(await claim.computer.browser.open("ar-run-1-1", 600), "chrome-1");
+  assert.equal(settings.rows.get(key)?.ok, true, "a session made replaces it");
+  // An open the tool cut: its create is no start of the provider's, whatever it answers.
+  let let_go;
+  hold = new Promise((resolve) => (let_go = resolve));
+  answers.unshift({ ok: false, error: { code: "denied", message: "POST /sessions: 401" } });
+  const cut = new AbortController();
+  const opening = claim.computer.browser.open("ar-run-1-2", 600, undefined, cut.signal);
+  cut.abort();
+  let_go();
+  await assert.rejects(opening);
+  assert.equal(settings.rows.get(key)?.ok, true, "the cut open left the row as it was");
+});
+

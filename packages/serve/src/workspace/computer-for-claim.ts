@@ -571,7 +571,7 @@ const failed = providerError;
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string, note?: StartNote): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
@@ -674,16 +674,23 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
         const endMs = endS === undefined || !Number.isFinite(endS) ? lifetimeMs : Math.min(lifetime, Math.max(1, Math.round(endS)) * 1000);
         const label = labelValue(tag);
         creating.set(label, (creating.get(label) ?? 0) + 1);
-        // Each open is its own request: a session closed and opened again under one tag is a new one.
-        const created = await provider
-          .create({ ...spec, lifetimeMs, labels: { ...createLabels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
-          .finally(() => {
-            const left = (creating.get(label) ?? 1) - 1;
-            if (left > 0) creating.set(label, left);
-            else creating.delete(label);
-          });
-        if (!created.ok) throw failed(created.error);
-        const id = created.value.id;
+        // Each open is its own request: a session closed and opened again under one tag is a new one. Each is a start of the
+        // provider's, kept as its last start where the claim gave a note (provider-last-start.ts); one this open's or the
+        // claim's signal cut is no start of the provider's.
+        const cut = signal && note?.signal ? AbortSignal.any([signal, note.signal]) : (signal ?? note?.signal);
+        const opened = await noteStart(
+          (async () => {
+            const created = await byProvider(() => provider.create({ ...spec, lifetimeMs, labels: { ...createLabels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) }));
+            if (!created.ok) throw failed(created.error);
+            return created.value;
+          })(),
+          note && { ...note, ...(cut ? { signal: cut } : {}) },
+        ).finally(() => {
+          const left = (creating.get(label) ?? 1) - 1;
+          if (left > 0) creating.set(label, left);
+          else creating.delete(label);
+        });
+        const id = opened.id;
         open.add(id);
         if (features.timeout === "inactivity" && !ends.has(id)) {
           const end = setTimeout(() => void release(id).catch(() => undefined), endMs);
@@ -2111,7 +2118,7 @@ export async function computerForClaim(
         const serverId = launch.server;
         const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
-        const opened = claimBrowser(provider, spec, serverId);
+        const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal));
         madeBy = entry;
         const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
