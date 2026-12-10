@@ -400,7 +400,7 @@ interface Case {
 }
 
 /** One event of the runner process (child.ts): a claim, a lost claim, a commit's outcome by epoch, and when. */
-export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; kind?: string; claim?: { epoch: number }; end?: string };
+export type Seen = { type?: string; at?: number; runId?: string; epoch?: number; name?: string; why?: string; kind?: string; claim?: { runId?: string; epoch: number }; end?: string };
 
 /** What the process wrote after it said it stops at the point, in its file's order (each line is appended synchronously),
  *  or everything when it never said so. One millisecond of the clock can hold the loop's last write before the stop and
@@ -408,6 +408,19 @@ export type Seen = { type?: string; at?: number; epoch?: number; name?: string; 
 export function afterStop<T extends { type?: string }>(events: readonly T[]): readonly T[] {
   const stop = events.findIndex((event) => event.type === "stopping");
   return stop < 0 ? events : events.slice(stop + 1);
+}
+
+/** The store can refuse the fixture's revival once a fresh claim has moved the run's epoch. */
+export function assertLaterRenewal(events: readonly Seen[], runId: string, epoch: number, freshClaimWins: boolean): void {
+  const at = events.findIndex((event) => event.type === "later-renew" && event.runId === runId && event.epoch === epoch);
+  const history = JSON.stringify(events);
+  if (!freshClaimWins) {
+    assert.equal(events[at]?.kind, "renewed", `the fixture renews the refused epoch before the fresh claim: ${history}`);
+    return;
+  }
+  assert.equal(events[at]?.kind, "fenced", `the old revival is fenced after a fresh claim: ${history}`);
+  assert.ok(events.slice(0, at).some((event) => event.type === "claimed" && event.claim?.runId === runId && event.claim.epoch > epoch),
+    `a higher epoch of the same run was claimed before the fenced revival: ${history}`);
 }
 
 /**
@@ -582,8 +595,8 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     ...(freshClaimWins ? { freshClaimWins } : {}),
     // The stalled case resumes between renews on purpose: its first write reaches the expired lease before a periodic
     // renew can decide the claim, as a process paused at any point in its renew interval can.
-    // After the first stale write is refused, the fixture renews that same epoch briefly. It deterministically models the
-    // runner renewal that can land between the refused commit and the loop reporting its failure.
+    // After the stale write is refused, the fixture tries to revive that epoch. The child orders the revival and the
+    // next claim explicitly, so the case can check either store outcome without relying on the poll's timing.
     ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250, renewAfterFencedWaitMs: FENCED_RENEW_WAIT_MS } : {}),
   };
   const launch = processLaunch(config, w.storeUrl);
@@ -615,12 +628,16 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     const after = afterStop(childEvents(eventsFile) as Seen[]);
     const refused = after.find((event) => event.type === "commit-refused" && event.name === "Fenced");
     assert.ok(refused, `the controlled stale commit is refused by the store fence: ${JSON.stringify(childEvents(eventsFile))}`);
-    const laterRenew = await until(
-      () => afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "later-renew" && event.epoch === refused.epoch),
-      "the fixture renews the refused epoch",
+    assert.ok(refused.epoch !== undefined, "the refused commit names its epoch");
+    const renewed = await until(
+      () => {
+        const events = afterStop(childEvents(eventsFile) as Seen[]);
+        return events.some((event) => event.type === "later-renew" && event.runId === RUN && event.epoch === refused.epoch) && events;
+      },
+      "the fixture tries to revive the refused epoch",
       FENCED_RENEW_WAIT_MS,
     );
-    assert.deepEqual(laterRenew && { epoch: laterRenew.epoch, kind: laterRenew.kind }, { epoch: refused.epoch, kind: "renewed" }, `the fixture renews the refused epoch before the loop decides it: ${JSON.stringify(childEvents(eventsFile))}`);
+    assertLaterRenewal(renewed, RUN, refused.epoch, freshClaimWins);
     await until(
       () => afterStop(childEvents(eventsFile) as Seen[]).some((event) => event.type === "claim-lost" || event.type === "released" || event.type === "error" || (event.type === "claimed" && event.claim !== undefined && event.claim.epoch > refused.epoch!)),
       "the fenced commit records the claim lost",

@@ -32,7 +32,15 @@ const die = async () => {
 let stopped = false;
 let currentClaim: Claim | undefined;
 let pausedClaim: Claim | undefined;
-const reclaimed = Promise.withResolvers<void>();
+let revivalFinished = false;
+let finishRevival!: () => void;
+const revivalDone = new Promise<void>((resolve) => (finishRevival = resolve));
+let observeReclaim!: () => void;
+let missingReclaim!: (error: Error) => void;
+const reclaimed = new Promise<void>((resolve, reject) => {
+  observeReclaim = resolve;
+  missingReclaim = reject;
+});
 const at = async (point: keyof KernelHooks) => {
   if (config.point !== point) return;
   if (config.stopOnce && !stopped) {
@@ -48,11 +56,22 @@ const at = async (point: keyof KernelHooks) => {
     said({ type: "continued", point });
     return;
   }
+  // The replacement can reach its crash hook before the store answers the old revival.
+  if (config.freshClaimWins) await revivalDone;
   await die();
 };
 const hooks: KernelHooks = { beforeIntent: () => at("beforeIntent"), beforeResult: () => at("beforeResult") };
 // The store the harness's world opened (its data directory, or its own Postgres schema).
 const store = await openCaseStore({ dataDir: config.dataDir, role: "runner", url: storeUrl ?? "", env: { ...process.env, ...config.storeEnv }, ...(config.clockFile ? { clockFile: config.clockFile } : {}) });
+if (config.stopOnce && !config.freshClaimWins) {
+  const claimMany = store.runs.claimMany.bind(store.runs);
+  store.runs.claimMany = (name, count, options) => {
+    const runId = pausedClaim?.runId;
+    if (runId === undefined || revivalFinished) return claimMany(name, count, options);
+    // Keep the stalled run out of the poll until this fixture's revival has answered.
+    return claimMany(name, count, { ...options, except: [...(options?.except ?? []), runId] });
+  };
+}
 let busyReviveOnce = config.busyReviveOnce === true;
 // Each journal commit's outcome, by the claim's epoch: one that lands, or one refused and by what (the runner's ClaimLost,
 // or the store's Fenced), so the case can say what a loop that lost its claim tried to write.
@@ -73,20 +92,24 @@ const observedLoop: LoopFactory = (deps) =>
               return result;
             } catch (error) {
               said({ type: "commit-refused", epoch: claim.epoch, name: (error as Error)?.name });
-              if ((error as Error)?.name === "Fenced" && config.renewAfterFencedMs) {
-                if (config.freshClaimWins && claim.epoch === pausedClaim?.epoch) {
-                  const timer = setTimeout(() => reclaimed.reject(new Error("the fixture did not see a newer claim")), config.renewAfterFencedWaitMs);
-                  await reclaimed.promise.finally(() => clearTimeout(timer));
-                }
-                const renewed = await retryBusy(async () => {
-                  if (busyReviveOnce) {
-                    busyReviveOnce = false;
-                    return { kind: "busy" as const, runId: claim.runId, epoch: claim.epoch };
+              if ((error as Error)?.name === "Fenced" && config.renewAfterFencedMs && claim.runId === pausedClaim?.runId && claim.epoch === pausedClaim.epoch && !revivalFinished) {
+                try {
+                  if (config.freshClaimWins) {
+                    const timer = setTimeout(() => missingReclaim(new Error("the fixture did not see a newer claim")), config.renewAfterFencedWaitMs);
+                    await reclaimed.finally(() => clearTimeout(timer));
                   }
-                  return (await store.renewMany([claim], { leaseMs: config.renewAfterFencedMs, revive: true }))[0];
-                }, Date.now() + (config.renewAfterFencedWaitMs ?? 0));
-                said({ type: "later-renew", epoch: claim.epoch, kind: renewed?.kind });
-                if (renewed?.kind !== "renewed") throw new Error(`the fixture's later renewal was ${renewed?.kind ?? "missing"}`);
+                  const renewed = await retryBusy(async () => {
+                    if (busyReviveOnce) {
+                      busyReviveOnce = false;
+                      return { kind: "busy" as const, runId: claim.runId, epoch: claim.epoch };
+                    }
+                    return (await store.renewMany([claim], { leaseMs: config.renewAfterFencedMs, revive: true }))[0];
+                  }, Date.now() + (config.renewAfterFencedWaitMs ?? 0));
+                  said({ type: "later-renew", runId: claim.runId, epoch: claim.epoch, kind: renewed?.kind });
+                } finally {
+                  revivalFinished = true;
+                  finishRevival();
+                }
               }
               throw error;
             }
@@ -105,6 +128,6 @@ startRunner({
     said(event);
     if (event.type !== "claimed") return;
     currentClaim = event.claim;
-    if (pausedClaim && event.claim.runId === pausedClaim.runId && event.claim.epoch > pausedClaim.epoch) reclaimed.resolve();
+    if (pausedClaim && event.claim.runId === pausedClaim.runId && event.claim.epoch > pausedClaim.epoch) observeReclaim();
   },
 });
