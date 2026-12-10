@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -320,12 +321,21 @@ function pacedInspects(windowMs) {
   return { sent, inspect: (signal) => client.inspect({ provider: "faux", endpoint: "/person/enrich" }, signal) };
 }
 
+function mockMonidTime(t, now) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  });
+}
+
 for (const [name, shortfall] of [["a second wake in the same millisecond", 1], ["a wall clock five milliseconds behind", 5]]) {
   test(`the default Monid sleep waits through ${name}`, async (t) => {
     const start = 1_000_000;
     const windowMs = 1_000;
     const due = start + windowMs;
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    mockMonidTime(t, start);
     const { sent, inspect } = pacedInspects(windowMs);
     await inspect();
     const pending = inspect();
@@ -347,7 +357,7 @@ for (const [name, shortfall] of [["a second wake in the same millisecond", 1], [
 }
 
 test("the default Monid sleep removes its abort listener on a normal wake or abort", async (t) => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  mockMonidTime(t, 1_000_000);
   for (const abort of [true, false]) {
     const { sent, inspect } = pacedInspects(1_000);
     const controller = new AbortController();
