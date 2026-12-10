@@ -2,8 +2,9 @@
 // scripted Responses gateway on loopback). OpenCode says the model's text on its event stream 6-20 ms after the MCP call
 // the same answer makes, while serve writes the call's start after its gate, 30-85 ms after the call arrives: the text said
 // before the call is on the run's record before the call's start, and the text after the call after it. A turn of text, a
-// call, then nothing has no model text after its last call's start. These guard that margin: a gate fast enough to beat
-// the stream, or an OpenCode that says the text later, puts the text after the call and fails them.
+// call, then nothing has no model text after its last call's start, so the run asks it once to go on. These guard that
+// margin: a gate fast enough to beat the stream, or an OpenCode that says the text later, puts the text after the call and
+// fails them.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -53,8 +54,9 @@ async function gateway(t, script) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-/** A run on the pinned OpenCode whose model answers `script`, reading a skill's file with read_skill_file: its record. */
-async function recordOfRun(t, script) {
+/** A run on the pinned OpenCode whose model answers `script`, reading a skill's file with read_skill_file: its view, its
+ *  Timeline's rows and its record. */
+async function ranOn(t, script) {
   const origin = await gateway(t, script);
   const saved = { ...process.env };
   t.after(() => {
@@ -68,24 +70,29 @@ async function recordOfRun(t, script) {
   assert.equal((await api("POST", "/agents", { ...agent("reader", { harness: "opencode", skills: ["cite"] }), skills })).status, 201);
   const run = await api("POST", "/agents/reader/runs", { input: { content: "Check, then answer." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
+  const { rows } = await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
   const entries = journalOf(data, run.body.run_id);
-  return entries
+  const record = entries
     .filter((e) => e.conversationId === entries[0]?.conversationId)
     .map((e) => (e.kind === "agentrun.message" ? `message:${e.data?.role}:${JSON.stringify(String(e.data?.text ?? "").trim())}` : e.kind === "agentrun.call.start" ? `call:${e.data?.tool}` : e.kind === "agentrun.turn.start" ? "turn" : e.kind === "agentrun.turn.end" ? "end" : undefined))
     .filter(Boolean);
+  return { run: (await api("GET", `/runs/${run.body.run_id}`)).body, rows, record };
 }
 
+/** The server's one message to a model whose turn ended with no answer. */
+const CONTINUE = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+/** A record's first turn, up to its end, without the model messages that say nothing (the rule reads past them). */
+const firstTurn = (record) => record.slice(0, record.indexOf("end") + 1).filter((entry) => entry !== 'message:model:""');
 const READ = { call: "hands_read_skill_file", args: { skill: "cite", path: "reference/sources.md" } };
 
 test("an opencode turn of text, a host tool's call, then text keeps that order on the run's record", { skip, timeout: 240_000 }, async (t) => {
-  const record = await recordOfRun(t, [{ text: "Let me check.", ...READ, callId: "call_read" }, { text: "Primary sources first." }]);
+  const { record } = await ranOn(t, [{ text: "Let me check.", ...READ, callId: "call_read" }, { text: "Primary sources first." }]);
   assert.deepEqual(record, ['message:person:"Check, then answer."', "turn", 'message:model:"Let me check."', "call:read_skill_file", 'message:model:"Primary sources first."', "end"]);
 });
 
-test("an opencode turn of text, a host tool's call, then nothing has no model text after its last call's start", { skip, timeout: 240_000 }, async (t) => {
-  const record = await recordOfRun(t, [{ text: "Let me check.", ...READ, callId: "call_read" }, {}]);
-  const last = record.lastIndexOf("call:read_skill_file");
-  assert.ok(last > record.indexOf('message:model:"Let me check."'), `the text before the call is before its start: ${JSON.stringify(record)}`);
-  assert.deepEqual(record.slice(last + 1).filter((entry) => entry.startsWith("message:model:") && entry !== 'message:model:""'), [], `no model text after the last call's start: ${JSON.stringify(record)}`);
+test("an opencode turn of text, a host tool's call, then nothing has no model text after its last call's start: it is asked once to go on, and fails with no answer when it says nothing again", { skip, timeout: 240_000 }, async (t) => {
+  const { run, rows, record } = await ranOn(t, [{ text: "Let me check.", ...READ, callId: "call_read" }, {}, {}, {}]);
+  assert.deepEqual(firstTurn(record), ['message:person:"Check, then answer."', "turn", 'message:model:"Let me check."', "call:read_skill_file", "end"], `the text before the call is before its start, and no model text after it: ${JSON.stringify(record)}`);
+  assert.deepEqual([run.status, run.error?.code, run.error?.details], ["failed", "run_failed", { reason: "no_answer" }], JSON.stringify(run.error ?? run.result));
+  assert.equal(rows.filter((row) => row.text === CONTINUE).length, 1, "asked once to go on");
 });

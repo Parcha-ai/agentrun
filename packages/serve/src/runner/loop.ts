@@ -17,7 +17,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { KINDS, type TurnRecordData } from "./journal-kinds.js";
+import { type CallStartData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
 import type { Staged } from "../store/store.js";
@@ -313,13 +313,27 @@ export function lastAnswerText(entries: readonly EntryRecord[]): string {
   return Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n") : "";
 }
 
-/** Whether the turn the run would end on ended of the model's own accord with no answer: on pi, its newest assistant
- *  message stopped (stop reason "stop") with no text and no call; on a CLI's record (`cli`), its newest turn
- *  (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model message with text at all. A CLI's record is read
- *  by the whole turn, never by the order of its entries: a call the harness ran inside a model request (a provider's own
- *  search) can be written after the text that followed it. A turn that ended any other way (an error, a stop, a cut at
- *  the output limit, which a CLI turn's end keeps even when the turn said nothing) is not one: its own end says what
- *  happened. */
+/** A call that runs inside another call (its start names the harness's own call it is in, or its id a host tool's that
+ *  nests calls, `<callId>/<key>`, or a workflow callback its learned_workflow call): the model made the call it is in. */
+const inAnother = (data: CallStartData | undefined): boolean => data?.parent !== undefined || data?.parentCallId !== undefined || String(data?.callId ?? "").includes("/");
+
+/** Whether the turn the run would end on ended of the model's own accord with no answer: nothing said after its last
+ *  call. On pi, its newest assistant message stopped (stop reason "stop") with no text and no call: the model's last
+ *  call, if it made one, had its result, and the model said nothing after it. On a CLI's record (`cli`), the same rule,
+ *  one for every CLI harness: its newest turn (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model
+ *  message with text after its last call's start (KINDS.callStart; a call that runs inside another, its start naming
+ *  that call, counts as the call it is in). A turn that ended any other way (an error, a stop, a cut at the output limit,
+ *  which a CLI turn's end keeps even when the turn said nothing) is not one: its own end says what happened.
+ *
+ *  A CLI's record is in the order its harness wrote it, so the rule needs each harness to write a call's start before the
+ *  text its model said after the call: a host tool's start flushes the text said before it (CliRecord.start); Codex
+ *  writes its provider's web search where the provider ran it; Claude Code's own calls (its WebSearch) are written at
+ *  their start. opencode's text and a host tool's start reach the record by two paths, the start after the tool's gate,
+ *  so their order is timing: one that ever flips writes text said before a call after the call's start, and the turn reads
+ *  as one that answered. It then ends completed, as it did before this rule, never failed with no answer: text said after
+ *  a call cannot be written before the call's start, since the model says it only once the call has its result. Codex's
+ *  code-mode `exec` is written at its first host call, or else from its rollout line, which the harness reads on a timer:
+ *  an exec that calls no host tool can be written after the text that follows it, and that turn is asked once to go on. */
 export function saidNothing(entries: readonly EntryRecord[], cli: boolean): boolean {
   if (cli) {
     const opened = entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
@@ -329,7 +343,9 @@ export function saidNothing(entries: readonly EntryRecord[], cli: boolean): bool
     if (opened >= 0 && ended === undefined) return false;
     // A turn its model's output limit cut (its end keeps the cut) did not end of the model's own accord.
     if ((ended?.data as TurnRecordData | undefined)?.cut === "length") return false;
-    return !entries.slice(opened + 1).some((entry) => {
+    const turn = entries.slice(opened + 1);
+    const called = turn.findLastIndex((entry) => entry.kind === KINDS.callStart && !inAnother(entry.data as CallStartData | undefined));
+    return !turn.slice(called + 1).some((entry) => {
       if (entry.kind !== KINDS.message) return false;
       const said = entry.data as { role?: unknown; text?: unknown; stopReason?: unknown } | undefined;
       return said?.role === "model" && (said.stopReason !== undefined || String(said.text ?? "").trim() !== "");
