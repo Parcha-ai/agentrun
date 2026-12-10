@@ -714,10 +714,12 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** Whether `held`'s run, whose process is gone, is handed back for this runner's close: the runner closes, or begins
    *  to within RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor killed nor stopped by any stop but the
-   *  shutdown's. If so it is marked stopped for the shutdown, so its release cuts it drain. */
+   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). If so it is
+   *  marked stopped for the shutdown, so its release cuts it drain. */
   const closesUnder = async (held: Held): Promise<boolean> => {
-    if (killed || held.fence.lost || (held.stopping && held.stoppedFor !== "shutdown")) return false;
-    if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS))) return false;
+    const endsOtherwise = () => killed || held.fence.lost || (held.stopping && held.stoppedFor !== "shutdown");
+    if (endsOtherwise()) return false;
+    if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS)) || endsOtherwise()) return false;
     held.stopping = true;
     held.stoppedFor ??= "shutdown";
     return true;
@@ -1791,6 +1793,9 @@ export function startRunner(options: RunnerOptions): Runner {
         })();
         return now.handingBack;
       },
+      // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
+      // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
+      closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
     });
     const held: Held = { passed: new Set(), claim, loop, fence, faults, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, asked: () => asked, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
     heldNow = held;
