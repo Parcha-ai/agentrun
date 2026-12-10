@@ -47,9 +47,12 @@ const OTHER = `fake-test-key-${"other"}-0123456789abcdef`;
 const withHeaders = (server, headers) => (method, path, body) => server.api(method, path, body, headers);
 const PUBLIC = "https://agentrun.example.com";
 /** A refusal's words, the same whether a list or the drop left the harness out: they reach API callers and stored trigger
- *  errors, so they name the harness and never the setting, and point to where the harnesses offered are read (a known
- *  harness that is off answers 409 with no list of its own; an unknown one is 422 with the table's). */
-const notOffered = (harness) => `Harness ${harness} is not offered on this server: GET /capabilities lists the harnesses it offers.`;
+ *  errors, so they name the harness and never the setting. They point to no list: the set offered can change before a
+ *  capabilities read shows it. */
+const notOffered = (harness) => `Harness ${harness} is not offered on this server.`;
+/** A runner's refusal of its claim, by its own list or its own facts, as the run's failed end keeps it: the runner's, not
+ *  the server's, which can still offer the harness. */
+const runnerRefused = (harness) => `Harness ${harness} is not run by the runner that claimed this run.`;
 
 /** `answer` is a 409 harness_not_allowed for `harness`, in notOffered's words, naming no setting, list or path. */
 function refused(answer, harness) {
@@ -253,7 +256,7 @@ test("a pane's claim is its CLI's harness too: where agy is off, a runner refuse
   const { staysInRunner } = await import("../dist/runner/run-child-host.js");
   const serverFacts = () => ({ publicUrl: PUBLIC, runner: { placement: "beside" } });
   const launch = { input: { content: "" }, pane: "agy" };
-  const refused = (e) => e.name === "ClaimRefused" && e.message === `harness_not_allowed: ${notOffered("agy")}`;
+  const refused = (e) => e.name === "ClaimRefused" && e.message === `harness_not_allowed: ${runnerRefused("agy")}`;
   await assert.rejects(resolveRunnerLoop({ env: {}, serverFacts })("pi", launch, "run-1"), refused);
   await assert.rejects(staysInRunner({ env: {}, serverFacts }, "pi", launch, "run-1", { kind: "none" }), refused);
   const listed = { env: { [LIST]: "pi,agy" }, serverFacts };
@@ -430,7 +433,7 @@ async function queuedOpenCodeRun(t, { list } = {}) {
   return { ...opencode, server, runId: run.body.run_id };
 }
 
-/** The queued run failed harness_not_allowed for good, in notOffered's words: OpenCode never started and no scratch folder
+/** The queued run failed harness_not_allowed for good, in runnerRefused's words: OpenCode never started and no scratch folder
  *  was laid. */
 async function refusedAtClaim({ server, runId, marker }) {
   const { last } = await follow(server.api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
@@ -438,7 +441,7 @@ async function refusedAtClaim({ server, runId, marker }) {
   assert.equal(last.status, "failed", JSON.stringify(ended));
   assert.equal(ended.error?.code, "harness_not_allowed", JSON.stringify(ended));
   assert.equal(ended.error.retryable, false, JSON.stringify(ended));
-  assert.equal(ended.error.message, notOffered("opencode"), JSON.stringify(ended));
+  assert.equal(ended.error.message, runnerRefused("opencode"), JSON.stringify(ended));
   assert.equal(existsSync(marker), false, "OpenCode never started");
   assert.equal(existsSync(scratchDir(server.data, runId)), false, "no scratch folder was laid for the run");
 }
@@ -574,10 +577,10 @@ test("a hosted runner's shape (a held store URL, the runner role, no API-only, n
   const answered = claimCheck(RUNNER_SHAPE, [...OFF, "pi"]);
   for (const harness of OFF) {
     assert.equal(answered[harness]?.name, "ClaimRefused", JSON.stringify(answered));
-    assert.equal(answered[harness].message, `harness_not_allowed: ${notOffered(harness)}`);
+    assert.equal(answered[harness].message, `harness_not_allowed: ${runnerRefused(harness)}`);
   }
   assert.equal(answered.pi, null, JSON.stringify(answered));
   assert.doesNotMatch(JSON.stringify(answered), /db\.invalid/);
   const listed = claimCheck({ ...RUNNER_SHAPE, [LIST]: HOSTED }, ["opencode", "codex"]);
-  assert.deepEqual(listed, { opencode: { name: "ClaimRefused", message: `harness_not_allowed: ${notOffered("opencode")}` }, codex: null });
+  assert.deepEqual(listed, { opencode: { name: "ClaimRefused", message: `harness_not_allowed: ${runnerRefused("opencode")}` }, codex: null });
 });

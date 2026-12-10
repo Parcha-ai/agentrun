@@ -1024,8 +1024,8 @@ const ALLOW_READS = {
 /** What `kernel` names on each tool that offers it, since one word names two things: on web_fetch, AgentRun's own guarded
  *  direct fetch (tool-plane.ts DIRECT_FETCH), on browser, Kernel's hosted browser. */
 const PROVIDER_KERNEL_WORDS: Partial<Record<string, string>> = {
-  web_fetch: " kernel is AgentRun's own guarded direct fetch, every page read from this server (a fetch's result says via direct), not Kernel's hosted browser and no KERNEL_API_KEY: for that, set browser's provider.",
-  browser: " kernel is Kernel's hosted browser, on the server's KERNEL_API_KEY; web_fetch's kernel is a different thing, the guarded direct fetch.",
+  web_fetch: " kernel is AgentRun's own guarded direct fetch, every page read from the host that runs the run (a fetch's result says via direct), not Kernel's hosted browser and no Kernel key: for that, set browser's provider.",
+  browser: " kernel is Kernel's hosted browser, on a Kernel key (KERNEL_API_KEY) set in the server's environment or saved as a key; web_fetch's kernel is a different thing, the guarded direct fetch.",
 };
 /** The tool settings map (tool-plane.ts): the server's (/settings/tools) and an agent's own (definition.tool_settings),
  *  by settings key: each tool of the table, a catalog tool by name, an MCP server's wildcard; a provider only for the

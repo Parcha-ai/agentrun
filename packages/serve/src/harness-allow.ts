@@ -59,14 +59,17 @@ export function harnessAllow(env: NodeJS.ProcessEnv, servesOthers: boolean): Har
 
 /** Why `harness` is not offered under `allow`, in the same words whether a list or the drop left it out: they reach API
  *  callers and stored trigger errors, so they name the harness and no setting, value or path (the operator's own words
- *  are the start's, HarnessListInvalid), and send the caller to GET /capabilities, whose harnesses are the ones offered:
- *  a harness this build knows is refused here, while one it does not know is 422 on definition.harness with the table's
- *  ids (validate.ts definitionIssues). Undefined when it is offered. */
+ *  are the start's, HarnessListInvalid). Undefined when it is offered. */
 export function harnessRefusal(allow: HarnessAllow, harness: string): string | undefined {
   const id = fold(harness);
   const offered = "listed" in allow ? allow.listed.has(id) : !allow.dropped.has(id);
-  return offered ? undefined : `Harness ${harness} is not offered on this server: GET /capabilities lists the harnesses it offers.`;
+  return offered ? undefined : `Harness ${harness} is not offered on this server.`;
 }
+
+/** A runner's refusal of its claim (runner/harness-loops.ts refuseHarnessOff), kept as the run's failed end: the runner's
+ *  own, read from its environment and its server's facts, which its server's offer can differ from, so they name the
+ *  runner and no setting, list or path. */
+export const runnerHarnessRefusal = (harness: string): string => `Harness ${harness} is not run by the runner that claimed this run.`;
 
 /** `items` (offers, ids) less those whose harness `allow` does not offer. */
 export function allowedOnly<T>(allow: HarnessAllow, items: readonly T[], idOf: (item: T) => string): T[] {

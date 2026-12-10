@@ -1,5 +1,5 @@
 // web_fetch's `kernel` is AgentRun's own guarded direct fetch (tool-plane.ts DIRECT_FETCH): its fetch says `via: direct`.
-// browser's `kernel` is Kernel's hosted browser, on KERNEL_API_KEY. The same word names both, so the provider field each
+// browser's `kernel` is Kernel's hosted browser, on a Kernel key set in the server's environment or saved as a key. The same word names both, so the provider field each
 // tool's settings take says which it is, where an agent's definition.tool_settings and the server's settings pick it:
 // a builder who picks web_fetch kernel to reach Kernel reads that it never does.
 import assert from "node:assert/strict";
@@ -32,6 +32,13 @@ test("web_fetch's provider field says kernel is the guarded direct fetch, never 
     assert.match(description, /kernel[^.]*guarded direct fetch/, `${at}: ${description}`);
     assert.match(description, /via[^.]*direct/, `${at}: the fetch's own word for it`);
     assert.match(description, /not Kernel's hosted browser/, `${at}: ${description}`);
+    // Pages are read from the host that runs the run, a runner apart from the server included.
+    assert.match(description, /host that runs the run/, `${at}: ${description}`);
+    assert.doesNotMatch(description, /this server/, `${at}: ${description}`);
   }
-  for (const { at, description } of browsers) assert.match(description, /kernel[^.]*Kernel's hosted browser/, `${at}: ${description}`);
+  for (const { at, description } of browsers) {
+    assert.match(description, /kernel[^.]*Kernel's hosted browser/, `${at}: ${description}`);
+    // The key is the server's environment's or one saved as a key, either.
+    assert.match(description, /set in the server's environment or saved/, `${at}: ${description}`);
+  }
 });
