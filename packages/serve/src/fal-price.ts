@@ -2661,21 +2661,6 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
 }
 
-/** The length the audio at `input`'s `field` plays, read through `reads` before the call (played: an MP3's frames or a
- *  PCM WAV's samples, never a length a file's header states, as whoever sends the job made the file), and the copy made
- *  of it on fal's storage when it was on another host; else why not. A file off fal's own media is not read on a route
- *  that copies none (onlyFalMedia). */
-async function heardLength(input: Record<string, unknown>, field: string, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> }> {
-  const url = input[field];
-  if (!named(url)) return { heard: { unread: `names no ${field}, whose length sets the job's` } };
-  if (typeof url !== "string") return { heard: { unread: `names ${field} ${jsonOf(url).slice(0, 200)}, which is not a URL` } };
-  if (reads.onlyFalMedia && onFalMedia(url) === undefined) return { heard: { unread: `names ${field} ${url.slice(0, 200)}, whose length sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
-  const read = await reads.played([url]);
-  if ("unread" in read) return { heard: { unread: `names ${field} ${read.unread.slice(0, 200)}, whose length sets the job's, and the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` } };
-  if ("uncopied" in read) return { heard: { unread: `names ${field} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
-  return { heard: { seconds: read.seconds }, ...(read.copies.size ? { copies: read.copies } : {}) };
-}
-
 /** The image URLs `input` names in each of `fields` (a URL, or a list of them; none where it leaves one out), or why
  *  one is neither. */
 function imageUrls(input: Record<string, unknown>, fields: readonly string[]): { urls: Record<string, string[]> } | { why: string } {
@@ -2689,51 +2674,71 @@ function imageUrls(input: Record<string, unknown>, fields: readonly string[]): {
   return { urls };
 }
 
-/** The width and height each image in `urls` (by field) states in its header, read through `reads` before the call
- *  (seen: a PNG's IHDR, a JPEG's frame header, a WebP's VP8, VP8L or VP8X chunk; a decoder makes the image at that size,
- *  so it can't be larger than stated), and the copies made on fal's storage of those on another host; else why not. An
- *  image stating no pixels, or more than IMAGE_SIDE_MAX a side, is refused as absurd. One off fal's own media is not
- *  read on a route that copies none (onlyFalMedia). */
-async function seenSizes(urls: Readonly<Record<string, readonly string[]>>, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> }> {
-  const all = Object.values(urls).flat();
-  if (!all.length) return { heard: { images: urls as Record<string, never[]> } };
-  const elsewhere = reads.onlyFalMedia ? all.find((url) => onFalMedia(url) === undefined) : undefined;
-  if (elsewhere !== undefined) return { heard: { unread: `names the image ${elsewhere.slice(0, 200)}, whose size sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its size is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
-  const read = await reads.seen(all);
-  if ("unread" in read) return { heard: { unread: `names the image ${read.unread.slice(0, 200)}, whose size sets the job's, and its width and height could not be read from it (a PNG, JPEG or WebP header is read; any other format is not)` } };
-  if ("uncopied" in read) return { heard: { unread: `names the image ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
+/** What a bound reads of a job's media before the call (Bound.heard), handed to its `of`: the length its audio_url plays
+ *  (played: an MP3's frames or a PCM WAV's samples, never a length a file's header states, as whoever sends the job made
+ *  the file), or the width and height each image it names states in its header (seen: a PNG's IHDR, a JPEG's frame
+ *  header, a WebP's VP8, VP8L or VP8X chunk; a decoder makes the image at that size, so it can't be larger than stated).
+ *  Both through the one reader (measured), on the same terms: the job's settings are checked first, at the least it
+ *  could read (0 s, or a 1 x 1 image for each image it names), so a job they leave unpriceable reads and copies nothing;
+ *  a file off fal's own media is not read on a route that copies none (onlyFalMedia); one on another host is copied to
+ *  fal's storage, and the call leaves naming the copy (`copies`). What could not be read is handed on as `unread`, for
+ *  `of` to hold the longest its OpenAPI takes or to refuse; an image stating no pixels, or more than IMAGE_SIDE_MAX a
+ *  side, is refused as absurd. Else `why` the job's settings leave it unpriceable. */
+async function heardOf(bound: Bound, wanted: NonNullable<Bound["heard"]>, input: Record<string, unknown>, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> } | { why: string }> {
+  const audio = wanted === "audio_url";
+  let urls: string[];
+  let images: Record<string, string[]> = {};
+  if (audio) {
+    const settings = bound.of(input, { seconds: 0 });
+    if ("why" in settings) return settings;
+    const url = input[wanted];
+    if (!named(url)) return { heard: { unread: `names no ${wanted}, whose length sets the job's` } };
+    if (typeof url !== "string") return { heard: { unread: `names ${wanted} ${jsonOf(url).slice(0, 200)}, which is not a URL` } };
+    urls = [url];
+  } else {
+    const listed = imageUrls(input, wanted.images);
+    if ("why" in listed) return listed;
+    images = listed.urls;
+    const settings = bound.of(input, { images: Object.fromEntries(Object.entries(images).map(([field, list]) => [field, list.map(() => ({ width: 1, height: 1 }))])) });
+    if ("why" in settings) return settings;
+    urls = Object.values(images).flat();
+    if (!urls.length) return { heard: { images: images as Record<string, never[]> } };
+  }
+  const noun = audio ? wanted : "the image";
+  const sets = audio ? "length" : "size";
+  const elsewhere = reads.onlyFalMedia ? urls.find((url) => onFalMedia(url) === undefined) : undefined;
+  if (elsewhere !== undefined) return { heard: { unread: `names ${noun} ${elsewhere.slice(0, 200)}, whose ${sets} sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its ${sets} is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
+  const read = audio ? await reads.played(urls) : await reads.seen(urls);
+  if ("unread" in read) {
+    const how = audio ? "the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)" : "its width and height could not be read from it (a PNG, JPEG or WebP header is read; any other format is not)";
+    return { heard: { unread: `names ${noun} ${read.unread.slice(0, 200)}, whose ${sets} sets the job's, and ${how}` } };
+  }
+  if ("uncopied" in read) return { heard: { unread: `names ${noun} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
+  const copies = read.copies.size ? { copies: read.copies } : {};
+  if ("seconds" in read) return { heard: { seconds: read.seconds }, ...copies };
   for (const [url, size] of read.read) {
     if (![size.width, size.height].every((side) => Number.isInteger(side) && side >= 1 && side <= IMAGE_SIDE_MAX)) {
       return { heard: { unread: `names the image ${url.slice(0, 200)}, whose header states ${size.width} x ${size.height} pixels, not from 1 to ${IMAGE_SIDE_MAX} pixels a side: refused as absurd` } };
     }
   }
-  const images = Object.fromEntries(Object.entries(urls).map(([field, list]) => [field, list.map((url) => read.read.get(url)!)]));
-  return { heard: { images }, ...(read.copies.size ? { copies: read.copies } : {}) };
+  return { heard: { images: Object.fromEntries(Object.entries(images).map(([field, list]) => [field, list.map((url) => read.read.get(url)!)])) }, ...copies };
 }
 
 /** One job of a bounded endpoint (BOUNDED), held at its bound: its units at the rate its model page states for its
  *  settings, scaled up by as much as get_pricing's rate has risen past the one its bound was decided at (never down), so
  *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter).
- *  A bound that needs its audio's length (`heard`) reads it (heardLength) as a job billed by its input media's is read:
- *  on fal's own media (onlyFalMedia), or copied there, the call leaving naming the copy. Its settings are checked first
- *  (its bound at 0 s), so a job they leave unpriceable reads and copies nothing. */
+ *  A bound that reads its media (`heard`: its audio's length, its images' sizes) reads it through heardOf, settings
+ *  first, on fal's own media (onlyFalMedia) or copied there, the call leaving naming the copy. */
 async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   if (price.unit !== bound.unit) return { job, why: `get_pricing states ${endpoint} per ${oneOf(price.unit)}, and its bound was decided per ${oneOf(bound.unit)}` };
   if (!isObject(job.input)) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job has no input to bound them from` };
   const refused = (why: string): Unpriced => ({ job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${why}` });
   let heard: Heard | undefined;
   let copies: ReadonlyMap<string, string> | undefined;
-  if (bound.heard === "audio_url") {
-    const settings = bound.of(job.input, { seconds: 0 });
-    if ("why" in settings) return refused(settings.why);
-    ({ heard, copies } = await heardLength(job.input, bound.heard, reads));
-  } else if (bound.heard) {
-    // Its settings at a 1 x 1 image for each it names: a job they leave unpriceable reads and copies nothing.
-    const named = imageUrls(job.input, bound.heard.images);
-    if ("why" in named) return refused(named.why);
-    const settings = bound.of(job.input, { images: Object.fromEntries(Object.entries(named.urls).map(([field, urls]) => [field, urls.map(() => ({ width: 1, height: 1 }))])) });
-    if ("why" in settings) return refused(settings.why);
-    ({ heard, copies } = await seenSizes(named.urls, reads));
+  if (bound.heard) {
+    const read = await heardOf(bound, bound.heard, job.input, reads);
+    if ("why" in read) return refused(read.why);
+    ({ heard, copies } = read);
   }
   const held = bound.of(job.input, heard);
   if ("why" in held) return refused(held.why);
