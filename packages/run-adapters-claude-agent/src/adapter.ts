@@ -18,6 +18,7 @@ import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, keptCapCuts, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
+import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
 import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
@@ -556,9 +557,23 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
       });
 
+      /** The calls of the CLI's own (its WebSearch, ToolSearch) opened on the host's record, by call id. */
+      const own = new Set<string>();
       const live = (event: unknown) => {
-        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown };
+        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown };
         if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta });
+        // A call of the CLI's own (BuiltinCalls says so), its intent in the session's records: on the host's record at its
+        // start, under the host's name for it, after what the model said before it, and ended with its end and what it
+        // returned, as Codex's own calls are (SessionIO.ownCalls). The host's tools, on this stream too, say theirs through
+        // the bridge, whatever their names.
+        if (e?.type === "tool_start" && e.builtin === true && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId)) {
+          own.add(e.callId);
+          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {});
+        }
+        if (e?.type === "tool_end" && typeof e.callId === "string" && own.has(e.callId)) {
+          own.delete(e.callId);
+          void io.ownCalls?.ended(e.callId, typeof e.result === "string" ? e.result : "", e.isError === true);
+        }
         // The model's message ended inside the turn (the CLI resumes a cut answer itself): what it said so far is one message.
         if (e?.type === "text_end") io.onEvent({ type: "text_end" });
         // The CLI took these submissions (its transcript holds the message that carried them): a steer reached the model.

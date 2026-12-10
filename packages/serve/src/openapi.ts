@@ -3,6 +3,10 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
+import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
+import { CODEMODE_LANGUAGES, CODEMODE_MS } from "./runner/meta-tools.js";
+import { SCRIPT_JAIL_ENV } from "./runner/script-jail.js";
+import { MAX_SCRIPTS } from "./script-places.js";
 const FAL_CATALOG_CACHE_MIN = FAL_CATALOG_CACHE_MS / 60_000;
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
@@ -2158,7 +2162,7 @@ const TEMPLATE = closedWith({
     description: "The MCP servers it uses, by source and toolkit, and the tools of each it may be granted: apply maps each to a saved server whose `source` and `toolkit` match (`servers` picks when several do) and grants there only those the apply's `grants` name, with no permission written (each call follows this server's tool settings: under approvals ask a write asks unless the owner allowed it there, and a read runs unasked only where the server's Allow reads is on); a tool left out of `grants` is not the agent's at all, whatever its approvals, and the owner can grant it later in the agent's tools. One no saved server matches is skipped with an `mcp.<toolkit>` warning saying how to set it up, or, `required`, refuses the apply (409, nothing made).",
   },
   parameters: { type: "object", description: "What apply takes in `parameters`, put where the package writes `${parameters.<name>}`: the package's `parameters`, compiled as `inputs` are, a closed JSON Schema object (no properties when it names none). Apply fills a blank one with its `default` and checks them as a run's input is checked." },
-  input_schema: { type: ["object", "null"], description: "What each run of its agent takes as `input`: the package's `inputs`, compiled to the JSON Schema apply sets as the agent's `input_schema`. Null: the package names none, and a run takes `{content}`." },
+  input_schema: { type: ["object", "null"], description: "What each run of its agent takes as `input`: the package's `inputs`, compiled to the JSON Schema apply sets as the agent's `input_schema`. An input's `default` may be `${parameters.<name>}` alone, unfilled here: apply fills it with that parameter's value, typed, so a run form starts at the setup's answer, and leaves the input no default when the parameter is given none or a value the input does not take. Null: the package names none, and a run takes `{content}`." },
   secrets: { type: "array", items: { type: "string" }, description: "The keys this server must have, by variable name (a saved key counts), before apply makes anything." },
   budget: { type: ["object", "null"], additionalProperties: false, required: ["per_run_usd"], properties: { per_run_usd: { type: "number" }, max_requests: { type: "integer", minimum: 1, "x-agentrun-serve": "maxrequests/1" } }, description: "Each run's limits: per_run_usd, its spend cap (the agent's max_cost_usd), required of a package with triggers unless each of them has its own target.max_cost_usd; max_requests, when given, the most requests on free models it makes (the agent's max_requests), under the server's own limit." },
   learning: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "The agent's `learning` as apply sets it, as an agent definition takes it: true, false, or the loop's settings (kyb's `{agree_on: [\"verdict.decision\"]}`: its check and audit compare two answers on the verdict's decision alone)." },
@@ -3886,6 +3890,69 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         closed({ unpriceable: { type: "string", description: "Why the job's price can't be worked out from its input, in words." } }, "No price: the job is to be refused, never sent at a guess."),
       ] }, "The job's price, or why it has none."), ...errors(400, 401, 403, 413, 415, 429, 500) },
       "x-agentrun-serve": "falquote/1",
+    },
+  },
+  "/scripts": {
+    post: {
+      operationId: "startScript", tags: ["local"], summary: "Run a script here, jailed, each call it makes answered by its caller; the answer is the script's stream",
+      description: `For a backend that gives its users code mode over its own API: the script runs on this server's codemode engine (a QuickJS VM, or Monty for \`python\`) in the jailed child (${SCRIPT_JAIL_ENV}=required: no network, environment, files or processes of its own), and each call it makes of its API (\`tools.<name>(args)\`, or the \`binding\` it names) is sent to the caller on this answer's stream, never answered here. The caller makes the call as its user's own request and posts the answer to POST /scripts/{script_id}/answers. The answer is a stream of JSON lines (application/x-ndjson), open while the script runs: \`{"t":"script","id"}\` first; \`{"t":"call","n","name","args"}\` for each call as the script makes it (a JavaScript script's concurrent calls come one after another, each waiting on its own answer; a Python script's one at a time); \`{"t":"tick"}\` every ${TICK_MS / 1000} s; and \`{"t":"end","text","is_error"?,"images"?,"structured"?}\` last, the script's output and value, or why it failed (past its \`ms\`, a call answered \`ok: false\` that it did not catch). Closing the stream before its end kills the script, as DELETE /scripts/{script_id} does: a script lives as long as its caller reads it. A script runs jailed or not at all: 503 script_jail_off where ${SCRIPT_JAIL_ENV} is not required, nothing run. ${MAX_SCRIPTS} scripts run here at once, computers_code's among them, and ${SCRIPTS_PER_WORKSPACE} of one workspace's (AgentRun-Workspace; the unscoped requests' together): past either, 429 too_many_scripts (retryable). A script's code is at most ${CODE_MAX} bytes (413). This server's own token alone (AGENTRUN_TOKENS), sent for no person (no AgentRun-Caller): a key made in the console or the console's session is 403 forbidden. Its scripts are held in this server's memory: a deployment of more than one server routes a script's requests to the one that holds it. Served in the API-only profile (\`AGENTRUN_API_ONLY=1\`).`,
+      requestBody: { required: true, content: { "application/json": { schema: {
+        type: "object", additionalProperties: false, required: ["code", "calls"],
+        properties: {
+          code: { type: "string", minLength: 1, description: `The script, at most ${CODE_MAX} bytes: in JavaScript the body of an async function (top-level await and return work), each call \`await tools.<name>(args)\`.` },
+          language: { type: "string", enum: [...CODEMODE_LANGUAGES], description: "javascript (the default) or python (Monty's subset, where this server has it)." },
+          ms: { type: "integer", minimum: 1, maximum: CODEMODE_MS, description: `The script's time in all, its engine's start in it, in milliseconds (default ${SCRIPT_DEFAULT_MS}). Past it, the script ends with its end line saying so.` },
+          binding: { type: "string", pattern: "^[a-z][a-z0-9_]{0,31}$", description: "The name the script calls its API under (default tools); not console or computer, and not a word JavaScript or Python keeps for itself (await, const, def, lambda, ...: 422 not_allowed)." },
+          calls: { type: "array", minItems: 1, maxItems: MAX_CALLS, description: "The script's API: each call it may make, by name, which a call line names.", items: {
+            type: "object", additionalProperties: false, required: ["name"],
+            properties: {
+              name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The call's name, a JavaScript identifier: `tools.<name>(args)`. Not codemode, tools_call or tools_search, which the codemode engine keeps for its own tools (422 not_allowed)." },
+              description: { type: "string", maxLength: 8192, description: "What the call does, in words." },
+              input_schema: { type: "object", description: "The JSON Schema of its argument (default an object)." },
+            },
+          } },
+        },
+      } } } },
+      responses: { "200": { description: "The script's stream: one JSON object per line, its end line last.", content: { "application/x-ndjson": { schema: { type: "object", required: ["t"], properties: {
+        t: { type: "string", enum: ["script", "call", "tick", "end"] },
+        id: { type: "string", description: "`script`: the script's id." },
+        n: { type: "integer", minimum: 1, description: "`call`: the call's number, which its answer names." },
+        name: { type: "string", description: "`call`: which of `calls` it is." },
+        args: { type: "object", description: "`call`: its argument." },
+        text: { type: "string", description: "`end`: what the script showed and returned, or why it failed." },
+        is_error: { type: "boolean", enum: [true], description: "`end`: the script failed." },
+        images: { type: "array", items: closed({ data: { type: "string" }, mime_type: { type: "string" } }), description: "`end`: the images it showed or returned." },
+        structured: { description: "`end`: the value it returned." },
+      } } } } }, ...errors(400, 401, 403, 413, 415, 422, 429, 500, 503) },
+      "x-agentrun-serve": "scripts/1",
+    },
+  },
+  "/scripts/{script_id}/answers": {
+    post: {
+      operationId: "answerScript", tags: ["local"], summary: "Answer one call a script made",
+      description: `One call's answer, by the \`n\` its call line said: \`{n, ok: true, value}\`, the call's value as the script reads it (with \`images\`, base64, beside it), or \`{n, ok: false, message}\`, which the script's call throws in those words. At most ${ANSWER_BODY_MAX} bytes (413, the call still waiting). A script takes at most ${ANSWERS_MAX} bytes of answers in all: the answer that passes it is 413 and stops the script, its stream ending in words that say so. 409 script_call_unasked for a call the script has not made, or one already answered: nothing changes. 404 for a script that ended or was stopped, and for another workspace's. The caller that started it alone (startScript's).`,
+      parameters: [{ name: "script_id", in: "path", required: true, description: "The script's id, from its stream's first line.", schema: { type: "string" } }],
+      requestBody: { required: true, content: { "application/json": { schema: {
+        type: "object", additionalProperties: false, required: ["n", "ok"],
+        properties: {
+          n: { type: "integer", minimum: 1, description: "The call answered." },
+          ok: { type: "boolean", description: "true: `value` is its answer; false: it failed, in `message`." },
+          value: { description: "The call's value (ok)." },
+          message: { type: "string", minLength: 1, description: "Why it failed (not ok)." },
+          images: { type: "array", maxItems: MAX_ANSWER_IMAGES, items: closed({ data: { type: "string", description: "base64" }, mime_type: { type: "string", pattern: "^image/[a-z0-9.+-]{1,64}$" } }), description: "Images for the value: each fills, in order, one `{\"type\": \"image\"}` entry of `value` that has no data (for one image, `value: {\"shot\": {\"type\": \"image\"}}`), and the script reads that entry with its `data` and `mimeType`. More images than such entries is 422 not_allowed, nothing answered." },
+        },
+      } } } },
+      responses: { "204": { description: "The script has its answer." }, ...errors(400, 401, 403, 404, 409, 413, 415, 422, 500) },
+      "x-agentrun-serve": "scripts/1",
+    },
+  },
+  "/scripts/{script_id}": {
+    delete: {
+      operationId: "stopScript", tags: ["local"], summary: "Stop a script",
+      description: "Kills the script's jailed child: its stream ends with its end line saying it was stopped, and an answer to a call it made is 404 from then on. 404 for a script that ended or was stopped, and for another workspace's. The caller that started it alone (startScript's).",
+      parameters: [{ name: "script_id", in: "path", required: true, description: "The script's id, from its stream's first line.", schema: { type: "string" } }],
+      responses: { "204": { description: "Stopped." }, ...errors(401, 403, 404, 500) },
+      "x-agentrun-serve": "scripts/1",
     },
   },
   "/settings/tool-keys/{key_id}": {

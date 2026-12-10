@@ -15,6 +15,18 @@ import type { Route } from "./server.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
 import { WORKSPACE_NAME } from "./workspace-scope.js";
 
+/** The held computers' routes (computers-held.ts, server.ts's answers after heldRunOf), by name: every one of them an
+ *  API-only server serves, to its token and in a workspace (API_ONLY_ROUTES, WORKSPACE_ROUTES). */
+export const HELD_COMPUTER_ROUTES = [
+  "listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer",
+  "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort",
+  "listComputerVolumes", "deleteComputerVolume",
+] as const;
+
+/** A backend's scripts (remote-script.ts): a script's start and its stream, a call's answer, and its stop. Every one of
+ *  them an API-only server serves, to its token and in a workspace (API_ONLY_ROUTES, WORKSPACE_ROUTES). */
+export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as const;
+
 /** The routes (server.ts ROUTES, by name) an API-only server serves. Past a run's own, why each group is here:
  *  - a run's hosted machine fetches computerd with the token its create minted, not the server's;
  *  - the computers list and the Archil settings are read before a launch, naming keys, never a value;
@@ -72,8 +84,18 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
  *    out), stores nothing and holds no fal key. It lists the fal models this server can price (listFalModels,
  *    fal-catalog.ts falModelOptions: fal's public catalog less every model serve can't price), the same listing its
  *    picker reads, so its own catalog offers only models a job of can be priced: read with its own token alone, as the
- *    quote is, from fal's public catalog with no key, storing nothing. */
+ *    quote is, from fal's public catalog with no key, storing nothing;
+ *  - a backend holds computers for its users' code (computers-held.ts, HELD_COMPUTER_ROUTES): the providers' ranking, a
+ *    computer's start, read, list, calls, commands, push, port and release, and the named volumes a start kept. Each is
+ *    on the operator's provider keys, which no route here saves, tests or reads (the settings routes stay refused); in a
+ *    workspace each is that workspace's own (WORKSPACE_ROUTES);
+ *  - a backend gives its users code mode over its own API (SCRIPT_ROUTES, remote-script.ts): a script runs here, jailed or
+ *    not at all, and each call it makes goes back to the backend on the script's stream, which the backend makes as its
+ *    user's own request and answers. This server answers none of them and holds nothing of the backend's; in a workspace
+ *    a script is that workspace's own (WORKSPACE_ROUTES). */
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
+  ...HELD_COMPUTER_ROUTES,
+  ...SCRIPT_ROUTES,
   "createRun", "createInlineRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
@@ -312,8 +334,19 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  shared one. Its saves are of an address at the operator's MCP origins (apiOnlyMcpSave): per_run, or headers or a
  *  bearer token sealed in its own row (mcp-secret-writes.ts workspaceWriteRefused). listMcpServerNames is its own
  *  servers' names and the shared ones'. A preview is of its own server by name, or of an address at the operator's MCP
- *  origins (apiOnlyMcpPreview). */
+ *  origins (apiOnlyMcpPreview).
+ *
+ *  A workspace's held computers (HELD_COMPUTER_ROUTES) are its own: each is a run it started (computers-held.ts, called
+ *  in process under its workspace), so a computer's routes read another workspace's as one no computer has, its list
+ *  holds its own alone, and its named volumes are keyed and mounted as its own (volume-owner.ts; the claim's
+ *  computer-for-claim.ts volumeOwnerOf reads the run's workspace). The providers' ranking is the server's, the same for
+ *  every workspace: the operator's keys, read with no vendor call.
+ *
+ *  A workspace's scripts (SCRIPT_ROUTES) are its own: a script's answer and its stop name it by an id another
+ *  workspace's request reads as one no script has, and a workspace runs SCRIPTS_PER_WORKSPACE of them at once. */
 export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
+  ...HELD_COMPUTER_ROUTES,
+  ...SCRIPT_ROUTES,
   "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",

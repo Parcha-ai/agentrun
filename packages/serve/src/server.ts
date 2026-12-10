@@ -1,7 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
-import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues } from "./attach-clis.js";
+import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -75,8 +75,9 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } 
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
-import { publicMedia } from "./fal-price.js";
+import { falEstimating, publicMedia } from "./fal-price.js";
 import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
+import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopScript } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -109,7 +110,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
+import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -993,6 +994,11 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
   // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
   { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
+  // A backend's script, run here jailed, each call it makes answered by the backend (remote-script.ts): its start, whose
+  // answer is its stream, a call's answer, and its stop.
+  { method: "POST", pattern: /^\/scripts$/, name: "startScript" },
+  { method: "POST", pattern: /^\/scripts\/([^/]+)\/answers$/, name: "answerScript" },
+  { method: "DELETE", pattern: /^\/scripts\/([^/]+)$/, name: "stopScript" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -2923,8 +2929,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // no box relay here — a runner (its own process, sharing only this store) claims and runs every run. The leaves a start
   // needs that live in this request layer are gathered once as StartDeps; the run's model is resolved once, now (the runner
   // reads launch.model alone).
-  const launchModelOf = (revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
-  const modelOf = (_entry: AgentEntry, revision: Revision) => launchModelOf(revision);
+  // A pane's is resolved on its CLI's revision (attach-clis.ts paneModelRevision: a Codex pane takes Codex's own default).
+  const launchModelOf = (revision: Revision, pane?: string) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, paneModelRevision(revision, pane));
+  const modelOf = (_entry: AgentEntry, revision: Revision, pane?: string) => launchModelOf(revision, pane);
   // Why no runner here can take a run, while every runner there refused to claim (runner/presence.ts): read from the
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
@@ -3057,11 +3064,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, offKeyProviders(env))) : capUsd;
       // On a run with rates, its budget and the request's price are both the host's dollars.
       // A pane's driver runs its launch's model (runner/pane-drivers.ts), resolved as the launch resolves it (modelOf): a pi
-      // agent's in an agy pane is its own harness's default, not agy's. One that cannot be resolved is refused by the
-      // run's other checks, in their words.
+      // agent's in an agy pane is its own harness's default, not agy's (a Codex pane's is Codex's: paneModelRevision). One
+      // that cannot be resolved is refused by the run's other checks, in their words.
       let launched: Awaited<ReturnType<typeof launchModelOf>>;
       try {
-        launched = pane === undefined ? undefined : await launchModelOf(revision);
+        launched = pane === undefined ? undefined : await launchModelOf(revision, pane);
       } catch {
         return undefined;
       }
@@ -4464,7 +4471,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const owed = options.runKeys ? keysOwed(revision, env, carried) : [];
     if (owed.length) throw keysOwedRefusal(owed);
     // Claude Code's login on this machine is a runner place's alone: a sandbox run is checked for a key, as it runs.
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
+    // A Codex pane's model is Codex's own default where its agent's revision names none (attach-clis.ts
+    // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
+    const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
+    const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -5652,8 +5663,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS).
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req) } : {}) });
+      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS). Made
+      // in a workspace, the run is that workspace's own (StartOptions.workspace): its agent is in none.
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req), ...scopeOf() } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
@@ -7885,7 +7897,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         res.once("close", () => done.abort());
         // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
         const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
-        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal }), { "cache-control": "no-store" });
+        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal, estimate: falEstimating(process.env) }), { "cache-control": "no-store" });
+      }
+      case "startScript":
+      case "answerScript":
+      case "stopScript": {
+        // A backend's alone (remote-script.ts): its own token, sent for no person, in its user's workspace or in none.
+        if (!byHost(req)) throw new ApiError("forbidden", SCRIPT_BACKEND_ONLY);
+        if (found.name === "startScript") return await startScript(await bodyOf(req), res, workspaceNow());
+        if (found.name === "answerScript") {
+          answerScript(id, await bodyOf(req, ANSWER_BODY_MAX), workspaceNow());
+          return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        }
+        stopScript(id, workspaceNow());
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
@@ -8689,7 +8714,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
-    runOwner: (runId) => store.runs.workspace(runId) };
+    runOwner: (runId) => store.runs.workspace(runId),
+    // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
+    runOver: runOverIn(store.runs) };
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {

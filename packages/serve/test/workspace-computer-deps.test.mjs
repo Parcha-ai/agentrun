@@ -251,7 +251,7 @@ async function placeClaim(place, boxAllow, declared = {}, env = ENV) {
   const root = scratch();
   const sealKey = randomBytes(32);
   const saved = await savedKeysStore(sealKey);
-  const store = { ...saved, runs: { ...saved.runs, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }) }, sealed: null, createdAt: 0 }) } };
+  const store = { ...saved, runs: { ...saved.runs, workspace: async () => null, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }) }, sealed: null, createdAt: 0 }) } };
   const record = { created: [], released: [], loaded: [] };
   const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, declared));
   const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey, kinds: KINDS, load });

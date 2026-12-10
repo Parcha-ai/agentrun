@@ -115,10 +115,13 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
   const root = scratch();
-  // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent).
-  const store = { ...memoryStore(), ...(agent ? { agents: { revision: async () => undefined, workspace: async (id) => (id === agent.id ? agent.workspace : undefined) } } : {}) };
+  // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent). `runWorkspace`: the
+  // run's own workspace (null: none), and the store has the run's row, its workspace read as Runs.workspace reads it:
+  // its own, else its agent's; undefined, the store has no runs.
+  const runs = runWorkspace === undefined ? {} : { runs: { get: async (id) => (id === "run-1" ? { epoch, runner: null } : undefined), workspace: async (id) => (id === "run-1" ? (runWorkspace ?? (agent ? agent.workspace : null)) : undefined) } };
+  const store = { ...memoryStore(), ...runs, ...(agent ? { agents: { revision: async () => undefined, workspace: async (id) => (id === agent.id ? agent.workspace : undefined) } } : {}) };
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
@@ -223,8 +226,8 @@ test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (t
 test("a sandbox's named volumes reach its provider as their owner's: two workspaces' agents and the server's own naming \"shared-cache\" mount three volumes, each its owner's alone, no workspace's name in any; an agent gone mounts none", async () => {
   const spec = () => ({ lifetimeMs: 60_000, network: "none" });
   const setting = { kind: "sandbox", provider: "modal", volumes: { "/data": "shared-cache" } };
-  const mounted = async (agent) => {
-    const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, ...(agent ? { agent } : {}) });
+  const mounted = async (agent, runWorkspace) => {
+    const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, ...(agent ? { agent } : {}), ...(runWorkspace === undefined ? {} : { runWorkspace }) });
     const answer = await run();
     await answer.release();
     return record.created[0].volumes["/data"];
@@ -232,13 +235,24 @@ test("a sandbox's named volumes reach its provider as their owner's: two workspa
   const a = await mounted({ id: "agent-a", workspace: "tenant-a" });
   const b = await mounted({ id: "agent-b", workspace: "tenant-b" });
   const own = await mounted({ id: "agent-own", workspace: null });
-  const held = await mounted(undefined);
   for (const name of [a, b, own]) {
     assert.match(name, /^ar-[0-9a-f]{12}-shared-cache$/, "the owner's tag before the name, a name a provider takes");
     assert.doesNotMatch(name, /tenant/, "never the workspace's own name");
   }
   assert.equal(new Set([a, b, own]).size, 3, "one volume each: no owner's name reaches another's volume");
-  assert.equal(held, own, "a computer of no agent's (one POST /computers/held started) is the server's own, as an agent in no workspace");
+  // A computer of no agent's (one POST /computers/held started) is its run's workspace's: the workspace its start was
+  // made in, as the held routes key its volume's row (computers-held.ts ownerNow), or the server's own for one made
+  // unscoped. Never the server's own for a workspace's start, so two workspaces naming a volume mount two. Its claim
+  // carries its agent as every claim does (adapter-run-spec.ts: runRow.agentId), and that agent is every held
+  // computer's of its kind and provider, in no workspace: the run's own workspace wins over it.
+  const shared = { id: "held-shared", workspace: null };
+  assert.equal(await mounted(shared, "tenant-a"), a, "a held computer started in tenant-a mounts tenant-a's volume");
+  assert.equal(await mounted(shared, "tenant-b"), b, "and tenant-b's its own");
+  assert.equal(await mounted(shared, null), own, "one started unscoped mounts the server's own");
+  assert.equal(await mounted(undefined, "tenant-a"), a, "a launch naming no agent, the same");
+  const { record: unread, run: noRun } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec });
+  await assert.rejects(noRun(), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /run run-1 can't be read/), true), "a held computer whose run can't be read mounts no one's volume");
+  assert.equal(unread.created.length, 0, "nothing made");
   assert.equal(await mounted({ id: "agent-a", workspace: "tenant-a" }), a, "the same owner and name, the same volume every time");
   const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, agent: { id: "agent-gone", workspace: undefined } });
   await assert.rejects(run(), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /agent-gone is gone, so whose they are can't be told/), true));
@@ -581,6 +595,18 @@ test("a run of an agent in a workspace never takes a paired computer: its claim 
     const held = await computerForClaim({ runId: "run-free", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, store, deps);
     assert.equal(held.computer?.kind, "desktop", "an agent in no workspace takes it");
     await held.release();
+    // A held computer started in a workspace: its claim carries the shared held agent (in no workspace), and its run is
+    // the workspace's own (Runs.workspace: its own, else its agent's). The run's workspace refuses it.
+    const runWorkspaces = { "run-held-w": "org:w1", "run-held-free": null };
+    const heldStore = { ...store, runs: { get: async () => ({ epoch: 1, runner: null }), workspace: async (id) => runWorkspaces[id] ?? workspaces["agent-free"] } };
+    await assert.rejects(computerForClaim({ runId: "run-held-w", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, heldStore, deps), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      assert.equal(error.message, scopedPairedWords(row.id));
+      return true;
+    }, "a held computer started in a workspace never takes a paired computer");
+    const unscoped = await computerForClaim({ runId: "run-held-free", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, heldStore, deps);
+    assert.equal(unscoped.computer?.kind, "desktop", "one started unscoped takes it, as before");
+    await unscoped.release();
   } finally {
     driver.close();
   }

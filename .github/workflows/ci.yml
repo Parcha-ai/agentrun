@@ -703,7 +703,7 @@ jobs:
           node --test --test-concurrency=4 --import=./test/fixtures/sqlite-guard-register.mjs
           test/script-jail.test.mjs test/codemode-python.test.mjs test/meta-tools.test.mjs
           test/codemode-computer.test.mjs test/codemode-computer-served.test.mjs test/script-host-headroom.test.mjs
-          test/mcp-code.test.mjs
+          test/mcp-code.test.mjs test/remote-script.test.mjs
       # The same from the bundle npm packs (scripts/pack-stage.mjs), the one the image runs: the script host is a file of
       # its own there, importing no chunk, and a script in either language runs jailed on it.
       - name: A codemode script jailed from the packed bundle (packages/serve)

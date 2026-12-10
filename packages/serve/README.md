@@ -2848,7 +2848,17 @@ is used in its place.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
   run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read or worked out is refused unsent, never sent at a guess. A model fal bills by its token usage (its pricing API
+  read is refused unsent. A job whose units can't be worked out from its input is held and booked at its worst case:
+  fal's unit price for the model times the most its own input schema (fal's OpenAPI for it) lets one job make. Billed by
+  a length of output (seconds, minutes, hours, "5 seconds"), the longest its `duration` takes (its enum's largest, or its
+  maximum; with shots, as Kling v3's `multi_prompt`, their sum where it is longer), in whole units; per image, video,
+  audio, generation or request, the most outputs its count fields allow (`num_images`, `num_samples`, `max_images`, ...,
+  multiplied; 1 where it has none); per megapixel, that many images at the largest `image_size` it takes. Each times
+  the most outputs. Its words start `estimated:` and name that worst case. Never one unit or a fixed length: a job is
+  still refused unsent where fal bills it in a unit no schema bounds ("units", tokens, compute or input seconds,
+  characters), where its schema states no most for what it is billed by (a lip-sync's length is its input video's),
+  where a setting such as audio or resolution may change its rate and no rate here names it, and with
+  `AGENT_FAL_ESTIMATE=off`. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
   for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on
@@ -5055,6 +5065,22 @@ serves these routes alone:
   (`DELETE /agents/{id}/learning`, the agent and its runs kept), its one learning write served here;
 - a run's hosted machine fetching this server's computerd build (`GET /computers/daemon`), with the token its create
   minted;
+- the [held computers](#a-computer-held-for-you), for a backend that holds computers for its users' code: the providers'
+  ranking (`GET /computers/providers`), a computer's start, list, read and release (`/computers/held`), its `call`,
+  `exec` (and a command's end, `GET /computers/held/{id}/exec/{process_id}`), `push` and `ports`, and the named volumes
+  its starts kept (`GET` and `DELETE /computers/volumes`). Each runs on the operator's provider keys, whose save, test
+  and choices stay refused here. In a workspace each is the workspace's own: another workspace's computer or volume
+  is the `404` a missing one gets, and a held computer's named volumes are the workspace's own at the provider;
+- a script whose calls the backend answers (`POST /scripts`), for a backend that gives its users code mode over its own
+  API: the script runs here in the jailed child (`AGENTRUN_SCRIPT_JAIL=required`, else `503 script_jail_off` and
+  nothing runs), and the answer is its stream of JSON lines (`application/x-ndjson`): its id, each call as the script
+  makes it, a tick every 10 s, and its end. The backend makes each call as its user's own request and posts the answer
+  (`POST /scripts/{id}/answers`, `{n, ok, value}` or `{n, ok: false, message}`); this server answers none of the calls
+  and holds nothing of the backend's. `DELETE /scripts/{id}`, or the stream's close, kills the script. 8 scripts run
+  at once (computers_code's among them) and 2 of one workspace's (`429 too_many_scripts`); in a workspace a script is
+  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: a deployment of more
+  than one server routes a script's requests to the one that holds it. The server's own token alone, sent for no
+  person;
 - `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
   a backend that builds runs from saved servers holds back a job whose server isn't saved, before its launch is refused;
@@ -5240,7 +5266,10 @@ bounds a home's size on a disk the workspaces share), a run started on one, and 
 read and removed); what an agent learned (`GET /agents/{id}/learning`, its log `/learning/log` and a workflow draft's
 file `/learning/files/{file}`) and a run's learning (`GET /runs/{id}/learning`), each answered as a server that is not
 API-only answers them (with no header, an API-only server serves only the run's learning of the four); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
-runs of the workspace's own going on one (`GET /computers/running`); a workflow's check (`POST /workflows/validate`); the
+runs of the workspace's own going on one (`GET /computers/running`); its own held computers (`GET /computers/providers`,
+`/computers/held` and each one's read, release, `call`, `exec`, `push` and `ports`, and `/computers/volumes`: another
+workspace's computer or volume is the `404` a missing one gets, and a held computer's named volumes are the workspace's
+own at the provider); a workflow's check (`POST /workflows/validate`); the
 templates' list, read, import, apply and delete (a bundled package stays `403`); the marketplace's list
 (`/marketplace/templates`, each entry's `here` naming only a package the workspace sees); the uploaded files' create,
 upload, list, read and delete (`/files`); the triggers' list, read, firings, create, edit, delete, run now and a
