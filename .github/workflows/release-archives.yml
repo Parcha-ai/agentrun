@@ -442,10 +442,10 @@ jobs:
 
   release-smoke-alone:
     # release-smoke, for release-archives-alone's cut: cut again as that job cut it, smoked, and its receipts kept as
-    # release-receipt-alone-<tree>. On a GitHub-hosted runner.
+    # release-receipt-alone-<tree>. On release-smoke's runner.
     needs: release-archives-alone
     if: needs.release-archives-alone.outputs.tree != ''
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     permissions:
       contents: read
@@ -514,10 +514,10 @@ jobs:
 
   release-smoke-after:
     # release-smoke, for release-archives-after's cut: cut again as that job cut it, smoked, and its receipts kept as
-    # release-receipt-after-<tree>. On a GitHub-hosted runner.
+    # release-receipt-after-<tree>. On release-smoke's runner.
     needs: release-archives-after
     if: needs.release-archives-after.outputs.tree != ''
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     permissions:
       contents: read

@@ -511,6 +511,7 @@ test('the merge queue\'s archives are made in a workflow of their own, where onl
     assert.deepEqual(queue.jobs[pack].steps.filter(step => JSON.stringify(step).includes('token')).map(step => step.id), ['running'], 'the token goes to the one step that reads release-cut.yml\'s runs');
     assert.deepEqual(queue.jobs[sign].permissions, { contents: 'read', 'id-token': 'write', attestations: 'write' }, 'a job that signs');
     assert.deepEqual(queue.jobs[smoke].permissions, { contents: 'read' }, 'the smoke runs code from the registry: it signs nothing');
+    assert.equal(queue.jobs[smoke]['runs-on'], queue.jobs[SMOKE_JOB]['runs-on'], 'every cut is smoked on the runner release-smoke uses');
   }
   for (const [name, job] of Object.entries(queue.jobs)) if (!CUTS.some(cut => cut.sign === name)) for (const scope of ['id-token', 'attestations']) assert.equal(job.permissions?.[scope], undefined, `${name} holds no ${scope}`);
   for (const [name, job] of Object.entries(ci.jobs)) for (const scope of ['id-token', 'attestations']) assert.equal(job.permissions?.[scope], undefined, `${name} holds no ${scope}`);
