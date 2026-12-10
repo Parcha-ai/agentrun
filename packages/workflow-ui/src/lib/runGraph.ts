@@ -2,6 +2,7 @@
 // each node's state, the route branches taken, each map's item cells, a decision's verdict on its card, and, for one
 // selected map item, its body's nodes in that item's states.
 import type { WorkflowGraph } from "@dsl/graph";
+import { graphFinished } from "@parcha/agentrun-client/run-status";
 import type { GraphMarks, ItemMark } from "./wfGraph";
 import { nodeMeta, type NodeMeta } from "./workflowDoc";
 
@@ -82,18 +83,19 @@ export const markOf = (s: string | undefined): string | undefined =>
   s === "not_run" ? "not-run" : s === "needs_review" ? "review" : s;
 
 const seg = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
-export const isFinal = (status: string) => ["completed", "failed", "cancelled", "stopped", "escalated"].includes(status);
+export const isFinal = graphFinished;
 /** A run that stands still with work begun: paused, or parked at its cap waiting for more budget (input_required, which
  *  the server serves with `paused` false). Its begun nodes and items show the server's "working" with nothing in flight.
  *  Paused is the graph's `paused`, the last pause or resume as answered: a resumed run whose status still reads paused
  *  (the runner has yet to take it again) is going on, not held. */
-export const isHeld = (run: RunGraph["run"]) => run.paused || run.status === "input_required";
+export const isHeld = (run: RunGraph["run"]) => !isFinal(run.status, run.endedAt) && (run.paused || run.status === "input_required");
 
 /** A workflow run's status as its header says it, so the header and the graph agree. The graph's `paused` is the pause's or
  *  the resume's answer as soon as it lands; the run's status changes only once the calls in flight have ended (a pause)
  *  or the run is claimed again (a resume). Until then a paused working run reads paused, and a resumed paused one working. */
-export function headerStatus(status: string, graph: Pick<RunGraph["run"], "paused"> | null | undefined): string {
+export function headerStatus(status: string, graph: Pick<RunGraph["run"], "paused" | "endedAt"> | null | undefined): string {
   if (!graph) return status;
+  if (isFinal(status, graph.endedAt)) return status;
   if (graph.paused && status === "working") return "paused";
   if (!graph.paused && status === "paused") return "working";
   return status;
@@ -358,5 +360,5 @@ export function elapsed(msTotal: number) {
  *  clock never compared with the server's). A paused run's clock goes on: the server's total counts the pause. */
 export const elapsedNow = (g: RunGraph, readAt: number, now: number) => {
   const base = g.totals.elapsed_ms ?? (Date.parse(g.run.endedAt ?? "") || readAt) - Date.parse(g.run.startedAt);
-  return isFinal(g.run.status) ? base : base + Math.max(0, now - readAt);
+  return isFinal(g.run.status, g.run.endedAt) ? base : base + Math.max(0, now - readAt);
 };

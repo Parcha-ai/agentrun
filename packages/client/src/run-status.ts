@@ -12,5 +12,5 @@ export const isTerminalStatus = (status: string): status is TerminalStatus => (T
 export const isPersonWaitStatus = (status: string): status is typeof PERSON_WAIT[number] => (PERSON_WAIT as readonly string[]).includes(status);
 
 /** A workflow graph is finished once its status is terminal or the server has recorded its end. */
-export const graphFinished = (status: string, endedAt: string | null | undefined): boolean =>
+export const graphFinished = (status: string, endedAt: string | null | undefined = null): boolean =>
   endedAt != null || (GRAPH_TERMINAL as readonly string[]).includes(status);
