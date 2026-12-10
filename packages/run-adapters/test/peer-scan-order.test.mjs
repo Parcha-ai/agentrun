@@ -30,9 +30,9 @@ const PEER = new URL('../dist/host/peer.js', import.meta.url).href;
 
 // In a process of its own: every /proc/<pid>/fd the check lists is recorded in order, then the check runs on a connection
 // of fixtures/peer-proc.py (the pin) whose child has exec'd into another program and keeps the socket. PEER_CHILD says
-// how: \`keep <ms>\` (exec-keep: a shell holds it for <ms>) or \`let-go <ms>\` (exec-keep-cloexec: python holds it for <ms>,
-// close-on-exec, then lets go). PEER_STALL_MS: the walk stops that long when it lists this process's open files, as a
-// walk of thousands of processes takes that long on a busy host.
+// how: \`keep keep\` (exec-keep keep: sleep, exec'd in place, keeps it and forks nothing) or \`let-go <ms>\`
+// (exec-keep-cloexec: python holds it for <ms>, close-on-exec, then lets go). PEER_STALL_MS: the walk stops that long
+// when it lists this process's open files, as a walk of thousands of processes takes that long on a busy host.
 const CHILD = `
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -55,7 +55,7 @@ const server = createServer((socket) => {
   socket.on('error', () => {});
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-// In a process group of its own, ended whole on the way out: the shell exec-keep starts runs a sleep of its own.
+// In a process group of its own, ended whole on the way out.
 const pin = spawn('python3', [${JSON.stringify(PROC)}], { stdio: ['pipe', 'pipe', 'inherit'], detached: true });
 process.on('exit', () => { try { process.kill(-pin.pid, 'SIGKILL'); } catch {} });
 pin.stdout.setEncoding('utf8');
@@ -99,7 +99,9 @@ function checked(child, stall = 0) {
 }
 
 test("the check reads the pin's own processes before any other process of the user", { skip }, () => {
-  const { pin, child, self, listed, step, holders } = checked('keep 60000');
+  // One process keeps the socket: exec-keep <ms> runs a shell that forks its sleep, and a walk that reads that fork
+  // before it closes its copy finds a third holder.
+  const { pin, child, self, listed, step, holders } = checked('keep keep');
   assert.equal(step, 'pid-chain', "the child that kept the socket across exec is no pin: refused");
   assert.deepEqual([...holders].sort(), [pin, child].sort(), 'both holders read');
   const at = (pid) => listed.indexOf(pid);
