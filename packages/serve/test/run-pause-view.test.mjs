@@ -13,8 +13,8 @@ const ROOT = 1;
 const workflow = { v: 2, name: "pause", root: { node: "chain", steps: [] } };
 const viewDeps = { origin: "https://runs.example.test", serverSecrets: () => [], now: () => T0 + 1_000 };
 
-test("run and graph pause answers agree across every requested and applied state, including settled and superseded controls", async (t) => {
-  const { store } = await storeOn(t);
+test("run and graph pause answers agree across every requested and applied state, including taken, refused and expired controls", async (t) => {
+  const { store, clock } = await storeOn(t);
   await store.agents.create({ id: "flow", name: "Flow" }, { id: "flow-r1", kind: "workflow", body: { workflow } });
 
   const rows = [
@@ -32,7 +32,10 @@ test("run and graph pause answers agree across every requested and applied state
     let claim;
     if (row.requested !== "none") {
       const olderKind = row.requested === "pause" ? "resume" : "pause";
-      const older = await store.command(runId, { kind: olderKind, body: {} });
+      // The older key is past the pause route's one-day replay window before the latest request lands. It remains in the
+      // command table, as taken or refused rows do, and must not change which accepted control the graph sees.
+      const older = await store.command(runId, { kind: olderKind, body: { key: "expired" } });
+      clock.now += 86_400_001;
       const latest = await store.command(runId, { kind: row.requested, body: {} });
       claim = await store.claim(runId, "runner-a", { leaseMs: 60_000 });
       await store.take(claim, older.id, row.outcome === "taken" ? "refused" : "taken", "superseded");
