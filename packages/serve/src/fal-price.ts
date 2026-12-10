@@ -658,9 +658,13 @@ export function unitsAfter(unit: string, output: unknown): number | undefined {
 export function priceIn(answer: unknown, endpoint: string): { unitPrice: number; unit: string } | undefined {
   const prices = isObject(answer) && Array.isArray(answer.prices) ? answer.prices : [];
   const own = prices.find((price) => isObject(price) && price.endpoint_id === endpoint);
-  if (!isObject(own) || own.currency !== "USD" || typeof own.unit !== "string" || !own.unit || typeof own.unit_price !== "number" || !Number.isFinite(own.unit_price) || own.unit_price < 0) return undefined;
-  return { unitPrice: own.unit_price, unit: own.unit };
+  if (!isObject(own) || own.currency !== "USD" || typeof own.unit !== "string" || !unitOf(own.unit) || typeof own.unit_price !== "number" || !Number.isFinite(own.unit_price) || own.unit_price < 0) return undefined;
+  return { unitPrice: own.unit_price, unit: unitOf(own.unit) };
 }
+
+/** fal's unit as its pricing API states it, with the whitespace around it taken off: it states two MiniMax speech
+ *  endpoints per "1000 characters " (read 2026-12-10), which is the unit serve counts, not another one. */
+export const unitOf = (unit: string): string => unit.trim();
 
 /** A tool result's body: its structured content, else its text as JSON; undefined when it is neither. */
 function bodyOf(result: Record<string, unknown>): unknown {
@@ -980,6 +984,7 @@ export type FalQuote = { usd: number; unit: string; units: number; words: string
  *  `media`, on fal's own media alone (onlyFalMedia, as a server's own fal key reads it): nothing is copied, and a file
  *  elsewhere leaves the job unpriceable. A price of $0 is no price, as a read of one is (falMeter). Holds no fal key. */
 export async function falQuote(endpoint: string, input: unknown, price: { unit: string; unitPrice: number }, { media, signal, now = Date.now, lengths = FAL_LENGTH_RULES }: { media?: MediaReader; signal?: AbortSignal; now?: () => number; lengths?: FalLengthRules } = {}): Promise<FalQuote> {
+  price = { ...price, unit: unitOf(price.unit) };
   if (price.unitPrice === 0) return { unpriceable: `fal's price for ${endpoint} is $0 per ${oneOf(price.unit)}, which is no price` };
   const live = signal ?? new AbortController().signal;
   const reads: JobReads = {
