@@ -55,6 +55,7 @@ const earlyStreamError = process.env.FAKE_OPENCODE_EARLY_STREAM_ERROR === "1";
 const omitRecoveredAnswer = process.env.FAKE_OPENCODE_OMIT_RECOVERED_ANSWER === "1";
 const gatedAbort = process.env.FAKE_OPENCODE_GATED_ABORT === "1";
 const abortTail = process.env.FAKE_OPENCODE_ABORT_TAIL === "1";
+const closeTail = process.env.FAKE_OPENCODE_CLOSE_TAIL === "1";
 const statusRefused = process.env.FAKE_OPENCODE_STATUS_REFUSED === "1";
 const streamingMessages = process.env.FAKE_OPENCODE_STREAM_MESSAGES === "1";
 const gatedHistory = Number(process.env.FAKE_OPENCODE_GATE_HISTORY ?? 0);
@@ -234,7 +235,14 @@ async function loop(sid, user) {
     for (;;) {
       const assistant = { id: id("msg"), sessionID: sid, role: "assistant", parentID: user.id, time: { created: Date.now() }, modelID: "model", providerID: "openai", mode: agentName, agent: agentName, path: { cwd: s.directory, root: s.directory }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } };
       record(sid, "message.updated", { sessionID: sid, info: assistant });
-      const answer = await step(s, tools, system, signal);
+      const pendingAnswer = step(s, tools, system, signal);
+      if (closeTail) {
+        await reachGate("/close-tail");
+        const part = { id: "close-tail", messageID: assistant.id, sessionID: sid, type: "text", text: "Kept on close." };
+        record(sid, "message.part.updated", { sessionID: sid, part, time: Date.now() });
+        await reachGate("/close-tail-recorded");
+      }
+      const answer = await pendingAnswer;
       if (answer.deltas.length) {
         const part = { id: id("prt"), sessionID: sid, messageID: assistant.id, type: "text", text: "", time: { start: Date.now() } };
         record(sid, "message.part.updated", { sessionID: sid, part, time: Date.now() });

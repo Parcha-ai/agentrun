@@ -23,7 +23,7 @@ async function start(t, {
   statusFailures = 0, messageFailures = 0, throwOnText = false, eventConnectMs,
   earlyStreamError = false, cut = false, omitRecoveredAnswer = false, holdStatus = false, gatedAbort = false, abortRefused = false, gateHistory = 0,
   statusRefused = false, ignoreAbort = false, streamingMessages = false, staleStreamCut = false,
-  abortTail = false, dropPromptReply = false,
+  abortTail = false, closeTail = false, dropPromptReply = false,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-turn-order-"));
   const trace = join(dir, "trace.jsonl");
@@ -36,10 +36,14 @@ async function start(t, {
   const messages = Promise.withResolvers();
   const abortRequest = Promise.withResolvers();
   const history = Promise.withResolvers();
+  const recordTail = Promise.withResolvers();
+  const tailRecorded = Promise.withResolvers();
   const bodyParts = Array.from({ length: 3 }, () => Promise.withResolvers());
   const markers = [Promise.withResolvers(), Promise.withResolvers()];
   const [firstMarker, secondMarker] = markers;
   const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream], ["/messages", messages], ["/abort", abortRequest], ["/history", history]]);
+  gates.set("/close-tail", recordTail);
+  gates.set("/close-tail-recorded", tailRecorded);
   bodyParts.forEach((part, index) => gates.set(`/body-${index}`, part));
   const gate = createServer((req, res) => {
     const reached = req.method === "POST" ? gates.get(req.url) : undefined;
@@ -81,6 +85,7 @@ async function start(t, {
       ...(holdStatus ? { FAKE_OPENCODE_HOLD_STATUS: "1" } : {}),
       ...(gatedAbort ? { FAKE_OPENCODE_GATED_ABORT: "1" } : {}),
       ...(abortTail ? { FAKE_OPENCODE_ABORT_TAIL: "1" } : {}),
+      ...(closeTail ? { FAKE_OPENCODE_CLOSE_TAIL: "1" } : {}),
       ...(dropPromptReply ? { FAKE_OPENCODE_DROP_PROMPT_REPLY: "1" } : {}),
       ...(abortRefused ? { FAKE_OPENCODE_ABORT_REFUSED: "1" } : {}),
       ...(statusRefused ? { FAKE_OPENCODE_STATUS_REFUSED: "1" } : {}),
@@ -142,6 +147,10 @@ async function start(t, {
     abort, events, logs, answer, status: status.promise, messages: messages.promise, idleDelivered: secondMarker.promise, session,
     abortRequest: abortRequest.promise, history: history.promise, providerStarted: providerStarted.promise, bodyParts: bodyParts.map(({ promise }) => promise),
     drive, childPid: () => requests()[0].pid,
+    async recordCloseTail() {
+      (await recordTail.promise)();
+      (await tailRecorded.promise)();
+    },
     async transcript() { return transcriptOf(foldSession(writer.key, await writer.read())).map(({ data }) => data); },
     async mirror() { return journalRecords(foldSession(writer.key, await writer.read()), SYNC_STREAM).map(({ data }) => data); },
     async heldReply() {
@@ -223,21 +232,26 @@ test("a completed prompt is recovered when the stream reconnects before the prom
   assert.deepEqual(s.paid(), onePayment);
 });
 
-test("closing a halted drive kills the child once without reading or writing history", options, async (t) => {
-  const s = await start(t, { busy: true, gateHistory: 3 });
+test("managed close keeps the OpenCode history recorded before child disposal", options, async (t) => {
+  const s = await start(t, { busy: true, gateHistory: 3, closeTail: true });
   await s.providerStarted;
+  await s.recordCloseTail();
   const pid = s.childPid();
-  const before = await s.mirror();
-  const reads = s.historyReads();
+  const tail = async () => (await s.mirror()).filter(({ data }) => data.part?.id === "close-tail").map(({ data }) => data.part.text);
+  assert.deepEqual(await tail(), []);
   const kill = process.kill;
   const signals = t.mock.method(process, "kill", (target, signal) => kill.call(process, target, signal));
   const closing = s.session.close();
-  assert.ok(signals.mock.calls.some(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL"), "close kills before waiting on history");
+  const release = await Promise.race([s.history, closing.then(() => undefined)]);
+  if (release) {
+    process.kill(pid, 0);
+    release();
+  }
   await closing;
   assert.equal(signals.mock.calls.filter(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL").length, 1);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-  assert.equal(s.historyReads(), reads);
-  assert.deepEqual(await s.mirror(), before);
+  assert.deepEqual(await tail(), ["Kept on close."]);
+  assert.equal(typeof release, "function");
   assert.equal((await s.transcript()).filter((entry) => entry.type === "turn").length, 0);
 });
 
