@@ -383,12 +383,14 @@ test("scoped recovery visits two terminal runs per pass and releases one matchin
     // A vendor that returns another run's rows cannot turn them into candidates.
     return get();
   };
+  const [mine, next, later] = rows;
+  account.computers.find(({ name }) => name === "local").labels = stamped(mine.id, 1, HERE, mine.startedAt);
   account.computers.unshift(
-    { name: "wrong-run", labels: stamped("run-later", 1, HERE) },
-    { name: "newer", labels: stamped("run-mine", 2, HERE) },
-    { name: "owner", labels: { ...stamped("run-mine", 1, HERE), ...ownerLabels({ agent: "agent-1" }) } },
+    { name: "wrong-run", labels: stamped(later.id, 1, HERE, later.startedAt) },
+    { name: "newer", labels: stamped(mine.id, 2, HERE, mine.startedAt) },
+    { name: "owner", labels: { ...stamped(mine.id, 1, HERE, mine.startedAt), ...ownerLabels({ agent: "agent-1" }) } },
   );
-  account.computers.push({ name: "next", labels: stamped("run-next", 1, HERE) });
+  account.computers.push({ name: "next", labels: stamped(next.id, 1, HERE, next.startedAt) });
   const release = account.made.release;
   account.made.release = async (ref, how, context) => {
     assert.equal(context.oneAttempt, true);
@@ -427,7 +429,7 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(visits, ["recent", "on-boundary"]);
   rows.unshift(row("fresh", NOW, NOW));
-  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE) });
+  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE, NOW) });
   for (let pass = 0; pass < 3 && account.released.length === 0; pass++) await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(account.released, [["fresh-session", "delete"]], "the fresh session is found within three passes");
   assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
@@ -465,8 +467,9 @@ test("a rate-limited scoped list ends the provider's pass without a release", as
     calls.push(run);
     return { ok: false, error: { code: "limit", message: "too many requests" } };
   };
-  const runs = { ...here.runs, list: async ({ state }) => state === "ended" ? [first, second] : [] };
-  const [result] = await sweepServerComputers({ store: { ...here, runs }, computers: configured });
+  const rows = [first, second];
+  const runs = { ...here.runs, get: async (id) => rows.find((run) => run.id === id), list: async ({ state }) => state === "ended" ? rows : [] };
+  const [result] = await sweepServerComputers({ store: { ...here, runs }, computers: configured, now: () => NOW });
   assert.deepEqual(calls, ["run-mine"]);
   assert.equal(result.swept.error.code, "limit");
   assert.deepEqual(account.released, []);

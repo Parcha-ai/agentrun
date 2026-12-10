@@ -197,7 +197,8 @@ function wholeName(labels: Record<string, string>): string | undefined {
 function misnamed(parts: NonNullable<ReturnType<typeof nameParts>>, file: Record<string, string>): string | undefined {
 	const found: string[] = [];
 	const run = file[RUN_LABEL];
-	const hash = parts.scoped ? runPart({ ...file, [RUN_SERVER_LABEL]: parts.server! }) : run === undefined ? "" : runHash(run);
+	const hash = parts.scoped ? runPart(file) : run === undefined ? "" : runHash(run);
+	if (parts.server !== undefined && parts.server !== file[RUN_SERVER_LABEL]) found.push(`server: the name says ${show(parts.server)}, the labels file ${show(file[RUN_SERVER_LABEL])}`);
 	if ((parts.run ?? "") !== hash) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])} (server ${show(file[RUN_SERVER_LABEL])}, start ${show(file[RUN_START_LABEL])})`);
 	if ((parts.epoch ?? "") !== epochPart(file)) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(file[EPOCH_LABEL])}`);
 	return found.length === 0 ? undefined : found.join("; ");

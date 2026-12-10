@@ -94,7 +94,7 @@ async function server(t, clock, vendor, computer = { kind: "sandbox", provider: 
   mkdirSync(root);
   await store.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer } });
   const computers = { kinds: KINDS, providers: { [computer.provider]: () => vendor.provider() } };
-  const deps = { ...computers, mode: 1, sealKey: SEAL_KEY, workspace: localWorkspace(root), spec: () => ({ image: "agentrun/computer:test", lifetimeMs: LIFETIME_MS, network: "none" }), check: { readBackOf } };
+  const deps = { ...computers, mode: 1, sealKey: SEAL_KEY, startNow: true, workspace: localWorkspace(root), spec: () => ({ image: "agentrun/computer:test", lifetimeMs: LIFETIME_MS, network: "none" }), check: { readBackOf } };
   const said = [];
   return {
     store,
@@ -292,9 +292,7 @@ test("a run made again under a freed id: the old run's computer left at the new 
   for (const answer of [one, two]) await answer.release().catch(() => {});
 });
 
-// ---------------- The red team's attacks on this change (rt4440-serve.test.mjs), each a test here. ----------------
-
-test("rt4440 claim 2: a run id freed and made again: the old run's leaked computer at a higher epoch fences the new run's takeover", async (t) => {
+test("a replacement run's takeover leaves the earlier run's higher-epoch computer", async (t) => {
   const clock = { now: T0 };
   const vendor = account(clock);
   const a = await server(t, clock, vendor);
@@ -318,8 +316,6 @@ test("rt4440 claim 2: a run id freed and made again: the old run's leaked comput
   assert.equal(first.epoch, 1);
   await a.computer(first); // made fresh: holds (request carries the new start)
   assert.notEqual(vendor.made.at(-1).id, leaked.id, "the new run's first claim never gets the old computer");
-  // The red team's receipt here read that the two incarnations' labels differ by epoch alone; they now differ by the
-  // run's start too, which is what lets every listing tell them apart.
   assert.deepEqual(vendor.made.at(-1).labels, { ...leaked.labels, "agentrun.epoch": "1", [START]: String(clock.now) }, "the two incarnations' labels differ by epoch and by the run's start");
 
   clock.now += 2_000;
@@ -336,7 +332,7 @@ test("rt4440 claim 2: a run id freed and made again: the old run's leaked comput
   assert.deepEqual(vendor.live(), [leaked.id], `the new run's end let go of its own alone, and left the leaked one: ${JSON.stringify(a.said)}`);
 });
 
-test("rt4440 claim 4: a third server whose clock runs ahead ends another server's held computer before its deadline", async (t) => {
+test("a janitor with a fast clock leaves another server's computer before the deadline", async (t) => {
   const clock = { now: T0 };
   const vendor = account(clock);
   const [b, c] = [await server(t, clock, vendor), await server(t, clock, vendor)];
@@ -354,7 +350,7 @@ test("rt4440 claim 4: a third server whose clock runs ahead ends another server'
   assert.deepEqual(vendor.live(), [madeB.id], "C's janitor ended B's computer, held by B's claim, 5 minutes before its deadline");
 });
 
-test("rt4440 claim 1 (browser kind): two servers' run-1 browser sessions carry no server label: B's claim at epoch 2 releases A's live session", async () => {
+test("a browser sweep releases sessions only from the owning server", async () => {
   // A browser provider on one vendor account (Browserbase's sessions keyed by userMetadata).
   const sessions = new Map();
   const provider = {

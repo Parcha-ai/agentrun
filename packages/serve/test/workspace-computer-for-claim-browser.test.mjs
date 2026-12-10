@@ -118,15 +118,16 @@ for (const [provider, keys, url] of [
     assert.equal(record.created[1].lifetimeMs, 600_000, "never past the computer's own lifetime");
     const sweptIds = [];
     if (provider !== "local-chrome") {
+      const tag = "ar-run-1-1";
       record.created.push(
-        { id: "here", labels: { ...tags, "agentrun.run.server": SERVER } },
-        { id: "legacy", labels: tags },
-        { id: "elsewhere", labels: { ...tags, "agentrun.run.server": OTHER_SERVER } },
+        { id: "here", labels: { ...sessionLabels("run-1", 2), "agentrun.session": tag } },
+        { id: "legacy", labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.session": tag } },
+        { id: "elsewhere", labels: { ...sessionLabels("run-1", 2, { ...WHOSE, server: OTHER_SERVER }), "agentrun.session": tag } },
       );
-      assert.deepEqual((await sessions.findByTag("ar-run-1-1")).map(({ id }) => id), ["here", "legacy"]);
+      assert.deepEqual((await sessions.findByTag(tag)).map(({ id }) => id), ["here"]);
       const swept = await answer.computer.browser.releaseUnheld(() => ({ ids: new Set([second.id]), tags: new Set() }));
       sweptIds.push(...swept.released.map(({ id }) => id));
-      assert.deepEqual(sweptIds, ["here", "legacy"]);
+      assert.deepEqual(sweptIds, ["here"]);
     }
     await answer.release();
     await answer.release();

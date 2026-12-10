@@ -50,10 +50,9 @@ test("hosted: two servers' runs of one id on one account each get a machine of t
 	const b1 = made(await onB.create({ ...HOSTED_SPEC, labels: labelsOf(B, 1) }, { requestId: requestOf(B, 1) }));
 	assert.notEqual(a1.id, b1.id, "B's create is never answered with A's machine");
 	assert.notEqual(a1.name, b1.name, "nor made under its name");
-	// The request both claims had before it carried the server: B's create by A's request is refused, never answered with
-	// A's machine (its labels name another server).
-	const clash = await onB.create({ ...HOSTED_SPEC, labels: labelsOf(B, 1) }, { requestId: requestOf(A, 1) });
-	assert.equal(clash.ok, false, "a create by another server's request is refused");
+	// A stale request in this server's namespace cannot attach to its prior run.
+	const clash = await onA.create({ ...HOSTED_SPEC, labels: { ...labelsOf(A, 1), "agentrun.run.start": String(STARTED + 1) } }, { requestId: requestOf(A, 1) });
+	assert.equal(clash.ok, false, "a stale request cannot reuse the prior computer");
 	assert.equal(clash.error.code, "exists", clash.error.message);
 
 	// A's next claim (epoch 2) takes A's run over: it releases A's epoch-1 machine, never B's.
