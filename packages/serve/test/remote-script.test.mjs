@@ -17,7 +17,7 @@ import { serve } from "./support.mjs";
 
 const { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
 const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
-const { ANSWER_BODY_MAX, SCRIPTS_PER_WORKSPACE } = await import("../dist/remote-script.js");
+const { ANSWER_BODY_MAX, ANSWERS_MAX, SCRIPTS_PER_WORKSPACE } = await import("../dist/remote-script.js");
 
 const LINUX = process.platform === "linux";
 const OPERATOR = randomBytes(24).toString("hex");
@@ -269,6 +269,38 @@ test(`an answer over ${ANSWER_BODY_MAX} bytes is refused 413, and the script sti
   assert.deepEqual([big.status, big.body?.error?.code], [413, "payload_too_large"], JSON.stringify(big.body).slice(0, 300));
   assert.equal((await answer(server, script.id, { n: 1, ok: true, value: "x".repeat(1000) })).status, 204);
   assert.deepEqual(await script.next(), { t: "end", text: "1000", structured: 1000 });
+});
+
+test(`a script's answers past ${ANSWERS_MAX} bytes in all stop it: the answer that passes it is 413, the stream ends in words, and the id is gone`, { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  // The script keeps none of what it reads: the bound is on what this server holds of its answers, not the script's.
+  const script = await open(server, { code: "let total = 0;\nfor (let i = 0; i < 100; i++) total += (await tools.echo({ i })).length;\nreturn total;", calls: [ECHO] });
+  const value = "x".repeat(ANSWER_BODY_MAX - 1024);
+  const each = Buffer.byteLength(JSON.stringify({ n: 1, ok: true, value }));
+  const taken = Math.floor(ANSWERS_MAX / each);
+  for (let n = 1; n <= taken; n++) {
+    assert.equal((await script.next())?.n, n);
+    assert.equal((await answer(server, script.id, JSON.stringify({ n, ok: true, value }))).status, 204, `answer ${n}`);
+  }
+  assert.equal((await script.next())?.n, taken + 1);
+  const over = await answer(server, script.id, JSON.stringify({ n: taken + 1, ok: true, value }));
+  assert.deepEqual([over.status, over.body?.error?.code], [413, "payload_too_large"], JSON.stringify(over.body).slice(0, 300));
+  const end = await script.next();
+  assert.deepEqual([end?.t, end?.is_error], ["end", true], JSON.stringify(end).slice(0, 300));
+  assert.match(end.text, new RegExp(`answers passed ${ANSWERS_MAX} bytes`));
+  assert.equal(await script.next(), undefined);
+  assert.equal((await answer(server, script.id, { n: taken + 2, ok: true, value: 1 })).status, 404);
+});
+
+test("a call named for one of the engine's own tools (codemode, tools_call, tools_search) is refused 422 before any script runs", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  for (const name of ["codemode", "tools_call", "tools_search"]) {
+    const refused = await open(server, { code: `return await tools.${name}({});`, calls: [ECHO, { name }] });
+    assert.equal(refused.status, 422, `${name}: ${JSON.stringify(refused.body)}`);
+    assert.deepEqual(refused.body?.error?.fields?.map((field) => [field.field, field.reason]), [["calls[1].name", "not_allowed"]], JSON.stringify(refused.body));
+  }
 });
 
 test("a binding that is a word JavaScript or Python keeps for itself is refused 422 before any script runs, and an ordinary one runs", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
