@@ -5,14 +5,14 @@ name: Main check
 # (scripts/release-ci-gate.mjs), so ci.yml's whole suite on the push ran the same tests on the same commit again. What can
 # still differ after the queue is the registry: this job builds the commit main now holds, packs every package and installs
 # each into a clean npm consumer with no lockfile, as a user's install resolves it (scripts/verify-packages.mjs, the packages
-# shard's check), before release-cut.yml cuts a release from it. Its dependency audit only reports: an advisory published
-# today is not the commit's to fix, and the nightly release audit files it in its issue. On GitHub's runners, as main's
+# shard's check). It runs beside release-cut.yml, which does not wait for it: a release's own verify job installs the
+# archives it publishes into a clean consumer again before anything is published. Its dependency audit only reports: an
+# advisory published today is not the commit's to fix, and the nightly release audit files it in its issue. On GitHub's runners, as main's
 # push run was, so main keeps the pnpm store in the Actions cache that the pull requests on GitHub's runners restore.
 # No re-run: a red run here is a person's to read (release-retry.yml re-runs release runs only).
 on:
   push:
     branches: [main]
-  pull_request:
 
 permissions:
   contents: read
