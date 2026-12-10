@@ -58,9 +58,11 @@ import { keyedBesideOf, learningCeilingOf, learningOverCapOf, noteLearningDeadli
 import { getMcpServer } from "../mcp-store.js";
 import { resolvedMcpKey } from "../mcp-workspace.js";
 import { readApprovers } from "../server-approvers.js";
-import { isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
+import { inLogOrder, isCliRecord, runEntries, runTimeline, withoutFeedbackRounds } from "../store-reads/journal.js";
+import { reflectRanges } from "./end-of-run.js";
+import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
-import { bookedCapSpend, cliModelWorked, openRequestsOf, runCostOf } from "./metrics.js";
+import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, openRequestsOf, runCostApart, runCostOf } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
@@ -119,6 +121,28 @@ async function judgedProblems(deps: Pick<LearningEndDeps, "store" | "data" | "ju
   return [{ rule: "host_unjudged", path, detail: `the host could not check ${what}: ${verdict.unjudged}` }];
 }
 
+/** What the end-of-run step reads of a run's cost (reflect-hook.ts ReflectDeps facts), over `entries` (every conversation
+ *  of its journal, in log order) and its `submissions`. Its spend so far by the one rule its end stores its cost by
+ *  (metrics.ts runCostOf, as the store view reads an ended run's): its booking, so the job's cost kept is the figure the
+ *  end stores when no turn follows it, and what a turn after it spent is that figure less the job's. Never the Timeline's
+ *  usage row: it reads pi's answers, and pi answers a compaction's summary with no answer of its own (its cost rides on
+ *  the next answer), so each one read there as a request cut with no answer, unknown. A cut request still unknown in the
+ *  booking (a pi retry's earlier one) keeps it unknown; one a crash cut booked at its hold is an upper bound, not a spend:
+ *  the job's and the compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it
+ *  ends. `open`: its requests still out (admitted, not booked yet), an unknown cost the step waits on, as it may still
+ *  land. `apart`: while the round's compile turn is open (its end not written yet), the booking told apart at the turn's
+ *  first entry (end-of-run.ts reflectRanges, metrics.ts runCostApart); none for a CLI's model work that booked no model
+ *  request at all (runCostOf's `unbooked` rule: its requests went past its model proxy), of which no side can be told. A
+ *  CLI run whose requests are booked is told apart as any run is. */
+export function stepCostOf(entries: readonly EntryLike[], submissions: Parameters<typeof reflectRanges>[0]): { costUsd: number | null; open: number; apart?: CostApart } {
+  const unbooked = isCliRecord(entries) && cliModelWorked(entries);
+  const booked = runCostOf(entries, { unbooked });
+  const newest = reflectRanges(submissions, entries).at(-1);
+  const unread = unbooked && bookedSpend(entries, "model").requests === 0;
+  const apart = newest && newest.until === undefined && !unread ? runCostApart(entries, newest.from) : undefined;
+  return { costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries), ...(apart ? { apart } : {}) };
+}
+
 /** The end-of-run step for a run launched with `launch`: undefined when its launch records no learning start (a run that
  *  does not learn is asked nothing and keeps nothing), else the reflect hook over the run's store. */
 export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndOfRunTurn | undefined {
@@ -137,17 +161,9 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // compile turn, held only by its learning's runaway bound (learning-work.ts learningCeilingOf, which its requests'
     // admissions read: adapter-loop.ts, sdk-loop.ts). A person's stop comes to the hook as its `cut`.
     facts: async (runId) => {
-      const entries = await runEntries(deps.store, runId, BACKGROUND_CONTEXT);
-      // The run's spend so far by the one rule its end stores its cost by (metrics.ts runCostOf, as the store view reads
-      // an ended run's): its booking, so the job's cost kept here is the figure the end stores when no turn follows it, and
-      // what a turn after it spent is that figure less the job's. Never the Timeline's usage row: it reads pi's answers,
-      // and pi answers a compaction's summary with no answer of its own (its cost rides on the next answer), so each one
-      // read there as a request cut with no answer, unknown. A cut request still unknown in the booking (a pi retry's
-      // earlier one) keeps it unknown; one a crash cut booked at its hold is an upper bound, not a spend: the job's and the
-      // compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it ends.
-      const booked = runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) });
-      // Its requests still out (admitted, not booked yet): an unknown cost the step waits on, as it may still land.
-      return { learns: true, costUsd: booked.atMost > 0 ? null : booked.usd, open: openRequestsOf(entries) };
+      const journal = deps.store.readJournal(runId);
+      const [entries, submissions] = await Promise.all([journalEntries(journal, BACKGROUND_CONTEXT).then(inLogOrder), journalSubmissions(journal, BACKGROUND_CONTEXT)]);
+      return { learns: true, ...stepCostOf(entries, submissions) };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
     nothingNew: async (runId) => !pendingFeedbackOf(await runEntries(deps.store, runId, BACKGROUND_CONTEXT)) && onlyLearnedWorkflows(await runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false })),
