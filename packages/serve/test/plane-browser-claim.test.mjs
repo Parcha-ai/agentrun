@@ -80,7 +80,7 @@ function fakeVendors(t) {
 
 /** The runner's side (heldFor) for a claim of run-own, whose revision binds the browser, exposed on one end of a channel
  *  as the runner exposes it (run-child-host.ts), and the run's process's stand-in on the other; every frame kept. */
-async function across(t, { claimed = {}, serverId } = {}) {
+async function across(t, { claimed = {}, env = {}, serverId } = {}) {
   const { store } = await storeOn(t);
   if (serverId) await store.settings.put("server_id", { v: 1, id: serverId });
   for (const [name, value] of Object.entries(SAVED)) await putSealedKey(store, SEAL_KEY, name, value);
@@ -91,7 +91,7 @@ async function across(t, { claimed = {}, serverId } = {}) {
   const run = await store.runs.get(claim.runId);
   const scope = { server: await serverIdOf(store), startedAt: run.startedAt };
   const reads = { claim, run, launch: { input: { content: "Browse." } }, revision: { kind: "agentic", body: { tools: ["browser"] } }, claimed };
-  const side = heldFor({ store, sealKey: SEAL_KEY, env: {}, data: "/nonexistent-data" }, reads, cut, () => {});
+  const side = heldFor({ store, sealKey: SEAL_KEY, env, data: "/nonexistent-data" }, reads, cut, () => {});
   const [runnerEnd, childEnd] = duplexPair();
   const frames = [];
   for (const end of [runnerEnd, childEnd]) {
@@ -115,7 +115,7 @@ for (const route of ["runner channel", "claim-local plane"]) {
     seed("earlier", claim.runId, claim.epoch, { ...scope, startedAt: scope.startedAt - 1 });
     const revision = { kind: "agentic", body: { tools: ["browser"] } };
     const plane = route === "runner channel" ? await held.planeBrowsers() : await claimPlaneBrowsers({ store, sealKey: SEAL_KEY }, revision, { runId: claim.runId, epoch: claim.epoch, startedAt: scope.startedAt }, {});
-    assert.deepEqual(plane.claim, { runId: claim.runId, epoch: claim.epoch, ...scope });
+    if (route === "claim-local plane") assert.deepEqual(plane.claim, { runId: claim.runId, epoch: claim.epoch, ...scope });
     const browser = await plane.open("browserbase");
     const mine = await browser.open("tag-1", 60);
     assert.equal(sessions.get(mine).userMetadata.agentrun_run_server, scope.server);
@@ -133,6 +133,11 @@ test("a run's process is handed which vendors' keys its runner holds and open(),
   fakeVendors(t);
   const { held } = await across(t);
   assert.deepEqual(Object.keys(await held.planeBrowsers()).sort(), ["held", "open"]);
+});
+
+test("the faux browser receives the runner's claim labels", async (t) => {
+  const { held, claim, scope } = await across(t, { env: { [FAUX_ENV]: "faux" } });
+  assert.deepEqual((await held.planeBrowsers()).claim, { runId: claim.runId, epoch: claim.epoch, ...scope });
 });
 
 test("the plane opens a vendor by its own name alone, holds a vendor only with every key it needs, and never opens one on the claim's environment", { timeout: 60_000 }, async (t) => {
