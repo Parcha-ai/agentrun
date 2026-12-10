@@ -659,8 +659,9 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
-  /** Resolve the run's model from the agent and revision at start. The runner reads the pinned model from the launch record. */
-  modelOf(entry: AgentEntry, revision: Revision): Promise<{ provider: string; modelId: string } | undefined>;
+  /** Resolve the run's model from the agent and revision at start, a pane's for its CLI (`pane`). The runner reads the
+   *  pinned model from the launch record. */
+  modelOf(entry: AgentEntry, revision: Revision, pane?: string): Promise<{ provider: string; modelId: string } | undefined>;
   /** The server's learning switch (learning.ts LearningMode): a run learns only when it is not "off" and its revision says
    *  so. Absent, no run learns. */
   readonly learning?: LearningMode;
@@ -1283,7 +1284,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
-  const model = modelRefused || agentless ? undefined : await deps.modelOf(entry, revision);
+  const model = modelRefused || agentless ? undefined : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   const named = isObject(body.archil_disk) && typeof body.archil_disk.disk_id === "string" ? body.archil_disk.disk_id : undefined;
