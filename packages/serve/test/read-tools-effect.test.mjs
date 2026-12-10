@@ -55,10 +55,9 @@ test("a served run whose branch fails while a sibling llm call is in flight fail
   assert.equal(ended.status, "failed", JSON.stringify(ended));
   assert.ok(existsSync(started), "the slow read was in flight when its sibling failed");
   assert.match(JSON.stringify(ended), /the provider refused the request/, "the run says why it failed");
-  // A guard, not a change: serve's run journal cannot take back a read yet, so withRecovery keeps no effectOf and a served
-  // run is as it was. Whether the cut call is also counted uncertain depends on when its adapter settles after the cut
-  // (one that settles at once is a settled failure), so it is not asserted here: the DSL's own case (recovery-read-effects,
-  // "on a journal without retract a read is no read") pins the gate with an adapter whose settle it controls.
+  // Serve's run journal takes back a read's admission (workflow/store.ts retract), so withRecovery keeps the run's effectOf:
+  // the cut read is abandoned or settled, never an uncertain sibling effect to reconcile.
+  assert.doesNotMatch(JSON.stringify(ended), UNCERTAIN, JSON.stringify(ended));
 });
 
 /** A learned workflow's parallel: `held` (a call that answers only once it is cut), then an `llm` call that fails once
