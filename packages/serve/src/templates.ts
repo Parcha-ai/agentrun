@@ -229,8 +229,9 @@ export type Package = {
   needs?: string[];
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
-   *  job of each (fal-gateway.ts) as fal's `models`, the only models its fal tool makes jobs on. */
-  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[] } };
+   *  job of each (fal-gateway.ts) as fal's `models`, the models its fal tool lists (on the gateway it also runs any other
+   *  model fal's catalog has that the server can price; on a server's own fal key, only these). */
+  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } };
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
    *  run names. */
@@ -814,13 +815,13 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   }
   // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
   // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal.
-  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[] } } | undefined;
+  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...]}}, at least one`;
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}}, at least one`;
     if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
     else {
-      const policy: { bash?: BashPolicy; fal?: { models: string[] } } = {};
+      const policy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } = {};
       const refusals: string[] = [];
       if (given.bash !== undefined) {
         if (!(BASH_POLICIES as readonly unknown[]).includes(given.bash)) refusals.push(`tool_policy.bash is ${BASH_POLICIES.join(" | ")}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
@@ -831,10 +832,13 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
       if (fal !== undefined) {
         // The fal tool makes jobs on these models alone. A package names ids; one written in the shape before ({id: price})
         // is applied as its ids, its prices never used: a job's price is the operator's (AGENT_FAL_PRICES) or fal's own.
-        const issues = isObject(fal) && !unknownFields(fal, ["models"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: [<fal model id>, ...]}" }];
+        // only_listed: true holds its fal tool to these models alone, on the model gateway too (fal-gateway.ts falToolOf).
+        const issues = isObject(fal) && !unknownFields(fal, ["models", "only_listed"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: [<fal model id>, ...], only_listed?: true}" }];
+        const onlyListed = isObject(fal) ? fal.only_listed : undefined;
         if (issues.length) refusals.push(issues[0]!.message);
+        else if (onlyListed !== undefined && onlyListed !== true) refusals.push("tool_policy.fal.only_listed is true: the fal tool makes jobs on these models alone, on the model gateway too; leave it out for any model fal's catalog has that the server can price there");
         else if (!tools?.includes(FAL_TOOL)) refusals.push("tool_policy.fal: the package's tools grant no fal, so its models would hold nothing: add fal to tools, or leave tool_policy.fal out");
-        else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!] };
+        else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!], ...(onlyListed === true ? { only_listed: true as const } : {}) };
       }
       for (const refusal of refusals) bad(MANIFEST, refusal);
       if (!refusals.length) toolPolicy = policy;
@@ -1361,10 +1365,17 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
   }
   const given = body.parameters ?? {};
   if (!isObject(given)) issues.push({ field: "parameters", reason: "wrong_type", message: "parameters is an object of the package's parameters, by name" });
-  // A parameter left blank (left out, or "") takes its default; then they are checked as a run's input is (the same
-  // compiler, the same words), so a blank required one is missing.
-  // A declared parameter given blank is left out (its default filled); an undeclared one stays, for the check to refuse.
+  // A parameter left out takes its default; then they are checked as a run's input is (the same compiler, the same
+  // words). A required one given "" is left out too, so it is missing. One with a default given "" is refused, never
+  // filled with its default in silence: left out, it takes it. One with no default given "" is left out, as before (a
+  // package may say what blank means, as kyb's "Empty: none"). An undeclared one stays, for the check to refuse.
   const fields = fieldsOf(p.parameters);
+  const required = new Set(Array.isArray(p.parameters?.required) ? p.parameters.required as string[] : []);
+  for (const [key, spec] of Object.entries(fields)) {
+    if (!isObject(given) || !Object.hasOwn(given, key) || given[key] !== "" || required.has(key) || spec.default === undefined) continue;
+    issues.push({ field: `parameters.${key}`, reason: "too_short", message: `parameters.${key} is empty: give it a value, or leave it out to take its default (${asText(spec.default)})` });
+  }
+  // Blank for the fill below, "" included: the refusal above is the one issue an optional "" gets.
   const blank = (key: string) => !isObject(given) || givenOf(given, key) === undefined || given[key] === "";
   const parameters: Json = Object.fromEntries([
     ...Object.entries(isObject(given) ? given : {}).filter(([key]) => !blank(key) || !Object.hasOwn(fields, key)),
@@ -1519,13 +1530,8 @@ function idleShell(name: string, tools: readonly string[], words: string): strin
  *  template. */
 export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "needs">, here: ShellHere): ComputerPick | { refused: string; fix?: string } | undefined {
   if (!p.computer) return undefined;
-  // A shell that is a sandbox runs the agent in the box, where a runner-only tool (browser) is refused: such a package
-  // cannot take that shell, so its list falls to the next entry, as it does where there is no shell at all.
-  const runnerOnly = (p.tools ?? []).filter((tool) => toolOf(tool)?.runnerOnly);
-  const found = "none" in here ? undefined : here;
-  const clash = found && found.computer.kind === "sandbox" && runnerOnly.length ? `${found.words} runs ${runnerOnly.join(", ")} nowhere` : undefined;
-  const shell = clash ? undefined : found;
-  const lack = "none" in here ? here.none : clash ?? "this server has none";
+  const shell = "none" in here ? undefined : here;
+  const lack = "none" in here ? here.none : "this server has none";
   const fix = ("none" in here ? here.fix : undefined) ?? COMPUTER_FIX;
   // A package that needs programs (its list is [shell] alone) takes a sandbox, whose box each run checks for them: a
   // shell that is no sandbox (Archil's serverless exec runs on the runner, whose programs no run checks) is refused.
@@ -1596,12 +1602,13 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   const tools = granted.length ? [...(named ?? (pick ? [] : chosen.defaultTools)), ...granted] : named;
   // No permission for a tick: a grant is no allow (this server's tool settings decide). Only a pin, or a pin's empty fill's
   // deny; and, where no one can approve, the tick's allow (below).
-  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: string[] }> = {};
+  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: string[]; only_listed?: true }> = {};
   // A tool's policy (bash's read-only), written as its setting, whatever its permission: never one an apply grants. With
   // a picked computer, only where the agent's tools hold bash: none for a bash the computer dropped, or never gave.
   if (p.toolPolicy?.bash && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
-  // fal's models, where the agent's tools hold fal: the only models its fal tool makes jobs on.
-  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models] };
+  // fal's models, where the agent's tools hold fal: the models its fal tool lists (on the gateway, beside any other model
+  // fal's catalog has that the server can price, unless only_listed holds it to them; on a server's own fal key, the only ones).
+  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models], ...(p.toolPolicy.fal.only_listed ? { only_listed: true as const } : {}) };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {
     if (empty.length) {

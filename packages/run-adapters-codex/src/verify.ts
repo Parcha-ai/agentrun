@@ -5,7 +5,8 @@ import { dirname, join, resolve } from "node:path";
 import { env } from "node:process";
 import { type BinaryProbe, checkedOnce, checkedOnceAsync } from "@parcha/agentrun-kernel/host";
 import { codexTarget, findCodex } from "./binary.js";
-import { CODE_MODE_HOST_SHA256, CODEX_BINARY_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from "./versions.js";
+import { hostWrapperOf } from "./host-jail.js";
+import { CODE_MODE_HOST_SHA256, CODE_MODE_HOST_WRAPPER_SHA256, CODEX_BINARY_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from "./versions.js";
 
 export interface CodexPins {
   /** The release `codex --version` must report. */
@@ -128,6 +129,10 @@ function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { p
   // No host pinned for this target: refused, since the host Codex would run is checked against nothing.
   if (pins.hostSha256 === undefined) return new CodexPinMismatch("code_mode_host_sha256", "a pinned sha256", "unpinned on this platform", codeModeHostOf(path));
   if (pins.hostSha256 !== null) {
+    // In a package's layout, the file where Codex looks first (codex-resources/) may be the jail's wrapper instead
+    // (host-jail.ts, its own pin), which runs the host in bin/: that one is then there and pinned.
+    const wrapperAt = hostWrapperOf(exeOf(path));
+    let wrapped = false;
     for (const host of codeModeHostsOf(path)) {
       let sha256: string;
       try {
@@ -135,8 +140,13 @@ function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { p
       } catch (error) {
         return new CodexNotInstalled(`its code-mode host ${host} could not be read: ${String((error as Error)?.message ?? error).slice(0, 120)}`);
       }
+      if (sha256 === CODE_MODE_HOST_WRAPPER_SHA256 && host === wrapperAt?.wrapper) {
+        wrapped = true;
+        continue;
+      }
       if (sha256 !== pins.hostSha256) return new CodexPinMismatch("code_mode_host_sha256", pins.hostSha256, sha256, host);
     }
+    if (wrapped && !isFile(wrapperAt!.host)) return new CodexNotInstalled(`its code-mode host's wrapper ${wrapperAt!.wrapper} runs ${wrapperAt!.host}, which is not there`);
   }
   let reported: string;
   try {

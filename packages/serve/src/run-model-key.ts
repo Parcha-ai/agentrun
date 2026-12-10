@@ -36,6 +36,18 @@ export function runModelOrigin(env: NodeJS.ProcessEnv): string | undefined {
   }
 }
 
+/** The model gateway's base (provider.ts gatewayBase of AGENT_MODEL_BASE_URL: its origin, and the path it serves under),
+ *  which a gateway MCP server's path is called on (mcp-probe.ts gatewayAddress); undefined with no gateway, or one that
+ *  does not read. */
+export function runGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
+  if (!env.AGENT_MODEL_BASE_URL) return undefined;
+  try {
+    return gatewayBase("AGENT_MODEL_BASE_URL", env.AGENT_MODEL_BASE_URL);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Whether ANTHROPIC_BASE_URL names the gateway at `origin`: there a CLI harness on Anthropic's wire sends ANTHROPIC_API_KEY,
  *  which a run's key then fills. */
 function anthropicOnGateway(env: NodeJS.ProcessEnv, origin: string): boolean {

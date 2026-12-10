@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client
+kind: feature
+---
+`GET /v2/capabilities` now says of each tool whether it only reads: every row of `tools` carries `effect`, `read` or `write`. `read` means running it again with the same input changes nothing outside the run, so a workflow's cut read is abandoned and re-run, never reconciled: web_fetch, web_search, pdf_pages and llm. Every other built-in is `write`. The list is serve's one list of read tools (`read-tools.ts`), the same one the workflow engine's `effectOf` reads, and the words are the ones a saved MCP server's tool's `effect` uses (no built-in is `destructive`). The OpenAPI document marks the field `tool-effect/1` and requires it on every row; the TypeScript and Python clients and the console's API types are regenerated. Upgrade note: a client that validates the capabilities answer strictly against the marks before `tool-effect/1` (the row is closed, `additionalProperties: false`) refuses the new field; regenerate or loosen it before upgrading the server.

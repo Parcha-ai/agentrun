@@ -88,7 +88,7 @@ export function vaultEnvOf(env: NodeJS.ProcessEnv | undefined): Record<string, s
 
 /** A runner's listing of a server as a save lists it. `vault`: the runner's environment, of which only its 1Password
  *  names (vaultEnvOf) reach the registry, so a reference resolves on its own token where the runner has one. */
-export function registryListing(store: Parameters<typeof mcpServersOverStore>[0], sealKey: Buffer, { loopback = false, own = [], network, githubApp, appOrigin, composioOrigin, vault }: { loopback?: boolean; own?: readonly string[]; network?: OAuthNetwork; githubApp?: GithubAppAccess; appOrigin?: string; composioOrigin?: string; vault?: NodeJS.ProcessEnv } = {}): (server: string, stop?: AbortSignal) => Promise<PinListing> {
+export function registryListing(store: Parameters<typeof mcpServersOverStore>[0], sealKey: Buffer, { loopback = false, own = [], network, githubApp, appOrigin, composioOrigin, vault, gatewayBase }: { loopback?: boolean; own?: readonly string[]; network?: OAuthNetwork; githubApp?: GithubAppAccess; appOrigin?: string; composioOrigin?: string; vault?: NodeJS.ProcessEnv; gatewayBase?: string } = {}): (server: string, stop?: AbortSignal) => Promise<PinListing> {
   let registry: Promise<McpServersOverStore> | undefined;
   // The listing tokens minted and not yet revoked, and how many listings are under way: no one holds a listing token
   // after its listing (the claim's cleanup reaches only githubTokens' tokens), so once no listing is under way, each is
@@ -97,7 +97,8 @@ export function registryListing(store: Parameters<typeof mcpServersOverStore>[0]
   let listing = 0;
   const open = async () => {
     const { version } = JSON.parse(await readFile(serveFile("package.json"), "utf8")) as { version: string };
-    const opened = mcpServersOverStore(store, { ...vaultEnvOf(vault), [SEAL_KEY_ENV]: sealKey.toString("base64") }, version, network);
+    // The run's model gateway, where a gateway server's path is listed (mcp-probe.ts gatewayAddress).
+    const opened = mcpServersOverStore(store, { ...vaultEnvOf(vault), [SEAL_KEY_ENV]: sealKey.toString("base64"), ...(gatewayBase ? { AGENT_MODEL_BASE_URL: gatewayBase } : {}) }, version, network);
     opened.attach("", "", loopback, own);
     if (appOrigin) opened.appOrigin = appOrigin;
     if (composioOrigin) opened.composioOrigin = composioOrigin;

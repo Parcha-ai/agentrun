@@ -72,10 +72,12 @@ import type { VaultLease } from "../onepassword/lease.js";
 import { holdsRef, refIn, resolveSlots, type SecretAudit } from "../onepassword/resolve.js";
 import { outsideWorkspace } from "../workspace-scope.js";
 import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
+import { sourceOf } from "../mcp-sources.js";
+import { mcpSourceKey } from "../store/mcp-record-keys.js";
 import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery } from "../composio-preset.js";
 import { META_REASON, metaToolOf } from "../mcp-meta.js";
 import { resourceToolProblem } from "../mcp-resources.js";
-import { credentialInQuery, credentialInQueryWords, shownUrl } from "../mcp-probe.js";
+import { credentialInQuery, credentialInQueryWords, gatewayAddress, isGatewayPath, shownUrl } from "../mcp-probe.js";
 import { privateOAuthHosts } from "../mcp-private-hosts.js";
 import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "../github.js";
 import { type GithubAppAccess, type GithubTimer, githubTokens } from "./mcp-github.js";
@@ -159,6 +161,13 @@ export interface McpClaimOptions {
   timer?: SettleTimer;
   /** Where a refreshed set dropped for a newer credential is said, by its server's name only (console.warn by default). */
   log?: (line: string) => void;
+  /** The run's model gateway, for a gateway server (auth `gateway`, its url a path there): the gateway's base as this
+   *  runner names it (run-model-key.ts runGatewayBase), which the path is called on, and the run's own model key for it
+   *  (claim-secrets.ts claimModelKey), read at each open and before each call, so a message's new key is the next call's.
+   *  `fresh`, the key's own: read again at each fresh(). A gateway server is called with that key alone, never the
+   *  server's: with none held, or no gateway here, its calls are refused unsent in words (UNUSABLE.gatewayNoKey,
+   *  gatewayNone). */
+  modelGateway?: { readonly base: string; key(): string | undefined; fresh?(): Promise<void> };
 }
 
 export interface McpClaimStep {
@@ -207,7 +216,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   let released = false;
   /** What each pinned server's entry was opened from (its row's url, auth and credential time, and an OAuth token's end
    *  on this claim's clock), which check() compares the row's stamp with. */
-  const stamps = new Map<string, { url: string; auth: string; changedAt: number | null; end?: number; until?: number | null; vault?: { retryAt?: number } }>();
+  const stamps = new Map<string, { url: string; auth: string; changedAt: number | null; end?: number; until?: number | null; vault?: { retryAt?: number }; key?: string }>();
   /** Each referenced header's last outcome, by `<server>\u0000<header>`: an audit line is written when it changes (a first
    *  grant, a refusal, a grant again), never at every call that reads it again. */
   const audited = new Map<string, string>();
@@ -334,7 +343,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     }
     gone.delete(name);
     stamps.set(name, { url: row.url, auth: row.auth, changedAt: row.credentialChangedAt });
-    const entry = (extra: { headers?: Record<string, string>; unopened?: string; query?: Record<string, string> }) => {
+    const entry = (extra: { headers?: Record<string, string>; unopened?: string; query?: Record<string, string>; at?: string; tool_prefix?: string }) => {
       // Held by the run's redactor before anything else: a value opened is a value to cut, sent or not.
       if (extra.headers) options.hold?.(credentialValues(extra.headers));
       if (extra.query) options.hold?.(Object.values(extra.query));
@@ -342,7 +351,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       // Headers and a run's account go only to the URL the run was pinned to: a server moved since is refused per call by
       // the gateway.
       const pinned = row.url === pinnedUrl;
-      credentials[name] = { url: row.url, ...(extra.unopened ? { unopened: extra.unopened } : { ...(extra.headers && pinned ? { headers: extra.headers } : {}), ...(extra.query && pinned ? { query: extra.query } : {}) }) };
+      credentials[name] = { url: row.url, ...(extra.at ? { at: extra.at, gateway: true as const, ...(extra.tool_prefix ? { tool_prefix: extra.tool_prefix } : {}) } : {}), ...(extra.unopened ? { unopened: extra.unopened } : { ...(extra.headers && pinned ? { headers: extra.headers } : {}), ...(extra.query && pinned ? { query: extra.query } : {}) }) };
     };
     // A GitHub App's server keeps no credential: its token is minted for this run (awaited, so the claim is confirmed
     // after it), kept fresh mid-run, and never stored.
@@ -354,6 +363,13 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     if (off) offList.add(name);
     else offList.delete(name);
     if (off) return entry({ unopened: off }), { awaited: false };
+    // A gateway server keeps none: it is called on the run's model gateway with the run's own model key (gatewayEntry).
+    // Its tools are called by the names its gateway lists them by: their recorded names after the prefix the gateway adds
+    // (its record's tool_prefix, mcp-probe.ts prefixedName).
+    if (row.auth === "gateway") {
+      const prefix = sourceOf(row, await store.settings.get(mcpSourceKey(name))).tool_prefix;
+      return entry({ ...gatewayEntry(name, row.url), ...(prefix ? { tool_prefix: prefix } : {}) }), { awaited: false };
+    }
     // A per_run server keeps none either: its credential is the one the run's caller handed it (mcp_auth), sealed in the
     // run's launch, read again at every fresh() so a message's new one reaches the run's next request.
     if (row.auth === "per_run") return entry(await perRun(name, row.url)), { awaited: false };
@@ -534,8 +550,24 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     return { query: composioRunQuery(given.composio) };
   };
 
+  /** A gateway server's entry: its path on the runner's model gateway (gatewayAddress) with the run's own model key as its
+   *  bearer, or why its calls are refused unsent: no gateway on this runner, a url that is no path on one (a row saved
+   *  some other way), or no key of the run's own. The key is stamped, so a call after a message's new key opens it again. */
+  const gatewayEntry = (name: string, url: string): { headers?: Record<string, string>; unopened?: string; at?: string } => {
+    const gateway = options.modelGateway;
+    if (!gateway || !isGatewayPath(url)) return { unopened: UNUSABLE.gatewayNone };
+    const key = gateway.key();
+    const stamp = stamps.get(name);
+    if (stamp) stamp.key = key;
+    if (key === undefined) return { unopened: UNUSABLE.gatewayNoKey };
+    return { headers: { authorization: `Bearer ${key}` }, at: gatewayAddress(gateway.base, url).href };
+  };
+
   const fresh = async () => {
     if (!pin || released) return;
+    // The run's model key read again first (a message's new one), so a gateway server opens with it: only for a claim
+    // that opened one (the claim's own first open reads the key the claim just read), so no other claim waits on it.
+    if (options.modelGateway?.fresh && Object.values(credentials).some((entry) => entry.gateway || entry.unopened === UNUSABLE.gatewayNoKey)) await options.modelGateway.fresh();
     perRunRead = undefined;
     let awaited = false;
     // Each server opened as before, its headers' 1Password references held back, then told to the claim's lease all at
@@ -572,8 +604,16 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       listMoved = (row !== undefined && (await offApiOnlyMcpOrigins(store, name, row, held)) !== undefined) !== offList.has(name);
       if (released) return;
     }
+    // A gateway server's key is the run's own model key: read again before each call, so a call that waited (an approval)
+    // across a message's new key goes on that key, never on the one the claim opened with, which may be revoked by now.
+    if (stamp.auth === "gateway" && options.modelGateway?.fresh) {
+      await options.modelGateway.fresh();
+      if (released) return;
+    }
     const was = stamps.get(name);
-    const changed = !was || gone.has(name) || listMoved || was.url !== stamp.url || was.auth !== stamp.auth || was.changedAt !== stamp.credentialChangedAt;
+    const changed = !was || gone.has(name) || listMoved || was.url !== stamp.url || was.auth !== stamp.auth || was.changedAt !== stamp.credentialChangedAt
+      // A gateway server's key: the run's own model key now, which a message may have replaced since it was opened.
+      || (stamp.auth === "gateway" && was.key !== options.modelGateway?.key());
     // The token's end by the store's clock (tokenLeftMs), else as this claim opened it.
     const left = stamp.tokenLeftMs ?? (was?.end !== undefined ? was.end - now() : null);
     // And whether the row still holds the token this claim opened: another claim's refresh moves the row's token end (not

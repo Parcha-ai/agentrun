@@ -442,12 +442,27 @@ test("the effect key migration (0043) is breaking for runners: the floor rises t
   const all = migrationsIn();
   const rekey = all.find((m) => m.version === 43);
   assert.deepEqual([rekey?.name, rekey?.breaking], ["effect_key_separator", true], "0043_effect_key_separator.sql says \"-- runners: breaking\" in its leading comment");
-  assert.deepEqual(all.slice(-3).map((m) => m.version), [41, 42, 43], "0041, 0042 then 0043, in order");
+  assert.deepEqual(all.slice(40, 43).map((m) => m.version), [41, 42, 43], "0041, 0042 then 0043, in order");
   assert.match(rekey.sql, /UPDATE pi_documents/);
   const state = { version: 43, runnerFloor: floorAt(43) };
   assert.equal(state.runnerFloor, 43);
   assert.equal(runnerOn(state, 42), "refused", "a runner of the build before the rewrite, which joins its keys by NUL");
   assert.equal(runnerOn(state, 43), "opens", "this build's runner");
+});
+
+// The computer time a lost claim's ledger refused (0044) is a table no runner of an earlier build reads or writes: additive,
+// so the floor stays at 43, and the build before it runs beside it.
+test("the owed computer time migration (0044) is additive: the floor stays at 43, and a runner that knows 43 opens a store at 44", () => {
+  const all = migrationsIn();
+  const owed = all.find((m) => m.version === 44);
+  assert.deepEqual([owed?.name, owed?.breaking], ["computer_owed", false], "0044_computer_owed.sql, additive");
+  assert.deepEqual(all.slice(-2).map((m) => m.version), [43, 44], "0043 then 0044, in order");
+  assert.match(owed.sql, /CREATE TABLE IF NOT EXISTS computer_owed/);
+  const state = { version: 44, runnerFloor: floorAt(44) };
+  assert.equal(state.runnerFloor, 43);
+  assert.equal(runnerOn(state, 43), "opens", "a runner of the build before it: it never reads the owed time");
+  assert.equal(runnerOn(state, 44), "opens", "this build's runner");
+  assert.equal(runnerOn({ version: 43, runnerFloor: floorAt(43) }, 44), "waits", "this build's runner on a store its server has not taken to 44");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

@@ -1,14 +1,14 @@
 {
   "name": "agentrun-create",
-  "version": "2.2.0",
-  "sha256": "955bcda3069022e79d252dfeefaa4619ca7b5761e04255d1b0909d893a6327cc",
+  "version": "2.4.0",
+  "sha256": "95c6c114ae6bdca01146b73bcb568e61b61c4a1654f78ccaf346cdb15022b0b0",
   "files": {
-    "SKILL.md": "3a5f430bba6c048ed4097f48b90591c9b7a16dcf71abf1c78f2cb52f1031ac98",
-    "references/build-host.md": "96d5a59a6fced59e54d6f773664808ca41826f9823fe77172cf8df7933833008",
+    "SKILL.md": "57e3fb2987fd665a215affa7d6c43a77d0128bd7c2f8cef6f5dd93986a5ac265",
+    "references/build-host.md": "be67580f52f2944e68a06d98c0025bed193932800c64465f2ebaf5509117be42",
     "references/coding-agent.md": "65d01669d801e64701abdc6adc737162d62c4981dd001fef1a815419b6756678",
     "references/local-server.md": "f0f959f34b4bf9140864049ae8fab830a8c0ada87a06b77c5c85c4fc7e55100b",
     "use-cases/agentrun-create-coding/SKILL.md": "0885b4eadc2e797d31b429785d5b0a4f5b9c9f5946a25aef1e9671afb34be11b",
-    "use-cases/agentrun-create-gtm/SKILL.md": "40135fa5aa42760d3abf365ac7e3bb31197dddbbec37a144b195e3d0506fc420",
+    "use-cases/agentrun-create-gtm/SKILL.md": "5c24fe90ac3cb6a858e1211204dc6f029f24b38769365e5d856d123ff3995c8d",
     "use-cases/agentrun-create-media/SKILL.md": "27ae71817b708d95eb9fcbbcb7202ac1d9e7b2a98afaff4f37a9eca3a4ac8a30",
     "use-cases/agentrun-create-more/SKILL.md": "114e7a85b93bddbe3b240b26b624f956e5b331e96bcfd0817420928fb65b003b",
     "use-cases/agentrun-create-productivity/SKILL.md": "9cf68e53d9bc998fb0e2081c403bb110760fa711150653bc8d7a639d0768477b"

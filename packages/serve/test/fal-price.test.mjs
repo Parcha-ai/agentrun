@@ -60,12 +60,13 @@ test("an image job with limit_generations anything but true or left out is unkno
 test("megapixels are each image's width by height, rounded up to a whole megapixel, times the images; with no image_size, unknown", async () => {
   const { unitsBefore } = await load();
   const mp = (input) => unitsBefore("fal-ai/flux/schnell", "megapixels", input);
-  assert.equal(mp({ image_size: "landscape_4_3", num_images: 1 }).units, 1, "1024x768 is 0.79 MP: 1");
-  assert.equal(mp({ image_size: "square_hd", num_images: 2 }).units, 4, "1024x1024 is 1.05 MP: 2 each");
+  assert.equal(mp({ image_size: "landscape_4_3", num_images: 1 }).units, 1, "1024x768 is 0.75 of fal's megapixel (1024x1024 pixels): 1");
+  assert.equal(mp({ image_size: "square_hd", num_images: 2 }).units, 2, "1024x1024 is exactly fal's megapixel: 1 each");
   assert.equal(mp({ image_size: "square" }).units, 1, "512x512");
   for (const preset of ["portrait_4_3", "portrait_16_9", "landscape_16_9"]) assert.equal(mp({ image_size: preset }).units, 1, preset);
-  assert.equal(mp({ image_size: { width: 2048, height: 2048 }, num_images: 1 }).units, 5, "4.19 MP: 5");
-  assert.equal(mp({ image_size: { width: 1000, height: 1000 } }).units, 1, "exactly 1 MP");
+  assert.equal(mp({ image_size: { width: 2048, height: 2048 }, num_images: 1 }).units, 4, "2048x2048 is exactly 4 MP: 4");
+  assert.equal(mp({ image_size: { width: 1000, height: 1000 } }).units, 1, "a million pixels is 0.95 MP: 1");
+  assert.equal(mp({ image_size: { width: 1536, height: 1536 } }).units, 3, "2.25 MP: 3, rounded up");
   assert.ok("unknown" in mp({ prompt: "x" }), "no image_size: the model's default is not guessed");
   assert.ok("unknown" in mp({ image_size: "poster" }), "a preset not known here");
   assert.ok("unknown" in mp({ image_size: { width: -1, height: 100 } }));
@@ -442,7 +443,7 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
   assert.deepEqual(decided.families.toSorted(), families.toSorted(), "the families");
   assert.deepEqual(decided.tiered.toSorted(), bySettings.toSorted(), "priced by their settings");
   assert.deepEqual(decided.oneRate.toSorted(), oneRate.toSorted(), "one rate");
-  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3"], "quoted by their token usage");
+  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception"].map((variant) => `google/nano-banana-3${variant}`)], "quoted by their token usage");
   for (const endpoint of [...bySettings, ...oneRate]) {
     assert.ok(families.some((family) => endpoint === family || endpoint.startsWith(`${family}/`)), `${endpoint} is in a family`);
   }
@@ -459,8 +460,8 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["fal-ai/gemini-3-pro-image-preview/fast", "fal-ai/gemini-3-pro-image-preview"], ["fal-ai/nano-banana-2/pro", "fal-ai/nano-banana-2"], ["fal-ai/gemini-3.1-flash-image-preview/fast", "fal-ai/gemini-3.1-flash-image-preview"],
     // Ideogram v4: every endpoint fal's catalog lists, none decided (its pages bill by rendering_speed and megapixels).
     ...["", "/fast", "/image-to-image", "/instant", "/tiling", "/lora", "/tiling/lora", "/image-to-image/lora", "/trainer"].map((variant) => [`ideogram/v4${variant}`, "ideogram/v4"]),
-    // Nano Banana 3's other endpoints (fal's catalog, 2026-12-09): they bill input images and cutouts no input counts.
-    ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/svg-layering", "/dense-perception", "/video-to-image"].map((variant) => [`google/nano-banana-3${variant}`, "google/nano-banana-3"]),
+    // Nano Banana 3's endpoints no input bounds (fal's catalog, 2026-12-09): an SVG, or a video's input, of any length.
+    ...["/svg-layering", "/video-to-image"].map((variant) => [`google/nano-banana-3${variant}`, "google/nano-banana-3"]),
   ]) {
     for (const input of [{ prompt: "x" }, undefined]) {
       assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);
@@ -504,7 +505,7 @@ test("a unit that can't be known before the job runs, or one not known here, is 
 test("the units an output states: its images, their megapixels, a duration; none stated is undefined", async () => {
   const { unitsAfter } = await load();
   assert.equal(unitsAfter("images", { images: [{ url: "a" }, { url: "b" }, { url: "c" }] }), 3);
-  assert.equal(unitsAfter("megapixels", { images: [{ url: "a", width: 1024, height: 768 }, { url: "b", width: 1024, height: 1024 }] }), 3, "1 and 2");
+  assert.equal(unitsAfter("megapixels", { images: [{ url: "a", width: 1024, height: 768 }, { url: "b", width: 1024, height: 1024 }] }), 2, "1 and 1: 1024x1024 is fal's megapixel");
   assert.equal(unitsAfter("megapixels", { images: [{ url: "a", content_type: "image/png" }] }), undefined, "no size stated");
   assert.equal(unitsAfter("seconds", { video: { url: "v" }, duration: 7.5 }), 7.5);
   near(unitsAfter("minutes", { duration: 90 }), 1.5, "90 s");
@@ -526,6 +527,18 @@ test("a price is read from get_pricing's answer for its own endpoint, in USD", a
     assert.equal(priceIn({ prices: [{ endpoint_id: "a/b", unit_price: 0.03, unit: "images", currency: "USD", ...bad }] }, "a/b"), undefined, JSON.stringify(bad));
   }
   assert.equal(priceIn("prices", "a/b"), undefined);
+});
+
+test("fal's unit is read with the whitespace around it taken off: \"1000 characters \" is priced as 1000 characters", async () => {
+  const { priceIn, falQuote } = await load();
+  const endpoint = "fal-ai/minimax/speech-02-turbo";
+  const answer = { prices: [{ endpoint_id: endpoint, unit_price: 0.06, unit: "1000 characters ", currency: "USD" }] };
+  assert.deepEqual(priceIn(answer, endpoint), { unitPrice: 0.06, unit: "1000 characters" });
+  assert.equal(priceIn({ prices: [{ endpoint_id: "a/b", unit_price: 0.03, unit: "   ", currency: "USD" }] }, "a/b"), undefined, "a unit of whitespace alone is none");
+  // The quote route takes the unit as its caller read it from fal, untrimmed.
+  const quote = await falQuote(endpoint, { text: "x".repeat(2500) }, { unit: "1000 characters ", unitPrice: 0.06 });
+  assert.equal(quote.unit, "1000 characters");
+  near(quote.usd, 0.15, "2500 characters at $0.06 per 1000");
 });
 
 test("a media read sends AgentRun's User-Agent", async () => {

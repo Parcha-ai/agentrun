@@ -120,10 +120,10 @@ export {
 // Local Chrome's provider class is on its provider id's subpath (@parcha/agentrun-computer/local-chrome), as every
 // provider's is; the Chrome helpers it runs on are not a provider and stay here.
 export { CHROME_ENV, CHROME_FLAGS, checkChrome, chromeFence, findChrome, killTree, NO_CHROME } from "./chrome.js";
-export { DAEMON_IN_COMPUTER, helloDrift, type HelloExpected, WORK } from "./drift.js";
+export { DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type HelloExpected, WORK } from "./drift.js";
 export { drift, hostOf, inspectDrift, mountOf, networkOf, type DockerHost, type DockerInfo, type DockerInspect, type DriftExpected } from "./docker/inspect.js";
-export { type ReleasedOlder, type ReleasedUnheld, releaseOlder, releaseUnheld, runServerMatches, sweep, type SweepOptions, type Swept, type UnheldHooks } from "./janitor.js";
-export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, runHash, runLabels, runProblem } from "./labels.js";
+export { type ReleasedOlder, type ReleasedUnheld, releaseOlder, type ReleaseOlderOptions, releaseUnheld, runServerMatches, sweep, type SweepOptions, type Swept, type UnheldHooks } from "./janitor.js";
+export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, runHash, runHashOf, runLabels, runProblem, RUN_SERVER_LABEL } from "./labels.js";
 export { waitUntil, type WaitOptions } from "./wait.js";
 export {
 	type BuiltinProviderId,

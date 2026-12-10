@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "2.2.0"
+  version: "2.4.0"
 ---
 
 # Guided agent creation
@@ -45,6 +45,8 @@ An existing conversation or older client can supply `model`, `sandbox`, or `data
 ## Prepare and confirm the plan
 
 Prepare the selected goal, instructions, template or custom configuration, harness, model, computer and exact tools through the applicable adapter. Local and self-hosted creation reviews a native template dry-run or the exact native definition to save; it needs no hosted plan ID. Hosted Build prepares a server-owned plan and revision. Use actual catalog identities and supported defaults. Find a tool or generation model the person names by searching the server's tool catalog with their words, and a language model in the selected harness's models in the server's capabilities; call either unavailable only when that list, read whole, lacks it. Resolve missing access and disclose any runnable-state blockers.
+
+An agent that a trigger or schedule runs has no person to answer it mid-run. When it has an output schema, its instructions say how every run ends: with the schema's JSON block, also when a tool failed or nothing new turned up (empty lists, carried fields passed on), reporting only what the run's tool results show and never an item, a send or an identifier they do not. They also tell it not to stop to announce a plan or ask a question, because a turn that ends without a tool call is read as its answer.
 
 Show the exact configuration in plain language: the title and description, what it will do, its inputs and outputs, harness, model and compute, access and action limits, any triggers and any missing setup. Include relevant offers only on the supported hosted path. Ask for an explicit choice through the host's supported confirmation surface. For a new agent the choice is **Confirm and build** or **Change the plan**: one answer confirms the exact reviewed configuration (and returned revision for hosted plans) and starts creating the agent from it, on every host. For a credit-only handoff it is **Confirm this plan** or **Change the plan**, and nothing is built. Choosing a category, selecting an example or asking for credits is not this confirmation.
 

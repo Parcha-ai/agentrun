@@ -326,6 +326,16 @@ export type WorkflowDeps = {
    *  of the run's spend cap, which no deadline is for): a call node's deadline moves back by what this grows while its
    *  attempt runs. Absent = nothing is held, and the deadline is the attempt's own. */
   held?: (executionPath: string) => number;
+  /** Whether a `via: "tool"` call only reads: run again with the same input, it changes nothing outside the run (a page
+   *  fetched, a document's pages drawn into the run's own files, one model completion). Only the host says so, never the
+   *  workflow document: an author's word could hide a real effect. A read cut before it settles (a stop, its deadline) is
+   *  abandoned, never an effect whose outcome is unknown: a sibling's failure counts nothing for it, and its deadline is a
+   *  timeout its retry may take. Absent, a throw, or any answer but "read" is a write, as before. `shell` and `executor`
+   *  calls run the author's code and are writes whatever it answers. Under recovery it counts only on a journal that can
+   *  take back a read's admission (RecoveryJournal.retract): withRecovery drops it on one that cannot, and a host that
+   *  wires the driver's `recovery` and `wrapEffect` itself must not pass it there, or a cut read the run abandons is one
+   *  its resume refuses as an effect of unknown outcome. */
+  effectOf?: (node: CallNode) => "read" | "write";
   runEffect?: (params: {
     node: CallNode;
     schema?: Record<string, unknown>;
@@ -340,6 +350,8 @@ export type WorkflowDeps = {
     deadlineAt?: number;
     item?: MapItem;
     executionPath?: string;
+    /** true when the host's effectOf says the call only reads (see `effectOf`); absent for a write. */
+    readOnly?: true;
   }) => Promise<unknown>;
   /** The host's executor for `code` nodes. Present, the interpreter hands it the node, the state and
    *  the context the transform would receive and uses what it resolves to as the transform's result
@@ -2023,6 +2035,8 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
     : `${node.label}\n${node.via}\n${node.tool ?? node.code ?? ""}\n${canonicalJson(input)}`;
   const idempotencyKey = createHash("sha256").update(identity).digest("hex");
   const effectNode: CallNode = produces.length ? { ...node, produces } : node;
+  // Only the host says a call reads, and only of a tool call; a throw or any other answer is a write.
+  const read = node.via === "tool" && (() => { try { return deps.effectOf?.(node) === "read"; } catch { return false; } })();
   const schema = node.via === "shell" ? SHELL_RESULT_SCHEMA : resolveSchemaForWorkflow(workflow, workflow.schemas[node.out as string]);
   const validator = Compile(schema as never);
   const attempts = Math.max(1, node.retry?.attempts ?? 1);
@@ -2066,19 +2080,22 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
       };
       let settled: EffectSettlement | undefined;
       let unknownOutcome: EffectOutcomeUnknownError | undefined;
+      // A read cut before it settled: abandoned, never unknown (effectOf). Its interruption, for the late settlement's note.
+      let abandoned: "deadline" | "cancelled" | undefined;
       let interruptionCheck: ReturnType<typeof setImmediate> | undefined;
-      let resolveInterruption!: (value: { status: "unknown"; error: EffectOutcomeUnknownError }) => void;
-      const interrupted = new Promise<{ status: "unknown"; error: EffectOutcomeUnknownError }>(resolve => { resolveInterruption = resolve; });
+      type Interrupted = { status: "unknown"; error: EffectOutcomeUnknownError } | { status: "abandoned"; error: unknown };
+      let resolveInterruption!: (value: Interrupted) => void;
+      const interrupted = new Promise<Interrupted>(resolve => { resolveInterruption = resolve; });
       let resolveSettlement!: (value: EffectSettlement) => void;
       const settlement = new Promise<EffectSettlement>(resolve => { resolveSettlement = resolve; });
       const finish = (value: EffectSettlement) => {
         settled = value;
         resolveSettlement(value);
-        if (unknownOutcome) {
+        if (unknownOutcome || abandoned) {
           try {
             deps.onEvent?.({ type: "effect.late_settled", label: node.label, detail: {
               via: node.via, attempt, idempotency_key: idempotencyKey,
-              interruption: unknownOutcome.interruption, ...value,
+              interruption: unknownOutcome?.interruption ?? abandoned, ...(abandoned ? { effect: "read", abandoned: true } : {}), ...value,
             } });
           } catch { /* The settlement promise still retains the complete adapter evidence. */ }
         }
@@ -2090,6 +2107,13 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         // cooperative failure can honor retry policy; a still-pending adapter cannot.
         interruptionCheck = setImmediate(() => {
           if (settled) return;
+          // A read changed nothing outside the run, so it is abandoned where it stands: the catch below reads its error as
+          // a cooperative adapter's (the run's stop reason, or this attempt's deadline as a timeout), never as unknown.
+          if (read) {
+            abandoned = interruption;
+            resolveInterruption({ status: "abandoned", error: deps.signal?.aborted ? deps.signal.reason ?? new Error("workflow aborted") : new Error(`call node "${node.label}" was abandoned at its deadline`) });
+            return;
+          }
           unknownOutcome = new EffectOutcomeUnknownError(node.label, interruption, attempt, idempotencyKey, settlement, cause, executionPath(deps));
           resolveInterruption({ status: "unknown", error: unknownOutcome });
         });
@@ -2115,14 +2139,19 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
           if (controller.signal.aborted || performance.now() >= deadlineNow()) {
             throw new EffectFailure(`call node "${node.label}" deadline elapsed before effect admission`, "timeout");
           }
-          return deps.runEffect!({ node: effectNode, schema, input, produces, attempt, idempotencyKey, signal: controller.signal, ...(Number.isFinite(attemptDeadlineMs) ? { deadlineAt: attemptDeadlineMs } : {}) });
+          return deps.runEffect!({ node: effectNode, schema, input, produces, attempt, idempotencyKey, signal: controller.signal, ...(Number.isFinite(attemptDeadlineMs) ? { deadlineAt: attemptDeadlineMs } : {}), ...(read ? { readOnly: true as const } : {}) });
         }).then(value => finish({ status: "fulfilled", value }), reason => finish({ status: "rejected", reason }));
         const outcome = await Promise.race([settlement, interrupted]);
-        if (outcome.status === "unknown") throw outcome.error;
+        if (outcome.status === "unknown" || outcome.status === "abandoned") throw outcome.error;
         if (outcome.status === "rejected") throw outcome.reason;
         result = outcome.value;
         if (deps.signal?.aborted) throw deps.signal.reason ?? new Error("workflow aborted");
-        if (controller.signal.aborted || performance.now() >= deadlineNow()) throw new EffectDeadlineExceededError(node.label, result);
+        // A read cut before its answer was read changed nothing outside the run: the catch reads it as the cut it was (its
+        // deadline's timeout, or the poll's budget), which a retry may take, never as a late effect to reconcile. A read
+        // that answered past its deadline before the deadline cut it keeps its answer: nothing cut it, and a host may
+        // already have recorded it.
+        if (read && controller.signal.aborted) throw new Error(`call node "${node.label}" answered after it was cut`);
+        if (!read && (controller.signal.aborted || performance.now() >= deadlineNow())) throw new EffectDeadlineExceededError(node.label, result);
         failed = false;
         lastError = undefined;
         break;
@@ -2143,7 +2172,7 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         // Durable admission is uncertain after failure; only the host can reconcile it.
         const retryable = !deps.signal?.aborted && !deps.recovery && ((retryClass !== null && retryOn.has(retryClass)) || (code !== null && retryOn.has(code))) && attempt < attempts;
         const retryAfterMs = lastError instanceof EffectFailure ? lastError.retryAfterMs : undefined;
-        deps.onEvent?.({ type: "effect.failed", label: node.label, detail: { ...(lastError instanceof EffectFailure ? lastError.detail : undefined), via: node.via, attempt, code, ...(errorCode !== null ? { error_code: errorCode } : {}), retry_class: retryClass, retrying: retryable, ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}), ...(lastError instanceof EffectOutcomeUnknownError ? { outcome: "unknown", interruption: lastError.interruption, idempotency_key: idempotencyKey } : {}), message: String((lastError as Error)?.message || lastError).slice(0, 300) } });
+        deps.onEvent?.({ type: "effect.failed", label: node.label, detail: { ...(lastError instanceof EffectFailure ? lastError.detail : undefined), via: node.via, attempt, code, ...(errorCode !== null ? { error_code: errorCode } : {}), retry_class: retryClass, retrying: retryable, ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}), ...(lastError instanceof EffectOutcomeUnknownError ? { outcome: "unknown", interruption: lastError.interruption, idempotency_key: idempotencyKey } : {}), ...(read ? { effect: "read" } : {}), ...(abandoned ? { outcome: "abandoned", interruption: abandoned, idempotency_key: idempotencyKey } : {}), message: String((lastError as Error)?.message || lastError).slice(0, 300) } });
         const until = budgetUntil?.();
         if (!retryable || (until !== undefined && Date.now() >= until)) break;
         // The linear backoff, or the provider's Retry-After when it asks for longer; the poll budget caps either.

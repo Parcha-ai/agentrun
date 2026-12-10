@@ -21,7 +21,7 @@ const NONE_FIX = NONE_WORDS.slice(NONE_WORDS.indexOf("Set place"));
 /** The words a test server (AGENTRUN_BOXES=none) refuses in: why Docker's box is not here kept, as its offer says it. */
 const SERVER_WORDS = `${NONE_WORDS} docker: not enabled on this server: start AgentRun with AGENTRUN_BOXES=docker.`;
 const plain = (id, extra = {}) => ({ definition: { id, name: id, instructions: "Answer.", ...extra } });
-const flags = (tool) => ({ bash: { sandboxOnly: true }, browser: { runnerOnly: true } })[tool];
+const flags = (tool) => ({ bash: { sandboxOnly: true } })[tool];
 
 /** The refusal a create or an edit gets: 422 under definition.place, in the words, its fix what to set (no example
  *  place picked for it). */
@@ -136,19 +136,14 @@ test("the refusal keeps why Docker's box is not here, in its offer's own words w
   assert.equal(noBoxRefusal(undefined, registry, flags, true), undefined, "Mode 2: never refused for its place");
 });
 
-test("with no Docker box (Mode 1), a definition with no place, bash and the browser is refused at bash in words that say no place runs both: never sent to name a box, which refuses the browser", { timeout: 60_000 }, async (t) => {
+test("with no Docker box (Mode 1), a definition with no place, bash and the browser is refused as any shell agent is: name a box (the browser runs beside one); without bash it saves for the runner", { timeout: 60_000 }, async (t) => {
   const { api } = await serve(t);
-  const both = await api("POST", "/agents", plain("both", { tools: ["read", "bash", "browser"] }));
-  assert.equal(both.status, 422, JSON.stringify(both.body));
-  assert.deepEqual(both.body.error.fields.map((one) => [one.field, one.reason, one.message, one.fix]), [["definition.tools[1]", "not_an_option", 'bash runs only in a box, and browser never runs in one, so no place runs this agent with both: remove "bash" from definition.tools to keep it on the runner, or remove "browser" and name a box.', 'Remove "bash" from definition.tools.']]);
+  refusedForPlace(await api("POST", "/agents", plain("both", { tools: ["read", "bash", "browser"] })));
   assert.equal((await api("GET", "/agents/both")).status, 404, "nothing saved");
-  // The first way out saves: the runner, without bash.
   const runner = await api("POST", "/agents", plain("both", { tools: ["read", "browser"] }));
   assert.equal(runner.status, 201, JSON.stringify(runner.body));
   // An edit to the same tools is refused alike; the agent keeps its revision.
-  const edit = await api("PUT", "/agents/both/definition", { definition: { instructions: "Answer.", tools: ["read", "bash", "browser"] } });
-  assert.equal(edit.status, 422, JSON.stringify(edit.body));
-  assert.deepEqual(edit.body.error.fields.map((one) => [one.field, one.reason]), [["definition.tools[1]", "not_an_option"]]);
+  refusedForPlace(await api("PUT", "/agents/both/definition", { definition: { instructions: "Answer.", tools: ["read", "bash", "browser"] } }));
   assert.equal((await api("GET", "/agents/both")).body.revision, runner.body.revision);
 });
 

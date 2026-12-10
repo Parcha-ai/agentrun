@@ -2,8 +2,9 @@
 // deploy's routes alone, and refuses every other address before anything else reads the request: the console at "/" and
 // its assets, sign-in and setup, settings but the MCP servers' names and Composio IDs, a Composio server's save and the delete of a server
 // (the secret-write gate lets the token save over or delete only a server it saved, mcp-secret-writes.ts), the MCP
-// endpoint, triggers but their reads, their turn on or off (apiOnlyTriggerEdit) and a firing's release (which the launch
-// hook's host sends), the hooks but a webhook trigger's own with the launch hook set, the rest of agents and templates.
+// endpoint, triggers but their reads, their turn on or off (apiOnlyTriggerEdit: a request in a workspace edits any field)
+// and a firing's release (which the launch hook's host sends), the hooks but a webhook trigger's own with the launch hook
+// set, the rest of agents and templates.
 // Off by default.
 import { API_ONLY_ENV } from "./env-switch.js";
 import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
@@ -59,8 +60,9 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
  *  - a backend reads the triggers (their list, one, its firings) and turns one on or off (updateTrigger, `enabled` alone:
  *    apiOnlyTriggerEdit), since a trigger whose firings failed FAILURES_TO_PAUSE times in a row turns itself off and
  *    there is no console here to turn it on in. It turns one on under one rule: a schedule, a feed or a webhook (made in
- *    a workspace), with the launch hook. Making, deleting, firing a trigger and rotating its secret stay refused to an unscoped request
- *    (a scoped one: WORKSPACE_ROUTES, where a webhook's make and its rotation show its signing secret once);
+ *    a workspace), with the launch hook. Making, deleting, firing a trigger, rotating its secret and changing any field but
+ *    `enabled` stay refused to an unscoped request (a scoped one: WORKSPACE_ROUTES, where a webhook's make and its
+ *    rotation show its signing secret once, and its edit takes any field);
  *  - with the launch hook, a webhook trigger's sender POSTs to its own hook (receiveHook on /v2/hooks/{trigger_id}, no
  *    token: its signature is the check, push-handler.ts), so the firing goes to the backend. Only a trigger it would
  *    turn on takes one (apiOnlyTurnsOn): any other id answers as one that names no trigger, and so does GitHub's hook,
@@ -79,7 +81,10 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
  *    the route's own 422;
  *  - the backend that charges for its users' fal jobs on its own fal key asks the price of each (quoteFalJob, fal-quote.ts):
  *    serve's pricer at the fal price it read, with its own token alone (never in a workspace: WORKSPACE_ROUTES leaves it
- *    out), stores nothing and holds no fal key;
+ *    out), stores nothing and holds no fal key. It lists the fal models this server can price (listFalModels,
+ *    fal-catalog.ts falModelOptions: fal's public catalog less every model serve can't price), the same listing its
+ *    picker reads, so its own catalog offers only models a job of can be priced: read with its own token alone, as the
+ *    quote is, from fal's public catalog with no key, storing nothing;
  *  - a backend holds computers for its users' code (computers-held.ts, HELD_COMPUTER_ROUTES): the providers' ranking, a
  *    computer's start, read, list, calls, commands, push, port and release, and the named volumes a start kept. Each is
  *    on the operator's provider keys, which no route here saves, tests or reads (the settings routes stay refused); in a
@@ -96,14 +101,14 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
-  "getRun", "getRunUsage", "getRunTrace", "listRuns", "listAllRuns", "getTimeline",
+  "getRun", "getRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
-  "listComposioToolkits", "listComposioTools", "quoteFalJob",
+  "listComposioToolkits", "listComposioTools", "quoteFalJob", "listFalModels",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
   "getWrapped",
@@ -148,24 +153,60 @@ export function apiOnlyTurnsOn(kind: string, target: string, hooked: boolean): b
   return hooked && API_ONLY_HOOKED_KINDS.has(kind) && target === "start_run";
 }
 
+/** A trigger body's `source` or `target` kind, when it names one as a string. */
+const kindOf = (value: unknown): string | undefined => {
+  const kind = value !== null && typeof value === "object" ? (value as { kind?: unknown }).kind : undefined;
+  return typeof kind === "string" ? kind : undefined;
+};
+
+/** Why an API-only server does not make or keep a trigger whose source is `source` and whose target is `target` (each a
+ *  kind, or undefined when the body names none), `verb` saying which was asked ("made", "changed"): none for a
+ *  schedule, a feed or a webhook that starts an agent's runs, with the launch hook `hooked`. These words reach a
+ *  workspace's own people through the backend in front of this server, so they name no server setting: the operator's
+ *  side is in the README (#api-only). */
+function notMadeHere(source: string | undefined, target: string | undefined, hooked: boolean, verb: "made" | "changed"): InputIssue[] {
+  const issues: InputIssue[] = [];
+  if (source !== undefined && !API_ONLY_HOOKED_KINDS.has(source)) {
+    issues.push({ field: "source.kind", reason: "not_an_option", message: `Triggers here are schedules, feeds and webhooks that start an agent's runs, so a ${source} trigger is not ${verb} here. Use a schedule, a feed or a webhook, or start its runs through the API.` });
+  } else if (source !== undefined && !hooked) {
+    issues.push({ field: "source.kind", reason: NOT_SET_UP, message: `Triggers are not set up on this server yet (it has no launch hook), so this ${source} trigger's firings would have nowhere to go and it is not ${verb} here. Start its runs through the API until its operator sets the launch hook.` });
+  }
+  if (target !== undefined && target !== "start_run") {
+    issues.push({ field: "target.kind", reason: "not_an_option", message: `Triggers here start an agent's runs (target kind start_run), so one that messages a run is not ${verb} here. Send the run its messages through the API instead.` });
+  }
+  return issues;
+}
+
 /** Why an API-only server refuses `body`, a PATCH of a trigger whose source is `kind` and whose target is `target`, each
- *  an issue (none: it goes on to the trigger's own checks). It takes `enabled` alone: a new source or target would let
- *  the token aim a trigger at an address or an agent of its own choosing (a feed's urls fetched by this server, a run of
- *  another agent), which no route here lets it make, and a name or a cap is the console's to edit. Turned off: always,
- *  it stops firings. Turned on: only where the apply would make it (apiOnlyTurnsOn), so its firings go to the backend;
- *  any other would start or open runs on this server's keys, or wait on a hook or setting this profile refuses. */
-export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean, target: string): InputIssue[] {
+ *  an issue (none: it goes on to the trigger's own checks). In a workspace (`scoped`), any field: a new source or target
+ *  is held to what a make there takes (apiOnlyTriggerMade), on the trigger as it would stand, so a new source or target
+ *  gives it nothing a delete and a new make would not; the trigger's own checks then refuse a target agent or run of
+ *  another workspace in the words an unknown one gets (server.ts triggerDeps). A name, cap or catch-up window changes on
+ *  any of its triggers, one from before the profile that no make here would take among them: it changes no firing's
+ *  destination (each goes to the hook, or fails without one: triggers.ts HOOKLESS). A refusal names the field of the
+ *  trigger as it would stand, which may be one the body did not send (a target moved on a server with no launch hook is
+ *  refused under `source.kind`). Without a workspace (the server's own token), `enabled` alone:
+ *  that token makes no trigger here, so a new source or target would let it aim one at an address or an agent of its
+ *  own choosing (a feed's urls fetched by this server, a run of another agent). Turned off: always, it stops firings.
+ *  Turned on: only where a make would take it (apiOnlyTurnsOn), so its firings go to the backend; any other would start
+ *  or open runs on this server's keys, or wait on a hook or setting this profile refuses. Its words name no server
+ *  setting (notMadeHere). */
+export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean, target: string, scoped = false): InputIssue[] {
   if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
-  const issues: InputIssue[] = Object.keys(body).filter((key) => key !== "enabled").map((field) => ({ field, reason: "not_allowed", message: `This server serves the run API only (${API_ONLY_ENV}=1), where a trigger is turned on or off alone: send {"enabled": true} or {"enabled": false}, without ${field}.` }));
-  if ((body as { enabled?: unknown }).enabled !== true || apiOnlyTurnsOn(kind, target, hooked)) return issues;
-  const named = `This server serves the run API only (${API_ONLY_ENV}=1)`;
+  const sent = body as { source?: unknown; target?: unknown; enabled?: unknown };
+  // A new source or target: the trigger it would be, checked as a make; one that passes may be on (apiOnlyTurnsOn).
+  if (scoped && (sent.source !== undefined || sent.target !== undefined)) {
+    return notMadeHere(kindOf(sent.source) ?? kind, kindOf(sent.target) ?? target, hooked, "changed");
+  }
+  const issues: InputIssue[] = scoped ? [] : Object.keys(body).filter((key) => key !== "enabled").map((field) => ({ field, reason: "not_allowed", message: `This server's own token turns a trigger on or off alone: send {"enabled": true} or {"enabled": false}, without ${field}. A request in a workspace (${WORKSPACE_NAME}) changes its other fields.` }));
+  if (sent.enabled !== true || apiOnlyTurnsOn(kind, target, hooked)) return issues;
   if (target !== "start_run") {
-    issues.push({ field: "enabled", reason: "not_an_option", message: `${named}, and this trigger messages a run: its firings never go to the launch hook, so each would open that run on this server's keys. It is not turned on here. Send the run its messages through the API instead.` });
+    issues.push({ field: "enabled", reason: "not_an_option", message: "This trigger messages a run, and triggers here only start an agent's runs, so it is not turned on here. Send the run its messages through the API instead." });
     return issues;
   }
   issues.push(API_ONLY_HOOKED_KINDS.has(kind)
-    ? { field: "enabled", reason: NOT_SET_UP, message: `${named} and has no launch hook, so this ${kind} trigger's firings would start runs on this server's keys: set the launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}), then turn it on.` }
-    : { field: "enabled", reason: "not_an_option", message: `${named}, which serves no route or setting a ${kind} trigger needs, so it is not turned on here. Start its runs through the API instead.` });
+    ? { field: "enabled", reason: NOT_SET_UP, message: `Triggers are not set up on this server yet (it has no launch hook), so this ${kind} trigger's firings would have nowhere to go and it is not turned on here. Start its runs through the API until its operator sets the launch hook.` }
+    : { field: "enabled", reason: "not_an_option", message: `Triggers here are schedules, feeds and webhooks that start an agent's runs, so this ${kind} trigger is not turned on here. Start its runs through the API instead.` });
   return issues;
 }
 
@@ -176,20 +217,7 @@ export function apiOnlyTriggerEdit(body: unknown, kind: string, hooked: boolean,
  *  refuses, and a message_run would open a run on this server's keys. */
 export function apiOnlyTriggerMade(body: unknown, hooked: boolean): InputIssue[] {
   if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
-  const kindOf = (value: unknown) => (value !== null && typeof value === "object" ? (value as { kind?: unknown }).kind : undefined);
-  const source = kindOf((body as { source?: unknown }).source);
-  const target = kindOf((body as { target?: unknown }).target);
-  const named = `This server serves the run API only (${API_ONLY_ENV}=1)`;
-  const issues: InputIssue[] = [];
-  if (typeof source === "string" && !API_ONLY_HOOKED_KINDS.has(source)) {
-    issues.push({ field: "source.kind", reason: "not_an_option", message: `${named}, which serves no route or setting a ${source} trigger needs, so it is not made here. Make a schedule, a feed or a webhook, or start its runs through the API.` });
-  } else if (typeof source === "string" && !hooked) {
-    issues.push({ field: "source.kind", reason: NOT_SET_UP, message: `${named} and has no launch hook, so this ${source} trigger's firings would start runs on this server's keys: set the launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}), then make it.` });
-  }
-  if (typeof target === "string" && target !== "start_run") {
-    issues.push({ field: "target.kind", reason: "not_an_option", message: `${named}, and a trigger that messages a run never goes to the launch hook, so each firing would open that run on this server's keys. Send the run its messages through the API instead.` });
-  }
-  return issues;
+  return notMadeHere(kindOf((body as { source?: unknown }).source), kindOf((body as { target?: unknown }).target), hooked, "made");
 }
 
 /** Whether an API-only server saves `body` through the generic save (saveMcpServer) over the name its path gives, or
@@ -201,12 +229,16 @@ export function apiOnlyTriggerMade(body: unknown, hooked: boolean): InputIssue[]
  *  tokenWriteOverRefused). In a workspace (`scoped`), also a server with headers or a bearer token at one of `origins`:
  *  its credential is sealed in the workspace's own row (mcp-secret-writes.ts workspaceWriteRefused). With the workspace
  *  public-https mode (`publicHttps`, WORKSPACE_MCP_PUBLIC_HTTPS_ENV) in a workspace, also a per_run server at any https
- *  address, the list or none. */
+ *  address, the list or none. A server on the model gateway (auth `gateway`, mcp-probe.ts gatewayUrlOf), in a workspace
+ *  or not, whatever `origins` lists: its url can only be a path on the gateway this server names, which already carries
+ *  every model request, and it keeps no credential. The save itself refuses one, in words, on a server with no gateway. */
 export function apiOnlyMcpSave(body: unknown, preset: boolean, origins: readonly string[], scoped = false, publicHttps = false): boolean {
   const anyHttps = scoped && publicHttps;
-  if (preset || (origins.length === 0 && !anyHttps) || body === null || typeof body !== "object") return false;
+  if (preset || body === null || typeof body !== "object") return false;
   const { url, auth } = body as { url?: unknown; auth?: unknown };
   const type = auth !== null && typeof auth === "object" ? (auth as { type?: unknown }).type : undefined;
+  if (type === "gateway") return true;
+  if (origins.length === 0 && !anyHttps) return false;
   if (!(scoped ? TOKEN_SAVED_MCP_AUTHS : ["per_run"]).includes(String(type)) || typeof url !== "string") return false;
   const at = URL.parse(url);
   if (!at) return false;
@@ -226,6 +258,8 @@ export function apiOnlyMcpPreview(body: unknown, origins: readonly string[], pub
   const { url, auth } = body as { url?: unknown; auth?: unknown };
   if (url === undefined) return true;
   const type = auth === undefined ? "none" : auth !== null && typeof auth === "object" ? (auth as { type?: unknown }).type : undefined;
+  // A server on the model gateway, as its save takes (apiOnlyMcpSave).
+  if (type === "gateway") return true;
   if (typeof url !== "string" || !["none", "per_run", "headers", "bearer"].includes(String(type))) return false;
   const at = URL.parse(url);
   if (!at) return false;
@@ -240,13 +274,14 @@ const COMPUTER_LIVE = /^\/v2\/runs\/[^/]+\/computer\/live\//;
 /** A trigger's own hook: one segment under /v2/hooks/, never a path under a hook (Composio's). */
 const TRIGGER_HOOK = /^\/v2\/hooks\/[^/]+$/;
 
-/** The MCP settings routes an API-only server serves when the operator names MCP origins, each body checked at its route
- *  by apiOnlyMcpSave: the generic save, and the preview that lists such a server's tools before it is saved. */
+/** The MCP settings routes an API-only server serves when the operator names MCP origins or the server names a model
+ *  gateway, each body checked at its route by apiOnlyMcpSave: the generic save, and the preview that lists such a
+ *  server's tools before it is saved. */
 const API_ONLY_MCP_ORIGIN_ROUTES: ReadonlySet<string> = new Set(["saveMcpServer", "previewMcpServer"]);
 
 /** Whether an API-only server serves `method` on `raw` (the path as sent, its query cut): a /v2 path one of
  *  API_ONLY_ROUTES matches for that method (HEAD as GET), the generic MCP save and the preview when the operator names
- *  MCP origins (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
+ *  MCP origins or the server a model gateway (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
  *  server has the launch hook (`hooks`: each firing goes to the backend), a GET of a run's computer live view, or a GET of
  *  a ready upload's bytes (file-content.ts: the backend's read, a server token's alone). */
 export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false): boolean {
@@ -272,7 +307,8 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  pauseRun, resumeRun, archiveRun, unarchiveRun, startRun, createTrigger, deleteTrigger, fireTrigger,
  *  rotateTriggerSecret, listMcpServers, getMcpServer, previewMcpServer, refreshMcpServer and the suggestion and GitHub
  *  reads are not in API_ONLY_ROUTES: an API-only server serves them to a scoped request alone (a new trigger under
- *  apiOnlyTriggerMade, a firing under apiOnlyTurnsOn, a webhook's new secret shown once to the backend, which decides who
+ *  apiOnlyTriggerMade, an edit of any field under apiOnlyTriggerEdit, though updateTrigger is in API_ONLY_ROUTES for its
+ *  `enabled` alone, a firing under apiOnlyTurnsOn, a webhook's new secret shown once to the backend, which decides who
  *  in the workspace sees it: trigger-secrets-shown.ts). Every run route here names its run first in its path, which the
  *  route's scope check reads as missing when it is another workspace's. answerApproval is not here: it takes the owner's
  *  session alone, never a token. Nor are the agent extras in API_ONLY_ROUTES; each names its agent first in its path, as
@@ -319,7 +355,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
   "createRun", "sendMessage", "stopRun", "cancelRun",
-  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
+  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",

@@ -8,6 +8,7 @@ import { computerIssues, settingConflict } from "./computer-setting.js";
 import { settingsIssues } from "./tool-plane.js";
 import { APPROVALS } from "./approvals.js";
 import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
+import { artifactProblem, X_ARTIFACT } from "./run-artifact.js";
 import { learningSettingIssue } from "./learning-setting.js";
 import { UUIDV7, uuidv7Ms } from "./ids.js";
 import { DEFINITION_BODY_FIELDS } from "./body-fields.js";
@@ -143,6 +144,9 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
       // The fields a trigger's next run is handed when the whole answer is too large (answer-json.ts X_CARRIED).
       const carried = carriedProblem(d.output_schema);
       if (carried) out.push(issue(`${at}.output_schema.${X_CARRIED}`, "bad_format", `${at}.output_schema.${X_CARRIED} ${carried}`, `Make ${X_CARRIED} a list of unique names from ${at}.output_schema.properties, or remove it.`));
+      // The field holding the run's main artifact, the deliverable a console shows first (run-artifact.ts X_ARTIFACT).
+      const artifact = artifactProblem(d.output_schema);
+      if (artifact) out.push(issue(`${at}.output_schema.${X_ARTIFACT}`, "bad_format", `${at}.output_schema.${X_ARTIFACT} ${artifact}`, `Make ${X_ARTIFACT} the name of one string property of ${at}.output_schema.properties, or remove it.`));
     }
   }
   // An agentic revision's typed input: the JSON Schema each run's input meets (inputSchemaOf, the schema in force). A

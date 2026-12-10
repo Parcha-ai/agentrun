@@ -14,6 +14,13 @@ import { type Answered, type Call, MAX_ANSWER } from "./mcp-tool.js";
  *  tool's. */
 export const AGENTLESS: unique symbol = Symbol("agentrun.agentless");
 
+/** On a route's own call in process (`where` "request"), never one off the wire or an MCP tool's: the call is part of the
+ *  request that made it, so load shedding (load-shed.ts) counts that request alone, not its calls again. */
+export const ROUTE_CALL: unique symbol = Symbol("agentrun.route-call");
+
+/** Whether `req` is a route's own call in process (ROUTE_CALL). */
+export const routeCall = (req: IncomingMessage): boolean => (req as IncomingMessage & { [ROUTE_CALL]?: true })[ROUTE_CALL] === true;
+
 /** The computer held with no agent `req`, one of this process's own calls, makes (AGENTLESS); undefined for any other. */
 export const agentlessCall = (req: IncomingMessage): Agentless | undefined => (req as IncomingMessage & { [AGENTLESS]?: Agentless })[AGENTLESS];
 
@@ -86,13 +93,16 @@ export function inProcess(route: Route, caller: IncomingMessage, requestId: stri
     const body = call.raw !== undefined ? [call.raw] : call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
     const type = call.raw !== undefined ? { "content-type": "application/octet-stream" } : call.body === undefined ? {} : { "content-type": "application/json" };
     const headers = { ...from, accept: "application/json", ...type, ...call.headers };
-    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(call.agentless && where === "request" ? { [AGENTLESS]: call.agentless } : {}) }) as unknown as IncomingMessage;
+    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(where === "request" ? { [ROUTE_CALL]: true } : {}), ...(call.agentless && where === "request" ? { [AGENTLESS]: call.agentless } : {}) }) as unknown as IncomingMessage;
     const res = new Answer(limit, requestId);
     try {
       await route(req, res as unknown as ServerResponse, new URL(target, "http://serve"), call.path);
       if (!res.writableEnded && !res.destroyed) throw new Error(`${call.method} ${target} gave no answer`);
       await res.settled;
     } catch (error) {
+      // Closed, as a socket's response is once its request fails: what waits on its close (a read's place in flight,
+      // load-shed.ts) is let go.
+      res.destroy();
       // The same answer the HTTP route gives (answerOf): a store busy or past a write's deadline is home_busy, never 500.
       const known = answerOf(error);
       if (logged(error)) {

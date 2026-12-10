@@ -75,7 +75,7 @@ async function claimer(t, sdk, Provider = ModalProvider, extra = {}) {
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
     try {
       // A computer held with no agent (`extra.noFolder`) starts at the claim; an agent's sandbox at its first use.
-      const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+      const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
         mode: 2, kinds: KINDS, sealKey,
         providers: { modal: async ({ app }) => new Provider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
         spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line), ...extra,
@@ -169,7 +169,7 @@ test("a sandbox's spec image: built by the provider at its run's first computer 
   const lines = [];
   const claim = async (runId) => {
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
-    const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+    const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
       mode: 2, kinds: KINDS, sealKey,
       providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
       spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
