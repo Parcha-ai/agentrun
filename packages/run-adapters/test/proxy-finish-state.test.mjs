@@ -40,6 +40,8 @@ test('model proxy finish transitions keep the first observation and settle once'
   const rows = [
     ['admit then send', initialFinish, send, phase, 'reading'],
     ['header before send refused', initialFinish, ok, value, undefined],
+    ['a turn hook fails before dispatch', initialFinish, failed, result, ['settling', 'interrupted', false]],
+    ['settle while reading refused', headers, settle, value, undefined],
     ['admit then release', initialFinish, release, result, ['settling', 'never-sent', undefined]],
     ['never-sent release settles', released, settle, result, ['settled', 'never-sent', undefined]],
     ['no dispatch after release', released, send, value, undefined],
