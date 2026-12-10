@@ -2,7 +2,7 @@
 name: agentrun-create-gtm
 description: Guide the creation of an AgentRun go-to-market agent for enrichment, market research, company briefs or a custom sales and marketing workflow. Use for the GTM onboarding category.
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Create a GTM agent
@@ -27,11 +27,16 @@ Ask only about details that change the result, using concrete choices and a cust
 - **Enrichment:** for a sheet, establish which sheet and which columns to fill, and what each new column means. For a prospect list, establish the ideal customer profile from missing industry, company size, region and buyer-role criteria. Then ask whether the result should be a company shortlist, named buyer roles, or a custom deliverable, and what makes a match useful. Retain requested fields and volume, but disclose the selected template’s limits rather than promising unsupported enrichment.
 - **Market research:** ask for the market, region and the decision the research should inform. Reuse supplied competitors and segments; ask about them only if they change the result.
 - **Company brief:** ask for the company and what the brief is for (a sales call, a partnership, an investment), since that changes what it emphasizes.
+- **Social research:** when the person's own agent watches or researches social networks, ask which networks, which accounts, topics or keywords, how often it runs, and what it returns (a digest, a sheet of posts, or an alert past a threshold).
 - **Custom workflow:** establish the input source, the decision it should help make and the expected report, file or draft. Do not ask the person to publish private data to fit an example.
 
 Clarify the action boundary when missing: research and recommendations, prepared drafts for review, or a specifically authorized action workflow. Creating a list or writing a draft does not imply sending outreach, enrolling people in a campaign or modifying CRM records. If those actions are wanted, include their exact scope and connections in the plan.
 
-Where Monid is available, its examples use the catalog's actual Apollo endpoints. On a server without those endpoints, choose other available sources or capture the missing setup; do not promise hosted Monid access. Preserve those endpoint identities and their separate consent requirements. Connected-account workflows use the platform's connection setup; do not ask for credentials in the conversation. Require factual contact or business fields to come from the selected sources, preserve masked names, and retain missing data as missing.
+Where Monid is available, its examples use the catalog's actual Apollo endpoints. On a server without those endpoints, choose other available sources or capture the missing setup; do not promise hosted Monid access. Preserve those endpoint identities and their separate consent requirements.
+
+For work on social networks (posts, profiles, comments, transcripts), find the tools by category: on a hosted server, read its tool catalog with `category=social` (`GET /v2/tools/catalog?category=social`, or the `tools_catalog` MCP tool with `category: "social"`). Prefer the `contextforge` source's entries, and the person's own `custom` Connections where they fit, each granted by the exact `grant` it lists. Do not suggest Monid endpoints for social networks, even where the catalog lists them. An entry listed unavailable says why: report that reason rather than granting it. On a local or self-hosted server, or where the catalog lists no social tool, say so, then use the available web tools or capture the missing setup; do not promise hosted social access.
+
+Connected-account workflows use the platform's connection setup; do not ask for credentials in the conversation. Require factual contact or business fields to come from the selected sources, preserve masked names, and retain missing data as missing.
 
 ## Return to the shared flow
 

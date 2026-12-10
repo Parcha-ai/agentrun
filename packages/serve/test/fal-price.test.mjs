@@ -60,12 +60,13 @@ test("an image job with limit_generations anything but true or left out is unkno
 test("megapixels are each image's width by height, rounded up to a whole megapixel, times the images; with no image_size, unknown", async () => {
   const { unitsBefore } = await load();
   const mp = (input) => unitsBefore("fal-ai/flux/schnell", "megapixels", input);
-  assert.equal(mp({ image_size: "landscape_4_3", num_images: 1 }).units, 1, "1024x768 is 0.79 MP: 1");
-  assert.equal(mp({ image_size: "square_hd", num_images: 2 }).units, 4, "1024x1024 is 1.05 MP: 2 each");
+  assert.equal(mp({ image_size: "landscape_4_3", num_images: 1 }).units, 1, "1024x768 is 0.75 of fal's megapixel (1024x1024 pixels): 1");
+  assert.equal(mp({ image_size: "square_hd", num_images: 2 }).units, 2, "1024x1024 is exactly fal's megapixel: 1 each");
   assert.equal(mp({ image_size: "square" }).units, 1, "512x512");
   for (const preset of ["portrait_4_3", "portrait_16_9", "landscape_16_9"]) assert.equal(mp({ image_size: preset }).units, 1, preset);
-  assert.equal(mp({ image_size: { width: 2048, height: 2048 }, num_images: 1 }).units, 5, "4.19 MP: 5");
-  assert.equal(mp({ image_size: { width: 1000, height: 1000 } }).units, 1, "exactly 1 MP");
+  assert.equal(mp({ image_size: { width: 2048, height: 2048 }, num_images: 1 }).units, 4, "2048x2048 is exactly 4 MP: 4");
+  assert.equal(mp({ image_size: { width: 1000, height: 1000 } }).units, 1, "a million pixels is 0.95 MP: 1");
+  assert.equal(mp({ image_size: { width: 1536, height: 1536 } }).units, 3, "2.25 MP: 3, rounded up");
   assert.ok("unknown" in mp({ prompt: "x" }), "no image_size: the model's default is not guessed");
   assert.ok("unknown" in mp({ image_size: "poster" }), "a preset not known here");
   assert.ok("unknown" in mp({ image_size: { width: -1, height: 100 } }));
@@ -504,7 +505,7 @@ test("a unit that can't be known before the job runs, or one not known here, is 
 test("the units an output states: its images, their megapixels, a duration; none stated is undefined", async () => {
   const { unitsAfter } = await load();
   assert.equal(unitsAfter("images", { images: [{ url: "a" }, { url: "b" }, { url: "c" }] }), 3);
-  assert.equal(unitsAfter("megapixels", { images: [{ url: "a", width: 1024, height: 768 }, { url: "b", width: 1024, height: 1024 }] }), 3, "1 and 2");
+  assert.equal(unitsAfter("megapixels", { images: [{ url: "a", width: 1024, height: 768 }, { url: "b", width: 1024, height: 1024 }] }), 2, "1 and 1: 1024x1024 is fal's megapixel");
   assert.equal(unitsAfter("megapixels", { images: [{ url: "a", content_type: "image/png" }] }), undefined, "no size stated");
   assert.equal(unitsAfter("seconds", { video: { url: "v" }, duration: 7.5 }), 7.5);
   near(unitsAfter("minutes", { duration: 90 }), 1.5, "90 s");

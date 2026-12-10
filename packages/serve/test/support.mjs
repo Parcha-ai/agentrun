@@ -961,6 +961,11 @@ export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000
   const rowsNow = () => [...view.values()].sort((a, b) => a.seq - b.seq);
   for (;;) {
     const { status, body: page } = await api("GET", `/runs/${runId}/timeline?${new URLSearchParams({ ...(after ? { after: String(after) } : {}), wait_ms: "2000" })}`);
+    // A poll the server shed while its loop was behind (load-shed.ts) read nothing: wait what it named, as a client does.
+    if (status === 503 && page?.error?.details?.reason === "loop_behind" && Date.now() + page.error.retry_after_ms < end) {
+      await new Promise((resolve) => setTimeout(resolve, page.error.retry_after_ms));
+      continue;
+    }
     assert.equal(status, 200, JSON.stringify(page));
     pages.push(page);
     if (page.reset) view.clear();
