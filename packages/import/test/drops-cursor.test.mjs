@@ -14,7 +14,7 @@ const claude = READERS["claude-code"];
 const STRIDE = 7;
 // The option is the package's own (src/internal.ts), keyed by a symbol no caller's ReadOptions can name. Loaded so, a
 // build from before it still runs the tests below (the first one then fails, as it should).
-const DROPS_CURSOR = await import("../dist/internal.js").then(({ DROPS_CURSOR }) => DROPS_CURSOR, () => undefined);
+const { DROPS_CURSOR, REQUIRE_NEWLINE } = await import("../dist/internal.js").catch(() => ({}));
 const dropping = DROPS_CURSOR === undefined ? {} : { [DROPS_CURSOR]: true };
 
 /** One session file of `n` requests, each a user line and its answer. */
@@ -213,6 +213,14 @@ test("a Codex fork counts its sealed copy while its parent's usage record is uns
 
   const direct = await readSession(file, "codex");
   assert.equal(direct.turns.at(-1).usage.output, 7, "a direct read still previews its final record");
+  const directFork = await readSession(child, "codex");
+  assert.equal(directFork.turns.reduce((sum, turn) => sum + (turn.usage?.output ?? 0), 0), 0, "direct fork matching can use the preview");
+  const legacy = {
+    ...READERS.codex,
+    read: (locator, cursor, options) => READERS.codex.read(locator, cursor, { ...options, [REQUIRE_NEWLINE]: false }),
+  };
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state, readers: { codex: legacy } })), [7, 0]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [0, 7], "a saved preview match is recomputed");
   assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [0, 7]);
   assert.deepEqual(output(await parseHome(dir, { ...opts, threads: 2 })), [0, 7]);
   await appendFile(file, "\n");
