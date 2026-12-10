@@ -224,11 +224,12 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           // The turn's answer cut at the model's output limit, as its end in the records says: told on its turn_end.
           let cut: { stopReason: "length"; outputTokens?: number } | undefined;
           try {
-            await harness.drive(current);
+            const driveEnd = await harness.drive(current);
             const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: unknown; outputTokens?: unknown } | undefined;
             if (ended?.stopReason === "length") cut = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}) };
             // A turn its interrupt stopped has no end in the records (it stays open): interrupted.
-            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted || driveEnd === "interrupted" ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            if (driveEnd === "interrupted" && holdsTurn(current.state())) state = "open_turn";
           } catch (error) {
             // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why.
             outcome = current.signal.aborted

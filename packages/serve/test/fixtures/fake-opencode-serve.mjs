@@ -54,6 +54,8 @@ const gatedEarlyIdle = process.env.FAKE_OPENCODE_GATED_EARLY_IDLE === "1";
 const earlyStreamError = process.env.FAKE_OPENCODE_EARLY_STREAM_ERROR === "1";
 const omitRecoveredAnswer = process.env.FAKE_OPENCODE_OMIT_RECOVERED_ANSWER === "1";
 const gatedAbort = process.env.FAKE_OPENCODE_GATED_ABORT === "1";
+const statusRefused = process.env.FAKE_OPENCODE_STATUS_REFUSED === "1";
+const streamingMessages = process.env.FAKE_OPENCODE_STREAM_MESSAGES === "1";
 const gatedHistory = Number(process.env.FAKE_OPENCODE_GATE_HISTORY ?? 0);
 let historyReads = 0;
 const gatedStaleBusy = gatedBusy && dropBusy;
@@ -311,6 +313,10 @@ const server = createServer(async (req, res) => {
       markReconnect = false;
       if (gatedEarlyIdle) {
         const sid = sessions.keys().next().value;
+        if (process.env.FAKE_OPENCODE_STALE_STREAM_CUT === "1") {
+          const info = sessions.get(sid).messages.at(-1).info;
+          emit("message.updated", { sessionID: sid, info: { ...info, finish: "length" } });
+        }
         status(sid, "busy");
         status(sid, "idle");
         if (earlyStreamError) {
@@ -369,6 +375,7 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { directory: process.cwd(), project: { id: "global", directory: worktree } });
   }
   if (req.method === "GET" && path === "/session/status") {
+    if (statusRefused) return json(res, 403);
     if (statusFailures > 0) return json(res, 503, { failuresLeft: --statusFailures });
     const active = Object.fromEntries([...running.keys()].map((sid) => [sid, { type: "busy" }]));
     if (gateStatus) {
@@ -391,9 +398,26 @@ const server = createServer(async (req, res) => {
       if (messageFailures > 0) return json(res, 503, { failuresLeft: --messageFailures });
       if (gatedLateAnswer) replayAnswer = s;
       if (gatedEarlyIdle) await reachGate("/messages");
+      if (streamingMessages) {
+        const body = JSON.stringify(s.messages);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.flushHeaders();
+        for (let i = 0; i < 3; i++) {
+          await reachGate(`/body-${i}`);
+          if (i === 2) return res.end(body.slice(i));
+          res.write(body[i]);
+        }
+      }
       return json(res, 200, omitRecoveredAnswer ? s.messages.filter((m) => m.info.role === "user") : s.messages);
     }
     if (action === "abort" && req.method === "POST") {
+      if (process.env.FAKE_OPENCODE_ABORT_REFUSED === "1") {
+        const assistant = s.messages.at(-1)?.info;
+        if (assistant?.role === "assistant") {
+          const part = { id: "pre-kill-text", messageID: assistant.id, sessionID: sid, type: "text", text: "Kept before shutdown." };
+          record(sid, "message.part.updated", { sessionID: sid, part, time: Date.now() });
+        }
+      }
       if (gatedAbort) await reachGate("/abort");
       if (process.env.FAKE_OPENCODE_ABORT_REFUSED === "1") return json(res, 503);
       if (process.env.FAKE_OPENCODE_IGNORE_ABORT !== "1") running.get(sid)?.abort();
