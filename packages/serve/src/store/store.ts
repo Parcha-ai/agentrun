@@ -2485,6 +2485,8 @@ export interface Store {
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
+  /** The run's steer commands that were refused (its end, a cancel that won them, a runner's refusal), in id order. */
+  refusedSteers(runId: string): Promise<Command[]>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;

@@ -1196,6 +1196,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     budget_refused_calls: run.windDown.refusedCalls,
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
+    // The messages it refused after their 202 said they were written (refusedMessagesOf): a steer its end refused, by the
+    // message_id that 202 answered, so a host that read it delivered tells its person to send it again (refusedmessages/1).
+    refused_messages: await refusedMessagesOf(store, runId),
     // The run an audit's shadow run audits (launch.audit, runner/audit.ts); null for any other run.
     audit_of: launch?.audit?.of ?? null,
     // The learning work the run started beside its turn (its compile turn, its check's replays, its audit's shadow), what
@@ -1378,6 +1381,27 @@ export type RunStated = { readonly kind: string; readonly revision: string; read
 
 /** A run's live moment from the store (momentOf), for the one acceptance each act a run takes reads. A run no runner holds
  *  (ended, or running with no live claim) reads live false. */
+/** A message the run refused after its 202 (refused_messages): the id that 202 answered, why it was refused, and when. */
+export interface RefusedMessage {
+  readonly message_id: string;
+  readonly reason: string;
+  readonly refused_at: string;
+}
+
+/** The messages the run refused after it wrote them (store.refusedSteers): a steer untaken at the run's end, which that end
+ *  refuses rather than open the run again for it (a steer sent alone, `expect_mode` steer or answer), or one a cancel that
+ *  won the run refused. Each by the `message_id` its 202 answered, in the order they were written; a row written before
+ *  steers kept their id is not listed. A message that opened the run again was taken, never refused. */
+export async function refusedMessagesOf(store: Pick<Store, "refusedSteers">, runId: string): Promise<RefusedMessage[]> {
+  const refused: RefusedMessage[] = [];
+  for (const command of await store.refusedSteers(runId)) {
+    const id = isObject(command.body) ? command.body.message_id : undefined;
+    if (typeof id !== "string" || !id || command.refused === null) continue;
+    refused.push({ message_id: id, reason: command.refused, refused_at: iso(command.takenAt ?? command.createdAt) });
+  }
+  return refused;
+}
+
 export async function momentOverStore(store: Store, runId: string, deps: ViewDeps = { origin: "", serverSecrets: () => [], sealKey: undefined }): Promise<RunMoment | undefined> {
   const run = await storeRunOf(store, runId, deps);
   if (!run) return undefined;

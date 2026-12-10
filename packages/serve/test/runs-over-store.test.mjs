@@ -11,7 +11,7 @@ import { after, test } from "node:test";
 const { openSqliteStore, RunFinal, StoreLaunchMissing } = await import("../dist/store/index.js");
 const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON, modeNotExpected, takesAs } = await import("../dist/runs-over-store.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { momentOverStore } = await import("../dist/store-view.js");
+const { momentOverStore, refusedMessagesOf } = await import("../dist/store-view.js");
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
 const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
@@ -205,6 +205,37 @@ test("a steer-only message to a working run that takes no message mid-turn (stee
   assert.equal((await store.runs.get(id)).state, "ended", "the end did not open the run again for the steer");
   const [settled] = await commandsOf(store, id);
   assert.ok(settled.takenAt !== null && /ended/.test(settled.refused ?? ""), `the end refused it: ${JSON.stringify(settled)}`);
+});
+
+test("a steer the run's end refused names the message it was: its message_id, the end's reason and when, so a host that read it delivered can say it was not", async () => {
+  // The 202 a steer-only message got said it was written, not that the run took it: when the end refuses it, its host reads
+  // the refusal back by the id the 202 answered (refused_messages), and tells its person to send it again.
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  const answer = await message(store, moment({ id, steers: false }), "check the totals", { steerOnly: true, requestId: "steer-key-1" });
+  assert.equal(answer.messageId, "steer-key-1");
+  const [row] = await commandsOf(store, id);
+  assert.equal(row.body.message_id, "steer-key-1", "the row keeps the id its 202 answered");
+  assert.deepEqual(await refusedMessagesOf(store, id), [], "nothing refused while the run works");
+
+  await store.runs.update(claim, { state: "ended" });
+
+  const refused = await refusedMessagesOf(store, id);
+  assert.equal(refused.length, 1, JSON.stringify(refused));
+  assert.equal(refused[0].message_id, "steer-key-1");
+  assert.match(refused[0].reason, /ended before/);
+  assert.ok(!Number.isNaN(Date.parse(refused[0].refused_at)), `refused_at is a time: ${refused[0].refused_at}`);
+});
+
+test("a message that opened its ended run again was taken, never refused: refused_messages stays empty", async () => {
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  await message(store, moment({ id, steers: false }), "check the totals", { requestId: "plain-1" });
+  await store.runs.update(claim, { state: "ended" });
+  assert.equal((await store.runs.get(id)).state, "running", "opened again with the message");
+  assert.deepEqual(await refusedMessagesOf(store, id), []);
 });
 
 test("a plain message left untaken at a completed run's end still opens it again as its next turn (no expect_mode)", async () => {
@@ -1205,11 +1236,14 @@ test("launchless run controls preserve message, stop and cancel commands", async
   for (const action of ["message", "stop", "cancel"]) {
     const id = await queuedRun(store, `legacy-${action}`);
     await assert.rejects(store.runs.launch(id), StoreLaunchMissing);
-    if (action === "message") assert.equal((await message(store, moment({ id }), "Keep going.")).mode, "steer");
-    else if (action === "stop") assert.equal(await stop(store, moment({ id })), true);
+    let sent;
+    if (action === "message") {
+      sent = await message(store, moment({ id }), "Keep going.");
+      assert.equal(sent.mode, "steer");
+    } else if (action === "stop") assert.equal(await stop(store, moment({ id })), true);
     else assert.equal(await cancel(store, moment({ id })), true);
     const rows = await commandsOf(store, id);
-    assert.deepEqual(rows.map(({ kind, body }) => [kind, body]), [action === "message" ? ["steer", { text: "Keep going." }] : [action, {}]]);
+    assert.deepEqual(rows.map(({ kind, body }) => [kind, body]), [action === "message" ? ["steer", { text: "Keep going.", message_id: sent.messageId }] : [action, {}]]);
   }
 });
 

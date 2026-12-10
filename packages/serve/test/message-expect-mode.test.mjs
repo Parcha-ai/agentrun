@@ -26,7 +26,9 @@ test("a message expecting a steer to a run that ended is 412 and writes nothing;
   const steer = await api("POST", `/runs/${runId}/messages`, { content: "And again.", expect_mode: "steer" });
   assert.deepEqual([steer.status, steer.body.error.code, steer.body.error.details], [412, "precondition_failed", { reason: "mode_not_expected", mode: "follow_up" }]);
   assert.match(steer.body.error.message, /^Not sent: the run would take this message as a follow-up now/);
-  assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed", "not opened again");
+  const read = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(read.status, "completed", "not opened again");
+  assert.deepEqual(read.refused_messages, [], "a 412 wrote nothing, so nothing was refused");
 
   const followUp = await api("POST", `/runs/${runId}/messages`, { content: "And again.", expect_mode: "follow_up" });
   assert.deepEqual([followUp.status, followUp.body.mode], [202, "follow_up"], JSON.stringify(followUp.body));

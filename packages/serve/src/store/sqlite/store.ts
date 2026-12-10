@@ -3741,6 +3741,10 @@ class SqliteStore implements Store {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? ORDER BY id`, runId, after)).map(commandOf);
   }
 
+  async refusedSteers(runId: string): Promise<Command[]> {
+    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind = 'steer' AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
+  }
+
   async runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined> {
     const row = await this.#db.get<{ run_id: string; fingerprint: string | null }>("SELECT run_id, fingerprint FROM run_origins WHERE key = ?", key);
     return row && { runId: row.run_id, fingerprint: row.fingerprint };
