@@ -527,6 +527,14 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; attempt?: number; executionPath?: string; item?: { index: number } };
   // Each MCP node's last attempt's record key, by its node key, in this run: a retry marks the attempt it follows.
   const lastAttempt = new Map<string, string>();
+  // A cut mark's writes, one at a time per mark: an attempt and its retry may both write one, and a harness's memo
+  // refuses a second write of a key while the first is still being written (the kernel's drive, an effect per key).
+  const marking = new Map<string, Promise<unknown>>();
+  const mark = (key: string, value: boolean | (() => boolean)): Promise<boolean> => {
+    const next = (marking.get(key) ?? Promise.resolve()).catch(() => undefined).then(() => nested!.memo<boolean>(key, value));
+    marking.set(key, next);
+    return next;
+  };
   const liveEffect = async ({ node, input: given, signal: own, attempt, executionPath, item }: EffectRequest) => {
     const tool = node.via === "tool" ? node.tool : undefined;
     // Its call id under the workflow's call: the node, its execution path, its item in a map. Its paid requests are booked
@@ -556,9 +564,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
       const read = toolClassOf(tool, run.mcpAnnotations) === "read";
       const before = (attempt ?? 1) > 1 ? lastAttempt.get(key) : undefined;
       lastAttempt.set(key, here);
-      const kept = read && before !== undefined && (await nested.memo<boolean>(`cut:${before}`, true)) === false;
+      const kept = read && before !== undefined && (await mark(`cut:${before}`, true)) === false;
       const answer = await nested.call(name, given, kept ? before : here, own);
-      const wasCut = read && !kept && await nested.memo(`cut:${here}`, () => (answer.fresh ? own.aborted : false));
+      const wasCut = read && !kept && await mark(`cut:${here}`, () => (answer.fresh ? own.aborted : false));
       if (wasCut) {
         if (!own.aborted) await new Promise((resolve) => own.addEventListener("abort", resolve, { once: true }));
         throw own.reason ?? new Error("The operation was aborted");

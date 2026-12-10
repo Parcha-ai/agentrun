@@ -223,15 +223,23 @@ test("a learned workflow's MCP read cut at its deadline and retried answers from
 const nestedOf = (first, { holdKeptMs = 0 } = {}) => {
   const records = new Map();
   const memos = new Map();
+  const writing = new Set();
   let sent = 0;
   return {
     records, memos, sent: () => sent,
     memo: async (key, value) => {
+      // As the kernel's drive does (an effect of its own per key): a second write of a key still being written is refused.
+      if (writing.has(key)) throw new Error(`effect nested:${key} is already running in this drive`);
       if (memos.has(key)) return memos.get(key);
       const v = typeof value === "function" ? await value() : value;
-      if (!memos.has(key)) memos.set(key, v);
-      // A kept mark's commit that the deadline outlasts: recorded, then answered only after the cut.
-      if (holdKeptMs && key.startsWith("cut:") && v === false) await new Promise((resolve) => setTimeout(resolve, holdKeptMs));
+      writing.add(key);
+      try {
+        if (!memos.has(key)) memos.set(key, v);
+        // A kept mark's commit that the deadline outlasts: recorded, then answered only after the cut.
+        if (holdKeptMs && key.startsWith("cut:") && v === false) await new Promise((resolve) => setTimeout(resolve, holdKeptMs));
+      } finally {
+        writing.delete(key);
+      }
       return memos.get(key);
     },
     call: async (_name, _args, key, signal) => {
