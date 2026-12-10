@@ -18,7 +18,7 @@ const pending = { ...active, id: `pending-${request}`, request };
 const spec = { image: active.image, labels, lifetimeMs: 300_000, network: "open" };
 const session = { id: active.id, state: "ready", platform: "android", kind: "emulator", expires_at: Date.parse(deadline) / 1000, request_key: request, gets: 1 };
 
-async function setup(t, { onList, onDelete, endLag = 0 } = {}) {
+async function setup(t, { onList, onDelete, aroundFetch, endLag = 0 } = {}) {
   const { store, file } = await storeOn(t);
   const second = await storeOn(t, { file, role: "runner" });
   const left = storeLedger(store.computerLedger, "phone-harness");
@@ -27,7 +27,8 @@ async function setup(t, { onList, onDelete, endLag = 0 } = {}) {
   const fake = fakePhoneHarness({ clock, others: [session], onList, endLag });
   const fetch = async (url, init) => {
     if (onDelete && init.method === "DELETE") await onDelete(right);
-    return fake.fetch(url, init);
+    const send = () => fake.fetch(url, init);
+    return aroundFetch ? aroundFetch(init.method, new URL(url).pathname, send) : send();
   };
   const provider = (ledger) => create({ apiKey: KEY, fetch, adb: fake.adb, ledger, now: clock.now, sleep: clock.sleep, phoned: PHONED_JAR });
   return { store, clock, left, right, fake, reader: await provider(left), writer: await provider(right), provider };
@@ -131,6 +132,65 @@ test("a delayed ready refresh leaves the concurrent release intact", async (t) =
   assert.equal((await making).error?.code, "exists", "a release that won is never returned as running");
   assert.deepEqual(await right.get(active.id), released);
 });
+
+for (const caseOf of ["expired", "gone", "closing", "adopted", "refused"]) {
+  test(`an answered POST with no assigned row handles the ${caseOf} case`, async (t) => {
+    const post = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const { left, right, clock, fake, reader, writer, provider } = await setup(t, {
+      endLag: caseOf === "closing" ? 3 : 0,
+      aroundFetch: async (method, path, send) => {
+        if (method === "POST" && path === "/sessions") {
+          if (caseOf === "gone" || caseOf === "closing") {
+            const response = await send();
+            post.resolve();
+            await resume.promise;
+            return response;
+          }
+          post.resolve();
+          await resume.promise;
+        }
+        if (caseOf === "refused" && method === "DELETE") return new Response("release refused", { status: 409 });
+        const response = await send();
+        if (caseOf === "adopted" && method === "GET" && path === `/sessions/${active.id}`) {
+          await right.put(active);
+        }
+        return response;
+      },
+    });
+    fake.sessions.clear();
+    const makeSpec = { ...spec, lifetimeMs: 100 };
+    const making = (await provider(left)).create(makeSpec, { requestId });
+    await post.promise;
+    try {
+      if (caseOf === "gone" || caseOf === "closing") {
+        const adopted = await writer.create(makeSpec, { requestId });
+        assert.equal(adopted.ok, true, JSON.stringify(adopted));
+        assert.equal((await writer.release(adopted.value, "delete")).ok, true);
+        // Exercise the old layout where the closing phone's marker was already forgotten.
+        if (caseOf === "closing") await right.remove(active.id);
+      } else {
+        await clock.sleep(101);
+        assert.deepEqual(await reader.list({}), { ok: true, value: [] });
+        assert.equal(await left.get(pending.id), undefined, "listing retired the expired pending row");
+      }
+      assert.equal(await left.get(active.id), undefined, "the POST has no assigned row yet");
+    } finally {
+      resume.resolve();
+    }
+    const result = await making;
+    if (caseOf === "refused") {
+      assert.match(result.error?.message ?? "", /release refused/);
+      assert.ok((await right.get(active.id))?.released, "a refusal keeps a record of the cleanup");
+    } else {
+      assert.equal(result.error?.code, "exists", JSON.stringify(result));
+      assert.equal(fake.sessions.has(active.id), caseOf === "adopted" || caseOf === "closing");
+      assert.deepEqual(await right.get(active.id), caseOf === "adopted" ? active : undefined);
+    }
+    const vendorWrites = fake.requests().filter(({ method }) => method === "POST" || method === "DELETE").map(({ method }) => method);
+    assert.deepEqual(vendorWrites, caseOf === "adopted" || caseOf === "refused" ? ["POST"] : ["POST", "DELETE"]);
+  });
+}
 
 test("ordinary phone create and release keep the compute ledger and interval totals", async (t) => {
   const { store, clock, fake, reader } = await setup(t);
