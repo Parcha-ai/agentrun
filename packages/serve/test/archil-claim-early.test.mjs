@@ -30,7 +30,7 @@ const { childLoop, childLoops } = await import("../dist/runner/run-child-host.js
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
-const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { agentDiskOf, runDiskKept, saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 
 const RUN = "run-1";
@@ -54,7 +54,11 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   const lines = [];
-  const log = (line) => lines.push(line);
+  const viewer = Promise.withResolvers();
+  const log = (line) => {
+    lines.push(line);
+    if (line.includes("step=runner.viewer")) viewer.resolve(true);
+  };
   const gw = await startFauxGateway({ text: "done" });
   const control = archilControlFetch({ region: DISK.region, strict: true, disks: [{ id: DISK.diskId, name: "agent-disk" }] });
   const disk = new FakeArchilDisk();
@@ -75,6 +79,14 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
   await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
   await server.flush?.();
   const diskRead = (one) => one.method === "GET" && one.path === `/api/disks/${DISK.diskId}`;
+  let overlapped = false;
+  const fetch = async (input, init) => {
+    const response = await control.fetch(input, init);
+    if (diskRead({ method: init?.method ?? "GET", path: new URL(input).pathname })) {
+      overlapped = await Promise.race([viewer.promise, new Promise((resolve) => setTimeout(() => resolve(false), 5_000).unref())]);
+    }
+    return response;
+  };
   // The claim's tracing (a step before its inputs) is read only once the run's disk was read at Archil, or after 5 s
   // with it still unread: a claim that reads the disk at its inputs, after its tracing, reads it late.
   let early;
@@ -92,7 +104,7 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
   const made = [];
   const deps = {
     env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim, computerDeps, log,
-    mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
+    mountControl: { baseUrl: control.baseUrl, fetch },
     makeArchilDisk: (options) => (disks += 1, made.push(options), disk),
   };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log, tracing });
@@ -102,7 +114,8 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
   }, "the run rests");
   assert.equal(row.state, "ended", lines.slice(-30).join("\n"));
-  assert.equal(early, true, "the run's disk was read at Archil before the claim's tracing was read, not at its inputs after it");
+  assert.equal(early, true, "the runner started the disk read before tracing completed");
+  assert.equal(overlapped, true, "the runner reached its viewer while the disk read was still pending");
   assert.equal(control.requests.filter(diskRead).length, 1, `the run's disk read at Archil once for the claim: ${JSON.stringify(control.requests.map((one) => `${one.method} ${one.path}`))}`);
   assert.equal(disks, 1, "one disk client made for the claim");
   assert.deepEqual(control.requests.filter((one) => one.method === "POST"), [], "no mount credential minted (and no disk made) for a run with no computer");
@@ -135,31 +148,35 @@ test("a Mode 2 claim handed back before its inputs releases the early disk read"
   assert.ok(claim);
 
   const control = archilControlFetch({ region: DISK.region, strict: true, disks: [{ id: DISK.diskId, name: "agent-disk" }] });
-  const { promise: diskReady, resolve: readDisk } = Promise.withResolvers();
+  const read = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const fetch = async (input, init) => {
+    const response = await control.fetch(input, init);
+    if (new URL(input).pathname !== `/api/disks/${DISK.diskId}`) return response;
+    read.resolve();
+    return new Promise((_resolve, reject) => {
+      const cancel = () => {
+        aborted.resolve();
+        reject(init.signal.reason);
+      };
+      if (init.signal.aborted) cancel();
+      else init.signal.addEventListener("abort", cancel, { once: true });
+    });
+  };
   const deps = {
     data, store, sealKey: SEAL_KEY, env: { AGENTRUN_TELEMETRY: "0" }, routeOf,
     computerForClaim: async () => { throw new Error("the computer must not start"); },
-    mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
-    makeArchilDisk: (options) => {
-      readDisk(options);
-      return new FakeArchilDisk();
-    },
+    mountControl: { baseUrl: control.baseUrl, fetch },
+    makeArchilDisk: () => assert.fail("a claim turned away at its slot has no disk client"),
   };
-  const slots = { take: async () => { await diskReady; return undefined; } };
+  const slots = { take: async () => { await read.promise; return undefined; } };
   const loop = childLoop({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {} }, slots, {
     signal: new AbortController().signal, journal: (current) => store.journal(current), flush: async () => {},
     delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   }, undefined);
   assert.deepEqual(await loop.start(claim), { state: "interrupted", unstarted: true });
-  const diskOptions = await diskReady;
-  const released = await until(() => {
-    try {
-      diskOptions.key();
-      return false;
-    } catch (error) {
-      return error;
-    }
-  }, "the abandoned claim's Archil key released", 2_000);
-  assert.match(released.message, /released/);
+  await aborted.promise;
   assert.deepEqual(control.requests.map((request) => request.method), ["GET"]);
+  assert.equal(await runDiskKept(store, RUN), undefined, "the abandoned read wrote no run binding");
+  assert.deepEqual(await agentDiskOf(store, AGENT), { diskId: DISK.diskId }, "the agent's disk record is unchanged");
 });

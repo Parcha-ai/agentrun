@@ -36,6 +36,8 @@ export interface RunDiskOptions {
   /** The control plane of the account key's region, with the key. */
   readonly control: ArchilControlOptions;
   readonly signal?: AbortSignal;
+  /** A runner prefetching the disk waits here before creating it or changing a binding. */
+  readonly beforeDiskUse?: () => Promise<void>;
   /** How long a disk just made may read `creating` before the run is refused (default 120 s). */
   readonly availableMs?: number;
 }
@@ -60,13 +62,14 @@ export async function launchDiskProblem(control: ArchilControlOptions, diskId: s
 /** The run's disk: the launch's, checked again to be in the key's region; else the agent's, made now when it has none.
  *  Refused in words (ArchilClaimRefused) naming the disk or the region, never a key. */
 export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
-  const { launch, control, signal } = options;
+  const { launch, control, signal, beforeDiskUse } = options;
   const region = control.region;
   if (launch?.kind === "launch") {
     const problem = await launchDiskProblem(control, launch.diskId, signal ? { signal } : {}).catch((error: unknown) => {
       throw new ArchilClaimRefused(`This run's Archil disk ${launch.diskId} could not be read: ${(error as Error).message}`, { cause: error });
     });
     if (problem !== undefined) throw new ArchilClaimRefused(problem);
+    if (beforeDiskUse) await beforeDiskUse();
     // A disk that is an agent's own is no workspace's launch disk, as at the launch (server.ts launchDiskOf binds only a
     // disk no agent owns): the scope check there stands, and this claim binds nothing. Any other must be held by the
     // run's workspace (its own, else its agent's; its agent's before its row is written): one another workspace holds
@@ -85,6 +88,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
   const ready = async (diskId: string, pending: boolean): Promise<ArchilDiskInfo> => {
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...(signal ? { signal } : {}) });
     if (!pending) return disk;
+    if (beforeDiskUse) await beforeDiskUse();
     const now = await agentDiskOf(options.store, options.agentId);
     if (now?.diskId === diskId && !now.removing) await storeAgentDisk(options.store, options.agentId, { diskId });
     return disk;
@@ -115,9 +119,11 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
   if (bound !== undefined) {
     if (stored?.diskId !== bound || stored.removing) throw new ArchilClaimRefused(`This run's Archil disk ${bound} was its agent's, and it ${stored?.diskId === bound ? "is being" : "has been"} removed: start a new run, and it gets the agent's new disk.`);
     await readyReused(bound, stored.pending === true);
+    if (beforeDiskUse) await beforeDiskUse();
     return { diskId: bound, kind: "agent" };
   }
   const keep = async (diskId: string): Promise<RunDisk> => {
+    if (beforeDiskUse) await beforeDiskUse();
     if (options.runId !== undefined) await keepRunDisk(options.store, options.runId, diskId);
     return { diskId, kind: "agent" };
   };
@@ -126,6 +132,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
     await readyReused(stored.diskId, stored.pending === true);
     return keep(stored.diskId);
   }
+  if (beforeDiskUse) await beforeDiskUse();
   const name = diskNameOf(await serverIdOf(options.store), options.agentId);
   let id: string;
   try {

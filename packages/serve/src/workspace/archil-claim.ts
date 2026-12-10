@@ -56,6 +56,8 @@ export interface ArchilClaimOptions {
   readonly sealKey: Buffer | undefined;
   /** The claim's signal: aborted when the claim is lost or the runner stops. */
   readonly signal: AbortSignal;
+  /** A prefetch may read the disk before the runner admits its use at inputs. */
+  readonly beforeDiskUse?: () => Promise<void>;
   /** Asked at the signal's abort: whether the claim's computer may be left running for its runner's next claim of the run
    *  (a computer a leave keeps, and the runner's word that it lost the claim while it goes on: LoopDeps.claimLost). Then
    *  the credential is not removed at the abort: that computer's mount carries it, and the next claim takes it on when it
@@ -177,7 +179,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   const control = { region: settings.region, key: () => apiKey, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
   let chosen: RunDisk;
   try {
-    chosen = await runDiskOf({ store: options.run.store, agentId: options.run.agentId, ...(options.mount ? { runId: options.mount.runId } : {}), ...(options.run.launch ? { launch: options.run.launch } : {}), control, signal: options.signal });
+    chosen = await runDiskOf({ store: options.run.store, agentId: options.run.agentId, ...(options.mount ? { runId: options.mount.runId } : {}), ...(options.run.launch ? { launch: options.run.launch } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
   } catch (error) {
     held.clear();
     throw error;
