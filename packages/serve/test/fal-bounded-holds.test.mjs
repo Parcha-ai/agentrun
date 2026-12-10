@@ -3,6 +3,7 @@
 // 1,000 tokens of output video) are held at their bound and, reporting no usage, booked at it; Nano Banana 3 reports
 // usage.cost in its output and is booked at it. get_pricing is faked; no live fal call.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const load = () => import("../dist/fal-price.js");
@@ -21,14 +22,14 @@ const S20 = "bytedance/seedance-2.0";
 const S25 = "bytedance/seedance-2.5";
 const held = [
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "5" }, 0.0112, seedance(720, 5, 0.0112)],
-  // "auto", or no duration, is held at the longest its OpenAPI allows: 15 s on 2.0, 30 s on 2.5.
-  [`${S20}/fast/image-to-video`, { prompt: "a fox", image_url: "https://v3.fal.media/files/a.png" }, 0.0112, seedance(720, 15, 0.0112)],
-  [`${S20}/mini/text-to-video`, { prompt: "a fox", duration: "auto", resolution: "480p" }, 0.0112, seedance(480, 15, 0.0112)],
+  // The resolution the job names, or 720p, its default; the duration it names, up to 15 s on 2.0 and 30 s on 2.5.
+  [`${S20}/fast/image-to-video`, { prompt: "a fox", image_url: "https://v3.fal.media/files/a.png", duration: "15" }, 0.0112, seedance(720, 15, 0.0112)],
+  [`${S20}/mini/text-to-video`, { prompt: "a fox", duration: "6", resolution: "480p" }, 0.0112, seedance(480, 6, 0.0112)],
   [`${S20}/mini/reference-to-video`, { prompt: "a fox", image_urls: ["https://v3.fal.media/files/a.png"], duration: 8 }, 0.007, seedance(720, 8, 0.007)],
   // The US endpoints' rate is by resolution: $0.0154 per 1,000 tokens at 1080p, $0.008 at 4k.
   [`${S20}/us/text-to-video`, { prompt: "a fox", duration: "10", resolution: "1080p" }, 0.014, seedance(1080, 10, 0.0154)],
   [`${S20}/us/reference-to-video`, { prompt: "a fox", duration: "15", resolution: "4k" }, 0.014, seedance(2160, 15, 0.008)],
-  [`${S25}/flash/text-to-video`, { prompt: "a fox" }, 0.014, seedance(720, 30, 0.014)],
+  [`${S25}/flash/text-to-video`, { prompt: "a fox", duration: 30 }, 0.014, seedance(720, 30, 0.014)],
   [`${S25}/us/image-to-video`, { image_url: "https://v3.fal.media/files/a.png", duration: "12", resolution: "1080p" }, 0.0214, seedance(1080, 12, 0.0234)],
   [`${S25}/us/text-to-video`, { prompt: "a fox", duration: "4", draft: false }, 0.0214, seedance(720, 4, 0.0214)],
 ];
@@ -58,10 +59,13 @@ test("a Seedance job is held at the model page's rate when get_pricing states le
 
 const refused = [
   [`${S20}/fast/reference-to-video`, { prompt: "a fox", video_urls: ["https://v3.fal.media/files/v.mp4"] }, /video_urls/],
-  [`${S25}/us/text-to-video`, { prompt: "a fox", draft: true }, /draft true/],
+  [`${S25}/us/text-to-video`, { prompt: "a fox", duration: "5", draft: true }, /draft true/],
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "3" }, /duration "3"/],
+  // "auto", the default, leaves the length to the model: known only after the job.
+  [`${S20}/fast/text-to-video`, { prompt: "a fox" }, /"auto", its default/],
+  [`${S25}/us/text-to-video`, { prompt: "a fox", duration: "auto", resolution: "720p" }, /"auto", its default/],
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "16" }, /from 4 to 15/],
-  [`${S20}/fast/text-to-video`, { prompt: "a fox", resolution: "1080p" }, /resolution "1080p"/],
+  [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "5", resolution: "1080p" }, /resolution "1080p"/],
   // draft/complete completes a draft of a length its input does not name.
   [`${S25}/us/draft/complete`, { draft_id: "d1" }, /can't count|not decided|no rule/],
 ];
@@ -83,51 +87,77 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  assert.equal(bounded.length, 82);
-  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units"]));
+  assert.equal(bounded.length, 131);
+  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
-  assert.equal(decidedRates().bounded.length, 82);
+  assert.equal(decidedRates().bounded.length, 131);
 });
 
-// fal's "units" ($1 each): each job held at the most its input lets it cost, at the highest tier of every other
-// setting its model page prices. None of these reports a cost, so each books its hold.
+// The models priced from a rate table (fal-rate-tables.ts): each setting at the value the job names, else its OpenAPI
+// default, else (none stated) its dearest; times its count or length; plus what it bills for its inputs. The expected
+// figures were worked out apart from this code, from each model's page: for a job naming only its required fields (null:
+// refused, its price is left to what the job makes) and for the dearest job it allows. None reports a cost, so each job
+// is booked at its hold.
 const UNITS = { unit: "units", unitPrice: 1 };
 const usd = (n) => Math.round(n * 1e6) / 1e6;
 const A = "https://v3.fal.media/files/a.png";
+const expected = JSON.parse(readFileSync(new URL("./fixtures/fal-rate-expect.json", import.meta.url), "utf8"));
+
+test("every rate-table model is held at its expected price for a typical and for its dearest job", async () => {
+  const { falQuote, decidedRates } = await load();
+  const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
+  assert.equal(expected.length, RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 15 + RATE_TABLES.length);
+  const wrong = [];
+  for (const row of expected) {
+    const table = RATE_TABLES.find((one) => one.id === row.id);
+    const price = { unit: table.unit, unitPrice: table.base };
+    for (const [which, input, want] of [["typical", row.typical, row.typical_usd], ["worst", row.worst, row.worst_usd]]) {
+      const quote = await falQuote(row.id, input, price);
+      const got = "usd" in quote ? quote.usd : null;
+      if (want === null ? got !== null : got === null || Math.abs(got - want) > 1e-6) wrong.push(`${row.id} ${which}: ${got} (${quote.words ?? quote.unpriceable}), want ${want}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test("a typical job is held at no more than 1.5x fal's list price for it", async () => {
+  const over = expected.filter((row) => row.typical_usd !== null && row.fal_list_usd && row.typical_usd > 1.5 * row.fal_list_usd).map((row) => row.id);
+  assert.deepEqual(over, []);
+});
+
 const unitsHeld = [
-  ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox" }, 0.075],
-  ["alibaba/qwen-image-3/edit", { prompt: "a fox", image_urls: [A], num_images: 3 }, 0.225],
-  ["bytedance/seedream/v5.5/edit", { prompt: "a fox", image_urls: [A, A], num_images: 2 }, 2 * (0.1185 + 2 * 0.012)],
-  ["bytedance/seedream/v5/pro/us/edit", { prompt: "a fox", image_urls: [A, A, A] }, 0.135 + 2 * 0.0045],
-  ["bytedance/seedream/v5.5/layerize", { image_url: A }, 30 * 0.0405 + 0.012],
-  ["kling/v4/image-to-image", { prompt: "a fox", image_urls: [A, A], elements: [{ frontal_image_url: A }], result_type: "series" }, 4 * 0.157 + 3 * 0.003],
-  ["kling/v4/text-to-image", { prompt: "a fox", result_type: "series", series_amount: "auto" }, 10 * 0.157],
-  ["kling/v4/long-image", { prompt: "a fox", subject_image_url: A }, 0.865],
-  ["alibaba/happy-horse/image-to-video", { prompt: "a fox", image_url: A }, 1.4],
-  ["fal-ai/vidu/q4/reference-to-video", { prompt: "a fox", duration: 16 }, 6.24],
-  ["lightricks/ltx-2.5/text-to-video/fast", { prompt: "a fox" }, 6],
-  ["lightricks/ltx-2.5/image-to-video/pro", { prompt: "a fox", image_url: A, duration: 8 }, 1.36],
-  ["xai/grok-imagine-video/v1.5/lite/image-to-video", { prompt: "a fox", image_url: A, keyframes: [{}, {}], duration: 10 }, 1.4 + 3 * 0.01],
-  ["fal-ai/motion-to-code/glsl", { prompt: "a fox", duration: 2 }, 1.5],
-  ["fal-ai/motion-to-code/gsap", { prompt: "a fox", duration: 6.5 }, 2.1],
-  ["fal-ai/minimax/hailuo-2.3/standard/text-to-video", { prompt: "a fox" }, 0.28],
+  ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox", image_size: "square_hd", num_images: 3 }, 0.12],
+  ["xai/grok-imagine-image/v2.0/edit", { prompt: "a fox", image_urls: [A, A], num_images: 2 }, null],
+  ["fal-ai/vidu/q4/reference-to-video", { prompt: "a fox", duration: 16 }, null],
   ["fal-ai/minimax/hailuo-2.3/standard/image-to-video", { prompt: "a fox", image_url: A, duration: "10" }, 0.56],
-  ["fal-ai/pixverse/v5.5/image-to-video", { prompt: "a fox", image_url: A, duration: "8" }, 1.067 + 0.178],
-  ["fal-ai/pixverse/v5.6/transition", { prompt: "a fox" }, 0.333 + 0.2],
-  ["mureka/v9.5/generate/song", { prompt: "a song" }, 0.5],
-  ["fal-ai/sam-3/image", { image_url: A }, 0.005],
+  ["fal-ai/motion-to-code/glsl", { prompt: "a fox", duration: 2 }, 1.5],
+  // Priced by whether the job gives a field at all: a song from its own lyrics, a high SVG with no reference image, and
+  // style references, billed once per image however many there are.
+  ["mureka/v9/generate/song", { lyrics: "la la la" }, 0.045],
+  ["mureka/v9/generate/song", { prompt: "a fox", lyrics: "" }, 0.3],
+  ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2 }, 0.4],
+  ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2, image_urls: [A] }, 0.64],
+  ["krea/v2/medium/text-to-image", { prompt: "a fox", image_style_references: [A, A, A] }, 0.035],
 ];
-for (const [endpoint, input, expected] of unitsHeld) {
-  test(`${endpoint} ${JSON.stringify(input)} is held at $${usd(expected)} and booked at it`, async () => {
+for (const [endpoint, input, want] of unitsHeld) {
+  test(`${endpoint} ${JSON.stringify(input)} is held at the settings it names and booked at that hold`, async () => {
     const { falQuote, falMeter } = await load();
     const quote = await falQuote(endpoint, input, UNITS);
     assert.ok("usd" in quote, JSON.stringify(quote));
-    assert.equal(quote.usd, usd(expected), quote.words);
+    if (want !== null) assert.equal(quote.usd, usd(want), quote.words);
     const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(1, "units"), signal);
-    assert.equal(metered.chargeOf(text({ request_id: "00000000-0000-4000-8000-0000000000b3", status: "completed", result: { video: { url: A } } })), usd(expected), "booked at its hold");
+    assert.equal(metered.chargeOf(text({ request_id: "00000000-0000-4000-8000-0000000000b3", status: "completed", result: { video: { url: A } } })), quote.usd, "booked at its hold");
   });
 }
+
+test("a job is held at the resolution it names, not the dearest one", async () => {
+  const { falQuote } = await load();
+  const at = async (resolution) => (await falQuote("fal-ai/vidu/q4/image-to-video", { prompt: "a fox", image_url: A, duration: 5, resolution }, UNITS)).usd;
+  const [low, high] = [await at("540p"), await at("4K")];
+  assert.ok(low < high, `540p ${low}, 4K ${high}`);
+});
 
 const unitsRefused = [
   ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox", num_images: 7 }, /num_images 7/],

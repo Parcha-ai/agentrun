@@ -28,6 +28,7 @@ import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules 
 import { voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
+import { RATE_TABLES } from "./fal-rate-tables.js";
 import { isGatewayPath } from "./mcp-probe.js";
 
 /** The host of fal's hosted MCP server (its key endpoint /mcp and its sign-in endpoint /mcp-relay). */
@@ -747,9 +748,10 @@ type Bound = { unit: string; base: number; of: (input: Record<string, unknown>) 
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
 /** Seedance 2.0 and 2.5 (fal's model pages and OpenAPI, read 2026-12-10): billed per 1,000 tokens, "(height of output
  *  video * width of output video * duration * 24) / 1024", at the rate its page states for each resolution (`rates`).
- *  fal reports no usage after the job, so a job is held and booked at its bound: its duration as named, or the longest
- *  its OpenAPI allows (`longest`) for "auto"; and a frame no larger than its resolution's short side squared times 21/9
- *  (the widest aspect ratio it names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
+ *  fal reports no usage after the job, so a job is held and booked at its bound: its resolution as named (or its
+ *  default, 720p), its duration as named (4 s to `longest`; "auto", its default, leaves the length to the model and is
+ *  refused), and a frame no larger than its resolution's short side squared times 21/9 (the widest aspect ratio it
+ *  names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
  *  (fal bills each input video's length too, which is not read here) or with draft set (its rate is not decided here). */
 function seedance(rates: Readonly<Record<string, number>>, longest: number): Bound {
   const resolutions = Object.keys(rates);
@@ -762,87 +764,23 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const resolution = settingOf(input, "resolution", resolutions, "720p");
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
+      // "auto", its default, leaves the length to the model: what fal bills is known only after the job.
+      if (asked === "auto") return { why: `leaves its duration to the model ("auto", its default), so the length fal bills is known only after the job: it is priced only with a duration named, a whole number of seconds from 4 to ${longest}` };
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
-      if (asked !== "auto" && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${JSON.stringify(asked)}, not "auto" or a whole number of seconds from 4 to ${longest}` };
-      const seconds = asked === "auto" ? longest : (named as number);
+      if (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest) return { why: `asks for duration ${JSON.stringify(asked)}, not a whole number of seconds from 4 to ${longest}` };
+      const seconds = named as number;
       const side = SEEDANCE_SIDE[resolution.value as string]!;
       const pixels = Math.ceil((side * side * 21) / 9);
       const tokens = Math.ceil((pixels * seconds * 24) / 1024);
-      const length = asked === "auto" ? `duration "auto", held at the longest, ${seconds} s` : `duration ${seconds} s`;
-      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${length}` };
+      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, duration ${seconds} s` };
     },
   };
 }
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
-/** fal's "units" are $1 each: a job's bound is the most USD it can cost, in words, or why it has none. */
+/** A bound's most USD, in words, or why it has none. */
 type Dollars = { usd: number; words: string } | { why: string };
-/** A "units" endpoint held at `of`, its most USD (BOUNDED). */
-const dollars = (of: (input: Record<string, unknown>) => Dollars): Bound => ({
-  unit: TOKEN_UNIT,
-  base: 1,
-  of: (input) => {
-    const held = of(input);
-    return "why" in held ? held : { units: micro(held.usd), rate: 1, words: held.words };
-  },
-});
-/** $`usd` a job: the highest tier fal's model page states for it. */
-const perJob = (usd: number) => dollars(() => ({ usd, words: `$${usd} a job, its highest tier` }));
-/** $`each` per output, as many as `field` asks (`min` to `max`, `fallback` when left out), plus `perImage` for each
- *  input image it sends in `images` (per output when `perOutput`), and `perJob` once. */
-const perOutput = (each: number, [field, fallback, max, min = 1]: readonly [string, number, number, number?], extra: { images?: (input: Record<string, unknown>) => Counted; perImage?: number; perOutput?: boolean; perJob?: number } = {}) =>
-  dollars((input) => {
-    const count = boundedOf(input, field, min, max, fallback);
-    if ("why" in count) return count;
-    const images = extra.images ? extra.images(input) : NONE;
-    if ("why" in images) return images;
-    const imageUsd = (extra.perImage ?? 0) * images.n * (extra.perOutput ? count.n : 1);
-    const usd = each * count.n + imageUsd + (extra.perJob ?? 0);
-    return { usd, words: `$${each} each for ${count.from}${images.n && extra.perImage ? `, $${extra.perImage} for each of ${images.from}${extra.perOutput ? " per output" : ""}` : ""}${extra.perJob ? `, $${extra.perJob} a job` : ""}` };
-  });
-/** The seconds a job names in `field`, from `min` to `max`, written as a number or a string of digits, held in whole
- *  seconds (rounded up); `fallback` when left out; "auto" (or a fallback of "auto") held at `max`. */
-function secondsOf(input: Record<string, unknown>, field: string, min: number, max: number, fallback: number | "auto"): Counted {
-  const given = input[field] ?? fallback;
-  const named = typeof given === "string" && /^\d+$/.test(given) ? Number(given) : given;
-  if (given === "auto") return { n: max, from: `${field} "auto", held at the longest, ${max} s` };
-  if (typeof named !== "number" || !Number.isFinite(named) || named < min || named > max) return { why: `its ${field} ${JSON.stringify(input[field])} is not "auto" or a number of seconds from ${min} to ${max}` };
-  return { n: Math.ceil(named), from: `${field} ${named} s${input[field] === undefined || input[field] === null ? ", its default" : ""}` };
-}
-/** $`each` per second of the length a job names (secondsOf), billed for at least `least` seconds, plus `perImage` for
- *  each input image `images` counts. */
-const perSecond = (each: number, [field, fallback, max, min]: readonly [string, number | "auto", number, number], extra: { images?: (input: Record<string, unknown>) => Counted; perImage?: number; least?: number; refuse?: string } = {}) =>
-  dollars((input) => {
-    if (extra.refuse && input[extra.refuse] !== undefined && input[extra.refuse] !== null && input[extra.refuse] !== "") return { why: `names ${extra.refuse}: fal bills that media's length then, which is not read here` };
-    const seconds = secondsOf(input, field, min, max, fallback);
-    if ("why" in seconds) return seconds;
-    const images = extra.images ? extra.images(input) : NONE;
-    if ("why" in images) return images;
-    const billed = Math.max(seconds.n, extra.least ?? 0);
-    return { usd: each * billed + (extra.perImage ?? 0) * images.n, words: `$${each} a second for ${seconds.from}${billed > seconds.n ? `, billed at least ${billed} s` : ""}${images.n && extra.perImage ? `, $${extra.perImage} for each of ${images.from}` : ""}` };
-  });
-/** A price for each length `field` names (`prices`, `fallback` when left out), at its highest resolution, plus `plus`
- *  for the paid switches its page names, held on. */
-const byLength = (field: string, prices: Readonly<Record<string, number>>, fallback: string, plus = 0) =>
-  dollars((input) => {
-    const given = input[field] ?? fallback;
-    const key = typeof given === "number" ? String(given) : given;
-    if (typeof key !== "string" || !Object.hasOwn(prices, key)) return { why: `its ${field} ${JSON.stringify(input[field])} is not one of ${Object.keys(prices).map((one) => JSON.stringify(one)).join(", ")}` };
-    return { usd: prices[key]! + plus, words: `$${prices[key]} for ${field} ${JSON.stringify(key)} at its highest resolution${plus ? `, $${plus} for its paid switches` : ""}` };
-  });
-/** Kling v4's images: series_amount of them for result_type "series" (4 when left out, 10 for "auto"), else num_images;
- *  each reference image and element billed. */
-const klingV4 = (each: number, perImage = 0) =>
-  dollars((input) => {
-    const series = input.result_type === "series";
-    const count = series && input.series_amount === "auto" ? { n: 10, from: 'series_amount "auto", held at 10' } : series ? boundedOf(input, "series_amount", 2, 10, 4) : boundedOf(input, "num_images", 1, 9, 1);
-    if ("why" in count) return count;
-    const references = itemsIn(["image_urls", "elements"])(input);
-    if ("why" in references) return references;
-    const refs = references.n;
-    return { usd: each * count.n + perImage * refs, words: `$${each} each for ${count.from}${perImage && refs ? `, $${perImage} for each of ${plural(refs, "reference")}` : ""}` };
-  });
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
 const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
   let n = 0;
@@ -855,68 +793,109 @@ const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (
   for (const field of singles) if (typeof input[field] === "string" && input[field] !== "") n += 1;
   return n ? { n, from: plural(n, "input") } : NONE;
 };
-const SEEDREAM_EDIT = imagesIn(["image_urls"], []);
-/** Seedream v5 pro's edit bills each input image past the first. */
-const pastFirst = (input: Record<string, unknown>): Counted => {
-  const images = SEEDREAM_EDIT(input);
-  return "why" in images || images.n < 2 ? images : { n: images.n - 1, from: `${plural(images.n - 1, "input image")} past the first` };
+/** One priced setting of a rate table: the input `field`, the `values` its model page names a rate for, its OpenAPI
+ *  `default`, and `default_unknown` when none is stated (a job that leaves it out is held at its dearest value).
+ *  `present`: priced by whether the job gives the field at all (true or false), not by its value. */
+type RateSetting = { field: string; default: unknown; values: readonly unknown[]; default_unknown: boolean; present?: boolean };
+/** A model's rates from its fal model page and OpenAPI (fal-rate-tables.ts): `rates` in USD per `per` (a job, an output,
+ *  a second), keyed by each setting's value as JSON writes it, joined with "|" in `settings` order, and the length last
+ *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names; `extras`, what it adds for each
+ *  input it bills (`per_output`: for each output too; `skip_first`: the first is free); `fixed_usd`, what it adds once;
+ *  `refuse_when`, the inputs that leave its price to what the job makes, each refused. `base` is fal's price of one
+ *  `unit`, as its pricing API states it. */
+export type RateTable = {
+  id: string;
+  unit: string;
+  base: number;
+  settings: readonly RateSetting[];
+  rates: Readonly<Record<string, number>>;
+  per: "job" | "output" | "second";
+  count: { field: string; default: number | null; min: number; max: number } | null;
+  seconds: { field: string; default: number | string | null; min: number; max: number; least: number | null; string: boolean } | null;
+  per_length: { field: string; default: unknown } | null;
+  extras: readonly { what: string; lists: readonly string[]; singles: readonly string[]; usd: number; per_output: boolean; skip_first: boolean }[];
+  fixed_usd: number;
+  refuse_when: readonly { field: string; values?: readonly unknown[]; or_absent?: boolean; present?: boolean; why: string }[];
+  quote: string;
 };
-const PIXVERSE_55 = { "5": 0.533, "8": 1.067, "10": 0.587 };
-const PIXVERSE_56 = { "5": 0.333, "8": 0.667, "10": 0.44 };
-/** The models fal bills in "units" ($1 each), each held at the most its input lets it cost: its count, its length and
- *  the input images it bills, at the highest tier of every other setting its model page prices (each page and fal
- *  OpenAPI read 2026-12-10). None reports a cost in its output, so each job is booked at its hold. */
-const UNITS_BOUNDED: readonly (readonly [string, Bound])[] = [
-  // One price a job, at its highest tier.
-  ...([
-    ["bria/upscale/image/exact", 0.24], ["fal-ai/kandinsky6-pro/image-to-video", 1.98], ["fal-ai/kandinsky6-pro/text-to-video", 1.91],
-    ["fal-ai/minimax/hailuo-2.3/pro/image-to-video", 0.49], ["fal-ai/minimax/hailuo-2.3/pro/text-to-video", 0.49], ["fal-ai/minimax/voice-clone", 1.8],
-    ["fal-ai/sam-3-1/image", 0.01], ["fal-ai/sam-3-1/image-rle", 0.01], ["fal-ai/sam-3/image", 0.005], ["fal-ai/sam-3/image-rle", 0.005],
-    ["fal-ai/void-video-inpainting", 0.15], ["ideogram/vector/image-to-vector", 0.1],
-    ["krea/v2/large/text-to-image", 0.065], ["krea/v2/medium/text-to-image", 0.035], ["krea/v2/medium/turbo/text-to-image", 0.0175],
-    ["mureka/api/song/stem", 0.7], ["mureka/v8/generate/instrumental", 0.045], ["mureka/v8/generate/song", 0.3], ["mureka/v8/song/remix", 0.2],
-    ["mureka/v9.5/generate/instrumental", 0.15], ["mureka/v9.5/generate/song", 0.5], ["mureka/v9.5/song/remix", 0.5],
-    ["mureka/v9/generate/instrumental", 0.045], ["mureka/v9/generate/song", 0.3],
-  ] as const).map(([endpoint, usd]) => [endpoint, perJob(usd)] as const),
-  ["kling/v4/long-image", dollars((input) => {
-    const references = imagesIn(["image_urls"], ["subject_image_url", "style_image_url"])(input);
-    if ("why" in references) return references;
-    return { usd: 0.862 + 0.003 * references.n, words: `$0.862 a job at its highest tier${references.n ? `, $0.003 for each of ${references.from}` : ""}` };
-  })],
-  // Per output, as many as the job asks.
-  ["alibaba/qwen-image-3/edit", perOutput(0.075, ["num_images", 1, 6])],
-  ["alibaba/qwen-image-3/text-to-image", perOutput(0.075, ["num_images", 1, 6])],
-  ["bytedance/seedream/v5.5/edit", perOutput(0.1185, ["num_images", 1, 6], { images: SEEDREAM_EDIT, perImage: 0.012, perOutput: true })],
-  ["bytedance/seedream/v5.5/layerize", perOutput(0.0405, ["max_images", 30, 100, 2], { perJob: 0.012 })],
-  ["bytedance/seedream/v5.5/text-to-image", perOutput(0.1185, ["num_images", 1, 6])],
-  ...["bytedance/seedream/v5/pro/edit", "bytedance/seedream/v5/pro/us/edit"].map((endpoint) => [endpoint, perOutput(0.135, ["num_images", 1, 6], { images: pastFirst, perImage: 0.0045, perOutput: true })] as const),
-  ...["bytedance/seedream/v5/pro/text-to-image", "bytedance/seedream/v5/pro/us/text-to-image"].map((endpoint) => [endpoint, perOutput(0.135, ["num_images", 1, 6])] as const),
-  ...["fal-ai/phota", "fal-ai/phota/edit"].map((endpoint) => [endpoint, perOutput(0.18, ["num_images", 1, 4])] as const),
-  ["ideogram/vector/text-to-vector", perOutput(0.32, ["num_images", 1, 8])],
-  ["kling/v4/image-to-image", klingV4(0.157, 0.003)],
-  ["kling/v4/text-to-image", klingV4(0.157)],
-  ...["speridlabs/iris-z", "speridlabs/iris-z/small"].map((endpoint) => [endpoint, perOutput(0.01, ["ensemble_size", 1, 10])] as const),
-  ["xai/grok-imagine-image/quality/edit", perOutput(0.07, ["num_images", 1, 4], { images: imagesIn(["image_urls"], []), perImage: 0.01 })],
-  ["xai/grok-imagine-image/quality/text-to-image", perOutput(0.07, ["num_images", 1, 4])],
-  ["xai/grok-imagine-image/v2.0/edit", perOutput(0.08, ["num_images", 1, 10], { images: imagesIn(["image_urls"], []), perImage: 0.01 })],
-  ["xai/grok-imagine-image/v2.0/text-to-image", perOutput(0.08, ["num_images", 1, 10])],
-  // Per second of the length the job names.
-  ["alibaba/happy-horse/image-to-video", perSecond(0.28, ["duration", 5, 15, 3])],
-  ...["fal-ai/vidu/q4/image-to-video", "fal-ai/vidu/q4/reference-to-video"].map((endpoint) => [endpoint, perSecond(0.39, ["duration", 5, 16, 3])] as const),
-  ...["lightricks/ltx-2.5/image-to-video/fast", "lightricks/ltx-2.5/text-to-video/fast"].map((endpoint) => [endpoint, perSecond(0.3, ["duration", "auto", 20, 6])] as const),
-  ...["lightricks/ltx-2.5/image-to-video/pro", "lightricks/ltx-2.5/text-to-video/pro"].map((endpoint) => [endpoint, perSecond(0.17, ["duration", "auto", 10, 6])] as const),
-  ["wan/v2.6/reference-to-video/flash", perSecond(0.15, ["duration", 5, 10, 5])],
-  ["xai/grok-imagine-video/v1.5/lite/image-to-video", perSecond(0.14, ["duration", 6, 15, 1], { images: itemsIn(["keyframes"], ["image_url", "end_image_url"]), perImage: 0.01 })],
-  ["xai/grok-imagine-video/v1.5/lite/text-to-video", perSecond(0.14, ["duration", 6, 15, 1])],
-  ...["fal-ai/motion-to-code/glsl", "fal-ai/motion-to-code/gsap"].map((endpoint) => [endpoint, perSecond(0.3, ["duration", 6, 15, 1], { least: 5, refuse: "video_url" })] as const),
-  // A price for each length, at the highest resolution and with the paid switches on.
-  ["fal-ai/minimax/hailuo-2.3-fast/standard/image-to-video", byLength("duration", { "6": 0.19, "10": 0.32 }, "6")],
-  ...["fal-ai/minimax/hailuo-2.3/standard/image-to-video", "fal-ai/minimax/hailuo-2.3/standard/text-to-video"].map((endpoint) => [endpoint, byLength("duration", { "6": 0.28, "10": 0.56 }, "6")] as const),
-  ["fal-ai/pixverse/v5.5/effects", byLength("duration", PIXVERSE_55, "5")],
-  ...["fal-ai/pixverse/v5.5/image-to-video", "fal-ai/pixverse/v5.5/text-to-video"].map((endpoint) => [endpoint, byLength("duration", PIXVERSE_55, "5", 0.178)] as const),
-  ["fal-ai/pixverse/v5.5/transition", byLength("duration", PIXVERSE_55, "5", 0.044)],
-  ...["fal-ai/pixverse/v5.6/image-to-video", "fal-ai/pixverse/v5.6/text-to-video", "fal-ai/pixverse/v5.6/transition"].map((endpoint) => [endpoint, byLength("duration", PIXVERSE_56, "5", 0.2)] as const),
-];
+const jsonOf = (value: unknown): string => JSON.stringify(value);
+const named = (value: unknown): boolean => value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0);
+/** A job of `table` held at the rate of the settings it names, each it leaves out at its OpenAPI default (or, with none
+ *  stated, at its dearest value), times its count or its length in whole seconds, plus its extras and fixed charge; or
+ *  why it can't be held: a setting its page names no rate for, a count or length out of range, or an input that leaves
+ *  the price to what the job makes (refuse_when). */
+function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+  for (const rule of table.refuse_when) {
+    const value = input[rule.field];
+    const hit = rule.present ? named(value) : value === undefined || value === null ? rule.or_absent === true : (rule.values ?? []).some((one) => jsonOf(one) === jsonOf(value));
+    if (hit) return { why: `${value === undefined || value === null ? `leaves out ${rule.field}` : `names ${rule.field} ${jsonOf(value)}`}, and ${rule.why}` };
+  }
+  const words: string[] = [];
+  let keys: string[][] = [[]];
+  for (const setting of table.settings) {
+    const value = setting.present ? named(input[setting.field]) : input[setting.field];
+    const listed = (one: unknown) => setting.values.some((each) => jsonOf(each) === jsonOf(one));
+    let options: string[];
+    if (value !== undefined && (value !== null || listed(null))) {
+      if (!listed(value)) return { why: `names ${setting.field} ${jsonOf(value)}, which fal's model page names no rate for` };
+      options = [jsonOf(value)];
+      words.push(setting.present ? `${setting.field} ${value ? "given" : "not given"}` : `${setting.field} ${jsonOf(value)}`);
+    } else if (!setting.default_unknown) {
+      options = [jsonOf(setting.default)];
+      words.push(`${setting.field} ${jsonOf(setting.default)}, its default`);
+    } else {
+      options = setting.values.map(jsonOf);
+      words.push(`${setting.field} left out, with no default stated: held at its dearest`);
+    }
+    keys = keys.flatMap((key) => options.map((option) => [...key, option]));
+  }
+  if (table.per_length) {
+    const length = input[table.per_length.field] ?? table.per_length.default;
+    if (length === undefined || length === null) return { why: `leaves out ${table.per_length.field}, and its OpenAPI states no default` };
+    keys = keys.map((key) => [...key, jsonOf(length)]);
+    words.push(`${table.per_length.field} ${jsonOf(length)}${input[table.per_length.field] === undefined ? ", its default" : ""}`);
+  }
+  const rates = keys.map((key) => table.rates[key.join("|")]).filter((rate): rate is number => typeof rate === "number");
+  if (!rates.length) return { why: `names settings together (${words.join(", ")}) that fal's model page names no rate for` };
+  const rate = Math.max(...rates);
+  let count = 1;
+  if (table.count) {
+    const asked = input[table.count.field] ?? table.count.default;
+    if (!Number.isInteger(asked) || (asked as number) < table.count.min || (asked as number) > table.count.max) return { why: `names ${table.count.field} ${jsonOf(input[table.count.field])}, not a whole number from ${table.count.min} to ${table.count.max}` };
+    count = asked as number;
+    if (table.per === "output") words.push(`${table.count.field} ${count}${input[table.count.field] === undefined ? ", its default" : ""}`);
+  }
+  let times = table.per === "output" ? count : 1;
+  if (table.per === "second") {
+    const length = table.seconds!;
+    const raw = input[length.field] ?? length.default;
+    if (raw === undefined || raw === null) return { why: `leaves out ${length.field}, and its OpenAPI states no default: the length fal bills is known only after the job` };
+    const seconds = typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${jsonOf(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
+    times = Math.max(Math.ceil(seconds), length.least ?? 0);
+    words.push(`${length.field} ${seconds} s${input[length.field] === undefined ? ", its default" : ""}${times > Math.ceil(seconds) ? `, billed at least ${times} s` : ""}`);
+  }
+  let extraUsd = 0;
+  for (const extra of table.extras) {
+    const items = itemsIn(extra.lists, extra.singles)(input);
+    if ("why" in items) return items;
+    const n = Math.max(0, items.n - (extra.skip_first ? 1 : 0));
+    if (!n) continue;
+    extraUsd += extra.usd * n * (extra.per_output ? count : 1);
+    words.push(`$${extra.usd} for each of ${n} ${extra.what}${extra.per_output ? ` × ${count}` : ""}`);
+  }
+  const usd = rate * times + extraUsd + table.fixed_usd;
+  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}` };
+}
+/** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
+const tableBound = (table: RateTable): Bound => ({
+  unit: table.unit,
+  base: table.base,
+  of: (input) => {
+    const held = tableHeld(table, input);
+    return "why" in held ? held : { units: Math.ceil(Math.round((held.usd / table.base) * 1e9) / 1e3) / 1e6, rate: table.base, words: held.words };
+  },
+});
 
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
@@ -929,7 +908,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
-  ...UNITS_BOUNDED,
+  ...RATE_TABLES.map((table) => [table.id, tableBound(table)] as const),
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
