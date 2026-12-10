@@ -1165,6 +1165,16 @@ test("an agy pane on OpenRouter: a request a person stopped is booked at what Op
   assert.equal(both[1].usd, 0.0075, "the second turn at what OpenRouter stated in its answer");
 });
 
+test("an agy pane on OpenRouter: a stopped request OpenRouter says cost nothing (a GPT request stopped in its reasoning was charged $0) is booked at $0, not at its bound", { timeout: 120_000 }, async (t) => {
+  const { turns, said } = await escPane(t, { generation: () => record({ total_cost: 0, is_byok: false }) });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.equal(first.rule, "stopped");
+  assert.equal(first.usd, 0, `OpenRouter's $0 is a figure: ${JSON.stringify(first)}`);
+  assert.equal(first.bookedUsd, 0);
+  assert.ok(first.tableUsd > 0, "its bound kept beside it");
+  assert.equal(first.estimated, undefined);
+});
+
 for (const [why, generation] of [
   ["its record never comes in the wait", () => notYet()],
   ["its record states no cost", () => record({ total_cost: null })],
