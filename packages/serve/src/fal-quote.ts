@@ -43,7 +43,7 @@ export function falQuoteBody(body: Record<string, unknown>): { endpoint: string;
 
 /** The answer to a quote of `body` (falQuoteBody): the job's price by falQuote, or why it is unpriceable. `media` reads a
  *  job's input media on fal's own media where fal bills its length (none: such a job is unpriceable). */
-export async function quoteFalJob(body: Record<string, unknown>, deps: { media?: MediaReader; signal?: AbortSignal } = {}): Promise<FalQuote> {
+export async function quoteFalJob(body: Record<string, unknown>, deps: { media?: MediaReader; signal?: AbortSignal; estimate?: boolean } = {}): Promise<FalQuote> {
   const { endpoint, input, price } = falQuoteBody(body);
   return falQuote(endpoint, input, price, deps);
 }
