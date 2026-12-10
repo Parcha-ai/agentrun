@@ -38,6 +38,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endRepairKey } = await import("../dist/runner/end-repair.js");
 const { RunFinal } = await import("../dist/store/store.js");
 const { Gate, KernelFault } = await import("../dist/runner/loop.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
 after(closeOpenSessions);
 
 const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -170,8 +171,9 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
     await runner.close();
   }
   const closedEntries = afterEnd ? await inCommitOrder(server, row) : undefined;
-  const followUp = async () => {
-    await server.runs.reopen(row.id, { kind: "steer", body: { text: "Say done again." } });
+  const followUp = async (command) => {
+    if (command) await sendCommand(server, row.id, command);
+    else await server.runs.reopen(row.id, { kind: "steer", body: { text: "Say done again." } });
     return until(async () => {
       const next = await server.runs.get(row.id);
       return next.epoch > row.epoch && next.runner === null && ["ended", "failed", "stopped"].includes(next.state) ? next : undefined;
@@ -801,8 +803,103 @@ for (const [pause, cap] of [["approval", undefined], ["approval", 5], ["question
     assert.equal(admitted, false);
     const pending = bookingOf(got.entries).find((part) => part.request?.turn === 4);
     assert.deepEqual(pending?.turns, [{ turn: 4, usd: 0, unsent: true }]);
+    const { conversationId } = got.entries.find((entry) => entry.kind === "runner.request" && entry.data.turn === 4);
+    const totals = sessionSpendOf(got.entries.filter((entry) => entry.conversationId === conversationId));
+    if (cap !== undefined) assert.ok(totals.held.get(4) > 0, "the capped request had a hold to release");
+    assert.deepEqual([...totals.held.keys()].filter((turn) => !totals.answered.has(turn)), [], "the withdrawal released its hold");
+    assert.equal(got.requests.length, 3);
+    assert.equal(got.view.cost.usd, got.requests.length * REQUEST_USD);
+    assert.equal(got.view.cost.unpriced, undefined);
+    assert.ok(got.entries.some((entry) => entry.kind === "agentrun.request_ended" && entry.data.unsent), "the durable start was marked as never sent");
+
+    const parkedAsk = got.entries.find((entry) => entry.kind === "agentrun.ask")?.data.callId;
+    const command = pause === "approval" ? { kind: "approve", body: { approval: parkedAsk } }
+      : pause === "question" ? { kind: "steer", body: { text: "Say done again." } }
+      : { kind: "raise", body: { capUsd: 10 } };
+    const beforeResume = got.requests.length;
+    const ended = await got.followUp(command);
+    assert.equal(ended.state, "ended", JSON.stringify(ended.summary));
+    assert.ok(ended.epoch > got.row.epoch && got.requests.length > beforeResume, "the new claim sent normally");
+    const resumed = bookingOf(await got.entriesOf(ended)).find((part) => part.request?.turn === 4);
+    assert.deepEqual(resumed?.turns, pending?.turns, "the next claim retained the single withdrawal");
   });
 }
+
+test("approval park still books a compaction that had already reached the provider", { timeout: 45_000 }, async (t) => {
+  const answer = Promise.withResolvers();
+  t.after(answer.resolve);
+  let calls = 0;
+  const got = await endedRun(t, {
+    answer: () => answer.promise,
+    last: { call: "read_page" },
+    over: (spec) => ({
+      ...spec,
+      gate: () => (++calls === 3 ? "ask" : "allow"),
+      lifecycle: { ...spec.lifecycle, beforeRelease: [...(spec.lifecycle?.beforeRelease ?? []), answer.resolve] },
+    }),
+  });
+  assert.equal(got.row.state, "parked");
+  assert.deepEqual(got.summaries, [1]);
+  const sent = bookingOf(got.entries).find((part) => part.request?.turn === 4);
+  assert.equal(sent?.turns.length, 1);
+  assert.equal(sent.turns[0].usd, REQUEST_USD);
+  assert.equal(sent.turns[0].unsent, undefined);
+});
+
+test("an approval park refuses a new request before recording it", { timeout: 45_000 }, async (t) => {
+  let port;
+  let calls = 0;
+  atFirstPark(t, async () => {
+    await assert.rejects(port.beforeRequest({ model: MODEL, side: true, inputTokensMax: 100, outputTokensAsked: 1024 }), /the run parked/);
+  });
+  const got = await endedRun(t, {
+    cap: 5, compact: false, waitForCompaction: false, answer: never, last: { call: "read_page" },
+    over: (spec) => ({
+      ...spec,
+      gate: () => (++calls === 3 ? "ask" : "allow"),
+      adapter: {
+        ...spec.adapter,
+        open(session, io) {
+          port = io.models;
+          return spec.adapter.open(session, io);
+        },
+      },
+    }),
+  });
+  assert.equal(got.row.state, "parked");
+  assert.equal(got.requests.length, 3);
+  assert.equal(bookingOf(got.entries).length, 3, "the refused request has no row or hold");
+});
+
+test("approval park withdraws a recorded request past the admission wait", { timeout: 45_000 }, async (t) => {
+  const flush = delayCompactionFlush(t, () => {});
+  let calls = 0;
+  const got = await endedRun(t, {
+    cap: 5, storeOf: flush.storeOf, answer: () => Promise.resolve(), waitForCompaction: false, last: { call: "read_page" },
+    beforeLast: () => withinAdmissionTest(flush.flushing),
+    over: (spec) => ({
+      ...spec,
+      bookingWriteMs: 300,
+      gate: () => (++calls === 3 ? "ask" : "allow"),
+    }),
+  }).finally(flush.release);
+  assert.equal(got.row.state, "parked", JSON.stringify(got.row.summary));
+  assert.ok(got.warned.some((line) => /model request admission.*booking bound/.test(line)), "the park exhausted its admission wait");
+  assert.equal(got.summaries.length, 0);
+  assert.equal(got.requests.length, 3);
+  assert.equal(got.view.cost.usd, 3 * REQUEST_USD);
+  const assertWithdrawal = (entries) => {
+    const part = bookingOf(entries).find((one) => one.request?.turn === 4);
+    assert.ok(part?.request.heldUsd > 0);
+    assert.deepEqual(part.turns, [{ turn: 4, usd: 0, unsent: true }]);
+  };
+  assertWithdrawal(got.entries);
+  const approval = got.entries.find((entry) => entry.kind === "agentrun.ask").data.callId;
+  const next = await got.followUp({ kind: "approve", body: { approval } });
+  assert.equal(next.state, "ended", JSON.stringify(next.summary));
+  assertWithdrawal(await got.entriesOf(next));
+  assert.equal(got.summaries.includes(1), false, "the resumed admission never sent from the parked claim");
+});
 
 test("a sibling fault before the approval park lands keeps the retry in the same claim and refuses the old admission", { timeout: 45_000 }, async (t) => {
   const held = holdRequestSpend(t, 4);
