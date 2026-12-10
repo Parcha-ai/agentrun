@@ -519,14 +519,29 @@ async function runTurn(turnId, clientId, text) {
     await say(turnId, last);
   } else if (/^search\s+/.test(trimmed)) {
     // The provider's own web search, as Codex reports one: a `webSearch` item that starts with no query yet and completes
-    // with its action, and a `web_search_call` in the rollout. Nothing runs here: the provider searched.
-    const query = trimmed.replace(/^search\s+/, '');
-    const id = `ws_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
-    notify('item/started', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query: '', action: null } });
-    write('response_item', { type: 'web_search_call', id, status: 'completed', action: { type: 'search', query } });
-    notify('item/completed', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query, action: { type: 'search', query, queries: [query] } } });
-    last = `Searched for ${query}.`;
-    await say(turnId, last);
+    // with its action, and a `web_search_call` in the rollout. Nothing runs here: the provider searched. `--before <text>`
+    // says that line first, in the same response; `--and <query>` searches again after the words that follow the first;
+    // `--silent` says nothing after the last search. Pinned Codex 0.172.0 sends these items in the provider's order
+    // (test/fixtures/codex-web-search-order.json).
+    const [, first, before, second, silent] = /^search\s+(.+?)(?:\s+--before\s+(.+?))?(?:\s+--and\s+(.+?))?(\s+--silent)?$/.exec(trimmed);
+    const search = (query) => {
+      const id = `ws_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+      notify('item/started', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query: '', action: null } });
+      write('response_item', { type: 'web_search_call', id, status: 'completed', action: { type: 'search', query } });
+      notify('item/completed', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query, action: { type: 'search', query, queries: [query] } } });
+    };
+    if (before) await say(turnId, before);
+    search(first);
+    last = before ?? '';
+    if (second) {
+      last = `Searched for ${first}.`;
+      await say(turnId, last);
+      search(second);
+    }
+    if (!silent) {
+      last = `Searched for ${second ?? first}.`;
+      await say(turnId, last);
+    }
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);
