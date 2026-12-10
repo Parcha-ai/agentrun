@@ -78,12 +78,13 @@ test("an agent that names it, or whose computer is a browser, has it already: no
   assert.ok(blockers.some((b) => b.field === "definition.tools[1]" && b.host === true && /The tool browser does not run here on pi: it needs/.test(b.message)), JSON.stringify(blockers));
 });
 
-test("a sandbox place gets the browser by an explicit grant only: no default there, and naming it is not refused", async () => {
+test("a sandbox place takes the browser by default too, by the same rule an explicit grant is held to (tools.ts placeRefusal)", async () => {
+  // The runner opens it beside the box and files its work through the run's Workspace, so a sandbox agent gets the default
+  // as a runner one does, and denies it the same way (tool_settings.browser.permission "deny").
   const { granted, leftOut } = defaultTools(BB, PLAIN, SANDBOX, {});
-  assert.deepEqual(granted, []);
-  assert.deepEqual(leftOut, [{ tool: "browser", why: "browser is on by default, and this run has none: browser is given to an agent in a sandbox place only when it names it" }]);
-  const blockers = await blockersOf(BB, { kind: "agentic", instructions: "Answer.", tools: ["browser"], place: SANDBOX }, {}, { offers: [{ id: "pi", available: true }] });
-  assert.equal(blockers.find((b) => b.field === "definition.tools[0]" && b.reason === "not_an_option"), undefined, JSON.stringify(blockers));
+  assert.deepEqual(granted, ["browser"]);
+  assert.deepEqual(leftOut, []);
+  assert.deepEqual(defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, toolSettings: { browser: { permission: "deny" } } } }, SANDBOX, {}).granted, [], "its agent's deny turns it off");
 });
 
 test("a run's tools are its definition's and its start's defaults, each once; its launch keeps both and reads them back", () => {

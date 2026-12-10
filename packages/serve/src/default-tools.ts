@@ -26,14 +26,11 @@ export type DefaultTools = { readonly granted: readonly string[]; readonly leftO
 export type DefaultOf = { readonly kind: string; readonly body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly computer?: unknown; readonly harness?: string; readonly model?: string; readonly approvals?: string } };
 
 /** Why a run of `revision` in `place` does not get `tool` by default, or undefined when it does. The same checks an
- *  explicit grant is held to (runnable.ts blockersOf), in the same order: the place (placeRefusal, the one place rule;
- *  a sandbox place gets no default, only an explicit grant),
+ *  explicit grant is held to (runnable.ts blockersOf), in the same order: the place (placeRefusal, the one place rule),
  *  the harness, then the plane on this server's keys and tool `settings` (`env` with the keys the run carries). */
 function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, capped: boolean): string | undefined {
   const placed = placeRefusal(tool, place);
   if (placed) return placed;
-  // A sandbox place takes the browser by an explicit grant only, for now: an agent in a box gets it by naming it.
-  if (place?.mode === "sandbox") return `${tool} is given to an agent in a sandbox place only when it names it`;
   const harness = revision.body.harness ?? DEFAULT_HARNESS;
   if (onAdapter(env, harness) && !adapterBinds(tool)) return `${tool} runs on pi here; on ${harness} it is not bound yet`;
   if (!(PICKABLE as readonly string[]).includes(tool)) return undefined;
