@@ -12,7 +12,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, test } from "node:test";
-import ts from "typescript";
 import { RECORDING_LIMITS, recorderMissing, startRecording } from "../dist/computer-record.js";
 import { commandOnPath } from "../dist/host-command.js";
 import { helperEnv } from "../dist/helper-env.js";
@@ -83,24 +82,6 @@ function recording({ ffmpeg, kind = "desktop", limits, folder, keep } = {}) {
   recorders.push(recorder);
   return { tv, lines, logged, folder: at, recorder };
 }
-
-test("the recorder classifies its end cause separately from the stop flag", () => {
-  const source = readFileSync(new URL("../src/computer-record.ts", import.meta.url), "utf8");
-  const ast = ts.createSourceFile("computer-record.ts", source, ts.ScriptTarget.Latest, true);
-  const recorder = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "startRecording");
-  assert.ok(recorder?.body, "the recorder owns its stop flag");
-  const locals = recorder.body.statements.filter(ts.isVariableStatement).flatMap((node) => [...node.declarationList.declarations]);
-  const finish = locals.find((node) => node.name.getText(ast) === "finish")?.initializer;
-  assert.ok(finish && ts.isArrowFunction(finish), "the recorder owns its finish function");
-  const reason = finish.parameters[0]?.type;
-  assert.ok(reason && ts.isTypeReferenceNode(reason), "finish takes a typed end cause");
-  const definition = ast.statements.find((node) => ts.isTypeAliasDeclaration(node) && node.name.text === reason.typeName.getText(ast));
-  assert.ok(definition && ts.isUnionTypeNode(definition.type), "the end cause is a union");
-  assert.ok(definition.type.types.every((member) => ts.isTypeLiteralNode(member)
-    && member.members.some((field) => field.name?.getText(ast) === "kind")), "each cause has a kind");
-  const stopped = locals.find((node) => node.name.getText(ast) === "stopped");
-  assert.equal(stopped?.initializer?.kind, ts.SyntaxKind.FalseKeyword, "the stop flag starts as a boolean");
-});
 
 test("the bounds: at most 10 frames a second, 1280 pixels on the long side, 500 MB or 2 h across a recording's files", () => {
   assert.equal(RECORDING_LIMITS.fps, 10);
@@ -286,6 +267,25 @@ test("ffmpeg's own end (a crash, a full disk) or no ffmpeg at all ends the recor
   await recorder.stop("ended");
 });
 
+test("an ffmpeg file without execute permission ends the recording with the spawn error", async () => {
+  const ffmpeg = join(scratch(), "ffmpeg");
+  writeFileSync(ffmpeg, "#!/usr/bin/env node\n", { mode: 0o600 });
+  const { tv, recorder, lines } = recording({ ffmpeg });
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().ended, "ffmpeg refused to start");
+  assert.equal(recorder.facts().ended, "ffmpeg could not start (EACCES)");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: ffmpeg could not start (EACCES)."]);
+});
+
+test("a file at the recordings folder path ends the recording with the folder error", async () => {
+  const folder = join(scratch(), "recordings");
+  writeFileSync(folder, "a file");
+  const { tv, recorder, lines } = recording({ folder });
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().ended, "the folder error");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: its folder could not be made (EEXIST)."]);
+});
+
 test("a stop during a change of format returns once the file before it is finished, and opens no next file", async () => {
   const dir = scratch();
   // Takes 300 ms to finish its file once its input ends, then leaves a mark beside it.
@@ -315,6 +315,13 @@ test("a watch that ends is opened again; one whose computer is gone ends the rec
   await until(() => recorder.facts().ended, "the end");
   assert.equal(lines.at(-1), "The recording of the desktop stopped: the computer is gone. recordings/c1.mp4 keeps what was recorded until then.");
   await recorder.stop("ended");
+});
+
+test("the recording says when its screen watch stops answering and cannot reopen", async () => {
+  const { tv, recorder, lines } = recording({ limits: { rewatches: 0 } });
+  tv.watches[0].handlers.ended({ code: "unreachable", message: "the connection dropped" });
+  await until(() => recorder.facts().ended, "the watch ended");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: its screen stopped answering."]);
 });
 
 test("playback: real frames through this machine's ffmpeg make an H.264 file ffprobe reads, frames and a duration, one per image format", async (t) => {
