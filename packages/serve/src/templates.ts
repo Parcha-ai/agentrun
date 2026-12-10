@@ -405,6 +405,21 @@ const inputFilled = (value: unknown, given: Record<string, unknown>): unknown =>
   return value;
 };
 
+/** The package's input schema with each input's default from setup (one placeholder alone) filled as a trigger's input
+ *  is (typedFilled, so a list stays a list): one whose parameter was given no value, or a value the input does not take,
+ *  keeps no default, never the placeholder. */
+const inputSchemaFilled = (schema: Json, given: Record<string, unknown>): Json => {
+  if (!isObject(schema.properties)) return schema;
+  const properties = Object.fromEntries(Object.entries(schema.properties).map(([name, field]) => {
+    if (!isObject(field) || typeof field.default !== "string" || !WHOLE.test(field.default)) return [name, field];
+    const { default: placeholder, ...rest } = field;
+    const value = typedFilled(placeholder as string, given);
+    const check = schemaCheck(rest);
+    return [name, unset(value) || "why" in check || check.check(value).length ? rest : { ...rest, default: value }];
+  }));
+  return { ...schema, properties };
+};
+
 /** A trigger filled from the apply's parameters: its target.input and a composio source's config typed (inputFilled),
  *  its enabled the boolean its one placeholder names, the rest as text. */
 const triggerFilled = (trigger: Json, given: Record<string, unknown>): Json => {
@@ -593,9 +608,11 @@ function scalarSchema(type: ScalarType, f: Json, at: string, bad: (message: stri
  * A package's `inputs` (each run's typed input, the agent's input_schema) or `parameters` (the setup an apply takes),
  * compiled: a closed object schema of each field by its machine name, required unless it says `required: false`. The
  * vocabulary: type, required, title, description, examples, default, enum, pattern, format, minimum/maximum,
- * minLength/maxLength, and `type: array` of a scalar (`items`); nothing else. A default (on a field that is not
- * required) and each example meet their own field. An input named `content` is the run's message: a string. Undefined
- * when the package names none.
+ * minLength/maxLength, and `type: array` of a scalar (`items`); nothing else. A parameter's default (on one that is not
+ * required, since apply fills a blank one with it) and each example meet their own field. An input's default only starts
+ * a run form at it, so a required input may have one; it is a value the input takes, or one placeholder alone,
+ * `${parameters.<name>}`, the setup's answer, which readPackage checks against its parameter and apply fills
+ * (inputSchemaFilled). An input named `content` is the run's message: a string. Undefined when the package names none.
  */
 function fieldsSchema(value: unknown, of: "inputs" | "parameters", bad: (message: string) => void): Json | undefined {
   if (value === undefined) return undefined;
@@ -639,7 +656,10 @@ function fieldsSchema(value: unknown, of: "inputs" | "parameters", bad: (message
       else bad(`${at}.examples is a list of one or more values it takes`);
     }
     if (f.default !== undefined) {
-      if (f.required !== false) bad(`${at} is required and has a default: a default is for one that may be left out (required: false)`);
+      if (of === "inputs" && typeof f.default === "string" && f.default.includes("${parameters.")) {
+        if (WHOLE.test(f.default)) schema.default = f.default;
+        else bad(`${at}.default holds a placeholder: a default from setup is one placeholder alone, "\${parameters.<name>}"`);
+      } else if (of === "parameters" && f.required !== false) bad(`${at} is required and has a default: a default is for one that may be left out (required: false)`);
       else if (!meets(f.default)) bad(`${at}.default is not a value it takes`);
       else schema.default = f.default;
     }
@@ -874,6 +894,16 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   const parameters = fieldsSchema(f.parameters, "parameters", (message) => bad(MANIFEST, message)) ?? { type: "object", additionalProperties: false, properties: {} };
   const fields = fieldsOf(parameters);
   const inputSchema = fieldsSchema(f.inputs, "inputs", (message) => bad(MANIFEST, message));
+  // An input's default from setup names a parameter of the input's own type (an integer one fills a number input too).
+  for (const [key, field] of Object.entries((inputSchema?.properties ?? {}) as Record<string, Json>)) {
+    const whole = typeof field.default === "string" ? WHOLE.exec(field.default) : null;
+    if (!whole) continue;
+    const parameter = Object.hasOwn(fields, whole[1]!) ? fields[whole[1]!]! : undefined;
+    const kind = (one: Json) => (one.type === "array" && isObject(one.items) ? `array of ${String(one.items.type)}` : String(one.type));
+    const a = (word: string) => `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`;
+    if (!parameter) bad(MANIFEST, `inputs.${key}.default: ${field.default} names no parameter`);
+    else if (kind(parameter) !== kind(field) && !(parameter.type === "integer" && field.type === "number")) bad(MANIFEST, `inputs.${key}.default: ${field.default} is ${a(kind(parameter))} parameter, and the input ${a(kind(field))}`);
+  }
   const secrets = list(f.secrets, "secrets", (secret) => /^[A-Z][A-Z0-9_]{0,127}$/.test(secret));
   for (const secret of secrets.filter((name) => !PACKAGE_SECRETS.includes(name))) bad(MANIFEST, `secrets names ${secret}, a key this server cannot hold: a package needs the keys Settings saves and a run is handed (${PACKAGE_SECRETS.join(", ")})`);
   // Each run's limits: its spend cap (per_run_usd, the agent's max_cost_usd), required once a budget is given, and the most
@@ -1641,7 +1671,7 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
     // The apply's choice: unattended only when it says never (none given: the agent asks).
     ...(chosen.approvals === "never" ? { approvals: "never" } : {}),
     // The package's typed input (manifest `inputs`): what each run's input is checked against, and how the model reads it.
-    ...(isObject(p.inputSchema) ? { input_schema: p.inputSchema } : {}),
+    ...(isObject(p.inputSchema) ? { input_schema: inputSchemaFilled(p.inputSchema, parameters) } : {}),
     // The package's answer schema (manifest `output`): each completed run's structured answer, checked, is its result.output.
     ...(isObject(p.outputSchema) ? { output_schema: p.outputSchema } : {}),
     // The package's checkout (manifest `checkout`): the server fetches it before each run's first turn.
