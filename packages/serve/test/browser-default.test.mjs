@@ -90,6 +90,18 @@ test("a sandbox place does not take the browser today, by the same rule an expli
   assert.equal(refusal.message, `${leftOut[0].why.replace(/^browser is on by default, and this run has none: /, "")}. Give it to an agent whose place is the runner.`, "the same words as the explicit grant's refusal");
 });
 
+test("under a dollar cap, a browser whose session time has no price is left out, never given to end the run at its first call", () => {
+  // An operator's price that cannot be read is no price, never $0 (browser-cost.ts browserPrice): the cap refuses such a
+  // call for good, so a capped run that did not ask for the browser starts without it, and says why.
+  const unpriced = { ...BB, AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE: "twelve cents" };
+  const capped = defaultTools(unpriced, PLAIN, RUNNER, {}, { capped: true });
+  assert.deepEqual(capped.granted, []);
+  assert.deepEqual(capped.leftOut, [{ tool: "browser", why: "browser is on by default, and this run has none: browserbase's session time has no price here, and this run has a dollar cap" }]);
+  assert.deepEqual(defaultTools(unpriced, PLAIN, RUNNER, {}).granted, ["browser"], "no cap: nothing to refuse it");
+  assert.deepEqual(defaultTools(BB, PLAIN, RUNNER, {}, { capped: true }).granted, ["browser"], "the list price counts its time under the cap");
+  assert.deepEqual(defaultTools({ ...BB, AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE: "0.2" }, PLAIN, RUNNER, {}, { capped: true }).granted, ["browser"], "an operator's price counts it too");
+});
+
 test("a run's tools are its definition's and its start's defaults, each once; its launch keeps both and reads them back", () => {
   assert.deepEqual(runTools(["read"], { defaultTools: ["browser"] }), ["read", "browser"]);
   assert.deepEqual(runTools(undefined, { defaultTools: ["browser"] }), ["browser"]);
