@@ -1323,6 +1323,22 @@
   "worst_usd": 0.02
  },
  {
+  "id": "fal-ai/ltx-video-13b-distilled/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.201667,
+  "fal_list_usd": 0.201667,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "enable_detail_pass": true,
+   "num_frames": 1441
+  },
+  "worst_usd": 4.803334
+ },
+ {
   "id": "fal-ai/ltxv-13b-098-distilled",
   "typical": {
    "prompt": "example prompt"

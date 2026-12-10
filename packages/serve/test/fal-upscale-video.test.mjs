@@ -1,6 +1,6 @@
 // The fal models that enhance a video they are given (Topaz's video endpoints, Clarity's crystal video upscaler,
 // Kandinsky's video SR v2) are billed by that video's length, frame rate and resolution, which no input names and
-// their schemas do not bound (fal-price.ts UNBOUNDED_VIDEO). Each job of one is refused, never held at a count, a
+// their schemas do not bound (fal-price.ts NO_BOUND). Each job of one is refused, never held at a count, a
 // length rule or an estimate: none of those is a bound, and a hold under fal's cost could miss by a whole job.
 // get_pricing is faked; no live fal call.
 import assert from "node:assert/strict";
@@ -69,5 +69,5 @@ for (const [endpoint, unitPrice, input, names] of models) {
 test("the refused endpoints are named in falTable, for the weekly check against fal's catalog", async () => {
   const { falTable } = await load();
   const table = new Map(falTable().endpoints.map((entry) => [entry.endpoint, entry]));
-  for (const [endpoint] of models) assert.deepEqual(table.get(endpoint)?.named, ["UNBOUNDED_VIDEO"], endpoint);
+  for (const [endpoint] of models) assert.deepEqual(table.get(endpoint)?.named, ["NO_BOUND"], endpoint);
 });
