@@ -1772,6 +1772,9 @@ export function startRunner(options: RunnerOptions): Runner {
         })();
         return now.handingBack;
       },
+      // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
+      // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
+      closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
     });
     const held: Held = { passed: new Set(), claim, loop, fence, faults, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, asked: () => asked, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
     heldNow = held;

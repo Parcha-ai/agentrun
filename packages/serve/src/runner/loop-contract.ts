@@ -351,6 +351,11 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
+   *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's; if so it is marked
+   *  stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended with nobody stopping it (a
+   *  pane's): a machine's stop may signal that CLI and its runner at once, and the CLI's end be heard first. Absent: no. */
+  closesUnder?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */

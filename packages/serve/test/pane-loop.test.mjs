@@ -1572,6 +1572,44 @@ function endingAppServer(t, ms, code) {
   return file;
 }
 
+/** An app-server for `paneCodex.binary` that ends itself (exit 0, as Codex's ends on a SIGTERM) once `flag` exists: the
+ *  CLI a stop's signal to the runner's whole process group (Ctrl+C on the terminal, a systemd stop) ends at once. */
+function flaggedAppServer(t) {
+  const dir = scratch(t, "flagged-app-server");
+  const flag = join(dir, "end");
+  const file = join(dir, "app-server.mjs");
+  writeFileSync(file, `#!/usr/bin/env node\nimport { existsSync } from "node:fs";\nawait import(${JSON.stringify(APP_SERVER)});\nsetInterval(() => existsSync(${JSON.stringify(flag)}) && process.exit(0), 20);\n`, { mode: 0o755 });
+  return { file, flag };
+}
+
+test("a pane whose CLI ends as its runner closes (a stop's signal to the whole process group, heard first) is handed back, not failed", { timeout: 120_000 }, async (t) => {
+  const app = flaggedAppServer(t);
+  const { server, runner, logged, entries } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  // The CLI's death is heard first; the runner's own signal is handled a moment later (runner.ts RUN_GONE_CLOSE_WAIT_MS).
+  writeFileSync(app.flag, "");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.notEqual(row.state, "failed", `the machine's stop failed the pane: ${JSON.stringify(row)} ${said()}`);
+  assert.equal(row.runner, null, "its claim was let go");
+  assert.deepEqual((await entries()).filter((e) => e.kind === KINDS.end), [], "no end written: the next claim resumes it");
+});
+
+test("a pane whose CLI ends with no runner closing still fails, in the same words", { timeout: 120_000 }, async (t) => {
+  const app = flaggedAppServer(t);
+  const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  writeFileSync(app.flag, "");
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "failed" && now.runner === null && now;
+  }, `the pane fails: ${said()}`);
+  assert.equal(row.summary, "Codex's session ended: app-server exited (0)");
+});
+
 test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {
   const { server, github, state, revokedAll, logged } = await githubAppPane(t, { idleMs: 1_500 });
   await state("parked");
