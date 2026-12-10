@@ -489,6 +489,60 @@ function disk(there = {}) {
   return one;
 }
 
+for (const nextPart of ["opens", "fails to open"]) {
+  test(`the gone notice lists the parts present when a pending switch ${nextPart}`, async () => {
+    const dir = scratch();
+    const runDisk = disk();
+    const { listed } = runDisk;
+    const opening = Promise.withResolvers();
+    const continueOpening = Promise.withResolvers();
+    let listings = 0;
+    runDisk.listed = async () => {
+      if (++listings === 2) {
+        opening.resolve();
+        await continueOpening.promise;
+        if (nextPart === "fails to open") throw new Error("the second listing failed");
+      }
+      return listed();
+    };
+    const notices = [];
+    const { tv, recorder } = recording({
+      ffmpeg: program(dir, COPY(join(dir, "args.json"))),
+      kind: "phone",
+      keep: runDisk,
+      onSay: (words) => {
+        if (words.startsWith("The recording of the phone stopped:")) {
+          notices.push({ words, files: recorder.facts().files });
+        }
+      },
+    });
+    let opened = false;
+    void opening.promise.then(() => { opened = true; });
+    try {
+      await until(() => tv.watches.length === 1, "the recorder's watch");
+      tv.show(frame("png", [1]));
+      await until(() => recorder.facts().written === 1, "the first frame written");
+      tv.show(frame("jpeg", [2]));
+      await until(() => opened, "the second part to wait on its listing");
+      assert.deepEqual(recorder.facts().files, ["recordings/c1.mp4"]);
+      tv.watches[0].handlers.ended({ code: "gone", message: "the phone is gone" });
+      assert.equal(recorder.facts().ended, "the computer is gone", "the first reason is published during the switch");
+    } finally {
+      continueOpening.resolve();
+      await recorder.stop("ended");
+      await recorder.kept();
+    }
+    const { ended, files, written } = recorder.facts();
+    assert.equal(ended, "the computer is gone");
+    assert.deepEqual(files, nextPart === "opens" ? ["recordings/c1.mp4", "recordings/c1-2.mp4"] : ["recordings/c1.mp4"]);
+    assert.equal(written, 1);
+    assert.equal(notices.length, 1);
+    assert.deepEqual(notices[0].files, files, "the notice sees all parts opened before the drain completed");
+    assert.equal(notices[0].words, `The recording of the phone stopped: ${ended}. ${notices[0].files.join(", ")} ${files.length === 1 ? "keeps" : "keep"} what was recorded until then.`);
+    assert.deepEqual(runDisk.kept.map(({ name, bytes }) => [name, [...bytes]]), [["c1.mp4", [1, 1]]]);
+  });
+}
+
 test("Mode 2: a finished file goes to the run's disk and leaves this machine; kept() resolves once it is there", async () => {
   const dir = scratch();
   const runDisk = disk();
