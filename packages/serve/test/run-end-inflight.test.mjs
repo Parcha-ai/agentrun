@@ -32,6 +32,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { endRepairKey } = await import("../dist/runner/end-repair.js");
 after(closeOpenSessions);
 
 const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -96,7 +97,7 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
   const summaries = [];
   const compactionAtOrigin = Promise.withResolvers();
   // The second answer reports 45,000 input tokens: pi's estimate of the third turn's context starts from it.
-  const scripted = scriptedOrigin([{ call: "read_page" }, { call: "read_page" }, { say: "done" }], requests, { inputOf: (body) => ((body.messages ?? []).filter((m) => m.role === "assistant").length === 1 ? 45_000 : 100) });
+  const scripted = scriptedOrigin([{ call: "read_page" }, { call: "read_page" }, { say: "done" }, { say: "done again" }], requests, { inputOf: (body) => ((body.messages ?? []).filter((m) => m.role === "assistant").length === 1 ? 45_000 : 100) });
   const fetch = async (url, init = {}) => {
     const body = JSON.parse(String(init.body ?? "{}"));
     // A capped run's proxy counts a request's input first (Messages' count_tokens): answered here, never a request.
@@ -147,12 +148,20 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
   const view = await viewOverStore(server, "run-1", { origin: "", serverSecrets: () => [] });
   // The usage row its timeline ends with (the run page's, and GET /runs/{id}/usage's rows).
   const usage = (await runTimeline(server, "run-1", ctx, { settled: true })).findLast((one) => one.kind === "usage")?.usage;
+  const repair = await server.settings.get(endRepairKey(row.id));
   if (afterEnd) {
     await afterEnd();
     await runner.close();
   }
   const closedEntries = afterEnd ? await inCommitOrder(server, row) : undefined;
-  return { row, entries, closedEntries, view, usage, requests, summaries, warned };
+  const followUp = async () => {
+    await server.runs.reopen(row.id, { kind: "steer", body: { text: "Say done again." } });
+    return until(async () => {
+      const next = await server.runs.get(row.id);
+      return next.epoch > row.epoch && next.runner === null && ["ended", "failed", "stopped"].includes(next.state) ? next : undefined;
+    }, "the reopened run to finish", 30_000);
+  };
+  return { row, entries, closedEntries, view, usage, requests, summaries, warned, repair, followUp };
 }
 
 /** Every entry of run-1's journal in the order its commits landed. */
@@ -439,9 +448,22 @@ test("the end leaves cost unknown when an admission's flush outlasts the booking
   assert.equal(got.row.costUsd, null);
   assert.equal(got.view.cost.usd, null);
   assert.equal(got.view.cost.unpriced, 1);
+  assert.equal(got.view.cost.repair, "pending");
+  assert.equal(got.repair?.state, "pending");
+  assert.equal(got.repair?.cost, true);
   for (const entries of [got.entries, got.closedEntries]) {
     const part = bookingOf(entries).find((one) => one.request?.turn === 4);
     assert.ok(part?.request.heldUsd > 0);
     assert.equal(part.turns.length, 0, "no booking after the claim ended");
   }
+});
+
+test("a fresh claim can send a follow-up after the previous end closed admission", { timeout: 120_000 }, async (t) => {
+  const got = await endedRun(t, { answer: never, over: shortBound });
+  ranWithCompaction(got);
+  const before = got.requests.length;
+  const ended = await got.followUp();
+  assert.equal(ended.state, "ended", JSON.stringify(ended.summary));
+  assert.ok(ended.epoch > got.row.epoch);
+  assert.equal(got.requests.length - before, 1, "the follow-up sent one request");
 });
