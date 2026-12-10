@@ -23,17 +23,26 @@
 // No network. Without the binary its tests skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing one fails.
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { env } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { after, describe, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { HOST_SILENCE_MS } from '../dist/code-mode.js';
 import * as scripts from '../dist/scripts.js';
 import { verifyCodexBinary } from '../dist/verify.js';
+
+const harnessUrl = new URL('../dist/harness.js', import.meta.url).href;
+const spyUrl = new URL('./fixtures/code-mode-admission-spy.mjs', import.meta.url).href;
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(context.parentURL === harnessUrl && specifier === './code-mode.js' ? spyUrl : specifier, context);
+  },
+});
+const { codexAdapter } = await import('@parcha/agentrun-harness-codex').finally(() => hooks.deregister());
+const { HOST_SILENCE_MS, observeCodeMode } = await import(spyUrl);
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -270,13 +279,12 @@ function binDir(name, host) {
  *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
  *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
  *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
-async function turn({ model, script, run, waitOn, waitUntilRan, onLookup, execId = 'call_exec_1', steer, answer }) {
+async function turn({ model, script, run, waitOn, waitUntilRan, execId = 'call_exec_1', steer, answer }) {
   const ran = [];
   const waitReady = Promise.withResolvers();
   const told = [];
   const running = { now: 0, peak: 0 };
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
-    onLookup?.(args.q);
     running.now += 1;
     running.peak = Math.max(running.peak, running.now);
     try {
@@ -458,8 +466,18 @@ describe('live', { concurrency: true }, () => {
       const execId = 'call_exec_terminate_order';
       const order = [];
       const terminated = Symbol('Script terminated');
+      const log = () => {};
+      observeCodeMode.set(log, (code) => {
+        const endedScript = code.endedScript;
+        t.mock.method(code, 'endedScript', function (callId) {
+          const ended = endedScript.call(this, callId);
+          if (!ended) order.push(callId);
+          return ended;
+        });
+      });
+      t.after(() => observeCodeMode.delete(log));
       const note = scripts.Scripts.prototype.note;
-      // Record the rollout's end in the same trace as actual tool entry. Both run and declined calls have kernel.start rows.
+      // Use the rollout end and the admission decision. An admitted call can wait on its journal write before entering the tool.
       t.mock.method(scripts.Scripts.prototype, 'note', function (raw) {
         const event = note.call(this, raw);
         if (event?.kind === 'finished' && event.exec === execId && event.output.startsWith('Script terminated')) order.push(terminated);
@@ -467,13 +485,14 @@ describe('live', { concurrency: true }, () => {
       });
       const answer = 'The script has stopped.';
       // Hold the model's wait until more than half the calls ran, as they can under load.
-      const r = await turn({ model: 'gpt-6-sol', script, run: real(), execId, answer, waitOn: { terminate: true, yield_time_ms: 1_000 }, waitUntilRan: 112, onLookup: (q) => order.push(q) });
+      const r = await turn({ model: 'gpt-6-sol', script, run: { ...real(), log }, execId, answer, waitOn: { terminate: true, yield_time_ms: 1_000 }, waitUntilRan: 112 });
       await new Promise((resolve) => setTimeout(resolve, (CALLS / 8) * TICK_MS));
       completed(r);
       assert.ok(r.told.some((o) => o.startsWith('Script terminated')), `the wait ended the script: ${JSON.stringify(r.told)}`);
       const end = order.indexOf(terminated);
       assert.ok(end >= 0, 'the rollout recorded the script termination');
-      assert.deepEqual(order.slice(end + 1), [], 'no bridge call began after the script terminated');
+      assert.deepEqual(order.slice(end + 1), [], 'no bridge call was admitted after the script terminated');
+      assert.equal(end, r.ran.length, 'every admitted call ran');
       assert.deepEqual((await r.said()).at(-1), { text: answer, toolCalls: [] });
       // Every call has its outcome in the log: the ones not run say so, never left open as a call that may have run.
       const records = await r.records();
