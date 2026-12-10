@@ -56,11 +56,9 @@ const REFUSED = "this route needs a request signed by the webhook trigger's secr
 
 export type PushDeps = {
   adapters: readonly TriggerAdapter[];
-  /** The source of trigger `id`, when it is a trigger of a pushed source that is on. */
-  hooked(id: string): Promise<Source | undefined>;
-  /** The source of trigger `id`, when it is a trigger of a pushed source that is off: a request its own key signs is told
-   *  so, and any other is the one 401. */
-  off?(id: string): Promise<Source | undefined>;
+  /** Trigger `id`'s source, when it is a trigger of a pushed source, and whether it is on, in one read: a request to one
+   *  that is off is checked against its own key too, and told it is off when that key signed it; any other is the one 401. */
+  hooked(id: string): Promise<{ source: Source; on: boolean } | undefined>;
   /** How long a hook's body has to arrive, whole (default HOOK_BODY_MS): a test's seam. */
   bodyMs?: number;
   /** A request trigger `id` ignored, under the key its event would have (triggers.ts ignored): kept for its day. */
@@ -107,11 +105,12 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
   const own = deps.adapters.find((a) => a.id === name && a.push && a.settings?.scope === "server");
   // Only a source that keeps its key per scope has paths under its own: any other path with a second segment names no hook.
   if (scoped !== undefined && !own?.push?.scoped) throw refuse("no_hook");
-  const on = own || !ID.test(name) ? undefined : await deps.hooked(name);
-  // One that is off is checked against its own key too, the same work as one that is on: signed by it, the request is
-  // told the trigger is off (its sender holds the secret, so learns nothing it did not know); any other, the one 401.
-  const off = own || on || !ID.test(name) ? undefined : await deps.off?.(name);
-  const named = on ?? off;
+  // One read, whatever the id names: none, a trigger that is on, or one that is off. One that is off is checked against
+  // its own key too, the same work as one that is on: signed by it, the request is told the trigger is off (its sender
+  // holds the secret, so learns nothing it did not know); any other, the one 401.
+  const found = own || !ID.test(name) ? undefined : await deps.hooked(name);
+  const named = found?.source;
+  const off = found !== undefined && !found.on;
   const trigger = named && deps.adapters.find((a) => a.id === named.kind && a.push && a.settings?.scope === "trigger");
   const adapter = own ?? trigger ?? deps.adapters.find((a) => a.push && a.settings?.scope === "trigger");
   const push = adapter?.push;
