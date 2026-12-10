@@ -111,3 +111,51 @@ test("pi on OpenRouter's Haiku 5.5 never sends an input past its 100k price tier
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.match(entries, /Not sent: the input fills anthropic\/claude-haiku-5\.5's context window of 100,000 tokens/);
 });
+
+/** OpenRouter's Chat Completions stood in for: each request with tools is answered with a call of `read`, `calls` times
+ *  in the run (a compaction drops earlier results from the conversation, so they are counted here), then with "Done.";
+ *  a request with no tools (a compaction's summary) is answered with a short summary. Every request is kept, parsed. */
+function readLoop(calls) {
+  const requests = [];
+  let served = 0;
+  const sse = (chunks) => new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  const fetch = async (_url, init) => {
+    const body = JSON.parse(String(init.body));
+    requests.push(body);
+    const base = { id: `chatcmpl_${requests.length}`, created: 0, model: body.model, object: "chat.completion.chunk" };
+    const usage = { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 };
+    if (!body.tools?.length || served >= calls) {
+      const text = body.tools?.length ? "Done." : "Summary: the file was read in parts.";
+      return sse([{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] }, { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage }]);
+    }
+    served += 1;
+    const call = { index: 0, id: `call_${requests.length}`, type: "function", function: { name: "read", arguments: "{}" } };
+    return sse([{ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] }, { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage }]);
+  };
+  return { requests, fetch };
+}
+
+test("pi on OpenRouter's qwen3-coder-flash compacts a growing conversation under its 32k price tier and finishes: no request sent past it", { timeout: 120_000 }, async (t) => {
+  // Eight reads of about 5,000 tokens each: some 40,000 tokens in all, past the 32k window, so the run finishes only by
+  // compacting (pi-durable's blocking threshold: the window less the 16,384 tokens it keeps for the answer).
+  const upstream = readLoop(8);
+  const route = await routeOf("openrouter/qwen/qwen3-coder-flash", ENV, "default", PI_WIRES, upstream.fetch);
+  assert.equal(route.like?.contextWindow, 32_000);
+  const read = { name: "read", replaySafe: true, run: async () => tokens(5_000) };
+  const specOf = () => (_claim, run) => ({
+    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: route.model, provider: route.provider, like: route.like, price: route.price, fetch: route.fetch }),
+    session: { key: "root", label: "root", system: ["Read the file, then answer."], tools: hostTools({ read }), context: "fresh", contextWindow: route.contextWindow },
+    input: "Read the file in parts.",
+    hooks: quiet,
+    gate: () => "allow",
+  });
+  const { row } = await capRun(t, { specOf, runCap: { capUsd: () => undefined, modelOf: () => undefined }, ms: 90_000 });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  const summaries = upstream.requests.filter((body) => !body.tools?.length);
+  assert.ok(summaries.length >= 1, `compacted ${summaries.length} times over ${upstream.requests.length} requests`);
+  const sizes = upstream.requests.map((body) => JSON.stringify(body.messages).length / 3.5);
+  assert.ok(Math.max(...sizes) < 32_000, `a request of about ${Math.round(Math.max(...sizes))} tokens was sent past the 32k tier`);
+  const last = upstream.requests.findLast((body) => body.tools?.length);
+  assert.equal(last.messages.at(-1).role, "tool", "the last request answers the eighth read");
+  assert.ok(last.messages.filter((message) => message.role === "tool").length < 8, "the last request holds a summary in place of the earliest reads");
+});
