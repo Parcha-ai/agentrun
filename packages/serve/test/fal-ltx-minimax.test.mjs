@@ -76,6 +76,31 @@ test("LTX Video 13B distilled image-to-video is held at $0.04 a second of its fr
   assert.deepEqual(falPricedBy(LTX13), { length: "the most its input lets it cost" });
 });
 
+// Its page prices "per second of generated video (at 24 fps)" and does not say whether a slower frame_rate (its OpenAPI
+// takes 1 to 60) is billed by its frames or by the seconds they play: a job under 24 fps is held at the seconds they
+// play, the longer.
+test("LTX Video 13B distilled image-to-video under 24 fps is held at the seconds its frames play, never at 24 fps", async () => {
+  const { falQuote, falMeter } = await load();
+  const at = async (input) => falQuote(LTX13, { prompt: "a fox", image_url: "https://v3b.fal.media/files/b/x/a.png", ...input }, units(0.04));
+  const cases = [
+    [{ num_frames: 1441, frame_rate: 1 }, 1441 * 0.04],
+    [{ num_frames: 1441, frame_rate: 1, enable_detail_pass: true }, 1441 * 0.08],
+    [{ num_frames: 121, frame_rate: 12 }, (121 / 12) * 0.04],
+    [{ num_frames: 121, frame_rate: 24 }, (121 / 24) * 0.04],
+    [{ num_frames: 121, frame_rate: 60 }, (121 / 24) * 0.04],
+  ];
+  for (const [input, exact] of cases) {
+    const quote = await at(input);
+    assert.ok("usd" in quote, JSON.stringify(quote));
+    assert.ok(quote.usd >= exact && quote.usd - exact < 1e-4, `${JSON.stringify(input)}: ${quote.usd} against ${exact} (${quote.words})`);
+  }
+  assert.match((await at({ frame_rate: 0 })).unpriceable ?? "", /frame_rate 0/);
+  assert.match((await at({ frame_rate: "slow" })).unpriceable ?? "", /frame_rate "slow"/);
+  const metered = await falMeter({ onlyFalMedia: true }).quote("run_model", { endpoint_id: LTX13, input: { prompt: "a fox", image_url: "https://v3b.fal.media/files/b/x/a.png", num_frames: 1441, frame_rate: 1 } }, pricing(0.04), signal);
+  assert.ok(metered.holdUsd >= 57.64, `held at ${metered.holdUsd}`);
+  assert.equal(metered.chargeOf(done({ video: { url: VIDEO, duration: 1441 } })), metered.holdUsd, "booked at its hold");
+});
+
 const A2V_FAST = "lightricks/ltx-2.5/audio-to-video/fast";
 const A2V_PRO = "lightricks/ltx-2.5/audio-to-video/pro";
 test("LTX 2.5 audio-to-video is held per second of the audio it is given, read before the call, in whole seconds", async () => {

@@ -1095,6 +1095,24 @@ const smartResize: Bound = {
   },
 };
 
+/** LTX Video 13B distilled image-to-video, priced from its rate table at $0.04 a second of num_frames at 24 fps (fal's
+ *  model page, read 2026-12-10: "$0.04 per second of generated video (at 24 fps)"). Its OpenAPI takes a frame_rate from
+ *  1 to 60 (24 its default), and the page does not say whether a slower one is billed by its frames or by the seconds
+ *  they play: a job under 24 fps is held at the seconds they play (num_frames / frame_rate), the longer. A faster one
+ *  stays at 24 fps, the longer there. */
+const LTX13 = "fal-ai/ltx-video-13b-distilled/image-to-video";
+const atFrameRate = (bound: Bound): Bound => ({
+  ...bound,
+  of: (input, heard) => {
+    const rate = input.frame_rate ?? 24;
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 1 || rate > 60) return { why: `names frame_rate ${jsonOf(input.frame_rate)}, not a number from 1 to 60` };
+    const held = bound.of(input, heard);
+    if ("why" in held || rate >= 24) return held;
+    const slower = 24 / rate;
+    return { ...held, units: Math.ceil(Math.round(held.units * slower * 1e9) / 1e3) / 1e6, words: `${held.words}, × ${shown(slower)}: at frame_rate ${rate} its frames play ${shown(slower)} times as long as at 24 fps` };
+  },
+});
+
 /** fal's pricing API states the talking heads, lip-syncs and subtitles below in a bare "units" (read 2026-12-10), as it
  *  does the models priced from their rate tables: each is bounded in USD at its model page's rates and held as that many
  *  units of $1 (`base` 1), scaled up only where get_pricing states more than $1 a unit. */
@@ -1233,7 +1251,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
-  ...RATE_TABLES.map((table) => [table.id, tableBound(table)] as const),
+  ...RATE_TABLES.map((table) => [table.id, table.id === LTX13 ? atFrameRate(tableBound(table)) : tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
   ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
   ["heygen/avatar-6/identity-to-video", spoken(AVATAR_6, "1080p", true)],
