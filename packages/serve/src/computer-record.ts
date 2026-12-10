@@ -210,6 +210,7 @@ export function startRecording(input: RecordInput): Recording {
   let part: Part | undefined;
   /** The newest switch of files (switchPart): bounded, and awaited by the recording's end. */
   let switching: Promise<void> | undefined;
+  let switchingInFlight = false;
   /** The newest frame not written yet, and the newest written. */
   let slot: ScreenFrame | undefined;
   let last: ScreenFrame | undefined;
@@ -373,8 +374,13 @@ export function startRecording(input: RecordInput): Recording {
 
   const put = async (frame: ScreenFrame): Promise<void> => {
     if (!part || part.format !== frame.format) {
+      switchingInFlight = true;
       switching = switchPart(frame);
-      await switching;
+      try {
+        await switching;
+      } finally {
+        switchingInFlight = false;
+      }
       if (!part) return;
     }
     wroteAt = Date.now();
@@ -452,10 +458,20 @@ export function startRecording(input: RecordInput): Recording {
     const watched = watch;
     watch = undefined;
     const closing = watched?.close().catch(() => undefined);
-    if (reason) say(`The recording of ${what} stopped: ${reasonWords(reason)}.${files.length ? ` ${files.join(", ")} ${files.length === 1 ? "keeps" : "keep"} what was recorded until then.` : ""}`);
+    const sayStopped = (): void => {
+      if (reason) say(`The recording of ${what} stopped: ${reasonWords(reason)}.${files.length ? ` ${files.join(", ")} ${files.length === 1 ? "keeps" : "keep"} what was recorded until then.` : ""}`);
+    };
+    const pending = switching;
+    // A switch clears part while it can still add a filename. Otherwise the notice stays synchronous for reentry.
+    const opening = switchingInFlight && part === undefined;
+    if (!opening) sayStopped();
     // A switch of files under way finishes first (the file before it ended, the next one not opened or ended at once),
     // so the stop returns with every ffmpeg done.
-    await switching;
+    try {
+      await pending;
+    } finally {
+      if (opening) sayStopped();
+    }
     const ending = part;
     part = undefined;
     if (ending) {
