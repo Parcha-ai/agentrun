@@ -135,7 +135,7 @@ import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { isRunStatus, STATUSES } from "./run-status.js";
-import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
+import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
@@ -1424,8 +1424,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       tool_quota_check: false as boolean,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
        *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
-       *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. */
-      run_tool_denies: true,
+       *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. The capabilities
+       *  route answers it against the live runners' builds (runner/presence.ts runToolDeniesKnown), as messages.expect_mode. */
+      run_tool_denies: true as boolean,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** DELETE /caller (caller/1): the key that carries the request revokes itself, as `agentrun logout` does. */
@@ -3032,6 +3033,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
+    // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
+    refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
@@ -6400,6 +6403,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.messages.said, .learn and .expect_mode: whether every live runner's build knows the field (runner/presence.ts
       // messageFieldsKnown), since the runner that ends a run reads it, not this server; neither on a read that failed.
       const messageFields = await messageFieldsKnown(store.runners).catch(() => ({ said: false, learn: false, expect_mode: false }));
+      // features.run_tool_denies: whether every live runner's build knows a run's own tool_settings (runner/presence.ts
+      // runToolDeniesKnown), since the runner that claims the run reads them, not this server; false on a read that failed.
+      const runToolDenies = await runToolDeniesKnown(store.runners).catch(() => false);
       // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
       // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
@@ -6421,7 +6427,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

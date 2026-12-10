@@ -579,6 +579,10 @@ export interface StartDeps {
    *  there (runner/presence.ts harnessBehind); undefined while every one runs it. prepareLaunch refuses a start with it
    *  (503 unavailable, retryable). */
   harnessBehind?(harness: string): Promise<string | undefined>;
+  /** Refuses a start that carries the run's own denies (RunCreate `tool_settings`) while a runner of an earlier build that
+   *  does not know them is there (runner/presence.ts refuseRunToolDeniesWhileEarlierRunner): such a runner could claim the
+   *  run and run the tools its start denied. 503 unavailable, retryable. */
+  refuseRunToolDenies?(): Promise<void>;
   /** The create body's field issues, before the agent is read (server.ts runBodyIssues). */
   runBodyIssues(body: Json): InputIssue[];
   /** The revision a run starts on (server.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
@@ -1208,6 +1212,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const harness = harnessOfBody(revision.body);
   const behind = await deps.harnessBehind?.(harness);
   if (behind !== undefined) throw new ApiError("unavailable", behind, { retry_after_ms: PRESENCE_RENEW_MS });
+  // Nor one whose own denies a runner of an earlier build would read the launch without, running the tools they deny.
+  if (runSettings) await deps.refuseRunToolDenies?.();
   const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.

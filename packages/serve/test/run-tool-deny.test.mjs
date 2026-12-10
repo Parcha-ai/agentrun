@@ -18,6 +18,8 @@ const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
 const { readRunToolSettings, runToolSettingsIssues, runToolSettingsOf, withRunToolSettings } = await import("../dist/run-tool-settings.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { deniedText } = await import("../dist/refusal-words.js");
+const presence = await import("../dist/runner/presence.js");
+const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 /** Test keys, no real ones. */
@@ -29,6 +31,25 @@ const OWNER_PASSWORD = ["not-a-secret", "owner"].join("-");
 const PLAIN = { kind: "agentic", body: { instructions: "Answer.", tools: ["bash", "read"] } };
 const DENY_BROWSER = { browser: { permission: "deny" } };
 const RUN_DENIED = "browser is on by default, and this run has none: its start denied it (tool_settings.browser)";
+/** The first release whose runners read a run's own denies (runner/presence.ts RUN_TOOL_DENIES_FLOOR). */
+const FLOOR = presence.RUN_TOOL_DENIES_FLOOR;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The runner beside a test's server says, on its row, a release at RUN_TOOL_DENIES_FLOOR: a build from main says main's
+ *  package.json version, a release below the floor, and a start that denies anything is refused (503) while it is there.
+ *  Its renewals touch only when it was seen, so its row keeps the version put here. */
+async function runnerAtFloor(store) {
+  for (let i = 0; ; i++) {
+    const [row] = await store.runners.live(RUNNER_STALE_MS);
+    if (row) {
+      await store.runners.put({ ...row, version: FLOOR });
+      assert.ok((await store.runners.live(RUNNER_STALE_MS)).every((one) => one.version === FLOOR), "the runner says the floor");
+      return;
+    }
+    assert.ok(i < 600, "the runner beside the server says it is there");
+    await sleep(50);
+  }
+}
 
 test("the start's decision: a run that denies the browser is given none, and its record says why; one that does not keeps the default", () => {
   assert.deepEqual(defaultTools(BB, PLAIN, RUNNER, {}, { runSettings: DENY_BROWSER }), { granted: [], leftOut: [{ tool: "browser", why: RUN_DENIED }] });
@@ -109,6 +130,7 @@ test("through the API: a run that denies the browser starts without it, its reco
   const { api, store, port } = await serve(t, { accounts: true, openSetup: true, console: await builtConsole(t), fauxBrowser: FAUX_BROWSER });
   const made = await call(port, { method: "POST", path: "/v2/setup", headers: { ...JSON_HEADERS, origin: `http://127.0.0.1:${port}` }, body: { password: OWNER_PASSWORD } });
   assert.equal(made.status, 201, made.text);
+  await runnerAtFloor(store);
   assert.equal((await api("GET", "/capabilities")).body.features?.run_tool_denies, true, "capabilities say the server takes it");
   assert.equal((await whenFree(() => api("POST", "/agents", agent("plain", { instructions: "Answer.", tools: ["read"] })))).status, 201);
   const before = (await api("GET", "/agents/plain")).body;
@@ -151,6 +173,7 @@ test("through the API: a run that denies the browser starts without it, its reco
 test("through the API: an agent that names the browser on a server with no browser key is refused (409), and starts under the run's deny, as under its definition's", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, KEYS);
   const { api, store } = await serve(t);
+  await runnerAtFloor(store);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("named", { instructions: "Answer.", tools: ["read", "browser"] })))).status, 201);
   const refused = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
@@ -182,4 +205,42 @@ test("validation through the API: another permission, another field, another sha
   assert.deepEqual(create.additionalProperties.properties.permission.enum, ["deny"]);
   assert.ok(doc.components.schemas.RunCreateInline.properties.tool_settings, "POST /runs takes it too");
   assert.equal(doc.components.schemas.Features?.properties?.run_tool_denies?.["x-agentrun-serve"], "runtooldenies/1");
+});
+
+// Review: a runner of a build before this field reads the launch without tool_settings and runs the tools it denies. The
+// pattern of a message's expect_mode (runner/presence.ts): a floor release, a start refused while an earlier runner is
+// there, and capabilities true only while every live runner knows it.
+test("a runner's build knows a run's own denies from RUN_TOOL_DENIES_FLOOR, by a message's expect_mode rule", async () => {
+  const { knowsRunToolDenies, refuseRunToolDeniesWhileEarlierRunner, runToolDeniesKnown } = presence;
+  const before = FLOOR.replace(/\d+$/, (n) => String(Number(n) - 1));
+  assert.equal(knowsRunToolDenies(FLOOR, "0.1.0-beta.1"), true, "the floor");
+  assert.equal(knowsRunToolDenies(before, "0.1.0-beta.1"), false, `${before}, before it`);
+  assert.equal(knowsRunToolDenies(null, "0.1.0-beta.1"), false, "no version");
+  assert.equal(knowsRunToolDenies("0.1.0-canary.7.gabc1234", "0.1.0-canary.7.gabc1234"), true, "a canary of the server's own build");
+  assert.equal(knowsRunToolDenies("0.1.0-canary.8.gdef5678", "0.1.0-canary.7.gabc1234"), false, "a canary of another build");
+  const runners = (...versions) => ({ live: async () => versions.map((version, i) => ({ runner: `runner-${i}`, version })) });
+  assert.equal(await runToolDeniesKnown(runners(), "0.1.0-beta.1"), true, "no runner there");
+  assert.equal(await runToolDeniesKnown(runners(FLOOR, before), "0.1.0-beta.1"), false, "one earlier runner");
+  await refuseRunToolDeniesWhileEarlierRunner(runners(FLOOR), "0.1.0-beta.1");
+  await assert.rejects(refuseRunToolDeniesWhileEarlierRunner(runners(FLOOR, before), "0.1.0-beta.1"), (error) => error.code === "unavailable" && /runner-1/.test(error.message) && /tool_settings/.test(error.message) && error.message.includes(FLOOR));
+});
+
+test("through the API: while a runner of an earlier build is there, a start that denies anything is 503 unavailable and nothing is written, capabilities say false; once every runner knows it, it is taken", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("rolled", { instructions: "Answer.", tools: ["read"] })))).status, 201);
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+  await store.runners.put({ ...runner, version: "0.1.0-beta.560" });
+  assert.equal((await api("GET", "/capabilities")).body.features.run_tool_denies, false, "an earlier runner is there");
+  const refused = await api("POST", "/agents/rolled/runs", { input: { content: "hi" }, tool_settings: DENY_BROWSER });
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.match(refused.body.error.message, /runner-old at 0\.1\.0-beta\.560/);
+  assert.deepEqual((await api("GET", "/agents/rolled/runs")).body.runs, [], "nothing was written");
+  // A start with none, or `{}`, is no deny: taken as ever.
+  assert.equal((await api("POST", "/agents/rolled/runs", { input: { content: "hi" }, tool_settings: {} })).status, 202);
+  // The runner rolled to the floor.
+  await store.runners.put({ ...runner, version: FLOOR });
+  assert.equal((await api("GET", "/capabilities")).body.features.run_tool_denies, true, "every runner knows it");
+  const taken = await api("POST", "/agents/rolled/runs", { input: { content: "hi" }, tool_settings: DENY_BROWSER });
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
 });
