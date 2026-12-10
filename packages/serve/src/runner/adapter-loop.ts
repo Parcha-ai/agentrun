@@ -717,6 +717,7 @@ function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
   const figures = refusal.figures;
   return {
     kind: kind ?? refusal.code ?? "refused",
+    forGood: refusal.forGood ?? true,
     ...(refusal.limit ? { limit: refusal.limit } : {}),
     ...(figures ? { spentUsd: figures.spentUsd, ...(figures.heldUsd === undefined ? {} : { heldUsd: figures.heldUsd }), needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : {}),
   };

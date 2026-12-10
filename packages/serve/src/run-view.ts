@@ -545,7 +545,11 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
   if (end?.status !== "failed") return undefined;
   // Current rows decide by their structured field. The words are only presentation after that decision; a real park's
   // budget row supplies its exact sentence, while a stop whose park row was lost gets a safe actionable fallback.
-  if ("stop" in end) return end.stop?.kind === SPEND_CAP_REACHED && end.stop.limit === "usd" ? run.pausedWords ?? "The run's spend cap refused a request; raise the cap to continue." : undefined;
+  if ("stop" in end) {
+    const stop = end.stop;
+    if (stop?.kind !== SPEND_CAP_REACHED || stop.limit !== "usd" || stop.forGood) return undefined;
+    return run.pausedWords ?? "The run's spend cap refused a request; raise the cap to continue.";
+  }
   // A row written before `stop` existed has no field to decide from, so its historical exact opening remains its decoder.
   return roomRefusal(end.error);
 };

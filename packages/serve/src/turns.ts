@@ -28,7 +28,8 @@ const stopOf = (data: Obj): { stop?: TurnStop | null } => {
   if (!("stop" in data)) return {};
   const stop = data.stop;
   if (stop === null) return { stop: null };
-  if (!isObject(stop) || typeof stop.kind !== "string" || (stop.limit !== undefined && stop.limit !== "usd" && stop.limit !== "requests")) return { stop: null };
+  if (!isObject(stop) || typeof stop.kind !== "string" || typeof stop.forGood !== "boolean") return { stop: null };
+  if (stop.limit !== undefined && stop.limit !== "usd" && stop.limit !== "requests") return { stop: null };
   return { stop: stop as unknown as TurnStop };
 };
 /** An answer's whole text: its text blocks, as a run's answer has always read. */
