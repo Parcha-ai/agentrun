@@ -49,6 +49,8 @@ async function listener(t) {
   const server = createServer((socket) => {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
+    // A peer may send data before it closes. Drain it so the socket can end.
+    socket.resume();
     socket.end();
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -61,23 +63,26 @@ async function listener(t) {
   return { port: server.address().port, close, connections };
 }
 
-test("the forwarder closes while a peer keeps its write side open", async (t) => {
+test("the forwarder listener fixture closes while a peer keeps its write side open", async (t) => {
   const forwarder = await listener(t);
   const peer = connect({ host: "127.0.0.1", port: forwarder.port, allowHalfOpen: true });
   peer.on("error", () => undefined);
+  let timeout;
   try {
-    const signal = AbortSignal.timeout(5_000);
-    const ended = once(peer, "end", { signal });
-    const failed = once(peer, "error", { signal }).then(([error]) => { throw error; });
-    failed.catch(() => undefined);
+    const ended = once(peer, "end", { signal: AbortSignal.timeout(5_000) });
     peer.resume();
-    await Promise.race([ended, failed]);
+    await ended;
     assert.equal(await forwarder.connections(), 1, "the peer stays connected after the forwarder sends FIN");
-    const timeout = once(AbortSignal.timeout(5_000), "abort").then(() => false);
-    const closed = await Promise.race([forwarder.close().then(() => true), timeout]);
-    assert.equal(closed, true, "the forwarder closes before its peer ends the connection");
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        peer.destroy();
+        reject(new Error("the forwarder closes before its peer ends the connection"));
+      }, 5_000);
+    });
+    await Promise.race([forwarder.close(), deadline]);
     assert.equal(await forwarder.connections(), 0, "the forwarder destroyed the retained connection");
   } finally {
+    clearTimeout(timeout);
     peer.destroy();
   }
 });
