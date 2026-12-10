@@ -141,6 +141,14 @@ const GROUP_BYTES = 1024 * 1024;
  *  retry only while its step is running, an end only for the running step it names, and a blob piece once per layout. */
 const SHARED_KINDS: ReadonlySet<string> = new Set([...Object.values(KERNEL_RECORDS), BLOB_RECORD]);
 
+/** The record kinds that tell what already happened (an effect's outcome, a blob an effect wrote), which hold whatever
+ *  else the log has: a drive whose state may lack records the store holds still writes these. */
+const OUTCOME_KINDS: ReadonlySet<string> = new Set([KERNEL_RECORDS.end, BLOB_RECORD]);
+
+function outcomes(records: readonly SessionRecord[]): boolean {
+  return records.every((record) => OUTCOME_KINDS.has(record.kind));
+}
+
 function shareable(records: readonly SessionRecord[]): boolean {
   return records.every((record) => SHARED_KINDS.has(record.kind));
 }
@@ -199,22 +207,37 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
       return { ok: false, error };
     }
   };
+  // Set once an append of a refused shared commit is refused again on its own: the store may hold that commit (its
+  // answer lost) and so records this drive's state lacks, such as a withdraw that beat a placement. From then on the
+  // drive writes only outcomes (OUTCOME_KINDS: what already ran, true whatever the log says), and every other append
+  // gets `Restart`, so the session is rebuilt from what the store holds before anything else is decided.
+  let stale: Restart | undefined;
   const commit = async (group: Group): Promise<void> => {
     if (open === group) open = undefined;
-    const shared = await write(group.parts);
-    if (shared.ok) return void group.parts.forEach((part) => part.resolve());
-    if (group.parts.length === 1 || shared.error instanceof Restart) return void group.parts.forEach((part) => part.reject(shared.error));
+    let parts = group.parts;
+    if (stale) {
+      for (const part of parts) if (!outcomes(part.records)) part.reject(stale);
+      parts = parts.filter((part) => outcomes(part.records));
+      if (!parts.length) return;
+    }
+    const shared = await write(parts);
+    if (shared.ok) return void parts.forEach((part) => part.resolve());
+    if (parts.length === 1 || shared.error instanceof Restart) return void parts.forEach((part) => part.reject(shared.error));
     let stop: Restart | undefined;
-    for (const part of group.parts) {
+    for (const part of parts) {
       if (!stop && halted()) stop = new Restart("agentrun-kernel: the drive stopped before a refused shared commit was written again; its records may or may not be in the log");
-      if (stop) {
-        part.reject(stop);
+      if (stop || (stale && !outcomes(part.records))) {
+        part.reject(stop ?? stale);
         continue;
       }
       const alone = await write([part]);
-      if (alone.ok) part.resolve();
-      else part.reject(alone.error);
-      if (!alone.ok && alone.error instanceof Restart) stop = alone.error;
+      if (alone.ok) {
+        part.resolve();
+        continue;
+      }
+      part.reject(alone.error);
+      if (alone.error instanceof Restart) stop = alone.error;
+      else stale ??= new Restart("agentrun-kernel: a refused shared commit may be in the log although this drive's state lacks it; the drive must be rebuilt from the log");
     }
   };
   const joins = (group: Group, part: Part): boolean => {

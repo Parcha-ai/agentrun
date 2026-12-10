@@ -49,23 +49,24 @@ test('effects started together share commits: fewer store commits than records, 
   assert.deepEqual(drive.state().effects.get('tool:r7').output, 'out7', 'the drive folds the shared commit');
 });
 
-test('a shared commit the store refuses is written again one append at a time: only the append whose own records are refused fails', async () => {
+test('a shared commit the store refuses is written again one append at a time: the refused append fails with the store\'s error, and the drive goes stale', async () => {
   const { raw, writer, commits } = await slowWriter({ fail: isSubmission('p2') });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
   const results = await inFlightThenTwo(drive);
-  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled'], 'the neighbour of the refused record is written');
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
   assert.match(results[1].reason.message, /refused the commit/, 'the refused append gets the store\'s own error');
-  assert.deepEqual(commits.map((c) => c.length), [1, 2, 1, 1], 'one shared commit, then one commit per append');
-  assert.deepEqual(await submitted(raw), ['p1', 'p3']);
-  assert.deepEqual(drive.pending().map((s) => s.id), ['p1', 'p3']);
+  assert.equal(results[2].reason.name, 'Restart', 'a neighbour that is not an outcome waits for the rebuild: the store may hold p2');
+  assert.deepEqual(commits.map((c) => c.length), [1, 2, 1], 'one shared commit, then p2 alone');
+  assert.deepEqual(await submitted(raw), ['p1']);
 });
 
 test('a writer that rejects with no reason has refused the commit', async () => {
   const { raw, writer } = await slowWriter({ fail: isSubmission('p2'), failWith: () => undefined });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
   const results = await inFlightThenTwo(drive);
-  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
-  assert.deepEqual(await submitted(raw), ['p1', 'p3']);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
+  assert.equal(results[1].reason, undefined, 'the writer\'s own (empty) reason');
+  assert.deepEqual(await submitted(raw), ['p1']);
 });
 
 test('an effect whose end shares a commit with a refused end still records its outcome', async () => {
@@ -122,6 +123,54 @@ test('an append of any other record goes as a commit of its own, as before', asy
   assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
   assert.deepEqual(commits.map((c) => c.length), [1, 1, 1]);
   assert.deepEqual((await raw.read()).map((r) => r.data), [1, 3]);
+});
+
+test('a withdraw lost from a shared commit the store holds: the start that places its target does not run, and the drive is rebuilt', async () => {
+  const raw = await memorySessionStore().open('s');
+  const commits = [];
+  let withdrawWrites = 0;
+  const writer = serialWriter({ key: raw.key, sync: () => raw.sync(), read: () => raw.read(), append: async (records) => {
+    commits.push(records.map((r) => r.kind));
+    await pause(COMMIT_MS);
+    if (records.some(isSubmission('w'))) {
+      withdrawWrites += 1;
+      if (withdrawWrites === 1) { await raw.append(records); throw new Error('the store wrote the commit and its answer was lost'); }
+      throw new Error('the store refused the withdraw');
+    }
+    await raw.append(records);
+  } });
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
+  await drive.submit({ id: 'p1', kind: 'prompt', text: 'go' });
+  const first = drive.submit({ id: 'p0', kind: 'prompt', text: 'earlier' });
+  await pause(COMMIT_MS / 4); // the first commit is in flight; the withdraw and the start share the next
+  let ran = false;
+  const results = await Promise.allSettled([
+    first,
+    drive.submit({ id: 'w', kind: 'withdraw', target: 'p1' }),
+    drive.effect('send', { name: 'model.send', replay: 'never', placed: ['p1'] }, async () => { ran = true; return 'sent'; }),
+  ]);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
+  assert.equal(results[2].reason.name, 'Restart', 'the start gets Restart, not a place in a state that lacks the withdraw');
+  assert.equal(ran, false, 'nothing runs on the withdrawn input');
+  assert.ok(commits.some((c) => c.includes('kernel.submission') && c.includes('kernel.start')), 'the withdraw and the start shared a commit');
+  assert.ok(foldSession('s', await raw.read()).withdrawn.has('p1'), 'the store holds the withdraw');
+  const later = await Promise.allSettled([drive.submit({ id: 'p9', kind: 'prompt', text: 'later' })]);
+  assert.equal(later[0].reason?.name, 'Restart', 'the stale drive decides nothing more');
+  assert.equal((await raw.read()).some(isSubmission('p9')), false);
+});
+
+test('a stale drive still writes outcomes: an end after a refused neighbour lands', async () => {
+  const { raw, writer } = await slowWriter({ fail: (r) => r.kind === 'kernel.end' && r.data.output === 'bad' });
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
+  const results = await Promise.allSettled([
+    drive.effect('tool:first', { name: 'tool.first', replay: 'safe' }, async () => 'first'),
+    drive.effect('tool:other', { name: 'tool.other', replay: 'safe' }, async () => 'bad'),
+    drive.effect('tool:paid', { name: 'tool.paid', replay: 'safe' }, async () => 'good'),
+  ]);
+  assert.equal(results[2].status, 'fulfilled');
+  const after = await Promise.allSettled([drive.effect('tool:next', { name: 'tool.next', replay: 'safe' }, async () => 'next')]);
+  assert.equal(after[0].reason?.name, 'Restart', 'a new start waits for the rebuild');
+  assert.equal(foldSession('s', await raw.read()).effects.get('tool:paid').status, 'completed');
 });
 
 test('a halted drive does not write a refused shared commit again', async () => {
