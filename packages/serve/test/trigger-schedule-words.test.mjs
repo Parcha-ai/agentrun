@@ -1,11 +1,13 @@
 // A cron line the schedule refuses is said in this server's words: the field that does not read, as the request gave it,
 // and what that field takes. The cron library's own message names its class ("CronPattern:") and counts some fields from
-// 0 ("day: 31" for a 32), so it is never shown.
+// 0 ("day: 31" for a 32), so it is shown only as evidence where these words name no cause.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { schedule } from "../dist/trigger-schedule.js";
+import { Cron } from "croner";
+import { CRON_FIELDS, cronRefused, schedule } from "../dist/trigger-schedule.js";
 
-const TAKES = "a list (1,15), a range (1-5) or a step (*/15)";
+/** What each field takes beside its range, as the refusal says it. */
+const TAKES = Object.fromEntries(CRON_FIELDS.map(([name, , [list, range, step]]) => [name, `a list (${list}), a range (${range}) or a step (${step})`]));
 
 /** The one issue `parse` gives for `cron`. */
 function refusal(cron) {
@@ -18,12 +20,15 @@ function refusal(cron) {
 
 test("a cron line that does not read names its field as given and what it takes, never the library's words", () => {
   const cases = [
-    ["61 9 * * 1", `cron's minute field, "61", does not read: it takes 0 to 59, ${TAKES}`],
-    ["0 25 * * *", `cron's hour field, "25", does not read: it takes 0 to 23, ${TAKES}`],
-    ["0 9 32 * *", `cron's day-of-month field, "32", does not read: it takes 1 to 31, ${TAKES}`],
-    ["0 9 * 13 *", `cron's month field, "13", does not read: it takes 1 to 12 or JAN to DEC, ${TAKES}`],
-    ["0 9 * * MON-FOO", `cron's day-of-week field, "MON-FOO", does not read: it takes 0 to 7 (0 and 7 are Sunday) or SUN to SAT, ${TAKES}`],
-    ["*/0 * * * *", `cron's minute field, "*/0", does not read: it takes 0 to 59, ${TAKES}`],
+    ["61 9 * * 1", `cron's minute field, "61", does not read: it takes 0 to 59, ${TAKES.minute}`],
+    ["0 25 * * *", `cron's hour field, "25", does not read: it takes 0 to 23, ${TAKES.hour}`],
+    ["0 9 32 * *", `cron's day-of-month field, "32", does not read: it takes 1 to 31, L (the last day) or nW (the weekday nearest day n), ${TAKES["day-of-month"]}`],
+    ["0 9 * 13 *", `cron's month field, "13", does not read: it takes 1 to 12 or JAN to DEC, ${TAKES.month}`],
+    ["0 0 * */15 *", `cron's month field, "*/15", does not read: it takes 1 to 12 or JAN to DEC, ${TAKES.month}`],
+    ["0 0 * * 1,15", `cron's day-of-week field, "1,15", does not read: it takes 0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month, k 1 to 5) or nL (its last), ${TAKES["day-of-week"]}`],
+    ["0 9 * * MON-FOO", `cron's day-of-week field, "MON-FOO", does not read: it takes 0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month, k 1 to 5) or nL (its last), ${TAKES["day-of-week"]}`],
+    ["0 0 * * 5#6", `cron's day-of-week field, "5#6", does not read: it takes 0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month, k 1 to 5) or nL (its last), ${TAKES["day-of-week"]}`],
+    ["*/0 * * * *", `cron's minute field, "*/0", does not read: it takes 0 to 59, ${TAKES.minute}`],
   ];
   for (const [cron, message] of cases) {
     const said = refusal(cron);
@@ -33,6 +38,27 @@ test("a cron line that does not read names its field as given and what it takes,
 });
 
 test("a stored cron line that does not read is a problem in the same words", () => {
-  assert.equal(schedule.problem({ kind: "schedule", cron: "61 9 * * 1", timezone: "UTC" }), `the cron line's minute field, "61", does not read: it takes 0 to 59, ${TAKES}`);
+  assert.equal(schedule.problem({ kind: "schedule", cron: "61 9 * * 1", timezone: "UTC" }), `the cron line's minute field, "61", does not read: it takes 0 to 59, ${TAKES.minute}`);
   assert.equal(schedule.problem({ kind: "schedule", cron: "0 9 * * 1", timezone: "UTC" }), undefined);
+});
+
+test("a stored cron line of other than five fields is refused for its count, never for a field", () => {
+  // A row no request checked: a hand edit, or one written before the count was checked.
+  assert.equal(schedule.problem({ kind: "schedule", cron: "0 9 * *", timezone: "UTC" }), "the cron line's 4 fields do not read: a cron line is five fields, minute hour day-of-month month day-of-week");
+  assert.equal(schedule.problem({ kind: "schedule", cron: "0 0 9 * * *", timezone: "UTC" }), "the cron line's 6 fields do not read: a cron line is five fields, minute hour day-of-month month day-of-week");
+});
+
+test("every example a refusal gives reads in its own field", () => {
+  for (const [i, [name, , examples]] of CRON_FIELDS.entries()) {
+    for (const example of examples) {
+      const line = CRON_FIELDS.map((_, j) => (j === i ? example : "*")).join(" ");
+      assert.doesNotThrow(() => new Cron(line, { timezone: "UTC", mode: "5-part" }), `${name}: ${example}`);
+    }
+  }
+});
+
+test("a line these words name no cause for keeps the cron library's message as its evidence", () => {
+  // Every field reads alone, so no field is blamed: what croner said is the only record of why the line was refused.
+  const said = cronRefused("0 9 * * 1", "UTC", new Error("CronPattern: a rule across two fields"));
+  assert.equal(said, "fields do not read together: minute hour day-of-month month day-of-week (the cron library: CronPattern: a rule across two fields)");
 });
