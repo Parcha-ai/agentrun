@@ -579,7 +579,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // An MCP node's answer is its nested call's record; any other call node's is fixed as a model node's is.
   const runEffect = async (request: EffectRequest) => {
     const tool = request.node.via === "tool" ? request.node.tool : undefined;
-    const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request)) : liveEffect(request));
+    const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request), request.signal) : liveEffect(request));
     // Only a read is given its signal (a cut read records nothing; see `fixed`).
     return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work, builtInEffect(tool) === "read" ? request.signal : undefined);
   };
