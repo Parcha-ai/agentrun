@@ -109,7 +109,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerError, type ComputerErrorCode, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
 
@@ -731,7 +731,7 @@ export class OrgoDesktopProvider implements ComputerProvider {
 	/** Deletes a computer create gives up on, and waits until Orgo no longer has it. Never signalled: it outlives an abort. */
 	async #abandon(ref: ComputerRef, error: ComputerError): Promise<Result<never>> {
 		const deleted = await this.#delete(ref);
-		return fail(error.code, `the computer ${ref.name} ${deleted.ok ? "was deleted" : `could not be deleted (${deleted.error.message})`}: ${error.message}`);
+		return failAs({ ...error, vendor: error.vendor ?? "orgo" }, `the computer ${ref.name} ${deleted.ok ? "was deleted" : `could not be deleted (${deleted.error.message})`}: ${error.message}`);
 	}
 
 	/** Every computer of this workspace with the name create gave: for a create whose answer never came. Best effort, in words. */
@@ -1827,7 +1827,7 @@ export class OrgoDesktopClient implements ComputerClient {
 		form.set("desktopId", this.computer);
 		form.set("destPath", folder);
 		const sent = await this.rest.request("POST", "/files/upload", { form, timeoutMs: 120_000, signal });
-		if (!sent.ok) return fail(sent.error.code, `the write's upload to ${folder} failed: ${sent.error.message}`);
+		if (!sent.ok) return failAs({ ...sent.error, vendor: sent.error.vendor ?? "orgo" }, `the write's upload to ${folder} failed: ${sent.error.message}`);
 		return ok(`${folder}\\${name}`);
 	}
 }

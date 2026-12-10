@@ -29,7 +29,7 @@ import { boxImageRef, boxRecipeHash } from "./box-image.js";
 import { RENDER } from "./descriptors/render.js";
 import { COMPUTER_LABEL, DEFAULT_CPUS, DEFAULT_MEMORY_MB, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { codeOfError, orThrow, pause, seconds, until, untilAborted } from "./hosted/process.js";
+import { codeOfError, orThrow, pause, seconds, until, untilAborted, withStatusOf } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, mayHaveMade, NAME_LABEL, timeoutsOf } from "./hosted/provider.js";
 import { allPages, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
@@ -838,7 +838,7 @@ export class RenderProvider extends HostedProvider {
 		try {
 			return ok(await (this.host as RenderHost).boxBuild(() => context.onWait?.("build", name), context.signal));
 		} catch (error) {
-			return fail(codeOfError(this.host, error), `the box image as the Render build ${name}: ${error instanceof Error ? error.message : String(error)}`);
+			return withStatusOf(fail(codeOfError(this.host, error), `the box image as the Render build ${name}: ${error instanceof Error ? error.message : String(error)}`), error);
 		}
 	}
 

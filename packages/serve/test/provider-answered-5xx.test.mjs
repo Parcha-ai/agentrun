@@ -2,7 +2,7 @@
 // on its side, never that it couldn't be reached: the person is told what happened. It is still class down, so the launch
 // tries it again and the run's end is still computer_unavailable with reason unreached, retryable. Whether it answered is
 // read from the HTTP status the failure carries (the computer package's ComputerError.status, set where its REST client
-// and Orgo's channel build an HTTP failure), never from its words. A provider not reached (no answer in its bound, a
+// and Orgo's channel build an HTTP failure and kept through a real provider's create), never from its words. A provider not reached (no answer in its bound, a
 // socket not opened, a gateway's 502, 503 or 504, Cloudflare's 521 to 527 or 530, a proxy's 598 or 599, or a failure with
 // no status) keeps "couldn't be reached". Only the words change: what is tried again, and every class, is as on main.
 import assert from "node:assert/strict";
@@ -12,6 +12,7 @@ import { providerError, providerErrorWords, reworded } from "../dist/workspace/p
 import { CAPACITY_WORDS, capacityEnd, createRefusal, startRefusedEnd } from "../dist/computer-capacity.js";
 import { launchUnreached } from "../dist/workspace/computer-for-claim.js";
 import { unreachedEnd, unreachedEndMessage } from "../dist/computer-capacity.js";
+import { DaytonaProvider } from "@parcha/agentrun-computer/daytona";
 
 const AT = { provider: "Orgo", kind: "desktop" };
 const ANSWERED = "Orgo answered with an error on its side. Try again, or pick another place in Settings.";
@@ -35,6 +36,34 @@ test("the status survives the claim's errors: providerError, createRefusal and r
   assert.equal(providerErrorWords(thrown, AT).words, ANSWERED);
   assert.equal(providerErrorWords(createRefusal(REST_500, "run-1", "daytona", () => {}), AT).words, ANSWERED);
   assert.equal(providerErrorWords(reworded(thrown, "the start failed; its computer was deleted", true), AT).words, ANSWERED);
+});
+
+test("through a real provider's create: Daytona answering its create 500 is said as answered, one never answered carries no status", async () => {
+  const daytona = (answer) =>
+    new DaytonaProvider({
+      apiKey: "daytona_fake_computer_key_0123456789",
+      apiUrl: "https://api.daytona.test/api",
+      daemonPath: process.execPath,
+      fetch: async (url, init = {}) => {
+        const at = new URL(url);
+        if (init.method === "GET" && at.pathname === "/api/sandbox") return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
+        if (init.method === "POST" && at.pathname === "/api/sandbox") return answer();
+        return new Response(null, { status: 204 });
+      },
+      timeouts: { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, mountMs: 2_000, retryMs: 1 },
+    });
+  const spec = { image: "agentrun-debian", lifetimeMs: 600_000, network: "none" };
+  const at = { provider: "Daytona", kind: "sandbox" };
+  const answered = await daytona(() => new Response(JSON.stringify({ statusCode: 500, message: "internal error" }), { status: 500, headers: { "content-type": "application/json" } })).create(spec, { requestId: "r-500" });
+  assert.equal(answered.ok, false);
+  assert.deepEqual(providerErrorWords(providerError(answered.error), at), { class: "down", words: "Daytona answered with an error on its side. Try again, or pick another place in Settings." }, JSON.stringify(answered.error));
+  const unanswered = await daytona(() => {
+    throw new TypeError("fetch failed");
+  }).create(spec, { requestId: "r-none" });
+  assert.equal(unanswered.ok, false);
+  // No answer, so no status: never said as answered. Its class is main's for a failed fetch (other), as every class is.
+  assert.equal(unanswered.error.status, undefined, JSON.stringify(unanswered.error));
+  assert.deepEqual(providerErrorWords(providerError(unanswered.error), at), { class: "other", words: "Daytona answered with an error. The server log has the details." });
 });
 
 test("an answered 5xx is read from the status the error carries, as the computer package's or an SDK's", () => {
