@@ -10,6 +10,7 @@
 // timer holds a process open: the last test starts a host of its own, on real timers, and sees it exit.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { test } from 'node:test';
@@ -48,7 +49,7 @@ async function until(ready, what) {
 /** A proxy over a provider each request of which the test drives: `answers[i]` is the i-th request's, with `head()` to
  *  send its headers, `piece(text)` to send a piece, `end()` to close it, and `aborted` once the proxy stopped it before
  *  it ended. */
-async function drivenProxy(t, { onFinal, stallMs } = {}) {
+async function drivenProxy(t, { onFinal, stallMs, watch } = {}) {
   const answers = [];
   const booked = [];
   const finals = [];
@@ -78,7 +79,8 @@ async function drivenProxy(t, { onFinal, stallMs } = {}) {
     afterRequest: async (usage, _ticket, ended) => void booked.push({ usage, ended }),
   };
   const p = await startModelProxy({
-    policy, model: 'main-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch,
+    policy: watch ? { ...policy, watch } : policy,
+    model: 'main-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch,
     ...(stallMs === undefined ? {} : { stallMs }),
     ...(onFinal ? { onFinal: (message, code) => void finals.push({ message, code }) } : {}),
   }, KEY);
@@ -96,6 +98,7 @@ async function drivenProxy(t, { onFinal, stallMs } = {}) {
       res.on('error', () => (got.failed = true));
     });
     req.on('error', () => (got.failed = true));
+    got.destroy = () => req.destroy();
     req.end(JSON.stringify({ model: 'main-model', messages: [{ role: 'user', text: 'Hello.' }] }));
     return got;
   };
@@ -417,6 +420,71 @@ test('the route\'s word that its provider is sending never starts the bound whil
   assert.ok(got.body.endsWith('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
   await until(() => booked.length === 1, 'the request was booked');
 });
+
+for (const release of ['drain', 'close']) {
+  test(`backpressure holds the provider clock and releases both listeners on ${release}`, { timeout: 10_000 }, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const blocked = Promise.withResolvers();
+    const wire = [];
+    const chunks = [];
+    const partial = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0}\ndata: {"pa';
+    const rest = 'rtial":true}\n\n';
+    const requests = channel('http.server.request.start');
+    const observe = ({ request, response }) => {
+      if (request.method !== 'POST' || request.url !== '/v1/test') return;
+      const write = response.write;
+      response.write = function (bytes, ...args) {
+        const text = String(bytes);
+        wire.push(text);
+        const accepted = write.call(this, bytes, ...args);
+        if (!text.endsWith('{"pa')) return accepted;
+        blocked.resolve({ response, drain: response.listeners('drain'), close: response.listeners('close') });
+        return false;
+      };
+    };
+    requests.subscribe(observe);
+    t.after(() => requests.unsubscribe(observe));
+    const { answers, booked, send } = await drivenProxy(t, {
+      stallMs: STALL_MS,
+      watch: () => ({ chunk: (text) => chunks.push(text) }),
+    });
+    const got = send();
+    try {
+      await until(() => answers.length === 1, 'the request reached the provider');
+      const [answer] = answers;
+      answer.head();
+      answer.piece(FIRST_EVENT);
+      await until(() => got.body.includes('message_start'), 'the client received the first event');
+      answer.piece(partial);
+      const { response, drain, close } = await blocked.promise;
+      const drainWait = response.listeners('drain').find((listener) => !drain.includes(listener));
+      const closeWait = response.listeners('close').find((listener) => !close.includes(listener));
+      assert.ok(drainWait && closeWait, 'the write waits for either drain or close');
+
+      answer.piece(rest);
+      answer.heard();
+      t.mock.timers.tick(Math.max(STALL_MS, KEEPALIVE_MS));
+      await new Promise(setImmediate);
+      assert.equal(answer.aborted, false, 'backpressure does not spend the provider stall bound');
+      assert.doesNotMatch(wire.join(''), /: keepalive/, 'no keepalive inside the partial event');
+      assert.deepEqual(chunks, [FIRST_EVENT, partial], 'the provider remainder is still unread');
+
+      if (release === 'drain') {
+        response.emit('drain');
+        answer.end();
+        await until(() => got.ended, 'the client received the completed event');
+        assert.equal(got.body, FIRST_EVENT + partial + rest);
+      } else {
+        got.destroy();
+      }
+      await until(() => booked.length === 1, 'the request settled');
+      assert.equal(response.listeners('drain').includes(drainWait), false);
+      assert.equal(response.listeners('close').includes(closeWait), false);
+    } finally {
+      got.destroy();
+    }
+  });
+}
 
 test('the bound and the keepalive hold no process open: a host that closed its proxy while a provider never ended a stopped answer exits', async (t) => {
   // fixtures/proxy-closed.mjs closes its proxy with one such answer open and never exits itself. A timer of the proxy's
