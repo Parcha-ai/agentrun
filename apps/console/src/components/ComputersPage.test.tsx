@@ -6,6 +6,7 @@ import { SETTINGS_PAGES } from "./Settings";
 import { SIGN_IN_TO_CHANGE } from "@/lib/secrets";
 import { route } from "@/App";
 import { createClient } from "@/lib/client";
+import { when } from "@/lib/format";
 import type { ComputerChoices, ComputerKindView, ComputerProvider, Computers, ComputerSecret, PairedComputer, RunningRun } from "@/lib/v2";
 
 // Settings → Computers over GET /v2/computers, PUT /v2/computers/{provider}/keys, POST /v2/computers/{provider}/test and
@@ -32,12 +33,12 @@ const secret = (provider: string, key: string, set: boolean, source: ComputerSec
  *  folder gives every host tool; one that holds none, the file tools only. */
 const MOUNTS = { folder: "bind" as const, shell: "computer" as const, host_tools: ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"] };
 const NO_SHELL = { folder: null, shell: "none" as const, host_tools: ["read", "write", "edit"], shell_note: "No computer on this server: the agent gets the file tools only, no shell. Pick a computer to run commands." };
-const docker: ComputerProvider = { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, runs_refused: null, ...MOUNTS };
-const e2b = (saved = false): ComputerProvider => ({ id: "e2b", name: "E2B", metered: true, secrets: [secret("e2b", "E2B_API_KEY", saved)], required: ["computer:e2b:E2B_API_KEY"], ready: saved, ...(saved ? {} : { why: E2B_WHY }), runs_refused: null, ...NO_SHELL });
-const orgo: ComputerProvider = { id: "orgo", name: "Orgo", metered: true, secrets: [secret("orgo", "ORGO_API_KEY", true)], required: ["computer:orgo:ORGO_API_KEY"], ready: true, runs_refused: null, ...NO_SHELL };
-const kernel: ComputerProvider = { id: "kernel", name: "Kernel", metered: true, secrets: [secret("kernel", "KERNEL_API_KEY", false), secret("kernel", "KERNEL_REGION", false)], required: ["computer:kernel:KERNEL_API_KEY"], ready: false, why: "Kernel needs KERNEL_API_KEY saved", runs_refused: null, ...NO_SHELL };
+const docker: ComputerProvider = { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, ...MOUNTS };
+const e2b = (saved = false): ComputerProvider => ({ id: "e2b", name: "E2B", metered: true, secrets: [secret("e2b", "E2B_API_KEY", saved)], required: ["computer:e2b:E2B_API_KEY"], ready: saved, ...(saved ? {} : { why: E2B_WHY }), last_start: null, runs_refused: null, ...NO_SHELL });
+const orgo: ComputerProvider = { id: "orgo", name: "Orgo", metered: true, secrets: [secret("orgo", "ORGO_API_KEY", true)], required: ["computer:orgo:ORGO_API_KEY"], ready: true, last_start: null, runs_refused: null, ...NO_SHELL };
+const kernel: ComputerProvider = { id: "kernel", name: "Kernel", metered: true, secrets: [secret("kernel", "KERNEL_API_KEY", false), secret("kernel", "KERNEL_REGION", false)], required: ["computer:kernel:KERNEL_API_KEY"], ready: false, why: "Kernel needs KERNEL_API_KEY saved", last_start: null, runs_refused: null, ...NO_SHELL };
 /** Daytona's key is in the server's environment: it wins, greyed, with nothing to paste over it. */
-const daytona: ComputerProvider = { id: "daytona", name: "Daytona", metered: true, secrets: [secret("daytona", "DAYTONA_API_KEY", true, "env")], required: ["computer:daytona:DAYTONA_API_KEY"], ready: true, runs_refused: null, ...NO_SHELL };
+const daytona: ComputerProvider = { id: "daytona", name: "Daytona", metered: true, secrets: [secret("daytona", "DAYTONA_API_KEY", true, "env")], required: ["computer:daytona:DAYTONA_API_KEY"], ready: true, last_start: null, runs_refused: null, ...NO_SHELL };
 /** A person's own Mac, paired and attached; it is also a provider of the desktop kind. */
 /** A paired computer of no OS the page knows: it is shown by what its hello says. */
 const DESK: PairedComputer = {
@@ -45,7 +46,7 @@ const DESK: PairedComputer = {
   screen: { width: 1920, height: 1080, scale: 1 }, groups: ["screen", "input.pointer", "input.keys"], features: { "ui.tree": { off: "no accessibility grant" } },
   driver: "0.2.0", online: true, held_by_run: null, held_until: null, held_on: null, hold_note: null, pairing: "pairing-mine", created_at: "2026-11-12T10:00:30.000Z", seen_at: "2026-11-12T10:00:31.000Z",
 };
-const DESK_PROVIDER: ComputerProvider = { id: "cmp-abc", name: "desk-1 (windows)", metered: false, secrets: [], required: [], ready: true, runs_refused: null, ...NO_SHELL };
+const DESK_PROVIDER: ComputerProvider = { id: "cmp-abc", name: "desk-1 (windows)", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, ...NO_SHELL };
 const kind = (k: ComputerKindView["kind"], providers: ComputerProvider[], extra: Partial<ComputerKindView> = {}): ComputerKindView => ({ kind: k, offered: true, groups: [], tools: [], settings: [], record: { available: true }, providers, ...extra });
 const view = (saved = false): Computers => ({
   paired: [],
@@ -327,9 +328,29 @@ describe("Settings → Computers", () => {
     for (const k of ["Sandbox", "Desktop"]) expect(row(k, "E2B").querySelector("[data-test]")?.textContent, k).toMatch(new RegExp(`^Failed · .+ · ${REFUSED}$`));
   });
 
+  it("says on a ready provider's row that its last start failed, when, and why in the server's words; one whose last start worked, or with none kept, says nothing", async () => {
+    const WORDS = "Orgo couldn't be reached. Try again, or pick another place in Settings.";
+    const AT = "2026-12-09T17:07:29.000Z";
+    const failing: ComputerProvider = { ...orgo, last_start: { at: AT, ok: false, words: WORDS } };
+    const started: ComputerProvider = { ...daytona, last_start: { at: AT, ok: true, words: null } };
+    const v = view(true);
+    v.kinds = v.kinds.map((one) => ({ ...one, providers: one.providers.map((p) => (p.id === "orgo" ? failing : p.id === "daytona" ? started : p)) }));
+    const { v2 } = server([v]);
+    const { row } = await open(v2);
+    const orgoRow = row("Desktop", "Orgo");
+    expect(orgoRow.textContent, "still ready: its keys are saved").toContain("Ready");
+    expect(orgoRow.textContent).toContain("Last start failed");
+    expect(orgoRow.querySelector("[data-last-start]")?.textContent).toBe(`Last start failed ${when(AT)}: ${WORDS}`);
+    for (const [k, name] of [["Sandbox", "Daytona"], ["Sandbox", "E2B"]] as const) {
+      const quiet = row(k, name);
+      expect(quiet.querySelector("[data-last-start]"), name).toBeNull();
+      expect(quiet.textContent, name).not.toContain("Last start failed");
+    }
+  });
+
   it("on a server whose runner runs in a process of its own, says on a dial provider's row that no run here can use it, in the server's words, and its test fails in them", async () => {
     const APART = "no run on this server can use Fly Machines: its machines dial this server, and its runner runs in a process of its own, with no attach hub to take their socket: start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)";
-    const fly: ComputerProvider = { id: "fly", name: "Fly Machines", metered: true, secrets: [secret("fly", "FLY_API_TOKEN", true), secret("fly", "FLY_APP", true)], required: ["computer:fly:FLY_API_TOKEN", "computer:fly:FLY_APP"], ready: true, runs_refused: APART, ...NO_SHELL };
+    const fly: ComputerProvider = { id: "fly", name: "Fly Machines", metered: true, secrets: [secret("fly", "FLY_API_TOKEN", true), secret("fly", "FLY_APP", true)], required: ["computer:fly:FLY_API_TOKEN", "computer:fly:FLY_APP"], ready: true, last_start: null, runs_refused: APART, ...NO_SHELL };
     const apart = view(true);
     apart.kinds = apart.kinds.map((one) => (one.kind === "sandbox" ? { ...one, providers: [...one.providers, fly] } : one));
     const { v2, calls } = server([apart], () => json(200, { ok: false, why: APART }));
@@ -346,7 +367,7 @@ describe("Settings → Computers", () => {
   });
 
   it("offers Test connection only to a provider whose keys are saved: none to one with no key, or with a required key missing", async () => {
-    const optional: ComputerProvider = { id: "opt", name: "Opt", metered: false, secrets: [secret("opt", "OPT_TOKEN", false)], required: [], ready: true, runs_refused: null, ...NO_SHELL };
+    const optional: ComputerProvider = { id: "opt", name: "Opt", metered: false, secrets: [secret("opt", "OPT_TOKEN", false)], required: [], ready: true, last_start: null, runs_refused: null, ...NO_SHELL };
     const { v2, calls } = server([{ paired: [], kinds: [kind("sandbox", [docker, e2b(false), daytona, optional]), kind("browser", [kernel])] }]);
     const { row, button } = await open(v2);
     // Docker has no key: its Ready says whether this machine's daemon answers.

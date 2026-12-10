@@ -5852,6 +5852,11 @@ export interface operations {
           }[];
           required: string[];
           ready: boolean;
+          last_start: {
+            at: string;
+            ok: boolean;
+            words: string | null;
+          } | null;
           runs_refused: string | null;
           folder: "bind" | "archil" | "sync" | null;
           shell: "computer" | "local" | "none";
@@ -8173,6 +8178,11 @@ export interface operations {
       }[];
       required: string[];
       ready: boolean;
+      last_start: {
+        at: string;
+        ok: boolean;
+        words: string | null;
+      } | null;
       runs_refused: string | null;
       folder: "bind" | "archil" | "sync" | null;
       shell: "computer" | "local" | "none";

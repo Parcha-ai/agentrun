@@ -21,6 +21,7 @@ import { type KeyEnv, type KeyMeta, keyMetaOf, envValue, keyReader } from "./key
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
 import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { PairedComputerRow, Store } from "./store/index.js";
+import { lastStartOf, type LastStartView } from "./workspace/provider-last-start.js";
 import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
 import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
@@ -58,8 +59,9 @@ export function hostCommandRefusals(providers: readonly Pick<ProviderEntry, "id"
 export type FolderMode = "local" | "disk";
 
 export interface ComputerRoutesOptions {
-  /** The server's one store: its sealed keys. */
-  readonly store: Pick<Store, "sealedKeys">;
+  /** The server's one store: its sealed keys, and its settings, where each provider's last start is kept
+   *  (provider-last-start.ts; absent, none is shown). */
+  readonly store: Pick<Store, "sealedKeys"> & { readonly settings?: Pick<Store["settings"], "get"> };
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
   readonly kinds: KindRegistry;
@@ -112,7 +114,7 @@ export interface ComputerRoutesOptions {
  *  with this computer holds on this server now (resolve-computer.ts runFolderOf, the claim's rule, in this server's mode
  *  and with the provider as this server has it): a bind of this machine, an Archil mount or a synced folder; null where
  *  it holds none. */
-export type ProviderView = { id: string; name: string; metered: boolean; secrets: KeyMeta[]; required: string[]; picked?: string[]; ready: boolean; why?: string; runs_refused: string | null; folder: MountKind | null; network?: string; images?: string[]; persistent?: { images?: string[] }; gpu?: GpuView } & ShellChoice;
+export type ProviderView = { id: string; name: string; metered: boolean; secrets: KeyMeta[]; required: string[]; picked?: string[]; ready: boolean; why?: string; last_start: LastStartView | null; runs_refused: string | null; folder: MountKind | null; network?: string; images?: string[]; persistent?: { images?: string[] }; gpu?: GpuView } & ShellChoice;
 /** A choice's shell (workspace runShellOf, in this server's mode), the host tools it gives (the kernel registry's
  *  hostToolDefs for that shell) and what it leaves out in words (absent on a computer that mounts the folder). */
 export type ShellChoice = { shell: ShellPlace; host_tools: string[]; shell_note?: string };
@@ -272,6 +274,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const unusable = (kind: ComputerKind, provider: ProviderEntry): string | undefined => modeRefusal(kind, provider, mode) ?? (refusedOpen(provider) ? noNetworkWhy(provider) : undefined);
     // Each provider that binds a folder of this machine asked once for the view: its daemon answers, or why not.
     const daemons = new Map(await Promise.all(kinds.PROVIDERS.filter(local).map(async (provider) => [provider.id, await answers(provider.id)] as const)));
+    // Each provider's last start beside its `ready`, which says only that it is set up here: a provider whose starts fail
+    // is still offered, and says why (provider-last-start.ts).
+    const lastStarts = new Map(await Promise.all(kinds.PROVIDERS.map(async (provider) => [provider.id, await lastStartOf(store.settings, provider.id)] as const)));
     return {
       kinds: COMPUTER_KINDS.map((kind): KindView => {
         const spec = kinds.SETTING_KINDS[kind];
@@ -293,7 +298,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
           const keptImages = images.filter((image) => keeping.some((one) => (one.image ?? provider.defaultImage?.[kind]) === image));
           const persistent = keeping.length === 0 ? undefined : images.length > 0 ? { images: keptImages } : {};
           const picked = provider.keys.filter((key) => key.picked).map((key) => secretName("computer", provider.id, key.name));
-          return { id: provider.id, name: provider.label, metered: provider.metered, secrets: provider.keys.map((key) => metas.get(secretName("computer", provider.id, key.name))!), required: provider.keys.filter((key) => key.required).map((key) => secretName("computer", provider.id, key.name)), ...(picked.length > 0 ? { picked } : {}), ready: why === undefined, ...(why ? { why } : {}), runs_refused: runsRefused(provider, relays, settings, pairedIds.has(provider.id)), folder: folderOf({ kind, provider: provider.id } as ComputerSetting), ...(network ? { network } : {}), ...(images.length > 0 ? { images } : {}), ...(persistent ? { persistent } : {}), ...(gpu ? { gpu: gpuView(gpu, provider, mode) } : {}), ...choice({ kind, provider: provider.id } as ComputerSetting) };
+          return { id: provider.id, name: provider.label, metered: provider.metered, secrets: provider.keys.map((key) => metas.get(secretName("computer", provider.id, key.name))!), required: provider.keys.filter((key) => key.required).map((key) => secretName("computer", provider.id, key.name)), ...(picked.length > 0 ? { picked } : {}), ready: why === undefined, ...(why ? { why } : {}), last_start: lastStarts.get(provider.id) ?? null, runs_refused: runsRefused(provider, relays, settings, pairedIds.has(provider.id)), folder: folderOf({ kind, provider: provider.id } as ComputerSetting), ...(network ? { network } : {}), ...(images.length > 0 ? { images } : {}), ...(persistent ? { persistent } : {}), ...(gpu ? { gpu: gpuView(gpu, provider, mode) } : {}), ...choice({ kind, provider: provider.id } as ComputerSetting) };
         });
         const offered = kind === "none" || serving.some((provider) => unusable(kind, provider) === undefined);
         const why = offered ? undefined

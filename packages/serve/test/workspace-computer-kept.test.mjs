@@ -803,7 +803,8 @@ test("a kept desktop the run's end already let go (run-end-computers.ts) has its
   one.store.runs.set("run-1", "stopped");
   assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
   assert.equal(one.store.settings.rows.has(keptKeyOf("run-1")), false);
-  assert.deepEqual([...one.store.settings.rows.keys()], [SERVER_ID_KEY]);
+  // What is left is the server's, none the run's: its id, and the provider's last start (provider-last-start.ts).
+  assert.deepEqual([...one.store.settings.rows.keys()], [SERVER_ID_KEY, "computer.last_start.e2b"]);
   assert.deepEqual(await one.store.settings.get(SERVER_ID_KEY), identity);
 });
 

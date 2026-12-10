@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client
+kind: feature
+---
+Each computer provider in `GET /v2/computers` (and `PUT /v2/computers/{provider}/keys`'s answer) now has `last_start`: `{ at, ok, words }`, or null when the server has kept none. `ready` still means only that the provider is set up here, so a provider whose every start failed used to show "Ready" and nothing else. After each computer create ends, including all its retries, the server records it: whether it worked, when, and on a failure serve's sentence for it, for example `Orgo couldn't be reached. Try again, or pick another place in Settings.`. That sentence never contains the provider's own words. A start the server stopped itself (a cancel, the run's stop, a tripwire, a server that can't take its machines' dial) is not recorded. Settings → Computers shows "Last start failed" on that provider's row, with when and why. The value lives in one settings row per provider (`computer.last_start.<provider>`), so there is no migration. The generated client types gain the field.
