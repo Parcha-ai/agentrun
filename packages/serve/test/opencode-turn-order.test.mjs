@@ -165,7 +165,7 @@ async function start(t, {
   return {
     abort, events, logs, answer, status: status.promise, messages: messages.promise, idleDelivered: secondMarker.promise, session,
     abortRequest: abortRequest.promise, history: history.promise, providerStarted: providerStarted.promise, bodyParts: bodyParts.map(({ promise }) => promise),
-    drive, childPid: () => requests()[0].pid,
+    drive, writer, childPid: () => requests()[0].pid,
     async recordCloseTail() {
       (await recordTail.promise)();
       (await tailRecorded.promise)();
@@ -330,6 +330,43 @@ test("managed close expires while the OpenCode history reply is held", options, 
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   release();
   assert.deepEqual(await s.mirror(), before);
+});
+
+test("the close deadline kills OpenCode while the journal writer is held", options, async (t) => {
+  const s = await start(t, { busy: true });
+  await s.providerStarted;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const append = s.writer.append;
+  t.mock.method(s.writer, "append", async (rows) => {
+    if (rows.some((row) => row.data?.input?.streams?.transcript?.entries.some((entry) => entry.data?.type === "turn"))) {
+      entered.resolve();
+      await release.promise;
+    }
+    return append.call(s.writer, rows);
+  });
+  t.after(() => release.resolve());
+  s.answer.resolve();
+  await entered.promise;
+
+  const pid = s.childPid();
+  const kill = process.kill;
+  const signals = t.mock.method(process, "kill", (target, signal) => kill.call(process, target, signal));
+  const kills = () => signals.mock.calls.filter(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL").length;
+  const timeout = AbortSignal.timeout;
+  const expiry = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (ms) => ms === INTERRUPT_MS ? expiry.signal : timeout(ms));
+  const closing = s.session.close();
+  try {
+    process.kill(pid, 0);
+    assert.equal(kills(), 0);
+    expiry.abort();
+    assert.equal(kills(), 1, "the child stops even while the turn is waiting for the store");
+  } finally {
+    release.resolve();
+    await closing;
+  }
+  assert.equal(kills(), 1, "drive cleanup does not kill a second time");
 });
 
 test("a hard owner fence cancels managed close while the history reply is held", options, async (t) => {
