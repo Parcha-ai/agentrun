@@ -255,6 +255,42 @@ const renewsCut = (store, cut) =>
     },
   });
 
+/** The final write lands before the renewal reaches the store, but the renewal's reply arrives first. */
+function endReplyAfterRenew(t) {
+  const fenced = Promise.withResolvers();
+  let stored = false;
+  t.after(() => fenced.resolve());
+  return (store) => new Proxy(store, {
+    get(target, key) {
+      if (key === "renewMany") return async (...args) => {
+        const renewed = await target.renewMany(...args);
+        if (stored && renewed.some((result) => result.kind === "fenced")) fenced.resolve();
+        return renewed;
+      };
+      if (key === "journal") return (claim) => {
+        const journal = target.journal(claim);
+        return new Proxy(journal, {
+          get(journal, method) {
+            if (method === "commit") return async (batches, ...args) => {
+              const result = await journal.commit(batches, ...args);
+              if (batches.slice(0, result.stored).some((batch) => batch.some((write) => write.value?.kind === "agentrun.end"))) {
+                stored = true;
+                await fenced.promise;
+                await new Promise(setImmediate);
+              }
+              return result;
+            };
+            const value = Reflect.get(journal, method, journal);
+            return typeof value === "function" ? value.bind(journal) : value;
+          },
+        });
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 async function opened(t, hostOf) {
   const runId = `run-${randomBytes(6).toString("hex")}`;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-teardown-"));
@@ -296,7 +332,7 @@ async function opened(t, hostOf) {
   };
   /** Runner `name`: its model `fetch`, its provider's image step `prepare`, `wrap` over its store, and its run end's
    *  bound on the computers (`endMs`, the default's when undefined). */
-  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store, endMs } = {}) => {
+  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store, endMs, onEvent } = {}) => {
     const own = await openSqliteStore({ dataDir: data, role: "runner" });
     stores.push(own);
     const store = wrap(own);
@@ -309,6 +345,7 @@ async function opened(t, hostOf) {
       runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50, ...(endMs === undefined ? {} : { timeoutMs: endMs }) }),
       onEvent: (event) => {
         if (event.type === "ended") ended.push({ status: event.status, at: Date.now(), left: host.left() });
+        onEvent?.(event);
       },
     });
     runners.push(runner);
@@ -371,9 +408,17 @@ for (const { name: hostName, make, skip } of HOSTS) {
   test(`${hostName}: a run failed by the claim after a runner killed mid-create (its image fails) leaves no container`, opts, async (t) => {
     const run = await opened(t, make);
     await run.lose("runner-a");
-    await run.start("runner-b", { fetch: BASHES(), prepare: "fail" });
+    const lost = [];
+    await run.start("runner-b", {
+      fetch: BASHES(),
+      prepare: "fail",
+      wrap: endReplyAfterRenew(t),
+      onEvent: (event) => { if (event.type === "claim-lost") lost.push(event.why); },
+    });
     const end = await run.theEnd();
     assert.equal(end.status, "failed");
+    assert.match(end.summary, /^computer_unavailable: Docker could not start a sandbox computer/);
+    assert.deepEqual(lost, []);
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
     await run.teardown("failed");
   });

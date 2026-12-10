@@ -479,6 +479,8 @@ interface Fence {
   lost: boolean;
   reviving?: Promise<void>;
   revives: number;
+  /** A final write sent to the store whose reply has not arrived. */
+  finalCommit?: Promise<unknown>;
 }
 
 /** The first store fault a claim's journal (fenced) threw, as store/fault.ts judges it: the store's own error, seen where it
@@ -894,8 +896,7 @@ export function startRunner(options: RunnerOptions): Runner {
           const at = effect === undefined ? -1 : batches.findIndex((batch) => (Array.isArray(batch) ? batch : [batch]).some((write) => Number((write as { value?: { id?: unknown } } | undefined)?.value?.id) === effect));
           const before = ending;
           const carrying = at >= 0 ? finalStaged : undefined;
-          const applied = (async () => {
-            await before?.catch(() => undefined);
+          const applied = (before?.catch(() => undefined) ?? Promise.resolve()).then(async () => {
             if (carrying) {
               const { census: made } = await carrying.census;
               // Staged again only while it is still the final patch staged, with its census beside it.
@@ -907,6 +908,7 @@ export function startRunner(options: RunnerOptions): Runner {
             if (fence.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
             const sent = [await carriedOffLoop(args[0]), ...args.slice(1)];
             const revives = fence.revives;
+            if (carrying) fence.finalCommit = committed;
             try {
               return (await value.apply(target, sent)) as { stored?: number };
             } catch (error) {
@@ -924,7 +926,7 @@ export function startRunner(options: RunnerOptions): Runner {
               if (fence.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
               return (await value.apply(target, sent)) as { stored?: number };
             }
-          })().then((result) => {
+          }).then((result) => {
             // The store took the run's next step: a read's fault seen before it ended nothing.
             if (faults.seen?.read === true) faults.seen = undefined;
             return result;
@@ -933,12 +935,16 @@ export function startRunner(options: RunnerOptions): Runner {
             throw error;
           });
           if (carrying || before) ending = applied;
-          return applied.then((result) => {
+          const committed = applied.then((result) => {
             if (at >= 0 && at < (result?.stored ?? 0) && finalEffect === effect) {
               finalEffect = undefined;
               ended();
             }
             return result;
+          });
+          if (!carrying) return committed;
+          return committed.finally(() => {
+            if (fence.finalCommit === committed) delete fence.finalCommit;
           });
         };
       },
@@ -1081,7 +1087,15 @@ export function startRunner(options: RunnerOptions): Runner {
             held.claim = result;
             armDeadline(held, deadlineOf(held.claim, sentAt));
             break;
-          case "fenced": loseClaim(held, "fenced"); break;
+          case "fenced": {
+            // The store can renew after the final commit lands but before it replies to that commit.
+            // Let the commit confirm its own end first. The claim's existing expiry still applies.
+            const finalCommit = held.fence.finalCommit;
+            const lose = () => loseClaim(held, "fenced");
+            if (finalCommit) void finalCommit.then(lose, lose);
+            else lose();
+            break;
+          }
           case "busy": break;
           default: throw new TypeError(`Unknown lease renewal result ${result satisfies never}`);
         }
