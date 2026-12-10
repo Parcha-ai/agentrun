@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { computerNameFor } from "../../computer/dist/index.js";
+import { computerNameFor, sweep } from "../../computer/dist/index.js";
 import { create } from "../../computer/dist/phone-harness.js";
 import { fakeClock, fakePhoneHarness, KEY, PHONED_JAR } from "../../computer/test/fake-phone-harness.mjs";
 import { computeMeter } from "../dist/compute-cost.js";
@@ -192,29 +192,69 @@ for (const caseOf of ["expired", "gone", "closing", "adopted", "refused"]) {
   });
 }
 
-test("phone create retries an assigned ledger read that fails once after recording", async (t) => {
-  const { left, fake, provider } = await setup(t);
-  fake.sessions.clear();
-  let recorded = false;
-  let reads = 0;
-  const maker = await provider({
-    ...left,
-    async consume(was, into) {
-      const consumed = await left.consume(was, into);
-      if (consumed && into?.id === active.id) recorded = true;
-      return consumed;
-    },
-    async get(id) {
-      if (recorded && id === active.id && ++reads === 1) throw new Error("fixture ledger read unavailable");
-      return left.get(id);
-    },
+const foreign = { ...active, labels: { run: "different-run" } };
+for (const [kind, title, error, row] of [
+  ["once", "retries an assigned ledger read that fails once after recording", undefined, active],
+  ["twice", "leaves cleanup to terminal recovery or the vendor timeout after two failed reads", "vendor", active],
+  ["released", "sees a release on retry", "exists", released],
+  ["foreign", "sees a different row on retry", "vendor", foreign],
+  ["absent", "confirms the row is absent on retry", "exists", undefined],
+  ["adopted", "loses the cleanup claim to a concurrent adopter", "exists", active],
+]) {
+  test(`phone create ${title}`, async (t) => {
+    const { left, right, clock, fake, reader, provider } = await setup(t, {
+      aroundFetch: async (method, path, send) => {
+        const response = await send();
+        if (kind === "adopted" && method === "GET" && path === `/sessions/${active.id}`) await right.put(active);
+        return response;
+      },
+    });
+    fake.sessions.clear();
+    let recorded = false;
+    let reads = 0;
+    const maker = await provider({
+      ...left,
+      async consume(was, into) {
+        const consumed = await left.consume(was, into);
+        if (consumed && into?.id === active.id) recorded = true;
+        return consumed;
+      },
+      async get(id) {
+        if (!recorded || id !== active.id) return left.get(id);
+        if (++reads === 1) {
+          if (kind === "released" || kind === "foreign") await right.put(row);
+          if (kind === "absent" || kind === "adopted") await right.remove(id);
+          throw new Error("fixture ledger read unavailable");
+        }
+        if (kind === "twice") throw new Error("fixture ledger read unavailable");
+        return left.get(id);
+      },
+    });
+    const result = await maker.create(spec, { requestId });
+    const writes = () => fake.requests().filter(({ method }) => method === "POST" || method === "DELETE");
+    assert.deepEqual(writes().map(({ method }) => method), kind === "absent" ? ["POST", "DELETE"] : ["POST"]);
+    if (error === undefined) assert.deepEqual(result, { ok: true, value: { id: active.id, name: active.name } });
+    else assert.equal(result.error?.code, error, JSON.stringify(result));
+    if (error === "vendor") {
+      assert.ok(result.error.message.includes(active.id));
+      assert.match(result.error.message, /ledger row was left for cleanup and the vendor timeout bounds its lifetime/);
+    }
+    assert.deepEqual(await right.get(active.id), row);
+    if (kind === "twice") {
+      assert.equal(reads, 2, "only one retry after the initial read failure");
+      assert.equal(writes()[0].body.timeout_seconds, spec.lifetimeMs / 1000);
+      assert.equal(row.deadline, new Date(fake.sessions.get(active.id).expires_at * 1000).toISOString());
+      await clock.sleep(spec.lifetimeMs + 1);
+      const recover = (terminal) => sweep(reader, { now: new Date(clock.now()), recoverTerminal: async () => terminal });
+      assert.deepEqual((await recover(false)).value?.deleted, []);
+      assert.deepEqual(await right.get(active.id), row);
+      assert.deepEqual(writes().map(({ method }) => method), ["POST"]);
+      assert.deepEqual((await recover(true)).value?.deleted, [active.name]);
+      assert.deepEqual(writes().map(({ method, path }) => [method, path]), [["POST", "/sessions"], ["DELETE", `/sessions/${active.id}`]]);
+      assert.equal(await right.get(active.id), undefined);
+    }
   });
-  const result = await maker.create(spec, { requestId });
-  const writes = fake.requests().filter(({ method }) => method === "POST" || method === "DELETE");
-  assert.deepEqual(writes.map(({ method }) => method), ["POST"]);
-  assert.deepEqual(await left.get(active.id), active);
-  assert.deepEqual(result, { ok: true, value: { id: active.id, name: active.name } });
-});
+}
 
 test("ordinary phone create and release keep the compute ledger and interval totals", async (t) => {
   const { store, clock, fake, reader } = await setup(t);

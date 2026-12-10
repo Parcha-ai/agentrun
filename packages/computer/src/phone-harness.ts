@@ -967,9 +967,29 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		});
 		if (!named.ok) return named;
 		if (this.#ledger.atomic) {
-			const current = await this.#ledger.get(id);
-			if (current === undefined && named.value.recorded === false) {
+			let current: PhoneLedgerEntry | undefined;
+			let retried = false;
+			try {
+				current = await this.#ledger.get(id);
+			} catch {
+				// Like the recovery GET, create retries once immediately under its own bounds, independent of the caller's signal.
+				retried = true;
+				const unverified = () => vendorFail("phone-harness", `could not verify the assigned phone ${id}: the ledger row was left for cleanup and the vendor timeout bounds its lifetime`);
+				try {
+					current = await this.#ledger.get(id);
+				} catch {
+					return unverified();
+				}
+				if (current && current.released === undefined && (current.id !== id || current.name !== name || phoneDiffer(spec, current.labels, current.image, "read back").length > 0)) {
+					return unverified();
+				}
+			}
+			if (current === undefined && (retried || named.value.recorded === false)) {
 				const ended = await this.#endUnrecorded(named.value.entry);
+				if (retried) {
+					if (!ended.ok) return fail(ended.error.code, `could not clean up the phone ${id}: ${ended.error.message}`);
+					return fail("exists", `the ledger no longer showed the phone ${id} for this create`);
+				}
 				if (!ended.ok) return ended;
 			}
 			if (current === undefined || current.released !== undefined) return fail("exists", endedWords(name));
