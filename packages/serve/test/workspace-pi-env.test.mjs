@@ -142,3 +142,58 @@ test("bash on the Workspace streams: pi's api.output gets the first line before 
   assert.equal(outside.ok, false);
   assert.equal(outside.error.code, "spawn_error");
 });
+
+/** A Workspace whose every call is counted by name: what one tool call costs on a disk where each is a round trip. */
+function counted(workspace) {
+  const ops = [];
+  const wrapped = new Proxy(workspace, { get(target, key, receiver) {
+    const value = Reflect.get(target, key, receiver);
+    return typeof value === "function" ? (...args) => (ops.push(String(key)), value.apply(target, args)) : value;
+  } });
+  return { wrapped, ops };
+}
+
+test("read of a small file is a few round trips: its path checked once, its bytes read once, its stat taken again only to see it unchanged; a write is one", async () => {
+  const root = scratch();
+  seed(root);
+  const { wrapped, ops } = counted(localWorkspace(root));
+  const env = piEnv(wrapped, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const read = await call(tools, "read", { path: "/workspace/a.txt" });
+  assert.match(read.text, /one\n.*two\n.*three/s);
+  const tally = (name) => ops.filter((op) => op === name).length;
+  // Before: 3 stats and 4 reads before the text, one stat after it (8). Each is a round trip on a remote disk.
+  assert.equal(tally("read"), 1, `one read of the file's bytes, not one per look at them: ${ops.join(",")}`);
+  assert.ok(tally("stat") <= 3, `the opening stat is the reader's first info: ${ops.join(",")}`);
+  ops.length = 0;
+  await call(tools, "write", { path: "/workspace/w.txt", content: "w" });
+  assert.deepEqual(ops, ["write"]);
+  // A file over the whole-read bound is still read in ranges, and its text is whole.
+  ops.length = 0;
+  const big = await call(tools, "read", { path: "/workspace/big.txt" });
+  assert.match(big.text, /line 0/);
+  assert.equal(readFileSync(join(root, "big.txt"), "utf8").startsWith("line 0"), true);
+});
+
+test("a file rewritten while it is read is read again fresh: the retry's stat and bytes are the file's, never what the first look kept", async () => {
+  const root = scratch();
+  seed(root);
+  const inner = localWorkspace(root);
+  let reads = 0;
+  // Rewrites the file, shorter, just after its bytes are first read, as another writer would: pi reads it again once.
+  const rewriting = new Proxy(inner, { get(target, key, receiver) {
+    const value = Reflect.get(target, key, receiver);
+    if (key !== "read") return typeof value === "function" ? value.bind(target) : value;
+    return async (...args) => {
+      const bytes = await value.apply(target, args);
+      if (++reads === 1) writeFileSync(join(root, "a.txt"), "X\n");
+      return bytes;
+    };
+  } });
+  const env = piEnv(rewriting, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const read = await call(tools, "read", { path: "/workspace/a.txt" });
+  assert.equal(read.isError, false, read.text);
+  assert.match(read.text, /X/);
+  assert.doesNotMatch(read.text, /three/);
+});
