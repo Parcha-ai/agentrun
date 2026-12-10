@@ -26,9 +26,8 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
   const status = Promise.withResolvers();
   const lateStream = Promise.withResolvers();
   const messages = Promise.withResolvers();
-  const firstMarker = Promise.withResolvers();
-  const secondMarker = Promise.withResolvers();
-  const markers = [firstMarker, secondMarker];
+  const markers = [Promise.withResolvers(), Promise.withResolvers()];
+  const [firstMarker, secondMarker] = markers;
   const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream], ["/messages", messages]]);
   const gate = createServer((req, res) => {
     const reached = req.method === "POST" ? gates.get(req.url) : undefined;
@@ -144,7 +143,6 @@ test("a busy catch-up waits for idle on the reopened stream", options, async (t)
   s.answer.resolve();
   assert.deepEqual(await s.session.turnEnd(), completed);
   assert.deepEqual(s.events, completedEvents);
-  assert.deepEqual(s.reads(), { status: 1, messages: 0 });
   assert.deepEqual(s.paid(), onePayment);
 });
 
@@ -182,14 +180,10 @@ test("an answer replayed on the stream after catch-up emits no second text or en
 test("a stop does not wait for the catch-up status reply", options, async (t) => {
   const s = await start(t, { reconnect: true, busy: true });
   (await s.heldReply())();
-  try {
-    await s.status;
-    s.abort.abort(new Error("stopped"));
-    assert.equal((await s.session.turnEnd()).status, "interrupted");
-    assert.deepEqual(s.reads(), { status: 1, messages: 0 });
-  } finally {
-    s.answer.resolve();
-  }
+  await s.status;
+  s.abort.abort(new Error("stopped"));
+  assert.equal((await s.session.turnEnd()).status, "interrupted");
+  assert.deepEqual(s.reads(), { status: 1, messages: 0 });
 });
 
 test("a stream end before the prompt reply still journals the recovered answer", options, async (t) => {

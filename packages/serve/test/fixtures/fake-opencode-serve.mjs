@@ -328,11 +328,9 @@ const server = createServer(async (req, res) => {
     if (replayAnswer) {
       const s = replayAnswer;
       replayAnswer = undefined;
-      for (const { info, parts } of s.messages) {
-        if (info.role !== "assistant") continue;
+      for (const { info, parts } of s.messages.filter((m) => m.info.role === "assistant")) {
         emit("message.updated", { sessionID: info.sessionID, info });
-        for (const part of parts) {
-          if (part.type !== "text") continue;
+        for (const part of parts.filter((p) => p.type === "text")) {
           emit("message.part.updated", { sessionID: info.sessionID, part: { ...part, text: "" } });
           emit("message.part.delta", { sessionID: info.sessionID, messageID: info.id, partID: part.id, field: "text", delta: part.text });
         }
@@ -361,10 +359,7 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { directory: process.cwd(), project: { id: "global", directory: worktree } });
   }
   if (req.method === "GET" && path === "/session/status") {
-    if (statusFailures > 0) {
-      statusFailures--;
-      return json(res, 503);
-    }
+    if (statusFailures > 0) return json(res, 503, { failuresLeft: --statusFailures });
     const active = Object.fromEntries([...running.keys()].map((sid) => [sid, { type: "busy" }]));
     if (gateStatus) {
       gateStatus = false;
@@ -383,10 +378,7 @@ const server = createServer(async (req, res) => {
     const s = sessions.get(sid);
     if (!s) return json(res, 404, { error: "no session" });
     if (action === "message" && req.method === "GET") {
-      if (messageFailures > 0) {
-        messageFailures--;
-        return json(res, 503);
-      }
+      if (messageFailures > 0) return json(res, 503, { failuresLeft: --messageFailures });
       if (gatedLateAnswer) replayAnswer = s;
       if (gatedEarlyIdle) await reachGate("/messages");
       return json(res, 200, s.messages);

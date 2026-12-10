@@ -19,6 +19,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
@@ -48,6 +49,7 @@ export const AGENT = "hands";
 /** How long one try of a drive's event stream may take to say `server.connected`, and how many tries a drive has. */
 export const EVENT_CONNECT_MS = 10_000;
 export const EVENT_TRIES = 3;
+const CATCH_UP_TRIES = 3;
 /** How long a drive that was not stopped waits, at its end, for the host tool calls still running to settle, when the
  *  kernel gives it no deadline (DriveContext.deadline). Codex waits for its in-flight calls the same way
  *  (run-adapters-codex/src/harness.ts:815-819 and :1125-1128), bounded by its own invocation deadline, which is
@@ -380,7 +382,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
     // The turn in flight: what the event stream tells it.
     // `cut`: the newest finished answer's, when OpenCode records it as cut at the output limit (finish "length").
-    let turn: { messageID: string; busy: boolean; accepted: boolean; catchUpOwed?: boolean; error?: string; cut?: ReturnType<typeof cutOf>; text: Map<string, string>; finalText: string; end: (outcome: Outcome) => void } | undefined;
+    let turn: { messageID: string; busy: boolean; idles: number; accepted: boolean; catchUpOwed?: boolean; error?: string; cut?: ReturnType<typeof cutOf>; text: Map<string, string>; finalText: string; end: (outcome: Outcome) => void } | undefined;
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
     let interrupting: (() => void) | undefined;
@@ -421,13 +423,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         ctx.live({ type: "text", delta: p.delta });
         return;
       }
-      if (event.type === "session.status" && turn && isPlain(p.status)) {
-        if (p.status.type === "busy" || p.status.type === "retry") turn.busy = true;
-        else if (p.status.type === "idle" && turn.busy) turn.end(turn.error ? { status: "failed", error: turn.error } : { status: "completed", ...turn.cut });
+      const status = event.type === "session.status" && isPlain(p.status) ? p.status.type : undefined;
+      if (turn && (event.type === "session.idle" || status === "idle")) {
+        turn.idles++;
+        if (turn.busy) turn.end(turn.error ? { status: "failed", error: turn.error } : { status: "completed", ...turn.cut });
         return;
       }
-      if (event.type === "session.idle" && turn && turn.busy) {
-        turn.end(turn.error ? { status: "failed", error: turn.error } : { status: "completed", ...turn.cut });
+      if (turn && (status === "busy" || status === "retry")) {
+        turn.busy = true;
         return;
       }
       if (event.type === "session.error" && turn) {
@@ -518,24 +521,38 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // A turn whose end may have passed while the stream was being opened again: OpenCode's status says.
       const caughtUp = async () => {
         const current = turn;
-        if (!current || !sessionID) return;
+        const id = sessionID;
+        if (!current || !id) return;
         if (!current.accepted) {
           current.catchUpOwed = true;
           return;
         }
-        const status = await live.request("GET", "/session/status", undefined, signal).catch(() => undefined);
-        const mine = isPlain(status?.body) ? status.body[sessionID] : undefined;
-        if (status?.status !== 200) return;
-        // Still running: its busy status may have come while no one listened, so the turn is marked busy here, and its
-        // idle, on the stream now open, ends it.
-        if (isPlain(mine) && (mine.type === "busy" || mine.type === "retry")) {
+        const active = () => turn === current && !signal.aborted;
+        const read = async <T>(path: string, valid: (body: unknown) => body is T): Promise<T | undefined> => {
+          for (let attempt = 1; attempt <= CATCH_UP_TRIES && active(); attempt++) {
+            const reply = await live.request("GET", path, undefined, signal).catch(() => undefined);
+            if (!active()) return;
+            if (reply?.status === 200 && valid(reply.body)) return reply.body;
+            if (attempt < CATCH_UP_TRIES) await delay(25 * attempt, undefined, { signal }).catch(() => {});
+          }
+          if (active()) current.end({ status: "failed", error: "OpenCode's status could not be read after its event stream reconnected" });
+        };
+        while (active()) {
+          const idles = current.idles;
+          const states = await read("/session/status", isPlain);
+          if (!states || !active()) return;
+          const mine = states[id];
+          if (!isPlain(mine) || (mine.type !== "busy" && mine.type !== "retry")) break;
+          // An idle on the stream can be newer than the busy snapshot returned by this request.
+          if (current.idles !== idles) continue;
           current.busy = true;
           return;
         }
         // The turn ended while no one listened: its answer and its error are what OpenCode recorded of it, read back, and
         // the text the session has not had yet is said before the turn ends.
-        const listed = await live.request("GET", `/session/${sessionID}/message`, undefined, signal).catch(() => undefined);
-        const messages = listed?.status === 200 && Array.isArray(listed.body) ? listed.body.filter(isPlain) : [];
+        const listed = await read(`/session/${id}/message`, Array.isArray);
+        if (!listed || !active()) return;
+        const messages = listed.filter(isPlain);
         const asked = messages.findIndex((m) => isPlain(m.info) && m.info.id === current.messageID);
         // Idle with no finished answer to this turn's message: OpenCode took the prompt and has not started its turn yet
         // (or not recorded it), so nothing ended. The stream open now carries the turn's busy and idle, which end it.
@@ -562,6 +579,13 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         }
         current.end(current.error ? { status: "failed", error: current.error } : { status: "completed", ...current.cut });
       };
+      const catchUp = () => {
+        const current = turn;
+        return caughtUp().catch(() => {
+          if (turn === current && !signal.aborted) current?.end({ status: "failed", error: "OpenCode's answer could not be recovered after its event stream reconnected" });
+          log("opencode: event stream catch-up failed");
+        });
+      };
       // The stream's end once it has no tries left, or once OpenCode stopped: a turn asked after it fails at once with it,
       // since no event of that turn could reach the drive (one in flight is ended by it here).
       let streamDown: string | undefined;
@@ -584,7 +608,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
                 connected = true;
                 clearTimeout(timer);
                 opened();
-                if (tries > 1) void caughtUp();
+                if (tries > 1) void catchUp();
                 continue;
               }
               onEvent(event);
@@ -648,7 +672,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers.length ? { covers: [...covers] } : {}) });
         await journal.flush();
         const ended = new Promise<Outcome>((resolve) => {
-          turn = { messageID: id, busy: false, accepted: false, text: new Map(), finalText: "", end: (outcome) => resolve(outcome) };
+          turn = { messageID: id, busy: false, idles: 0, accepted: false, text: new Map(), finalText: "", end: (outcome) => resolve(outcome) };
         });
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
         // nothing is sent, and the turn ends here, in the records, with why.
@@ -673,15 +697,19 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           await journal.flush();
           return refusedTurn;
         }
+        const stop = new Promise<Outcome>((resolve) => {
+          const interrupted = () => resolve({ status: "interrupted" });
+          if (signal.aborted) interrupted();
+          else signal.addEventListener("abort", interrupted, { once: true });
+        });
         if (turn) {
           turn.accepted = true;
           if (turn.catchUpOwed) {
             turn.catchUpOwed = false;
-            // The stream reconnected while the prompt reply was pending. Read back that gap without delaying a stop.
-            void caughtUp();
+            // Fill the gap before recording the turn, even if an idle arrived while the prompt reply was still pending.
+            await Promise.race([catchUp(), stop]);
           }
         }
-        const stop = new Promise<Outcome>((resolve) => signal.addEventListener("abort", () => resolve({ status: "interrupted" }), { once: true }));
         let outcome = await Promise.race([ended, stop]);
         const said = turn?.finalText ?? "";
         turn = undefined;
