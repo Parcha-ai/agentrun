@@ -21,7 +21,7 @@ import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewher
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
-import { runToolSettingsOf } from "./run-tool-settings.js";
+import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
 import type { BrowserSendLimits } from "./browser-sends.js";
 import { type Agentless, heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
@@ -940,6 +940,11 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       if (live) {
         const cli = await paneCliOf(store, error.runId);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
+        // A start's own denies (RunCreate tool_settings) join only a pane that holds them all: the live pane runs as it
+        // was started, so one started without them would run the tools this start denies. Its launch read back; one
+        // that can't be read holds none.
+        const missing = deniesNotHeld(launch.toolSettings, readLaunchBody((await store.runs.launch(error.runId).catch(() => undefined))?.body)?.toolSettings);
+        if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));
         return { ...live, existing: true };
       }
     }

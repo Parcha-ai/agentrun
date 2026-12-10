@@ -58,6 +58,17 @@ export function readRunToolSettings(value: unknown): RunToolSettings | null | un
   return runToolSettingsOf(value);
 }
 
+/** The keys of `asked` (a start's own denies) that `held` (a live run's) does not deny already, under that key or a
+ *  wider one (its server's or provider's wildcard): none where a run under `held` denies all `asked` asks for. */
+export function deniesNotHeld(asked: RunToolSettings | undefined, held: RunToolSettings | undefined): string[] {
+  return Object.keys(asked ?? {}).filter((key) => !permissionKeys(key).some((wider) => Object.hasOwn(held ?? {}, wider)));
+}
+
+/** Why a pane start with its own denies does not join the agent's live pane, run `runId`, which was started without
+ *  `missing`: a join answers the live pane as it is, so it would run the tools this start denies. */
+export const paneDeniesRefusal = (runId: string, missing: readonly string[]): string =>
+  `This agent's live pane (run ${runId}) was started without the denies this start asks for (tool_settings: ${missing.join(", ")}), and a pane start joins the live pane as it is, so it would run them. Stop it first (\`agentrun runs stop ${runId}\`) and start the pane again with them, or start without tool_settings to join it.`;
+
 /** An agent's own tool settings (a revision's body.toolSettings) with the run's denies over them: each key the run denies
  *  set to deny, whatever else that key holds kept (a pin, a policy). A run's deny always wins: within one layer the gate
  *  reads a tool's own key before its group's wildcard (tool-gate.ts permissionKeys), so where the run denies a wildcard

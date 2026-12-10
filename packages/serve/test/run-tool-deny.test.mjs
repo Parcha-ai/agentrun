@@ -7,11 +7,12 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stores } from "./runner-support.mjs";
-import { agent, builtConsole, call, cookieOf, follow, serve, whenFree, withEnv } from "./support.mjs";
+import { agent, builtConsole, call, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
 
 const { defaultTools, runRevision } = await import("../dist/default-tools.js");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
@@ -25,6 +26,7 @@ const { prepareLaunch } = await import("../dist/runs-over-store.js");
 const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
+const FAKE_DOCKER = new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname;
 /** Test keys, no real ones. */
 const BB = { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" };
 const KEYS = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "AGENTRUN_SEAL_KEY", "FAUX_BROWSER_LOG"];
@@ -335,4 +337,38 @@ test("a launch with its own denies on a loop past the run's gate (sdk, cli_learn
   for (const loop of [{ sdk: { runtime: "fixture", instructions: "a" } }, { cli_learning: { runtime: "codex-cli", connection_id: "c", connection_generation: "g", session_id: "s", turn_id: "t", instructions: "a", policy_complete: true } }, { native: { runtime: "codex" } }]) {
     await assert.rejects(resolveRunnerLoop(deps, { keysCounted: true })("pi", { ...base, ...loop }, "sdk-run"), /own tool denies are kept by its gate/, Object.keys(loop)[0]);
   }
+});
+
+// Review: a pane start joins the agent's live pane as it is (its PaneLive answer, `existing`). One that asks for denies
+// joins only a pane that holds them all; a pane started without them would run the tools this start denies.
+test("through the API: a pane start with its own denies joins the live pane only when that pane holds them; else 409 agent_not_runnable, nothing made", { timeout: 120_000 }, async (t) => {
+  // A fake docker first on PATH and Docker's box listed (pane-stopping.test.mjs's): a pane's agent has a sandbox computer,
+  // and with no runner here none is ever started.
+  const dir = await scratch(t);
+  await mkdir(join(dir, "bin"));
+  await mkdir(join(dir, "state"));
+  await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
+  const { api, store } = await serve(t, { runner: false });
+  for (const id of ["open-pane", "denied-pane"]) assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })))).status, 201);
+  const pane = (agentId, extra = {}) => api("POST", `/agents/${agentId}/runs`, { input: { content: "" }, pane: "codex", ...extra });
+  // The live panes: one started without denies, one with denies that cover what the start below asks for.
+  const open = await pane("open-pane");
+  assert.equal(open.status, 202, JSON.stringify(open.body));
+  const denied = await pane("denied-pane", { tool_settings: { browser: { permission: "deny" }, "mcp:fake/*": { permission: "deny" } } });
+  assert.equal(denied.status, 202, JSON.stringify(denied.body));
+  const asks = { tool_settings: { browser: { permission: "deny" }, "mcp:fake/note": { permission: "deny" } } };
+
+  const refused = await pane("open-pane", asks);
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "agent_not_runnable");
+  assert.ok(refused.body.error.message.includes(`(run ${open.body.run_id}) was started without the denies this start asks for (tool_settings: browser, mcp:fake/note)`), refused.body.error.message);
+  assert.deepEqual((await store.runs.list({ agentId: "open-pane" })).map((row) => row.id), [open.body.run_id], "nothing made");
+
+  // A pane that denies them all (mcp:fake/note under its mcp:fake/* deny) is the one asked for: it is joined.
+  const joined = await pane("denied-pane", asks);
+  assert.deepEqual([joined.status, joined.body.run_id, joined.body.existing], [200, denied.body.run_id, true], JSON.stringify(joined.body));
+  // A start with no denies joins the pane started without them, as before.
+  const plain = await pane("open-pane");
+  assert.deepEqual([plain.status, plain.body.run_id, plain.body.existing], [200, open.body.run_id, true], JSON.stringify(plain.body));
 });
