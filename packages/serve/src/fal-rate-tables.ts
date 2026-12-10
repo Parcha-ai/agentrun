@@ -1093,6 +1093,126 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Billing is calculated per second of generated video. Video costs $0.17 per second at 720p, $0.29 per second at 1080p, $0.40 per second at 2K and $0.80 per second at 4K. A 10-second video at 720p costs $1.70."
  },
  {
+  "id": "blackforestlabs/flux-3.1/fast/image-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2,
+   "\"1440p\"": 0.26,
+   "\"2160p\"": 0.39
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false,
+   "auto": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.10 per second at 720p, $0.20 at 1080p, $0.26 at 1440p, and $0.39 at 4K. A 5-second video at 720p costs $0.50. The price depends only on the selected `resolution` and the video length; aspect ratio does not change it."
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/fast/reference-to-video",
+  "unit": "seconds",
+  "base": 0.11,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.11,
+   "\"1080p\"": 0.21,
+   "\"1440p\"": 0.28,
+   "\"2160p\"": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false,
+   "auto": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.11 per second at 720p, $0.21 at 1080p, $0.28 at 1440p, and $0.42 at 4K. A 5-second video at 720p costs $0.55. The price depends only on the selected `resolution` and the video length; reference images, videos and audio are not billed."
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/fast/text-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2,
+   "\"1440p\"": 0.26,
+   "\"2160p\"": 0.39
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false,
+   "auto": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.10 per second at 720p, $0.20 at 1080p, $0.26 at 1440p, and $0.39 at 4K. A 5-second video at 720p costs $0.50. The price depends only on the selected `resolution` and the video length; aspect ratio does not change it."
+ },
+ {
   "id": "blackforestlabs/flux-3.1/image-to-video",
   "unit": "seconds",
   "base": 0.12,
@@ -1123,21 +1243,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.12 per second at 720p, $0.22 at 1080p, $0.28 at 1440p, and $0.41 at 4K. A 5-second video at 720p costs $0.60. The price depends only on the selected `resolution` and the video length; aspect ratio does not change it."
  },
  {
@@ -1171,21 +1283,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.13 per second at 720p, $0.23 at 1080p, $0.30 at 1440p, and $0.44 at 4K. A 5-second video at 720p costs $0.65. The price depends only on the selected `resolution` and the video length; reference images, videos and audio are not billed."
  },
  {
@@ -1219,21 +1323,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.12 per second at 720p, $0.22 at 1080p, $0.28 at 1440p, and $0.41 at 4K. A 5-second video at 720p costs $0.60. The price depends only on the selected `resolution` and the video length; aspect ratio does not change it."
  },
  {
@@ -1263,21 +1359,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will be charged at $0.41 per second of generated video at 720p, and $0.53 per second at 1080p."
  },
  {
@@ -1296,21 +1384,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will be charged at $0.12 per second of generated draft video (720p)."
  },
  {
@@ -1403,21 +1483,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will be charged at $0.17 per second of generated video at 720p, $0.29 per second at 1080p, $0.32 per second at 2K (1440p), and $0.47 per second at 4K (2160p)."
  },
  {
@@ -1436,21 +1508,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will be charged at $0.06 per second of generated draft video (720p)."
  },
  {
@@ -1543,21 +1607,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will be charged at $0.17 per second of generated video at 720p, $0.29 per second at 1080p, $0.32 per second at 2K (1440p), and $0.47 per second at 4K (2160p)."
  },
  {
@@ -1576,21 +1632,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 5,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will be charged at $0.06 per second of generated draft video (720p)."
  },
  {
@@ -2014,19 +2062,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 0.5,
    "max": 30,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration_seconds",
-    "values": [],
-    "or_absent": true,
-    "why": "left out, the model chooses the length from the prompt"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.002 per second."
  },
  {
@@ -2045,19 +2087,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 0.5,
    "max": 22,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration_seconds",
-    "values": [],
-    "or_absent": true,
-    "why": "left out, the model chooses the length from the prompt"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.002 per second."
  },
  {
@@ -8180,6 +8216,84 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Billing is calculated per second of output video, by resolution. For 360p, your request will cost $0.03 per second; for 720p, $0.10 per second; for 1080p, $0.15 per second; and for 4K, $0.30 per second. A 10-second 1080p clip costs $1.50, while the same clip at 360p costs $0.30."
  },
  {
+  "id": "google/gemini-omni-flash/v1.2/image-to-video",
+  "unit": "seconds",
+  "base": 0.0273,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"": 0.0273,
+   "\"720p\"": 0.0819,
+   "\"1080p\"": 0.1229,
+   "\"4k\"": 0.2457
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0.196608,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of output video, by resolution. For 360p, your request will cost $0.0273 per second; for 720p, $0.0819 per second; for 1080p, $0.1229 per second; and for 4K, $0.2457 per second. Native audio is included, and the input images are not billed. A 10-second 720p clip costs about $0.82, and the same clip at 1080p costs about $1.23. You will also be charged for input tokens at a rate of $1.50 per million tokens (tokens of text / image / video)."
+ },
+ {
+  "id": "google/gemini-omni-flash/v1.2/text-to-video",
+  "unit": "seconds",
+  "base": 0.0273,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"": 0.0273,
+   "\"720p\"": 0.0819,
+   "\"1080p\"": 0.1229,
+   "\"4k\"": 0.2457
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0.196608,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of output video, by resolution. For 360p, your request will cost $0.0273 per second; for 720p, $0.0819 per second; for 1080p, $0.1229 per second; and for 4K, $0.2457 per second. Native audio is included. A 10-second 720p clip costs about $0.82, and the same clip at 1080p costs about $1.23. You will also be charged for input tokens at a rate of $1.50 per million tokens (tokens of text / image / video)."
+ },
+ {
   "id": "heygen/heygen-video/image-to-video",
   "unit": "seconds",
   "base": 0.02,
@@ -8874,21 +8988,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 6,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "\"auto\" (the default) lets the model pick the length"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Billing is calculated per second of video generated: $0.09 at 720p, $0.13 at 1080p, $0.19 at 1440p, and $0.30 at 4K. Native audio is included at every resolution. For example, a 10-second video at 1080p costs $1.30."
  },
  {
@@ -8918,21 +9024,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 6,
    "max": 10,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "\"auto\" (the default) lets the model pick the length"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.12 per second for 720p or $0.17 per second for 1080p."
  },
  {
@@ -8966,21 +9064,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 6,
    "max": 20,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "\"auto\" (the default) lets the model pick the length"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Billing is calculated per second of video generated: $0.09 at 720p, $0.13 at 1080p, $0.19 at 1440p, and $0.30 at 4K. Native audio is included at every resolution. For example, a 10-second video at 1080p costs $1.30."
  },
  {
@@ -9010,21 +9100,13 @@ export const RATE_TABLES: readonly RateTable[] = [
    "min": 6,
    "max": 10,
    "least": null,
-   "string": false
+   "string": false,
+   "auto": true
   },
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "duration",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "\"auto\" (the default) lets the model pick the length"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.12 per second for 720p or $0.17 per second for 1080p."
  },
  {

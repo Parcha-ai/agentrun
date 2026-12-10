@@ -1,6 +1,7 @@
 // A fal job billed in a unit no input counts exactly is held at a bounded maximum read from its input and booked at
 // the cost fal reports for it, up to that maximum, or at the maximum when fal reports none. Seedance 2.0 and 2.5 (per
-// 1,000 tokens of output video) are held at their bound and, reporting no usage, booked at it; Nano Banana 3 reports
+// 1,000 tokens of output video) are held at their bound (a duration of "auto" at the longest they take: see
+// fal-auto-duration.test.mjs) and, reporting no usage, booked at it; Nano Banana 3 reports
 // usage.cost in its output and is booked at it. get_pricing is faked; no live fal call.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -24,7 +25,8 @@ const held = [
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "5" }, 0.0112, seedance(720, 5, 0.0112)],
   // The resolution the job names, or 720p, its default; the duration it names, up to 15 s on 2.0 and 30 s on 2.5.
   [`${S20}/fast/image-to-video`, { prompt: "a fox", image_url: "https://v3.fal.media/files/a.png", duration: "15" }, 0.0112, seedance(720, 15, 0.0112)],
-  [`${S20}/mini/text-to-video`, { prompt: "a fox", duration: "6", resolution: "480p" }, 0.0112, seedance(480, 6, 0.0112)],
+  // Seedance 2.0 mini at its page's $0.007 per 1,000 tokens.
+  [`${S20}/mini/text-to-video`, { prompt: "a fox", duration: "6", resolution: "480p" }, 0.007, seedance(480, 6, 0.007)],
   [`${S20}/mini/reference-to-video`, { prompt: "a fox", image_urls: ["https://v3.fal.media/files/a.png"], duration: 8 }, 0.007, seedance(720, 8, 0.007)],
   // The US endpoints' rate is by resolution: $0.0154 per 1,000 tokens at 1080p, $0.008 at 4k.
   [`${S20}/us/text-to-video`, { prompt: "a fox", duration: "10", resolution: "1080p" }, 0.014, seedance(1080, 10, 0.0154)],
@@ -61,9 +63,6 @@ const refused = [
   [`${S20}/fast/reference-to-video`, { prompt: "a fox", video_urls: ["https://v3.fal.media/files/v.mp4"] }, /video_urls/],
   [`${S25}/us/text-to-video`, { prompt: "a fox", duration: "5", draft: true }, /draft true/],
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "3" }, /duration "3"/],
-  // "auto", the default, leaves the length to the model: known only after the job.
-  [`${S20}/fast/text-to-video`, { prompt: "a fox" }, /"auto", its default/],
-  [`${S25}/us/text-to-video`, { prompt: "a fox", duration: "auto", resolution: "720p" }, /"auto", its default/],
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "16" }, /from 4 to 15/],
   [`${S20}/fast/text-to-video`, { prompt: "a fox", duration: "5", resolution: "1080p" }, /resolution "1080p"/],
   // draft/complete completes a draft of a length its input does not name.
@@ -90,21 +89,23 @@ test("the table names every bounded endpoint in its unit and base, for the daily
   // The rate tables, 15 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
   // (fal-vidu.test.mjs), 10 talking heads, lip-syncs and subtitles (fal-avatar.test.mjs), 3 LTX 2.5 and H3 Max
   // endpoints billed by their media's length (fal-ltx-minimax.test.mjs), and Gemini Omni Flash's 4, Recast Pro and Happy
-  // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs).
-  assert.equal(bounded.length, 337);
+  // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs), and H3 Max and H3 Max Turbo
+  // reference-to-video (fal-auto-duration.test.mjs).
+  assert.equal(bounded.length, 344);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
   assert.equal(bounded.find((entry) => entry.endpoint === "fal-ai/recast-pro").base, 0.05);
   assert.equal(bounded.find((entry) => entry.endpoint === "alibaba/happy-horse/video-edit").base, 0.14);
-  assert.equal(decidedRates().bounded.length, 337);
+  assert.equal(decidedRates().bounded.length, 344);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
   const { falTable, falRateDecided } = await load();
   const none = falTable().endpoints.filter((entry) => entry.named.includes("NO_BOUND"));
-  // 9 video enhancers (fal-upscale-video.test.mjs) and 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs).
-  assert.equal(none.length, 16);
+  // 9 video enhancers (fal-upscale-video.test.mjs), 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs) and Gemini
+  // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs).
+  assert.equal(none.length, 17);
   for (const entry of none) {
     assert.deepEqual(entry.named, ["NO_BOUND"], entry.endpoint);
     assert.equal(falRateDecided(entry.endpoint), false, entry.endpoint);
@@ -125,7 +126,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);

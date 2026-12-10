@@ -226,6 +226,11 @@ const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/b
  *  bill each second of a video_url their OpenAPI sets no longest for (alpha-gen's 3072 frames, at no least frame rate,
  *  is none), and the H3 Max three bill seconds or tokens their input does not count.
  *
+ *  Gemini Omni Flash v1.2 reference-to-video (its model page, read 2026-12-10): per second of output video by resolution,
+ *  and "Input text, reference images, and reference videos contribute billable input tokens; text and thought output
+ *  tokens are also charged in addition to video generation", at a rate for output tokens the page does not state. Its
+ *  text- and image-to-video bill input tokens alone, at $1.50 per million, and are priced from their rate tables.
+ *
  *  LTX 2.5 upscale has a bound, and is refused all the same: billed per second of its input video by the resolution it
  *  upscales to ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), at most 2401, 601 and 241 frames at no less than 1 fps. Held
  *  at that most, every job would book $180 to $289 at fal's list price, a 5-second clip that costs fal $0.40 among
@@ -242,6 +247,7 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["lightricks/ltx-2.5/upscale", "per second of its input video ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), whose length serve doesn't read, and the most its OpenAPI takes (2401, 601 and 241 frames at no less than 1 fps) would book $180 to $289 on every job, a 5-second clip's $0.40 among them"],
   ["minimax/h3-max/recast", "per second of its output (5 s at least) and per 1,000 tokens of its input video, and \"each recast shot counts as at least 2.5 s\": its video_url (5 to 30 s) may hold any number of shots, so the seconds billed have no bound"],
   ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
+  ["google/gemini-omni-flash/v1.2/reference-to-video", "per second of its output at its resolution's rate, for its input tokens at $1.50 per million, and for the \"text and thought output tokens\" it makes, at a rate its model page does not state, so no hold is known to cover them"],
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
 ]);
 
@@ -890,10 +896,11 @@ type Heard = { seconds: number } | { unread: string };
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
 /** Seedance 2.0 and 2.5 (fal's model pages and OpenAPI, read 2026-12-10): billed per 1,000 tokens, "(height of output
  *  video * width of output video * duration * 24) / 1024", at the rate its page states for each resolution (`rates`).
- *  fal reports no usage after the job, so a job is held and booked at its bound: its resolution as named (or its
- *  default, 720p), its duration as named (4 s to `longest`; "auto", its default, leaves the length to the model and is
- *  refused), and a frame no larger than its resolution's short side squared times 21/9 (the widest aspect ratio it
- *  names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
+ *  fal reports no usage after the job (its OpenAPI output states no length or usage, read 2026-12-10), so a job is
+ *  held and booked at its bound: its resolution as named (or its default, 720p), its duration as named (4 s to
+ *  `longest`), or, for "auto" (its default, which leaves the length to the model), `longest`, the most its OpenAPI's
+ *  duration takes (15 s on 2.0, 30 s on 2.5), and a frame no larger than its resolution's short side squared times 21/9
+ *  (the widest aspect ratio it names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
  *  (fal bills each input video's length too, which is not read here) or with draft set (its rate is not decided here). */
 function seedance(rates: Readonly<Record<string, number>>, longest: number): Bound {
   const resolutions = Object.keys(rates);
@@ -906,15 +913,15 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const resolution = settingOf(input, "resolution", resolutions, "720p");
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
-      // "auto", its default, leaves the length to the model: what fal bills is known only after the job.
-      if (asked === "auto") return { why: `leaves its duration to the model ("auto", its default), so the length fal bills is known only after the job: it is priced only with a duration named, a whole number of seconds from 4 to ${longest}` };
+      // "auto", its default, leaves the length to the model: held at the longest it takes.
+      const auto = asked === "auto";
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
-      if (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest) return { why: `asks for duration ${JSON.stringify(asked)}, not a whole number of seconds from 4 to ${longest}` };
-      const seconds = named as number;
+      if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${JSON.stringify(asked)}, not a whole number of seconds from 4 to ${longest}` };
+      const seconds = auto ? longest : (named as number);
       const side = SEEDANCE_SIDE[resolution.value as string]!;
       const pixels = Math.ceil((side * side * 21) / 9);
       const tokens = Math.ceil((pixels * seconds * 24) / 1024);
-      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, duration ${seconds} s` };
+      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}` };
     },
   };
 }
@@ -962,6 +969,9 @@ export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: 
   ["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
 );
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
+/** Seedance 2.0 mini (text-, image- and reference-to-video): "$0.007 per 1,000 tokens for both 480p and 720p" (each
+ *  model page, read 2026-12-10). */
+const SEEDANCE_20_MINI = { "480p": 0.007, "720p": 0.007 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
 
@@ -1170,12 +1180,13 @@ function byDollars(unit: string, base: number, usd: (input: Record<string, unkno
     base,
     of: (input) => {
       const most = usd(input);
-      return "why" in most ? most : heldIn(most.usd, base, most.words);
+      return "why" in most ? most : heldIn(most.usd, base, most.words, most.book);
     },
   };
 }
-/** A bound's most USD, in words, or why it has none. */
-type Dollars = { usd: number; words: string } | { why: string };
+/** A bound's most USD, in words, or why it has none. `book`: for a job held at the most a length or size it leaves to
+ *  the model can be, the USD its completed output's own length or sizes cost (Held's book). */
+type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
 const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
   let n = 0;
@@ -1214,7 +1225,9 @@ function areaKey(setting: RateSetting, value: unknown): { key: string; words: st
 }
 /** A model's rates from its fal model page and OpenAPI (fal-rate-tables.ts): `rates` in USD per `per` (a job, an output,
  *  a second), keyed by each setting's value as JSON writes it, joined with "|" in `settings` order, and the length last
- *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names; `extras`, what it adds for each
+ *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names (`auto`: a job naming "auto" or
+ *  null for it, or leaving it out with no default stated, hands the length to the model, and is held at `max` and booked
+ *  at the length its output states, up to that hold: tableHeld); `extras`, what it adds for each
  *  input it bills (`per_output`: for each output too; `skip_first`: the first is free); `fixed_usd`, what it adds once;
  *  `refuse_when`, the inputs that leave its price to what the job makes, each refused (`null`: given as null). `base` is fal's price of one
  *  `unit`, as its pricing API states it. */
@@ -1226,7 +1239,7 @@ export type RateTable = {
   rates: Readonly<Record<string, number>>;
   per: "job" | "output" | "second";
   count: { field: string; default: number | null; min: number; max: number } | null;
-  seconds: { field: string; default: number | string | null; min: number; max: number; least: number | null; string: boolean } | null;
+  seconds: { field: string; default: number | string | null; min: number; max: number; least: number | null; string: boolean; auto?: boolean } | null;
   per_length: { field: string; default: unknown } | null;
   extras: readonly { what: string; lists: readonly string[]; singles: readonly string[]; usd: number; per_output: boolean; skip_first: boolean }[];
   fixed_usd: number;
@@ -1298,14 +1311,28 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     if (table.per === "output") words.push(`${table.count.field} ${count}${input[table.count.field] === undefined ? ", its default" : ""}`);
   }
   let times = table.per === "output" ? count : 1;
+  // A length the model picks: the whole seconds its completed output states, when it states one.
+  let picked: ((output: unknown) => number | undefined) | undefined;
   if (table.per === "second") {
     const length = table.seconds!;
     const raw = input[length.field] ?? length.default;
-    if (raw === undefined || raw === null) return { why: `leaves out ${length.field}, and its OpenAPI states no default: the length fal bills is known only after the job` };
-    const seconds = typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
-    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${jsonOf(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
-    times = Math.max(Math.ceil(seconds), length.least ?? 0);
-    words.push(`${length.field} ${seconds} s${input[length.field] === undefined ? ", its default" : ""}${times > Math.ceil(seconds) ? `, billed at least ${times} s` : ""}`);
+    if (length.auto && (raw === undefined || raw === null || raw === "auto")) {
+      // "auto", null or left out: the model picks the length, at most the longest its OpenAPI takes. Held there, and
+      // booked at the length its output states (unitsAfter), up to that hold.
+      times = Math.max(length.max, length.least ?? 0);
+      const given = input[length.field];
+      words.push(`${length.field} ${given === undefined ? "left out" : jsonOf(given)}: the model picks the length, held at the longest its OpenAPI takes, ${times} s`);
+      picked = (output) => {
+        const stated = unitsAfter("seconds", output);
+        return stated === undefined ? undefined : Math.max(wholeSeconds(stated), length.least ?? 0);
+      };
+    } else {
+      if (raw === undefined || raw === null) return { why: `leaves out ${length.field}, and its OpenAPI states no default: the length fal bills is known only after the job` };
+      const seconds = typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
+      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${jsonOf(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
+      times = Math.max(Math.ceil(seconds), length.least ?? 0);
+      words.push(`${length.field} ${seconds} s${input[length.field] === undefined ? ", its default" : ""}${times > Math.ceil(seconds) ? `, billed at least ${times} s` : ""}`);
+    }
   }
   let extraUsd = 0;
   for (const extra of table.extras) {
@@ -1317,7 +1344,12 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     words.push(`$${extra.usd} for each of ${n} ${extra.what}${extra.per_output ? ` × ${count}` : ""}`);
   }
   const usd = rate * times + extraUsd + table.fixed_usd;
-  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}` };
+  const lengthOf = picked;
+  const book = lengthOf && ((output: unknown) => {
+    const seconds = lengthOf(output);
+    return seconds === undefined ? undefined : rate * seconds + extraUsd + table.fixed_usd;
+  });
+  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}`, ...(book ? { book } : {}) };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
@@ -1496,14 +1528,58 @@ const ltxAudioToVideo = (rate: number, longest: number): Bound => byMediaLength(
  *  and $0.32 at 2K. Its video_url is a "source video up to 15 seconds long". */
 const H3_RELIGHT = byMediaLength(0.05, mediaRate("resolution", { "480P": { rate: 0.05, longest: 15 }, "768P": { rate: 0.08, longest: 15 }, "1080P": { rate: 0.16, longest: 15 }, "2K": { rate: 0.32, longest: 15 } }, "768P"));
 
+/** The inputs of H3 Max reference-to-video whose reference tokens no input bounds, each with why, in words that
+ *  complete "its reference tokens ..." (its model page's pricing section, read 2026-12-10). */
+const H3_UNBOUNDED_REFERENCES: readonly (readonly [string, string])[] = [
+  ["reference_video_urls", "follow each clip's frames at its own frame rate (\"source frame rate matters\"), which nothing caps"],
+  ["reference_audio_urls", "are stated only approximately (\"approximately 80 tokens per second ... Exact usage can vary\")"],
+  ["reference_conditions", "are those of whatever it lists, reference videos and audio among them"],
+  ...["image_url", "middle_image_url", "end_image_url"].map((field) => [field, "count the output canvas's tokens, (width ÷ 32) × (height ÷ 32), and the canvas follows the first frame's shape, which nothing caps"] as const),
+  ["target_audio_url", "are not stated for a target audio track, nor whether it counts any"],
+];
+/** The most reference tokens one reference image counts on H3 Max: "1,024 tokens" square, 1,376 at 4:3, 1,824 at 16:9 and
+ *  2,560 at 5:2, the widest of the shapes it accepts ("from 2:5 to 5:2"), whatever the output's resolution. */
+const H3_IMAGE_TOKENS = 2560;
+/** MiniMax H3 Max reference-to-video (https://fal.ai/models/minimax/h3-max/reference-to-video, its pricing section and
+ *  OpenAPI, read 2026-12-10): "Output generation is billed using the requested duration (`duration`) and selected
+ *  resolution", $0.05 a second at 480P, $0.08 at 768P (its default) and $0.16 at 1080P, for a duration of 0.92 to 15 s
+ *  (5 by default), plus "Reference cost = max(0, reference tokens − 4,096) × $0.02 / 1,000", not rounded to blocks. Each
+ *  of its reference_image_urls (up to 9) is held at H3_IMAGE_TOKENS. Any input whose tokens nothing bounds
+ *  (H3_UNBOUNDED_REFERENCES) is refused. Its output reports reference_tokens but no cost, so a job is booked at its hold.
+ *  H3 Max Turbo reference-to-video (https://fal.ai/models/minimax/h3-max-turbo/reference-to-video, read 2026-12-10):
+ *  "$0.025 per second at 480p, $0.04 per second at 768p, and $0.08 per second at 1080p ... The first 4,096 reference
+ *  tokens are included; additional reference tokens cost $0.024 per 1K tokens", while get_pricing states $0.05 a second,
+ *  a rate its page names for no resolution: each is held at the higher. Its page states no tokens a reference counts
+ *  (`imageTokens` none), so a job naming any reference is refused, reference images too; one naming none is priced.
+ *  get_pricing states both per second at $0.05. */
+function h3Reference(rates: Readonly<Record<string, number>>, perThousand: number, imageTokens?: number): Bound {
+  return byDollars("seconds", 0.05, (input) => {
+    const resolution = settingOf(input, "resolution", Object.keys(rates), "768P");
+    if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+    const seconds = input.duration ?? 5;
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0.92 || seconds > 15) return { why: `names duration ${jsonOf(input.duration)}, not a number of seconds from 0.92 to 15` };
+    const unbounded = [...H3_UNBOUNDED_REFERENCES, ...(imageTokens === undefined ? [["reference_image_urls", "are not stated on its model page"] as const] : [])].find(([field]) => named(input[field]));
+    if (unbounded) return { why: `names ${unbounded[0]}, whose reference tokens ${unbounded[1]}: it is priced only without it` };
+    const images = itemsIn(["reference_image_urls"])(input);
+    if ("why" in images) return images;
+    if (images.n > 9) return { why: `names ${images.n} reference_image_urls, over the 9 its OpenAPI takes` };
+    const tokens = images.n * (imageTokens ?? 0);
+    const surcharge = (Math.max(0, tokens - 4096) * perThousand) / 1000;
+    const rate = rates[resolution.value as string]!;
+    const usd = rate * seconds + surcharge;
+    const references = images.n ? `, and ${plural(images.n, "reference image")} at up to ${imageTokens} tokens each, ${tokens} tokens, ${Math.max(0, tokens - 4096)} past the 4,096 included at $${perThousand} per 1,000` : ", and no reference tokens";
+    return { usd, words: `$${rate} a second × ${seconds} s (${resolution.words}, duration ${seconds} s${input.duration === undefined ? ", its default" : ""})${references}` };
+  });
+}
+
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
 export const BOUNDED_BY = "the most its input lets it cost";
 /** The endpoints held at a bounded maximum, each with its bound. Seedance 2.5's draft/complete names no duration (it
  *  completes a draft of unknown length) and is not here. */
 const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
-  ...["fast/text-to-video", "fast/image-to-video", "fast/reference-to-video", "mini/text-to-video", "mini/image-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20, 15)] as const),
-  ["bytedance/seedance-2.0/mini/reference-to-video", seedance({ "480p": 0.007, "720p": 0.007 }, 15)],
+  ...["fast/text-to-video", "fast/image-to-video", "fast/reference-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20, 15)] as const),
+  ...["mini/text-to-video", "mini/image-to-video", "mini/reference-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20_MINI, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
@@ -1524,6 +1600,16 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
   ["fal-ai/vidu/reference-to-video", viduVideo(8)],
   ["fal-ai/vidu/template-to-video", VIDU_TEMPLATE],
+  // The rate tables. Among them, each model page and OpenAPI read 2026-12-10:
+  //  - FLUX 3 and 3.1 video (3.1's fast too: $0.10, $0.20, $0.26 and $0.39 a second at 720p, 1080p, 1440p and 4K; its
+  //    reference-to-video $0.11, $0.21, $0.28, $0.42), LTX 2.5 text- and image-to-video, and ElevenLabs sound effects v2
+  //    and v3 ($0.002 a second, fal's pricing API): a duration of "auto" (their default) or none is the model's to pick,
+  //    held at the longest their OpenAPI takes (20 s; LTX pro 10 s; 22 s and 30 s) and booked at the length the output
+  //    states, up to that hold (seconds.auto). FLUX 3.1's pages also offer a limited-time discount: held at list.
+  //  - Gemini Omni Flash v1.2 text- and image-to-video: $0.0273, $0.0819, $0.1229 and $0.2457 a second at 360p, 720p
+  //    (its default), 1080p and 4k, "You will also be charged for input tokens at a rate of $1.50 per million tokens
+  //    (tokens of text / image / video)": held at the model's input limit, "Maximum input tokens: 131,072" (Google Cloud's
+  //    Gemini Omni 1.2 Flash model page, read 2026-12-10), $0.196608 a job (fixed_usd).
   ...RATE_TABLES.map((table) => [table.id, table.id === LTX13 ? atFrameRate(tableBound(table)) : tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
   ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
@@ -1537,6 +1623,8 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["lightricks/ltx-2.5/audio-to-video/fast", ltxAudioToVideo(0.13, 20)],
   ["lightricks/ltx-2.5/audio-to-video/pro", ltxAudioToVideo(0.17, 10)],
   ["minimax/h3-max/relight", H3_RELIGHT],
+  ["minimax/h3-max/reference-to-video", h3Reference({ "480P": 0.05, "768P": 0.08, "1080P": 0.16 }, 0.02, H3_IMAGE_TOKENS)],
+  ["minimax/h3-max-turbo/reference-to-video", h3Reference({ "480P": 0.05, "768P": 0.05, "1080P": 0.08 }, 0.024)],
   ...["", "/image-to-video", "/reference-to-video"].map((path) => [`google/gemini-omni-flash${path}`, omniFlash(omniDuration)] as const),
   ["google/gemini-omni-flash/edit", omniFlash(() => ({ n: 15, from: "as long as its video_url, up to 15 s" }))],
   ["fal-ai/recast-pro", RECAST_PRO],
@@ -1789,16 +1877,15 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (!("holdUsd" in quote)) return null;
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
-  if (after === undefined) {
-    // A job held at the most a size it left to the model can be: booked at the sizes its output states, up to the hold.
+  // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
+  // reads of its output (the length or sizes it left to the model), else at its hold.
+  if (after === undefined || (quote.bounded && quote.unit !== TOKEN_UNIT)) {
+    // A job held at the most a size or length it left to the model can be: booked at what its output states, up to the hold.
     const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
     return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
   }
   // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
   if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
-  // A bounded job's hold is priced at its settings' own rates, which get_pricing's one rate is not: an output's length
-  // or count at that rate would book it under its price, so it is booked at its hold.
-  if (quote.bounded) return quote.holdUsd;
   return micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
 }
 
