@@ -28,8 +28,14 @@ test("an answered 5xx is read from the status the error carries, or its words wh
     { code: "vendor", message: "upload failed", response: { status: 507 } },
     { code: "vendor", message: "not implemented", statusCode: 501 },
     { code: "vendor", message: "POST /sandboxes answered 500: internal" },
+    // Text alone, as a provider words an HTTP answer it got: a 501 and a 5xx past 504 are class down too, as the same
+    // status carried on the error is, so they are tried again and said in these words.
+    { code: "vendor", message: "Orgo's POST /files/upload answered 501: Not implemented" },
+    { code: "vendor", message: "Orgo's POST /files/upload answered 507: Upload failed" },
+    { code: "vendor", message: "POST /sandboxes answered 520: unknown" },
   ]) {
     assert.equal(providerErrorWords(error, AT).words, ANSWERED, JSON.stringify(error));
+    assert.equal(launchUnreached(error), true, `tried again: ${JSON.stringify(error)}`);
   }
 });
 

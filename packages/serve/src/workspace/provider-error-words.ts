@@ -96,7 +96,7 @@ function statusClass(status: number): ProviderErrorClass | undefined {
 const TEXT_CLASSES: readonly (readonly [ProviderErrorClass, RegExp])[] = [
   ["key", /\b(?:unauthori[sz]ed|forbidden|not authenticated|authentication failed|invalid (?:api )?(?:key|token)|(?:api )?(?:key|token) (?:is )?(?:invalid|expired|revoked)|expired (?:key|token)|401|403)\b/i],
   ["quota", /\b(?:quota|billing|insufficient|credits?|payment required|rate limit(?:ed)?|too many requests|402|429)\b/i],
-  ["down", /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect to the docker daemon|docker daemon is not running|50[0234])\b/i],
+  ["down", /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect to the docker daemon|docker daemon is not running|50[0234]|answered 5\d\d)\b/i],
   ["machine", /\b(?:does not match|not found|no such (?:container|sandbox|machine|computer)|was deleted|no longer has it|404|410)\b/i],
 ];
 
@@ -140,8 +140,9 @@ export function providerErrorWords(error: unknown, at: Pick<ProviderAt, "provide
  *  behind it was not reached. */
 const answeredStatus = (status: number): boolean => status >= 500 && status <= 599 && (status < 502 || status > 504);
 
-/** The words of a provider's answered 5xx, where its structure carries no status. */
-const ANSWERED_TEXT = /\b(?:internal server error|50[01]|5(?:0[5-9]|[1-9]\d))\b/i;
+/** The words of a provider's answered 5xx, where its structure carries no status: a bare 500, or "answered <status>" (how the
+ *  computer package's providers word an HTTP answer) with a 501 or a 5xx past 504. */
+const ANSWERED_TEXT = /\b(?:500|answered (?:50[01]|5(?:0[5-9]|[1-9]\d)))\b/i;
 /** Words that say the provider was not reached, which outrank any number in the same text. */
 const UNREACHED_TEXT = /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect|not running|did not answer|didn't answer)\b/i;
 
