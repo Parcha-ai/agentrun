@@ -102,7 +102,8 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
 }
 
 /** The endpoints whose input asks for images in a second count that multiplies num_images (countOf, 1 where it has
- *  none): `field`, a whole number from 1 to `max`, 1 by default, the most images each generation returns. Every endpoint
+ *  none): `field`, a whole number from 1 to `max`, `fallback` (1 unless named) by default, the most images each
+ *  generation returns. Every endpoint
  *  of fal's catalog whose OpenAPI takes such a field (all read 2026-12-10): Seedream v4's and v4.5's text-to-image and
  *  edit, max_images 1 to 6, "the model will potentially return up to max_images images every generation, and in total,
  *  num_images generations will be carried out ... between num_images and max_images*num_images"; Seedream v5 lite's
@@ -110,11 +111,14 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
  *  where sequential mode leaves it unused); Wan 2.6 text-to-image, max_images 1 to 5 and no num_images, "maximum number
  *  of images to generate ... actual count may be less". fal bills each image, so a job is held at the counts
  *  multiplied, and booked, as any per-image job, at the images its output returns. Seedream v5 pro, v5 flash and v5.5
- *  take no max_images; v5.5 layerize's is its one count, read by its rate table. */
-const PER_GENERATION: ReadonlyMap<string, { field: string; max: number }> = new Map([
+ *  take no max_images; v5.5 layerize's is its one count, read by its rate table. And Qwen Image Layered and its LoRA
+ *  endpoint, billed per image ($0.05 and $0.06, their pages' billing unit "images"), which return one image a layer,
+ *  num_layers 1 to 10, 4 by default (their OpenAPI): a job is held at its layers, and booked at the images it returns. */
+const PER_GENERATION: ReadonlyMap<string, { field: string; max: number; fallback?: number }> = new Map<string, { field: string; max: number; fallback?: number }>([
   ...["fal-ai/bytedance/seedream/v4/text-to-image", "fal-ai/bytedance/seedream/v4/edit", "fal-ai/bytedance/seedream/v4.5/text-to-image", "fal-ai/bytedance/seedream/v4.5/edit"].map((endpoint) => [endpoint, { field: "max_images", max: 6 }] as const),
   ...["bytedance/seedream/v5/lite/text-to-image", "bytedance/seedream/v5/lite/edit"].map((endpoint) => [endpoint, { field: "max_images", max: 15 }] as const),
   ["wan/v2.6/text-to-image", { field: "max_images", max: 5 }],
+  ...["fal-ai/qwen-image-layered", "fal-ai/qwen-image-layered/lora"].map((endpoint) => [endpoint, { field: "num_layers", max: 10, fallback: 4 }] as const),
 ]);
 /** The images per generation a job of `endpoint` asks for (PER_GENERATION), or why its input does not say; undefined
  *  for an endpoint that takes none. */
@@ -122,7 +126,7 @@ function perGeneration(endpoint: string, input: Record<string, unknown>): { n: n
   const each = PER_GENERATION.get(endpoint);
   if (!each) return undefined;
   const given = input[each.field];
-  if (given === undefined || given === null) return { n: 1, from: `${each.field} 1, its default` };
+  if (given === undefined || given === null) return { n: each.fallback ?? 1, from: `${each.field} ${each.fallback ?? 1}, its default` };
   if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > each.max) return { why: `${each.field} ${JSON.stringify(given)} is not a whole number from 1 to ${each.max} (the images each generation returns, multiplying its num_images)` };
   return { n: given as number, from: `${each.field} ${given}` };
 }
@@ -736,9 +740,25 @@ const PER_CALL_UNITS: readonly string[] = ["requests", "generations"];
  *  answer one each; Bria's eraser and expand, feynobg, rembg-enhance, Kling's voice and TTS, MiniMax Music and Lyria 3.5
  *  answer one image, voice or audio and take no count; Bria's background replace and genfill (num_images), product shot
  *  and reimagine (num_results), text-to-image (num_images, 4 by default) and FASHN's try-on (num_samples) make that many.
+ *  `times`: what multiplies that count. Bria's product shot makes num_results for each placement (placementsOf).
  *  Not here, so refused: Bria's background remove, whose page bills a job with a prompt at another rate than one
  *  without, and CassetteAI's sound effects, whose page states no rate and whose input names a duration. */
-type CallCount = { unit: string; field?: string; fallback?: number; max?: number };
+type CallCount = { unit: string; field?: string; fallback?: number; max?: number; times?: (input: Record<string, unknown>) => Counted };
+/** Bria product shot's placements, each of which makes num_results shots (fal's OpenAPI, read 2026-12-10: "You will get
+ *  num_results x 10 results when placement_type=automatic and according to the number of required placements x
+ *  num_results if placement_type=manual_placement"): 10 automatic; manual, each placement its
+ *  manual_placement_selection names (one, its default bottom_center, where it names one or none; each of a list);
+ *  original and manual_padding, one. placement_type left out is manual_placement, its default. */
+function placementsOf(input: Record<string, unknown>): Counted {
+  const type = input.placement_type ?? "manual_placement";
+  if (type === "automatic") return { n: 10, from: "placement_type automatic, 10 placements" };
+  if (type === "original" || type === "manual_padding") return { n: 1, from: `placement_type ${type}, one placement` };
+  if (type !== "manual_placement") return { why: `names placement_type ${JSON.stringify(type)}, not one of automatic, manual_placement, original and manual_padding` };
+  const selected = input.manual_placement_selection;
+  if (!Array.isArray(selected)) return { n: 1, from: "placement_type manual_placement, one placement" };
+  if (!selected.length || !selected.every((one) => typeof one === "string" && one !== "")) return { why: "names manual_placement_selection as a list that is empty or not of placements" };
+  return { n: selected.length, from: `placement_type manual_placement, ${plural(selected.length, "placement")}` };
+}
 const oneA = (unit: string): CallCount => ({ unit });
 const upTo = (field: string, fallback: number, max = 4): CallCount => ({ unit: "generations", field, fallback, max });
 const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
@@ -748,7 +768,7 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
     "fal-ai/minimax-music", "fal-ai/minimax-music/v1.5", "fal-ai/minimax-music/v2", "google/lyria-3.5"].map((endpoint) => [endpoint, oneA("generations")] as const),
   ["fal-ai/bria/background/replace", upTo("num_images", 1)],
   ["fal-ai/bria/genfill", upTo("num_images", 1)],
-  ["fal-ai/bria/product-shot", upTo("num_results", 1)],
+  ["fal-ai/bria/product-shot", { ...upTo("num_results", 1), times: placementsOf }],
   ["fal-ai/bria/reimagine", upTo("num_results", 1)],
   ...["base", "fast", "hd"].map((variant) => [`fal-ai/bria/text-to-image/${variant}`, upTo("num_images", 4)] as const),
   ...["v1.5", "v1.6"].map((version) => [`fal-ai/fashn/tryon/${version}`, upTo("num_samples", 1)] as const),
@@ -940,6 +960,37 @@ const tableBound = (table: RateTable): Bound => ({
   },
 });
 
+/** fal's smart-resize (its model page and OpenAPI, read 2026-12-10; billing unit "images" at $0.15): "$0.15 per output
+ *  image (charged double for 4K outputs), plus a $0.05 minimum vision analysis fee per request", and
+ *  len(target_sizes) × num_images_per_size images (1 to 4, 1 by default), each target size "<width>x<height>", 1 to 10
+ *  of them, made at "the smallest nano-banana-pro preset that fully covers" it, from the tier its resolution hint (1K by
+ *  default) names up. Every image is held at the 4K rate, $0.30, unless every size is provably under the 4K tier: both
+ *  its sides within 2048 pixels (Nano Banana Pro's 2K square covers it) and a resolution hint of 1K or 2K; then at
+ *  $0.15. Plus the fee. fal states no output after the job that says which tier it billed, so it is booked at that hold. */
+const SMART_RESIZE_SIDE = 2048;
+const smartResize: Bound = {
+  unit: "images",
+  base: 0.15,
+  of: (input) => {
+    const sizes = input.target_sizes;
+    if (!Array.isArray(sizes) || sizes.length < 1 || sizes.length > 10) return { why: "names no target_sizes as a list of 1 to 10 sizes, each of which makes its images" };
+    const each = input.num_images_per_size ?? 1;
+    if (!Number.isInteger(each) || (each as number) < 1 || (each as number) > 4) return { why: `names num_images_per_size ${JSON.stringify(input.num_images_per_size)}, not a whole number from 1 to 4` };
+    const hint = input.resolution ?? "1K";
+    const under = (size: unknown) => {
+      const match = typeof size === "string" ? /^(\d+)x(\d+)$/.exec(size.trim()) : null;
+      return match !== null && Number(match[1]) <= SMART_RESIZE_SIDE && Number(match[2]) <= SMART_RESIZE_SIDE;
+    };
+    const below = (hint === "1K" || hint === "2K") && sizes.every(under);
+    const rate = below ? 0.15 : 0.3;
+    const images = sizes.length * (each as number);
+    const usd = images * rate + 0.05;
+    const why = below ? `every size within ${SMART_RESIZE_SIDE}x${SMART_RESIZE_SIDE} at resolution ${hint}` : "the 4K rate, as not every size is provably under the 4K tier";
+    // Its images at the rate the fee spread over them, so the hold is the dollars to the cent and the units its images.
+    return { units: images, rate: usd / images, words: `${plural(images, "image")} (${plural(sizes.length, "target size")} × num_images_per_size ${each}) at $${rate}, ${why}, and $0.05 a request` };
+  },
+};
+
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
 export const BOUNDED_BY = "the most its input lets it cost";
@@ -952,6 +1003,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   ...RATE_TABLES.map((table) => [table.id, tableBound(table)] as const),
+  ["fal-ai/smart-resize", smartResize],
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
@@ -1011,10 +1063,13 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     if (!count) return { unknown: `${bills}, and how many one job makes is not decided here` };
     if (count.unit !== unit) return { unknown: `${bills}, and how many one job makes was decided per ${oneOf(count.unit)}` };
     if (!count.field) return { units: 1, from: `one ${oneOf(unit)} a call` };
+    const times = count.times?.(input) ?? { n: 1, from: "" };
+    if ("why" in times) return { unknown: `${bills}, and this job ${times.why}` };
+    const also = times.from ? ` × ${times.from}` : "";
     const given = input[count.field];
-    if (given === undefined || given === null) return { units: count.fallback!, from: `${count.field} ${count.fallback}, its default` };
+    if (given === undefined || given === null) return { units: count.fallback! * times.n, from: `${count.field} ${count.fallback}, its default${also}` };
     if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > count.max!) return { unknown: `${bills}, and this job's ${count.field} ${JSON.stringify(given)} is not a whole number from 1 to ${count.max}` };
-    return { units: given as number, from: `${count.field} ${given}` };
+    return { units: (given as number) * times.n, from: `${count.field} ${given}${also}` };
   }
   if (unit === "1000 characters") {
     const lines = typeof input.text === "string" ? [input.text] : Array.isArray(input.inputs) ? input.inputs.map((line) => (isObject(line) ? line.text : undefined)) : [];
