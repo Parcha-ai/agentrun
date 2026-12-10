@@ -1011,7 +1011,9 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
         // Keyed by the effect the driver admitted, so a later claim never writes a second hold under the same id.
         const id = `${call}#${params.effect?.id ?? `hold${(seq += 1)}`}`;
         try {
-          await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}) });
+          // An `llm` call's hold is a reserve: given back before its model request is written (runEffectOf's completeHeld), so
+          // a runner lost holding it sent nothing under it, and the next claim gives it back (bookCut), never books it cut.
+          await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}), ...(hold.llm ? { reserve: true as const } : {}) });
         } catch (error) {
           if (error instanceof CapRefused && !error.forGood) {
             // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.
