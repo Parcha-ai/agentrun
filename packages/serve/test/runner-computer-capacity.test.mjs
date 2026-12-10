@@ -118,7 +118,7 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
 // unreached, and never the cap's end, which a caller (Grep) settles as a cap stop. Here the provider's own server answered
 // a 500 on each try: class down, so tried again, and said as answered rather than not reached.
 test("a create whose provider answered its server's error past its tries fails the run computer_unavailable, retryable, reason unreached, in words that say it answered, never as the cap's stop; the provider's words on the server's log alone", { timeout: 120_000 }, async (t) => {
-  const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting" });
+  const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting", status: 500 });
   assert.deepEqual(run.served.error, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker answered with an error on its side. Try again, or pick another place in Settings.", retryable: true, details: { reason: "unreached" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");
   assert.notEqual(run.served.error.code, "spend_cap_reached");
