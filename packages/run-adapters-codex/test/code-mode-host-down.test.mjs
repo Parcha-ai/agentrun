@@ -270,8 +270,9 @@ function binDir(name, host) {
  *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
  *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
  *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
-async function turn({ model, script, run, waitOn, steer, answer }) {
+async function turn({ model, script, run, waitOn, waitUntilRan, steer, answer }) {
   const ran = [];
+  const waitReady = Promise.withResolvers();
   const told = [];
   const running = { now: 0, peak: 0 };
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
@@ -282,6 +283,7 @@ async function turn({ model, script, run, waitOn, steer, answer }) {
       if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
       if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
       ran.push(args.q);
+      if (ran.length === waitUntilRan) waitReady.resolve();
       return { text: `found ${args.q}` };
     } finally {
       running.now -= 1;
@@ -307,6 +309,7 @@ async function turn({ model, script, run, waitOn, steer, answer }) {
     if (n === 1) items = [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }];
     else if (waitOn && cell && !waited) {
       waited = true;
+      if (waitUntilRan !== undefined) await waitReady.promise;
       items = [{ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, ...waitOn }), call_id: 'call_wait_1' }];
       // The model's words beside its wait: they come before the calls the script makes while the wait lasts.
       if (answer && waitOn.saying) items.unshift({ ...say(n), content: [{ type: 'output_text', text: answer }] });
@@ -451,7 +454,7 @@ describe('live', { concurrency: true }, () => {
       // More calls than the script's slots drain before the wait ends it, so some still wait for a slot.
       const CALLS = 200;
       const script = '// @exec: {"yield_time_ms": 300}\nconst r = await Promise.all(Array.from({ length: ' + CALLS + ' }, (_, i) => tools.lookup({ q: `tick${i}` }))); text(String(r.length));';
-      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { terminate: true, yield_time_ms: 1_000 } });
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { terminate: true, yield_time_ms: 1_000 }, waitUntilRan: 112 });
       await new Promise((resolve) => setTimeout(resolve, (CALLS / 8) * TICK_MS));
       completed(r);
       assert.ok(r.told.some((o) => o.startsWith('Script terminated')), `the wait ended the script: ${JSON.stringify(r.told)}`);
