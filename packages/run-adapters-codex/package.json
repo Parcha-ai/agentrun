@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-harness-codex",
-  "version": "0.1.0-beta.83",
+  "version": "0.1.0-beta.568",
   "description": "Codex as an AgentRun harness: a tool-less Codex app-server behind a loopback model proxy, durable in AgentRun's own store, with the host's tools as its only tools.",
   "keywords": [
     "agentrun",
@@ -48,7 +48,7 @@
     "test": "node --test --test-concurrency=8 'test/*.test.mjs'"
   },
   "dependencies": {
-    "@parcha/agentrun-kernel": "0.1.0-beta.83"
+    "@parcha/agentrun-kernel": "0.1.0-beta.568"
   },
   "peerDependencies": {
     "@openai/codex": "0.174.0"
@@ -60,7 +60,7 @@
   },
   "devDependencies": {
     "@openai/codex": "0.174.0",
-    "@parcha/agentrun-dsl": "0.1.0-beta.83"
+    "@parcha/agentrun-dsl": "0.1.0-beta.568"
   },
   "repository": {
     "type": "git",
