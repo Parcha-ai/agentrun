@@ -323,41 +323,73 @@ function pacedInspects(windowMs) {
 
 function mockMonidTime(t, now) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const timerNow = Date.now.bind(Date);
+  let elapsed = 0;
+  let wallOffset = 0;
+  // A wall-clock step must not move the pending timers or the elapsed clock.
+  const wall = t.mock.method(Date, "now", () => timerNow() + wallOffset);
+  const monotonic = t.mock.method(performance, "now", () => elapsed);
   syncBuiltinESMExports();
   t.after(() => {
+    wall.mock.restore();
+    monotonic.mock.restore();
     t.mock.timers.reset();
     syncBuiltinESMExports();
   });
+  return {
+    tick(ms) { elapsed += ms; t.mock.timers.tick(ms); },
+    stepWall(ms) { wallOffset += ms; },
+  };
 }
 
-for (const [name, shortfall] of [["a second wake in the same millisecond", 1], ["a wall clock five milliseconds behind", 5]]) {
+for (const [name, windowMs, shortfall] of [["a second wake in the same millisecond", 1_000, 1],
+  ["a five-millisecond shortfall in a five-second window", 5_000, 5]]) {
   test(`the default Monid sleep waits through ${name}`, async (t) => {
     const start = 1_000_000;
-    const windowMs = 1_000;
     const due = start + windowMs;
-    mockMonidTime(t, start);
+    const clock = mockMonidTime(t, start);
     const { sent, inspect } = pacedInspects(windowMs);
     await inspect();
     const pending = inspect();
     assert.deepEqual(sent, [start]);
 
-    // Fire the timer, then move Date back before the sleep's continuation reads it.
-    t.mock.timers.tick(windowMs);
-    t.mock.timers.setTime(due - shortfall);
+    clock.stepWall(-shortfall);
+    clock.tick(windowMs);
     await nextTurn();
     if (shortfall === 1) {
-      t.mock.timers.tick(1);
-      t.mock.timers.setTime(due - 1);
+      clock.stepWall(-1);
+      clock.tick(1);
       await nextTurn();
     }
-    t.mock.timers.tick(shortfall);
+    clock.tick(shortfall);
     await pending;
     assert.deepEqual(sent, [start, due], "the second read waits until the full window elapses");
   });
 }
 
+test("a one-second default Monid sleep ends at its monotonic cap after a ten-second backward step", async (t) => {
+  const windowMs = 1_000;
+  const step = 10_000;
+  const slack = 3;
+  const clock = mockMonidTime(t, 1_000_000);
+  const { inspect } = pacedInspects(windowMs);
+  await inspect();
+  let elapsed;
+  const pending = inspect().then(() => { elapsed = performance.now(); });
+  clock.tick(500);
+  clock.stepWall(-step);
+  clock.tick(500);
+  await nextTurn();
+  clock.tick(slack);
+  await nextTurn();
+  // Let a regressed sleep complete too, so the assertion reports its elapsed time.
+  if (elapsed === undefined) clock.tick(step - slack);
+  await pending;
+  assert.equal(elapsed, windowMs + slack, "the backward step cannot extend the wait past its monotonic cap");
+});
+
 test("the default Monid sleep removes its abort listener on a normal wake or abort", async (t) => {
-  mockMonidTime(t, 1_000_000);
+  const clock = mockMonidTime(t, 1_000_000);
   for (const abort of [true, false]) {
     const { sent, inspect } = pacedInspects(1_000);
     const controller = new AbortController();
@@ -366,7 +398,7 @@ test("the default Monid sleep removes its abort listener on a normal wake or abo
     const pending = inspect(signal);
     assert.equal(getEventListeners(signal, "abort").length, 1);
     if (abort) controller.abort();
-    else t.mock.timers.tick(1_000);
+    else clock.tick(1_000);
     await pending;
     assert.equal(sent.length, abort ? 1 : 2);
     assert.equal(getEventListeners(signal, "abort").length, 0);
