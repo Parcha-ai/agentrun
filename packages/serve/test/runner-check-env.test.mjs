@@ -69,6 +69,7 @@ test("the forwarder closes while a peer keeps its write side open", async (t) =>
     const signal = AbortSignal.timeout(5_000);
     const ended = once(peer, "end", { signal });
     const failed = once(peer, "error", { signal }).then(([error]) => { throw error; });
+    failed.catch(() => undefined);
     peer.resume();
     await Promise.race([ended, failed]);
     assert.equal(await forwarder.connections(), 1, "the peer stays connected after the forwarder sends FIN");
