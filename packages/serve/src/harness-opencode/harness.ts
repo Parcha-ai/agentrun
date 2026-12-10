@@ -48,6 +48,8 @@ export const AGENT = "hands";
 /** How long one try of a drive's event stream may take to say `server.connected`, and how many tries a drive has. */
 export const EVENT_CONNECT_MS = 10_000;
 export const EVENT_TRIES = 3;
+/** How long a stop waits for OpenCode to end the turn itself before the drive is halted. */
+export const INTERRUPT_MS = 3_000;
 /** How long a drive that was not stopped waits, at its end, for the host tool calls still running to settle, when the
  *  kernel gives it no deadline (DriveContext.deadline). Codex waits for its in-flight calls the same way
  *  (run-adapters-codex/src/harness.ts:815-819 and :1125-1128), bounded by its own invocation deadline, which is
@@ -55,6 +57,8 @@ export const EVENT_TRIES = 3;
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {
+  /** The host's fence/stop signal. A local drive halt can still checkpoint under this signal. */
+  hardSignal?: AbortSignal;
   /** The kernel's tools: exactly the host's (and `read_skill_file` with skills). */
   tools: HostTool[];
   /** The provider's model id. */
@@ -285,14 +289,22 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let driveDir: string | undefined;
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
+    const hardSignal = options.hardSignal ?? ctx.signal;
+    const startup = new AbortController();
+    const stopStartup = () => startup.abort(signal.reason);
+    if (signal.aborted) stopStartup();
+    else signal.addEventListener("abort", stopStartup, { once: true });
+    const childSignal = AbortSignal.any([hardSignal, startup.signal]);
     let server: OpenCodeServer | undefined;
 
     // The mirror: OpenCode's events for the session since the last mirror, into the log. One at a time.
     let mirroring: Promise<void> = Promise.resolve();
-    const mirror = (): Promise<void> => {
+    const mirror = (readSignal = signal): Promise<void> => {
       const run = mirroring.then(async () => {
         if (!server || !sessionID || !server.alive()) return;
-        const answer = await server.request("POST", "/sync/history", lastSeq < 0 ? {} : { [sessionID]: lastSeq }, signal);
+        readSignal.throwIfAborted();
+        const answer = await server.request("POST", "/sync/history", lastSeq < 0 ? {} : { [sessionID]: lastSeq }, readSignal);
+        readSignal.throwIfAborted();
         if (answer.status !== 200 || !Array.isArray(answer.body)) throw new Error(`opencode: OpenCode's event history answered ${answer.status}`);
         for (const event of answer.body) {
           if (!isSyncEvent(event) || event.aggregate_id !== sessionID || event.seq <= lastSeq) continue;
@@ -305,9 +317,21 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       mirroring = run.catch(() => undefined);
       return run;
     };
-    const barrier = async () => {
-      await mirror();
+    const barrier = async (readSignal = signal) => {
+      await mirror(readSignal);
       await journal.flush();
+    };
+    const checkpoint = async (window: AbortSignal): Promise<boolean> => {
+      const cleanup = AbortSignal.any([childSignal, window]);
+      if (cleanup.aborted || !server?.alive() || !sessionID) return false;
+      let stop!: () => void;
+      const expired = new Promise<false>((resolve) => { stop = () => resolve(false); });
+      cleanup.addEventListener("abort", stop, { once: true });
+      try {
+        return await Promise.race([barrier(cleanup).then(() => !cleanup.aborted, () => false), expired]);
+      } finally {
+        cleanup.removeEventListener("abort", stop);
+      }
     };
 
     // The gate is asked once OpenCode's record of the call is in the log (its transcript, mirrored; nothing of the call's
@@ -492,7 +516,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         args: options.command.args,
         cwd: driveDir,
         password,
-        signal,
+        signal: childSignal,
         log,
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
@@ -637,6 +661,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const id = messageId(submission);
         // A stop that landed after the prompt was placed: it is never sent, and no mark says it was (the settle carries it).
         if (signal.aborted) throw signal.reason;
+        signal.removeEventListener("abort", stopStartup);
         // The id it is sent under, in the log first: a recovery knows whether OpenCode recorded it, and a settle that it was
         // sent (its send mark, sentSubmissions): a crash between the two reads "marked, maybe sent", never sent twice.
         // A recovery's send carries placed prompts' words (`covers`): marked with it, so no settle, and no later recovery
@@ -717,6 +742,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
     } finally {
       control?.(undefined);
+      signal.removeEventListener("abort", stopStartup);
+      if (ctx.signal.aborted && !childSignal.aborted) await checkpoint(AbortSignal.timeout(INTERRUPT_MS));
       stopped.abort(new Error("the drive ended"));
       server?.kill();
       await Promise.race([server?.exited, sleep(5_000)]);
