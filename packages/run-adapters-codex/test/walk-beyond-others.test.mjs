@@ -56,7 +56,8 @@ test('the file itself writable by its group or every user: refused', (t) => {
   assert.deepEqual(walkBeyondOthers(exe, me), { why: `${exe} is writable by every user` });
 });
 
-test('an entry of a user that is neither root nor the runner: refused, by its owner, whatever its mode', (t) => {
+// As root, every entry this test makes is root's, which the walk trusts: there is no other user's entry to make.
+test('an entry of a user that is neither root nor the runner: refused, by its owner, whatever its mode', { skip: me === 0 && 'every entry is root\'s as root' }, (t) => {
   const { top, exe } = tree(t);
   // The runner as another uid than this test's: every entry this test made is then another user's.
   const runner = me + 1;

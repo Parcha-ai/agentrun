@@ -539,7 +539,10 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
   const missing = entry.lacking(root, pins);
   if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
   let binary = codexBinaryIn(root, pins);
-  if (binary && walk) {
+  // None there (the install changed since its look): refused here, never handed to the check as nothing, which would
+  // find Codex elsewhere (findCodex: CODEX_BIN, PATH) and run that.
+  if (!binary) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it has no binary for ${pins.platform}` : undefined).message, "install");
+  if (walk) {
     const walked = walk(binary.path);
     if ("why" in walked) throw new CodexWithinReach(walked.why);
     binary = { ...binary, path: walked.real };
