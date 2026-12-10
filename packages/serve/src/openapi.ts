@@ -5382,10 +5382,10 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     refused_messages: {
       type: "array",
-      description: "On the run read alone, never a list's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`), and a message a cancel that won the run refused. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
+      description: "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
       items: closed({
         message_id: { type: "string", description: "The `message_id` the message's 202 answered." },
-        reason: { type: "string", description: "Why it was refused, in words: the run ended, was stopped or failed before it was taken." },
+        reason: { type: "string", description: "Why it was refused, in words, cut of every secret as the run's other words are. A run whose words are withheld (a sign-in it was handed can't be read back) says fixed words instead." },
         refused_at: { type: "string", format: "date-time", description: "When it was refused." },
       }),
       "x-agentrun-serve": "refusedmessages/1",

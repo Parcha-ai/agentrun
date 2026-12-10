@@ -11,7 +11,9 @@ import { after, test } from "node:test";
 const { openSqliteStore, RunFinal, StoreLaunchMissing } = await import("../dist/store/index.js");
 const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON, modeNotExpected, takesAs } = await import("../dist/runs-over-store.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { momentOverStore, refusedMessagesOf } = await import("../dist/store-view.js");
+const { momentOverStore, refusedMessagesOf: refusedOf } = await import("../dist/store-view.js");
+/** The messages run `id` refused, as the run read lists them (its words uncut: no secret in these). */
+const refusedMessagesOf = async (store, id) => refusedOf(await store.refusedMessages(id), (text) => text);
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
 const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
@@ -236,6 +238,27 @@ test("a message that opened its ended run again was taken, never refused: refuse
   await store.runs.update(claim, { state: "ended" });
   assert.equal((await store.runs.get(id)).state, "running", "opened again with the message");
   assert.deepEqual(await refusedMessagesOf(store, id), []);
+});
+
+test("a message that declined a parked approval, then lost to a cancel that won the run, is listed refused by the id its 202 answered", async () => {
+  // A person's message while a tool call waits declines it (a deny `by` message), and its 202 says it was written: when a
+  // cancel wins the run first, that deny is refused, and its host reads it back by the same id as a refused steer.
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  const answer = await message(store, moment({ id, waitingApprovalId: "call-7" }), "no, don't");
+  assert.equal(answer.mode, "answer");
+  const [deny] = await commandsOf(store, id);
+  assert.deepEqual([deny.kind, deny.body.by, deny.body.message_id], ["deny", "message", answer.messageId]);
+  // A deny a person's approval answer wrote is no message, and is never listed, refused or not.
+  await sendCommand(store, id, { kind: "deny", body: { approval: "call-8" } });
+  assert.equal(await cancel(store, moment({ id })), true);
+
+  await store.runs.update(claim, { state: "ended" });
+
+  const refused = await refusedMessagesOf(store, id);
+  assert.deepEqual(refused.map(({ message_id }) => message_id), [answer.messageId], JSON.stringify(refused));
+  assert.ok(refused[0].reason.length > 0);
 });
 
 test("a plain message left untaken at a completed run's end still opens it again as its next turn (no expect_mode)", async () => {

@@ -3822,8 +3822,8 @@ class SqliteStore implements Store {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? ORDER BY id`, runId, after)).map(commandOf);
   }
 
-  async refusedSteers(runId: string): Promise<Command[]> {
-    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind = 'steer' AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
+  async refusedMessages(runId: string): Promise<Command[]> {
+    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
   }
 
   async pauseRequest(runId: string): Promise<PauseRequest> {
