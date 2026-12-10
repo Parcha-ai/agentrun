@@ -695,6 +695,11 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
         if (layer !== "agent" || name !== FAL_TOOL) return [{ field: field(name, key), reason: "not_allowed", message: `fal's models are set on fal in an agent's own tool settings (definition.tool_settings.fal.models), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
         return falModelsIssues(given, field(name, key));
       }
+      // fal held to its listed models (fal-gateway.ts falToolOf): an agent's own, on fal only. true, or left out.
+      if (key === "only_listed") {
+        if (layer !== "agent" || name !== FAL_TOOL) return [{ field: field(name, key), reason: "not_allowed", message: `fal is held to its listed models on fal in an agent's own tool settings (definition.tool_settings.fal.only_listed), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
+        return given === true ? [] : [{ field: field(name, key), reason: "not_an_option", message: `${field(name, key)} is true: the fal tool makes jobs on the listed models alone, on the model gateway too; leave it out for any model fal's catalog has that the server can price there` }];
+      }
       // An MCP tool's file setting (filed-tool.ts): an agent's own, on the tool's own key only, set as bash's policy is.
       if (key === "file") {
         if (layer !== "agent" || !mcpNameOf(name)) return [{ field: field(name, key), reason: "not_allowed", message: `A file setting is set on an MCP tool's own key (mcp:<server>/<tool>) in an agent's own tool settings (definition.tool_settings), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];

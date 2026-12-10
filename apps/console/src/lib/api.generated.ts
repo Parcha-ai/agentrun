@@ -522,6 +522,7 @@ export interface components {
       fal?: {
         permission?: "allow" | "ask" | "deny";
         models?: string[] | Record<string, number>;
+        only_listed?: true;
       };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
@@ -600,6 +601,7 @@ export interface components {
       } | {
         permission?: "allow" | "ask" | "deny";
         models?: string[] | Record<string, number>;
+        only_listed?: true;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -4776,6 +4778,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5448,6 +5451,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -6693,6 +6697,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;

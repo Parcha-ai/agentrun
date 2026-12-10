@@ -1079,7 +1079,13 @@ const FAL_MODELS = {
   description: `An agent's own setting on fal only, never the server's: the fal models its fal tool may make a job on, as a list of ids, such as ["fal-ai/flux/schnell"]. A model not listed is refused unsent. An agent never prices a job: on the model gateway (AGENT_MODEL_BASE_URL), each job is held on the run's cap at fal's list price for its input (the operator's price for its model where ${FAL_PRICES_ENV}, the server's config, names one; a job whose price can't be worked out is refused unsent), booked at what the gateway says it charged, and marked \`on_model_key\` on its usage line; on a server's own FAL_KEY, at fal's list price for its input. Each id is <owner>/<app>[/<path>], each segment a letter or digit then letters, digits, dots, dashes and underscores, and no \`requests\` segment past the app's: it reaches its own route alone. Left out: the tool makes no job.`,
   "x-agentrun-serve": "falgateway/2",
 };
-/** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev, an MCP tool's file setting and fal's models. */
+/** fal-only-listed/1: fal held to the agent's listed models, on the model gateway too (fal-gateway.ts falToolOf). */
+const FAL_ONLY_LISTED = {
+  type: "boolean", enum: [true],
+  description: "An agent's own setting on fal only, never the server's: true makes its fal tool make jobs on its listed models (`models`) alone, on the model gateway too, where a model it does not list is otherwise looked up in fal's catalog and made if this server can price it. A model not listed is refused unsent, and fal's catalog is not asked. Left out: as before.",
+  "x-agentrun-serve": "fal-only-listed/1",
+};
+/** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev, an MCP tool's file setting and fal's models (and only_listed). */
 const AGENT_TOOL_SETTINGS = {
   ...TOOL_SETTINGS,
   additionalProperties: { type: "object", additionalProperties: false, properties: { permission: PERMISSION, pin: PIN, pin_broken: PIN_BROKEN, file: FILE_SETTING } },
@@ -1088,7 +1094,7 @@ const AGENT_TOOL_SETTINGS = {
     bash: { ...TOOL_SETTINGS.properties.bash, properties: { ...TOOL_SETTINGS.properties.bash!.properties, policy: BASH_POLICY } },
     ...Object.fromEntries(SCOPED_TOOLS.map((name) => [name, { ...TOOL_SETTINGS.properties[name], properties: { ...TOOL_SETTINGS.properties[name]!.properties, scope: EMAIL_SCOPE } }])),
     ...Object.fromEntries(JEV_TOOLS.map((name) => [name, { ...TOOL_SETTINGS.properties[name], properties: { ...TOOL_SETTINGS.properties[name]!.properties, jev: JEV_OFF } }])),
-    [FAL_TOOL]: { ...TOOL_SETTINGS.properties[FAL_TOOL], properties: { ...TOOL_SETTINGS.properties[FAL_TOOL]!.properties, models: FAL_MODELS } },
+    [FAL_TOOL]: { ...TOOL_SETTINGS.properties[FAL_TOOL], properties: { ...TOOL_SETTINGS.properties[FAL_TOOL]!.properties, models: FAL_MODELS, only_listed: FAL_ONLY_LISTED } },
   },
 };
 /** What a capability resolves to on each harness: `native`, `kernel`, `firecrawl`, `firecrawl-keyless`, `exa-keyless`, `parallel`, `browserbase`, or `unavailable: <reason>`. */
@@ -2092,7 +2098,7 @@ const TEMPLATE = closedWith({
   effort: { type: ["string", "null"], description: "Its thinking level, the definition's `thinking`." },
   tools: { type: ["array", "null"], items: { type: "string" }, description: "The tools its agent is granted; null: those a new agent gets." },
   checkout: { enum: ["pull_request", "repository", null], description: "What the server checks out in each run's folder before its first turn, set as the agent definition's `checkout` at apply: `pull_request`, the pull request the run's GitHub event names, at its head, in `repo/`; `repository`, the head of the default branch of the repository the run names; each fetched with a read-only token the agent never holds. Null: none." },
-  tool_policy: { type: ["object", "null"], additionalProperties: false, minProperties: 1, properties: { bash: BASH_POLICY, [FAL_TOOL]: { type: "object", additionalProperties: false, required: ["models"], properties: { models: FAL_MODELS }, description: "fal's models and the price of one job of each: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price; on a server's own fal key, the only ones. Only beside fal in the package's tools." } }, description: "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.", "x-agentrun-serve": "bash-policy/1" },
+  tool_policy: { type: ["object", "null"], additionalProperties: false, minProperties: 1, properties: { bash: BASH_POLICY, [FAL_TOOL]: { type: "object", additionalProperties: false, required: ["models"], properties: { models: FAL_MODELS, only_listed: FAL_ONLY_LISTED }, description: "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools." } }, description: "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.", "x-agentrun-serve": "bash-policy/1" },
   computer: { type: ["array", "null"], items: { enum: [...COMPUTER_ENTRIES] }, description: "The computers it prefers, in order: `shell`, a computer that gives the agent a shell here (Docker's sandbox, or Archil's serverless exec on the runner in Mode 2); `none`, no shell. Apply takes the first this server meets now and writes it as the agent's `computer`; with `none`, the shell tools in `tools` are not granted, said in a `computer` warning. Null: where this server puts a new agent.", ...TEMPLATE_COMPUTER_MARK },
   needs: { ...NEEDS, type: ["array", "null"], description: "The programs its agent's sandbox must have on its PATH, or the libraries its code loads by their pip or npm names (`python-pptx`, `pptxgenjs`) (the manifest's `needs`, read only beside `computer: [shell]`). Apply writes them onto the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before its first model request; where the shell here is no sandbox (Archil's serverless exec, or none), apply is refused (409) in words naming them and `AGENTRUN_DOCKER_IMAGE`. They name no image: a Docker box's is the server's `AGENTRUN_DOCKER_IMAGE`. Null: none.", "x-agentrun-serve": "template-needs/1" },
   computer_here: {
@@ -6287,7 +6293,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...JEV_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.jev`));
   // falgateway/2: fal's models, ids alone, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
-  fields.push(`DefinitionInput.tool_settings.${FAL_TOOL}.models`);
+  fields.push(`DefinitionInput.tool_settings.${FAL_TOOL}.models`, `DefinitionInput.tool_settings.${FAL_TOOL}.only_listed`);
   // Where a workflow run reads its file_ids (runner/workflow-spec.ts workFolderOf): noted on the contract's field before
   // POST /runs' body takes it.
   const runCreateFields = (schemas.RunCreate as Json & { properties: Record<string, Json> }).properties;
