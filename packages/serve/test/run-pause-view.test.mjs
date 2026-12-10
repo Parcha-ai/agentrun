@@ -80,4 +80,19 @@ test("run and graph pause answers agree across every requested and applied state
   assert.deepEqual(facts?.pause, { requested: "none", applied: "running" }, "finish masks the accepted pause");
   assert.equal(JSON.stringify({ status: view.status }), JSON.stringify({ status: "completed" }), "finished run view JSON");
   assert.equal(JSON.stringify({ status: graph.run.status, paused: graph.run.paused }), JSON.stringify({ status: "completed", paused: false }), "finished graph JSON");
+
+  const cancellingId = "run-cancelling";
+  await store.runs.create({ id: cancellingId, agentId: "flow", revisionId: "flow-r1" }, { body: { input: {}, title: "cancelling", place: { mode: "runner" } } });
+  await store.command(cancellingId, { kind: "pause", body: {} });
+  await store.command(cancellingId, { kind: "cancel", body: {} });
+  const cancellingFacts = await factsOverStore(store, cancellingId, viewDeps);
+  const cancellingView = await viewOverStore(store, cancellingId, viewDeps);
+  const cancellingGraph = await runGraphView(store, cancellingId, {
+    env: {}, runWorkspace: async () => null, recordings: async () => null,
+    runFacts: (snapshot, id) => factsOverStore(snapshot, id, viewDeps),
+    withheld: async () => false, cutValues: async () => ({ values: [] }), context: BACKGROUND_CONTEXT,
+  });
+  assert.deepEqual(cancellingFacts?.pause, { requested: "none", applied: "running" }, "a terminal status masks pause before its end row lands");
+  assert.equal(JSON.stringify({ status: cancellingView.status }), JSON.stringify({ status: "cancelled" }), "cancelling run view JSON");
+  assert.equal(JSON.stringify({ status: cancellingGraph.run.status, paused: cancellingGraph.run.paused }), JSON.stringify({ status: "cancelled", paused: false }), "cancelling graph JSON");
 });
