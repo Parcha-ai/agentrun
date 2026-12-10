@@ -17,37 +17,55 @@ const overriding = (store, over) => new Proxy(store, {
   },
 });
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A promise and the function that settles it. */
+const gate = () => {
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  return { opened, open };
+};
 
 test("a renew of a batch's claim still out at its hand-off is waited for: the loop starts under the claim that renew returned", { timeout: 60_000 }, async (t) => {
   const { server, runners: [store] } = await stores({ runners: 1 });
-  // The batch's read of its rows takes 150 ms, so the runner's first renew (every 40 ms) goes out while it reads, with the
-  // claim still in the end-only set; that renew's answer is held back 400 ms, past the hand-off.
-  let heldBack;
+  // Ordered by gates, never by sleeps: the batch's read of its rows finishes only once a renew of its claim is out, with
+  // the claim still in the end-only set; that renew's answer is held until the runner creates the run's loop (after its
+  // hand-off) or, when the hand-off waits for the answer and so creates nothing, until a fallback lets it go. While it is
+  // held, no other renew of the claim goes out (renewAll leaves an entry still renewing), so no later lease can land.
+  const renewOut = gate();
+  const renewAnswer = gate();
   let firstClaim;
-  const watched = overriding(store, {
-    commandsOf: async (...args) => {
-      await sleep(150);
-      return store.commandsOf(...args);
-    },
-    renewMany: async (claims, options) => {
-      const results = await store.renewMany(claims, options);
-      const mine = firstClaim && claims.findIndex((claim) => claim.runId === firstClaim.runId && claim.epoch === firstClaim.epoch);
-      if (heldBack === undefined && mine !== undefined && mine >= 0) {
-        heldBack = results[mine];
-        await sleep(400);
-      }
-      return results;
-    },
+  let heldBack;
+  const runs = overriding(store.runs, {
     claimMany: async (...args) => {
       const claims = await store.runs.claimMany(...args);
       if (claims.length > 0 && firstClaim === undefined) firstClaim = claims[0];
       return claims;
     },
   });
-  const proxied = overriding(watched, { runs: overriding(store.runs, { claimMany: watched.claimMany }) });
+  const watched = overriding(store, {
+    runs,
+    commandsOf: async (...args) => {
+      await renewOut.opened;
+      return store.commandsOf(...args);
+    },
+    renewMany: async (claims, options) => {
+      const mine = firstClaim ? claims.findIndex((claim) => claim.runId === firstClaim.runId && claim.epoch === firstClaim.epoch) : -1;
+      const results = await store.renewMany(claims, options);
+      if (heldBack === undefined && mine >= 0) {
+        heldBack = results[mine];
+        renewOut.open();
+        await renewAnswer.opened;
+      }
+      return results;
+    },
+  });
   const faux = fauxLoops({ turns: 1_000, turnMs: 20 });
-  const runner = startRunner({ store: proxied, createLoop: faux.createLoop, name: "runner-a", ...STEADY_LEASE, renewEveryMs: 40, pollMs: 20, commandPollMs: 30, onEvent: () => {} });
+  const createLoop = (deps) => {
+    renewAnswer.open();
+    return faux.createLoop(deps);
+  };
+  const fallback = setTimeout(() => renewAnswer.open(), 1_500);
+  t.after(() => clearTimeout(fallback));
+  const runner = startRunner({ store: watched, createLoop, name: "runner-a", ...STEADY_LEASE, renewEveryMs: 40, pollMs: 20, commandPollMs: 30, onEvent: () => {} });
   t.after(() => runner.close());
   await queue(server, "run-1");
   const loop = await until(() => faux.loops[0]?.claim && faux.loops[0], "the run's loop started");
