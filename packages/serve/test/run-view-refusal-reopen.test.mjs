@@ -23,6 +23,7 @@ test("a failed turn waits for a raise only from its structured dollar stop, with
   const cases = [
     { id: "legacy", error: `spend_cap_reached (out of budget): ${words}`, status: "input_required", state: "waiting", paused: true, said: words },
     { id: "structured-usd", error: "Ordinary failure", stop: { ...stopOf(room), ...room.figures }, status: "input_required", state: "waiting", paused: true, said: fallback },
+    { id: "missing-figures", error: room.refuse, stop: stopOf(room), status: "working", state: "idle", paused: false },
     { id: "missing-price", error: missingPrice.refuse, stop: stopOf(missingPrice), status: "working", state: "idle", paused: false },
     { id: "explicit-none", error: `spend_cap_reached (out of budget): ${words}`, stop: null, status: "working", state: "idle", paused: false },
     { id: "request-limit", error: `spend_cap_reached (out of budget): ${words}`, stop: { kind: "spend_cap_reached", limit: "requests", forGood: true }, status: "working", state: "idle", paused: false },
