@@ -96,6 +96,8 @@ const PIN_READ_MS = 24 * 3_600_000;
  *  429, its Retry-After up to the minute's end. The rest of the 60 is left to the key's other calls (a run's). */
 const PACE_WINDOW_MS = 60_000;
 const PACE_LIMIT = 55;
+/** Node timers can fire up to 1 ms early. */
+const EARLY_WAKE_MS = 2;
 
 /** monid's answer, or `error` saying why there is none, with the HTTP `status` when one came. */
 export type MonidAnswer = Json & { error?: string };
@@ -455,12 +457,12 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;
         sends.splice(i, 0, at);
-        // A sleep that leaves the clock unchanged still completes the wait in one call.
+        // A recording sleep can return without waiting. Only re-sleep near the reserved time.
         let before = now;
         while (before < at && !signal?.aborted && heldUntil <= at) {
           await sleep(at - before, signal);
           const wokeAt = Date.now();
-          if (wokeAt <= before) break;
+          if (wokeAt <= before || at - wokeAt > EARLY_WAKE_MS) break;
           before = wokeAt;
         }
         // A hold that came while this read waited (another read's 429) moves it past the hold: its place is given back,
