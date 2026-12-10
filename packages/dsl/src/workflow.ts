@@ -331,7 +331,8 @@ export type WorkflowDeps = {
    *  workflow document: an author's word could hide a real effect. A read cut before it settles (a stop, its deadline) is
    *  abandoned, never an effect whose outcome is unknown: a sibling's failure counts nothing for it, and its deadline is a
    *  timeout its retry may take. Absent, a throw, or any answer but "read" is a write, as before. `shell` and `executor`
-   *  calls run the author's code and are writes whatever it answers. */
+   *  calls run the author's code and are writes whatever it answers. Under recovery (withRecovery) it counts only on a
+   *  journal that can take back a read's admission (RecoveryJournal.retract); on one that cannot, every call is a write. */
   effectOf?: (node: CallNode) => "read" | "write";
   runEffect?: (params: {
     node: CallNode;

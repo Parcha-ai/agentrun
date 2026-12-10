@@ -85,3 +85,17 @@ test("a document still resolves by its name, and a page drawn under the old page
   assert.notEqual(now.pages[0].image, "pages/certificate/110/1.png", "a new draw goes under the new name");
   assert.equal(Buffer.from((await imageLoader(ws)("pages/certificate/110/1.png")).bytes).toString(), "a page drawn before", "and leaves the old page as it was");
 });
+
+test("pdf_pages writes no page once its signal is aborted: a cut or retried read stops drawing into work/", async (t) => {
+  const { documents, work, ws } = await layout(t);
+  const file = join(documents, "company-a", "three.pdf");
+  execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", `-sOutputFile=${file}`, "-"], {
+    input: "%!PS\n/Helvetica findfont 20 scalefont setfont\n" + [1, 2, 3].map((n) => `72 700 moveto (PAGE ${n}) show\nshowpage\n`).join(""),
+  });
+  // The run's Workspace, its first page write cutting the call (a deadline, a sibling's failure) as it lands.
+  const controller = new AbortController();
+  const written = [];
+  const cutting = new Proxy(ws, { get: (target, key) => key === "write" ? async (path, bytes) => { await target.write(path, bytes); written.push(path); controller.abort(); } : Reflect.get(target, key, target) });
+  await assert.rejects(pdfPages({ path: "company-a/three.pdf", maxPages: 3, dpi: 36 }, { work: cutting, documents, signal: controller.signal }), (error) => error?.name === "AbortError");
+  assert.equal(written.length, 1, `one page written, then none: ${JSON.stringify(written)}`);
+});

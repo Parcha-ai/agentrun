@@ -15,6 +15,15 @@ import { judgeFromProviders } from "@parcha/agentrun-dsl";
 import { withRecovery, workspaceFiles } from "@parcha/agentrun-dsl/recovery";
 import { builtInEffect } from "../read-tools.js";
 
+/** The effectOf a served run's call nodes are classed by, under its recovery `driver`: a built-in that only reads
+ *  (read-tools.ts) is abandoned when a stop or a sibling's failure cuts it, never left an effect of unknown outcome; every
+ *  other call is a write. Only on a run journal that can take back a read's admission (the driver's `retracts`): on one
+ *  that cannot, the admission stays unknown and a later claim refuses it, so the run's own failure counts it uncertain
+ *  too, and there is none (undefined). */
+export function servedEffectOf(driver: { readonly retracts?: boolean }): ((node: { tool?: unknown }) => "read" | "write") | undefined {
+  return driver.retracts === true ? (node) => builtInEffect(node.tool) : undefined;
+}
+
 /** A model node's tier, as the DSL names it. */
 export type NodeTier = string | undefined;
 
@@ -203,14 +212,14 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
       }, { durableNodes: true });
       const { recovery } = recovered;
       if (!recovery) throw new Error("the workflow's recovery gave the run no recovery hooks");
+      const effectOf = servedEffectOf(driver as { retracts?: boolean });
       // Wrap the recovery driver's adapters with the cap. The workflow loop parks runs on a cap hold.
       return { deps: {
         ...recovered,
         runNode: cap.node(recovered.runNode),
         runEffect: cap.effect(recovered.runEffect, driver as PollDriver),
-        // A built-in that only reads (read-tools.ts) is abandoned when a stop or a sibling's failure cuts it, never left an
-        // effect of unknown outcome; every other call is a write.
-        effectOf: (node: { tool?: unknown }) => builtInEffect(node.tool),
+        // Which call nodes only read (servedEffectOf): none on a run journal that cannot take back a read's admission.
+        ...(effectOf ? { effectOf } : {}),
         ...(recovered.runJudge ? { runJudge: unsentAtPause(cap.judge(recovered.runJudge, driver as DecisionDriver), unsent) } : {}),
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),
