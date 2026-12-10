@@ -80,7 +80,15 @@ export function paneActivity(
 
   return {
     want(busy) {
-      if (!live() || busy === desired) return;
+      if (!live()) return;
+      if (busy === desired) {
+        // A fresh work edge can recover a dirty marker after its retry budget ran out.
+        if (published !== desired && !writing && timer === undefined) {
+          retries = 0;
+          void drive();
+        }
+        return;
+      }
       desired = busy;
       generation += 1;
       retries = 0;

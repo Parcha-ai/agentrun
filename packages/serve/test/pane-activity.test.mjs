@@ -49,17 +49,42 @@ test("a dirty pane publication uses up to three spaced retries", async (t) => {
   activity.want(true);
   await drain();
   for (const [index, delay] of [100, 250, 500].entries()) {
+    activity.want(true);
     t.mock.timers.tick(delay - 1);
     await drain();
-    assert.equal(attempts.length, index + 1, "the pending retry waits through its backoff");
+    assert.equal(attempts.length, index + 1, "a same-value request leaves the pending retry on its backoff");
     t.mock.timers.tick(1);
     await drain();
     assert.equal(attempts.length, index + 2, "the dirty marker gets another attempt");
   }
-  activity.want(true);
   t.mock.timers.tick(5_000);
   await drain();
-  assert.deepEqual(attempts, [true, true, true, true], "the same desire cannot refill its retry budget");
+  assert.deepEqual(attempts, [true, true, true, true], "an exhausted retry budget schedules no further writes");
+});
+
+test("a same-value request after exhausted retries writes the marker once the store recovers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const committed = [];
+  let attempts = 0;
+  const activity = paneActivity(false, async (busy) => {
+    attempts += 1;
+    if (attempts <= 4) throw new Error("store refused");
+    committed.push(busy);
+  }, () => {});
+
+  activity.want(true);
+  await drain();
+  for (const delay of [100, 250, 500]) {
+    // Repeat the work edge during the outage while the pending retry keeps its schedule.
+    activity.want(true);
+    t.mock.timers.tick(delay);
+    await drain();
+  }
+  assert.equal(attempts, 4);
+  assert.deepEqual(committed, []);
+  activity.want(true);
+  await drain();
+  assert.deepEqual(committed, [true]);
 });
 
 test("a lost claim cancels an armed retry and fences one already queued", async (t) => {
