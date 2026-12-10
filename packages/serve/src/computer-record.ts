@@ -155,7 +155,7 @@ const sizeWords = (bytes: number): string => (bytes >= 1024 * 1024 ? `${Math.rou
 /** Why the recorder ended by itself, rendered for the timeline and recording facts. */
 type RecordingEndReason =
   | { readonly kind: "disk-list" | "byte-cap" | "time-cap" | "disk-full" | "ffmpeg-missing" | "computer-gone" | "watch-ended" }
-  | { readonly kind: "folder" | "ffmpeg-start"; readonly detail: string }
+  | { readonly kind: "folder" | "file-prepare" | "ffmpeg-start"; readonly detail: string }
   | { readonly kind: "ffmpeg-exit"; readonly code: number | null; readonly signal: NodeJS.Signals | null };
 
 /** One file being written: its ffmpeg, the image format it reads, its name in the run's folder and its path. `dead`: its
@@ -179,6 +179,7 @@ export function startRecording(input: RecordInput): Recording {
     switch (reason.kind) {
       case "disk-list": return "the run's disk did not answer, so the names already saved there could not be checked";
       case "folder": return `its folder could not be made (${reason.detail})`;
+      case "file-prepare": return `its next file could not be prepared (${reason.detail})`;
       case "byte-cap": return `it reached its cap of ${sizeWords(limits.maxBytes)}`;
       case "time-cap": return `it reached its cap of ${lengthWords(limits.maxMs)}`;
       case "disk-full": return "the disk is full";
@@ -264,6 +265,11 @@ export function startRecording(input: RecordInput): Recording {
     let bytes: number;
     try {
       await mkdir(input.folder, { recursive: true, mode: 0o700 });
+    } catch (error) {
+      void finish({ kind: "folder", detail: (error as NodeJS.ErrnoException).code ?? "an error" });
+      return undefined;
+    }
+    try {
       const listed = await readdir(input.folder);
       const taken = new Set(listed);
       if (input.keep) {
@@ -286,7 +292,7 @@ export function startRecording(input: RecordInput): Recording {
       name = `recordings/${fileName(input.tag, n)}`;
       path = join(input.folder, fileName(input.tag, n));
     } catch (error) {
-      void finish({ kind: "folder", detail: (error as NodeJS.ErrnoException).code ?? "an error" });
+      void finish({ kind: "file-prepare", detail: (error as NodeJS.ErrnoException).code ?? "an error" });
       return undefined;
     }
     if (bytes >= limits.maxBytes) {
