@@ -1986,7 +1986,7 @@ class CliProcessTests(unittest.TestCase):
         saved = self.cli(*arguments, input="y\n1\ny\n")
         self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
         self.assertNotIn("Destination workspace ID", saved.stdout)
-        self.assertEqual(peer.registration_body["workspace_id"], "shared:test")
+        self.assertEqual(json.loads((self.state_dir / "config.json").read_text())["workspace_id"], "shared:test")
 
         self.state_dir = self.home / "another-machine"
         peer.connector = None
