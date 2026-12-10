@@ -1,4 +1,4 @@
-import { Brain, ChevronRight, CircleAlert, CircleDollarSign, CirclePause, FileText, Flag, MessageCircleQuestion, MessageSquareText, Monitor, Scale, ShieldQuestion, User, Workflow, Wrench } from "lucide-react";
+import { Brain, ChevronRight, CircleAlert, CircleDollarSign, CirclePause, ExternalLink, FileText, Flag, MessageCircleQuestion, MessageSquareText, Monitor, Scale, ShieldQuestion, User, Workflow, Wrench } from "lucide-react";
 import { Fragment, type ReactNode, useState } from "react";
 import { BROWSER_TOOL_NAMES } from "@pi-browser/contract";
 import { callWords, type ComputerCallRow } from "@timeline/computer";
@@ -6,6 +6,7 @@ import { nameOf } from "@timeline/labels";
 import { isFeedbackRow } from "@timeline/origin";
 import { Chip } from "@/components/ui/chip";
 import { Spinner } from "@/components/ui/spinner";
+import { embedKind } from "@/lib/artifact";
 import { chargeWords, clock, markdown, openLinkedFile } from "@/lib/format";
 import { mcpToolLabel } from "@/lib/mcp";
 import { rowDetail, rowFailed, rowPaused, rowRefused, type Step, steps } from "@/lib/timeline";
@@ -130,7 +131,7 @@ const WAITING_CHIP: Record<string, string> = { budget: "Paused at cap" };
 
 /** One step: a failed one reads as failed. A server row marked `paused` (the run paused at its cap) shows a pause icon,
  *  muted like any server row. */
-function Row({ step, last, ended, waitingChip, files, onOpen, shared }: { step: Step; last: boolean; ended: boolean; waitingChip?: string; files?: RunFile[]; onOpen?: (file: RunFile) => void; shared?: boolean }) {
+function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }: { step: Step; last: boolean; ended: boolean; waitingChip?: string; files?: RunFile[]; onOpen?: (file: RunFile) => void; fileUrl?: (path: string) => string | undefined; shared?: boolean }) {
   // The row a step shows, and so its label: the one place a row is read for display.
   const row = step.row;
   const [open, setOpen] = useState(false);
@@ -142,6 +143,8 @@ function Row({ step, last, ended, waitingChip, files, onOpen, shared }: { step: 
   const more = step.above ? null : step.detail ?? rowDetail(row);
   const detail = more && more.trim() !== shown.trim() ? more : null;
   const failed = rowFailed(row);
+  // The file the step saved, drawn under it when it is one of the run's files and the page hands its route.
+  const preview = step.saved ? savedPreview(step.saved, files, fileUrl, onOpen) : undefined;
   return (
     <li className="relative flex gap-3">
       <div className="flex w-7 shrink-0 flex-col items-center">
@@ -171,12 +174,13 @@ function Row({ step, last, ended, waitingChip, files, onOpen, shared }: { step: 
               {step.times && <span className="font-mono text-label">{step.times} times{step.until ? ` over ${took(Math.max(0, Date.parse(step.until) - Date.parse(row.timestamp)))}` : ""}</span>}
             </span>
             <span className={cn("mt-0.5 block break-words text-prose leading-snug", fromServer(row) && "text-muted-foreground")}>{inline(shown)}</span>
-            {step.saved && <span className="mt-0.5 block font-mono text-small text-muted-foreground">saved {step.saved}</span>}
+            {step.saved && !preview && <span className="mt-0.5 block font-mono text-small text-muted-foreground">saved {step.saved}</span>}
             {notSent(row) && <span className="mt-0.5 block break-words text-body text-muted-foreground">{notSent(row)}</span>}
           </span>
           <span className="caps shrink-0 pt-0.5 text-label text-muted-foreground">{clock(row.timestamp)}</span>
           {detail && <ChevronRight className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} aria-hidden />}
         </button>
+        {preview && <SavedFile preview={preview} />}
         {/* A tool step opens to the tool's own id too: its label is a word, and the id is what a log or the API says. */}
         {open && detail && row.tool_name && <p className="mt-3 font-mono text-small text-muted-foreground">{row.tool_name}</p>}
         {/* An answer opens as the Report reads it (the same markdown(): links as links, fences as code blocks, no raw HTML); a link naming one of the run's files opens that file, as in the Report. */}
@@ -186,6 +190,60 @@ function Row({ step, last, ended, waitingChip, files, onOpen, shared }: { step: 
         {row.computer_calls?.length ? <ComputerCalls calls={row.computer_calls} dropped={row.computer_calls_dropped ?? 0} /> : null}
       </div>
     </li>
+  );
+}
+
+/** A saved file as its step previews it: drawn from its route (an image, a video, a sound), or opened in the run's viewer
+ *  (a page, a PDF, any other file). */
+type SavedPreview = { path: string; kind: "image" | "video" | "audio"; src: string } | { path: string; kind: "open"; open: () => void };
+
+/** How the step's saved file at `path` previews: none unless it is one of the run's `files` and the page hands its route
+ *  (`fileUrl`; a share's run hands none, so nothing loads there). An image, a video or a sound draws from the route; any
+ *  other file is opened in the run's viewer (`onOpen`), so a page runs in its frame there and never in the timeline. */
+function savedPreview(saved: string, files: readonly RunFile[] | undefined, fileUrl: ((path: string) => string | undefined) | undefined, onOpen: ((file: RunFile) => void) | undefined): SavedPreview | undefined {
+  const path = workspacePath(saved);
+  if (path === undefined || !fileUrl) return undefined;
+  const file = files?.find((f) => f.path === path);
+  if (!file) return undefined;
+  const kind = embedKind(path);
+  if (kind === "image" || kind === "video" || kind === "audio") {
+    const src = fileUrl(path);
+    return src === undefined ? undefined : { path, kind, src };
+  }
+  return onOpen ? { path, kind: "open", open: () => onOpen(file) } : undefined;
+}
+
+/** A saved path in the form the run's file list uses (`./out/chart.png` and `out/./chart.png` are `out/chart.png`), or
+ *  undefined for one that is not inside the workspace: a path from the root, a URL, a backslash, or a `..` above it. */
+function workspacePath(saved: string): string | undefined {
+  if (saved.startsWith("/") || saved.includes("\\") || /^[a-z][a-z\d+.-]*:/i.test(saved)) return undefined;
+  const names: string[] = [];
+  for (const name of saved.split("/")) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") { if (!names.length) return undefined; names.pop(); continue; }
+    names.push(name);
+  }
+  return names.length ? names.join("/") : undefined;
+}
+
+/** A step's saved file under its line: its path, and the file drawn small (an image held to a thumbnail's height, a
+ *  player that reads only the file's length until it is played), or its path as a button that opens it. */
+function SavedFile({ preview }: { preview: SavedPreview }) {
+  const name = preview.path.split("/").pop() ?? preview.path;
+  if (preview.kind === "open") {
+    return (
+      <button type="button" className="mt-0.5 flex max-w-full items-center gap-1 font-mono text-small text-muted-foreground hover:text-foreground" onClick={preview.open} aria-label={`Open ${preview.path}`} data-testid="saved-open">
+        <span className="truncate">saved {preview.path}</span><ExternalLink className="size-3 shrink-0" aria-hidden />
+      </button>
+    );
+  }
+  return (
+    <div className="mt-0.5" data-testid="saved-preview" data-kind={preview.kind}>
+      <span className="block font-mono text-small text-muted-foreground">saved {preview.path}</span>
+      {preview.kind === "image" && <img src={preview.src} alt={name} loading="lazy" className="mt-2 max-h-40 max-w-full border object-contain" />}
+      {preview.kind === "video" && <video src={preview.src} controls playsInline preload="metadata" aria-label={name} className="mt-2 max-h-48 max-w-full border" />}
+      {preview.kind === "audio" && <audio src={preview.src} controls preload="metadata" aria-label={name} className="mt-2 w-full max-w-md" />}
+    </div>
   );
 }
 
@@ -257,7 +315,7 @@ function LearnedNodes({ nodes }: { nodes: LearnedNode[] }) {
 /** The run's live timeline as a step list (lib/timeline's `steps`: each tool once, from either of the server's shapes;
  *  a question once; repeated failures once): newest last, older steps folded behind "1 earlier step" or "N earlier steps". `asking`: the
  *  waiting row of the question the page shows above while the run waits on it; its step points there. */
-export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpen, ended = false, shared = false, liveNote }: { rows: TimelineRow[]; live: boolean; fold?: number; asking?: string;
+export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpen, fileUrl, ended = false, shared = false, liveNote }: { rows: TimelineRow[]; live: boolean; fold?: number; asking?: string;
   /** What a live timeline says in place of its defaults, empty ("The run is starting") or below its last step ("Working"):
    *  a pane run's, between its person's turns or while its CLI's steps are on their way (RunDetail paneTimelineLive). */
   liveNote?: { title: string; note: string; spin: boolean };
@@ -268,6 +326,9 @@ export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpe
   ended?: boolean;
   /** The run's files and the handler that opens one: a link in an opened Answer that names a file opens it. */
   files?: RunFile[]; onOpen?: (file: RunFile) => void;
+  /** A run file's route (RunDetail's): a step's saved file previews under it, an image or a player drawn from it, any other
+   *  file a button that opens it. None (a share's run): nothing loads, and the step names the file. */
+  fileUrl?: (path: string) => string | undefined;
   /** What the run waits on now (its `pending.kind`): the newest waiting row's chip says so. */
   waitingOn?: string }) {
   // The cap's own waiting row: the newest after the server's newest pause row (`paused`), so while the pages still arrive
@@ -287,7 +348,7 @@ export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpe
           <ChevronRight className="size-3" aria-hidden /> {hidden} earlier {hidden === 1 ? "step" : "steps"}
         </button>
       )}
-      <ol>{shown.map((step, i) => <Row key={step.row.id} step={step} last={i === shown.length - 1 && !live} ended={ended} waitingChip={step.row.id === current && waitingOn ? WAITING_CHIP[waitingOn] : undefined} files={files} onOpen={onOpen} shared={shared} />)}</ol>
+      <ol>{shown.map((step, i) => <Row key={step.row.id} step={step} last={i === shown.length - 1 && !live} ended={ended} waitingChip={step.row.id === current && waitingOn ? WAITING_CHIP[waitingOn] : undefined} files={files} onOpen={onOpen} fileUrl={fileUrl} shared={shared} />)}</ol>
       {live && (liveNote ? <Working title={liveNote.title} note={liveNote.note} spin={liveNote.spin} /> : <Working title="Working" note="Steps appear as the agent takes them." spin />)}
     </div>
   );

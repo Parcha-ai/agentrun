@@ -49,7 +49,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -483,6 +483,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
                   ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
+                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId, grants)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
                 })
@@ -1009,17 +1010,24 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
   for (const at of found) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path) || (keep && !keep(path))) continue;
-    // One read a file, at most MIRROR_READ_MAX, at a tick: the CLI is live and may write a file in place for as long as
-    // it likes, so a tick that read on until a file was whole could last as long, its loop's checks (a stop, the idle
-    // limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
+    // One read a file, at most MIRROR_READ_MAX (two, up to MIRROR_LINE_MAX, for one line longer than that), at a tick:
+    // the CLI is live and may write a file in place for as long as it likes, so a tick that read on until a file was
+    // whole could last as long, its loop's checks (a stop, the idle limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
     // read by read, to the last whole line, so the last mirror before the home goes leaves nothing behind.
     for (;;) {
       const from = sizes.get(path) ?? 0;
-      const grown = await ownGrowth(at, from);
+      let grown = await ownGrowth(at, from);
       if (!grown) break;
-      // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
-      // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
-      const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
+      // Up to its last whole line. A read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
+      // read) is read again up to MIRROR_LINE_MAX, so the line goes whole, in one piece: the journal's carried cut reads a
+      // rollout piece line by line (redact.ts rolloutCut), and half a line is no JSON it can cut as a record, so a half it
+      // answered whole came back as "[redacted]" with the rest of the line glued on, a line no CLI could read. A line
+      // longer still goes up to its last character's start, in pieces, joined again by restoreThreads.
+      let end = grown.lastIndexOf(0x0a) + 1;
+      if (!end && grown.length === MIRROR_READ_MAX) {
+        grown = (await ownGrowth(at, from, PROC_FD, MIRROR_LINE_MAX)) ?? grown;
+        end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_LINE_MAX ? charStart(grown) : 0);
+      }
       if (end === 0) break;
       await put(path, grown.subarray(0, end).toString("utf8"));
       sizes.set(path, from + end);
@@ -1032,6 +1040,10 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
  *  that drains (after the CLI's session stopped). */
 const MIRROR_READ_MAX = 16 * 1024 * 1024;
 
+/** The longest line a mirror reads whole, in one piece (one read again past MIRROR_READ_MAX); a longer one goes in
+ *  pieces. As long as the carried cut's whole-text bound (secret-cut.ts SCRUB_MAX_CHARS), in bytes. */
+const MIRROR_LINE_MAX = 32 * 1024 * 1024;
+
 /** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */
 const charStart = (bytes: Buffer): number => {
   let at = bytes.length - 1;
@@ -1043,14 +1055,14 @@ const charStart = (bytes: Buffer): number => {
  *  /proc keeps this check, which then reads nothing. */
 const PROC_FD = process.platform !== "darwin";
 
-/** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
+/** A thread file's bytes past `from` (up to `max`, MIRROR_READ_MAX unless a mirror reads one long line whole), read from a handle that is the file at `at` itself: opened
  *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. Where the
  *  host names a handle's path (`procFd`), that path must be `at`; elsewhere (macOS), `at` must be its own real path (no
  *  link above it) and the file there the handle's own, by device and inode: with no other name, a file a link led the
  *  open to elsewhere is never the one at `at`. The macOS check doesn't hold against a folder above `at` swapped for a
  *  link while it reads (the open can go through the link while the checks after it see the real folder); it runs only on macOS,
  *  where a pane has no jail. */
-export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Promise<Buffer | undefined> {
+export async function ownGrowth(at: string, from: number, procFd = PROC_FD, max = MIRROR_READ_MAX): Promise<Buffer | undefined> {
   const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return undefined;
   try {
@@ -1063,7 +1075,7 @@ export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Pro
       const there = await lstat(at).catch(() => undefined);
       if (!there || there.dev !== held.dev || there.ino !== held.ino) return undefined;
     }
-    const grown = Buffer.alloc(Math.min(held.size - from, MIRROR_READ_MAX));
+    const grown = Buffer.alloc(Math.min(held.size - from, max));
     const { bytesRead } = await file.read(grown, 0, grown.length, from);
     return grown.subarray(0, bytesRead);
   } finally {

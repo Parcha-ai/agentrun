@@ -307,6 +307,10 @@ export type MessageRole = "person" | "steer" | "model";
  *  wrote after the refusal (Claude Code's "API Error: 400 …") is no model's, so it is on no row. */
 export interface TurnStop {
   readonly kind: string;
+  /** True when a raise cannot send the refused request. */
+  readonly forGood: boolean;
+  /** The limit the refusal reached. Absent on stops written before this field existed. */
+  readonly limit?: "usd" | "requests";
   readonly spentUsd?: number;
   readonly heldUsd?: number;
   readonly needsUsd?: number;
@@ -319,7 +323,8 @@ export interface TurnStop {
 export interface TurnRecordData {
   readonly status: "completed" | "failed" | "interrupted";
   readonly error?: string;
-  readonly stop?: TurnStop;
+  /** Present on every current writer: its structured stop, or null when no host refusal ended the turn. Absent on old rows. */
+  readonly stop?: TurnStop | null;
 }
 
 export interface MessageData {

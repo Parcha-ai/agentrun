@@ -64,13 +64,13 @@ test("a search, more generations than num_images, or a setting fal names no rate
   }
 });
 
-test("it is quoted only in units at get_pricing's own rate; its family's other endpoints stay refused", async () => {
+test("it is quoted only in units at get_pricing's own rate; its family's endpoints no input bounds stay refused", async () => {
   const { rateOf, unitsBefore, falRateDecided, falPricedBy } = await load();
   assert.deepEqual(rateOf(NB3, "units", { prompt: "x" }), { ratio: 1, perUnitUsd: 0, words: [] });
   assert.ok("unknown" in rateOf(NB3, "images", { prompt: "x" }));
   assert.equal(falRateDecided(NB3), true);
   assert.equal(falPricedBy(NB3), "count");
-  for (const endpoint of [`${NB3}/edit`, `${NB3}/upsample`, `${NB3}/segment`]) {
+  for (const endpoint of [`${NB3}/svg-layering`, `${NB3}/video-to-image`]) {
     assert.equal(falRateDecided(endpoint), false, endpoint);
     assert.ok("unknown" in rateOf(endpoint, "units", { prompt: "x" }), endpoint);
   }

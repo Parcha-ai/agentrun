@@ -217,6 +217,11 @@ export function codeMode(deps: CodeModeDeps) {
   const execOf = new Map<string, string>();
   /** The execs this drive answered itself (recoverItems): their output is the session's words, with no script status. */
   const answeredHere = new Set<string>();
+  /** The execs whose script has ended, as the rollout says (completed, failed, or ended by the model's `wait` with
+   *  `terminate`): a nested call of one still queued for the session's tool slot is not run (endedScript). */
+  const ended = new Set<string>();
+  /** The execs one of whose nested calls has come: the model's words before the script are that call's (callWords). */
+  const called = new Set<string>();
   /** The `exec` or `wait` waiting on the code-mode host now (its script, and how long Codex waits before it yields), the
    *  nested calls of a script running now, and the timer on the host's silence (HOST_SILENCE_MS). */
   let awaited: { exec: string; yieldMs: number } | undefined;
@@ -282,6 +287,7 @@ export function codeMode(deps: CodeModeDeps) {
     // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
+    if (said.kind === "finished") ended.add(said.exec);
     if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`);
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
@@ -362,6 +368,29 @@ export function codeMode(deps: CodeModeDeps) {
   const declined = { contentItems: [{ type: "inputText", text: deps.declined }], success: false };
 
   return {
+    /** Whether `callId` is a nested call of a script that has ended: Codex has answered its exec or the `wait` on its cell, so
+     *  nothing reads the call's answer. The harness asks it as the call's turn in the session's one tool slot comes, and runs
+     *  no such call: a script the model ended while hundreds of its calls queued would otherwise run them all, one at a
+     *  time, after it, and hold the next script's calls behind them. */
+    endedScript(callId: string): boolean {
+      const exec = execOf.get(callId);
+      return exec !== undefined && exec !== UNWATCHED && ended.has(exec);
+    },
+    /** Which of the model's words go with `callId` in the transcript: `all` for a call of the model's own; `none` for a
+     *  script's later call, which comes whenever the script makes it, after words
+     *  the model said since (beside a `wait` on the script, or its answer): kept as the model's own, they stay its answer
+     *  when the turn ends on them; and for a script's first call, its exec's id: it takes only the words of the answer that
+     *  carried the script and those before it, never a later answer's, however late the script makes the call. A script's
+     *  call tied to no exec yet (its exec's line not read, the latest answer carrying none) names none: it takes the words
+     *  of the latest answer that carried an exec and earlier ones, as no script comes from a later answer. */
+    callWords(callId: string): "all" | "none" | { exec?: string } {
+      if (!NESTED_CALL.test(callId)) return "all";
+      const exec = execOf.get(callId);
+      if (exec === undefined || exec === UNWATCHED) return {};
+      if (called.has(exec)) return "none";
+      called.add(exec);
+      return { exec };
+    },
     /** The app-server's request handler, with a code-mode host tool call handled before the harness's own. */
     request<R extends { method: string; params?: Record<string, unknown> }>(next: (req: R) => Promise<unknown>) {
       return async (req: R): Promise<unknown> => {

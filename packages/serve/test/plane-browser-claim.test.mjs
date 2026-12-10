@@ -22,6 +22,8 @@ const { FAUX_ENV } = await import("../dist/model.js");
 const { FAUX_VENDOR_API_ENV } = await import("../dist/tools.js");
 const { claimPlaneBrowsers, planeBrowserKeys, planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
 const { planeBrowser, claimBrowserProvider } = await import("../dist/browser-computer.js");
+const { runLabels } = await import("@parcha/agentrun-computer");
+const { serverIdOf } = await import("../dist/workspace/agent-computer.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
 const SEAL_KEY = Buffer.alloc(32, 9);
@@ -38,14 +40,14 @@ const forms = (value) => [value, Buffer.from(value).toString("base64"), Buffer.f
 const formsIn = (text, values) => values.flatMap((value) => forms(value).filter((form) => text.includes(form)));
 
 /** Browserbase's sessions API on the runner's fetch, as browserbase.ts calls it: each call kept with its method and path.
- *  `seed`: sessions there already, each { id, run, epoch }, labelled as agentrun labels a run's. Kernel's API answers an
+ *  `seed` adds an existing session with the supplied run scope. Kernel's API answers an
  *  empty list and records every other call, so nothing here ever leaves the process. */
-function fakeVendors(t, { seed = [] } = {}) {
+function fakeVendors(t) {
   const asked = [];
   const kernel = [];
   const sessions = new Map();
   const add = (id, labels) => sessions.set(id, { id, status: "RUNNING", connectUrl: `wss://connect.browserbase.com/?signingKey=signed-${id}`, userMetadata: labels, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), endedAt: null, proxyBytes: 0 });
-  for (const one of seed) add(one.id, { agentrun_run: one.run, agentrun_epoch: String(one.epoch), ...(one.server ? { agentrun_run_server: one.server } : {}) });
+  const seed = (id, run, epoch, scope) => add(id, Object.fromEntries(Object.entries(runLabels(run, epoch, scope.server, scope.startedAt)).map(([key, value]) => [key.replaceAll(".", "_"), value])));
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     const { hostname, pathname } = new URL(String(url));
@@ -73,12 +75,12 @@ function fakeVendors(t, { seed = [] } = {}) {
     return json(404, { message: "Not found" });
   };
   t.after(() => (globalThis.fetch = real));
-  return { asked, kernel, sessions, seed: (one) => add(one.id, { agentrun_run: one.run, agentrun_epoch: String(one.epoch) }) };
+  return { asked, kernel, sessions, seed };
 }
 
 /** The runner's side (heldFor) for a claim of run-own, whose revision binds the browser, exposed on one end of a channel
  *  as the runner exposes it (run-child-host.ts), and the run's process's stand-in on the other; every frame kept. */
-async function across(t, { claimed = {}, serverId } = {}) {
+async function across(t, { claimed = {}, env = {}, serverId } = {}) {
   const { store } = await storeOn(t);
   if (serverId) await store.settings.put("server_id", { v: 1, id: serverId });
   for (const [name, value] of Object.entries(SAVED)) await putSealedKey(store, SEAL_KEY, name, value);
@@ -86,8 +88,10 @@ async function across(t, { claimed = {}, serverId } = {}) {
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" }, { body: launchBody({ input: { content: "Browse." }, title: "Browse", place: { mode: "runner" } }) });
   const claim = await store.claim("run-own", "runner-1", { leaseMs: 60_000 });
   const cut = heldRedactor((text) => text);
-  const reads = { claim, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Browse." } }, revision: { kind: "agentic", body: { tools: ["browser"] } }, claimed };
-  const side = heldFor({ store, sealKey: SEAL_KEY, env: {}, data: "/nonexistent-data" }, reads, cut, () => {});
+  const run = await store.runs.get(claim.runId);
+  const scope = { server: await serverIdOf(store), startedAt: run.startedAt };
+  const reads = { claim, run, launch: { input: { content: "Browse." } }, revision: { kind: "agentic", body: { tools: ["browser"] } }, claimed };
+  const side = heldFor({ store, sealKey: SEAL_KEY, env, data: "/nonexistent-data" }, reads, cut, () => {});
   const [runnerEnd, childEnd] = duplexPair();
   const frames = [];
   for (const end of [runnerEnd, childEnd]) {
@@ -98,32 +102,29 @@ async function across(t, { claimed = {}, serverId } = {}) {
   const child = new Channel(childEnd);
   runner.expose("held", (method, args) => side.held[method](...args));
   t.after(() => (runner.close(), child.close()));
-  return { held: child.remote("held"), side, store, claim, frames: () => Buffer.concat(frames).toString("latin1") };
+  return { held: child.remote("held"), side, store, claim, scope, frames: () => Buffer.concat(frames).toString("latin1") };
 }
 
-const CLAIM = { runId: "run-1", epoch: 1 };
-const SERVER = "0123456789ab";
-const OTHER_SERVER = "fedcba987654";
+const CLAIM = { runId: "run-1", epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000 };
 
 for (const route of ["runner channel", "claim-local plane"]) {
-  test(`the ${route} marks new browser sessions for its store and keeps finding legacy sessions`, { timeout: 60_000 }, async (t) => {
-    const { asked, sessions } = fakeVendors(t, { seed: [
-      { id: "legacy", run: "run-own", epoch: 1 },
-      { id: "elsewhere", run: "run-own", epoch: 1, server: OTHER_SERVER },
-    ] });
-    const { held, store, claim } = await across(t, { serverId: SERVER });
+  test(`the ${route} labels sessions with the exact scope of its run`, { timeout: 60_000 }, async (t) => {
+    const { sessions, seed } = fakeVendors(t);
+    const { held, store, claim, scope } = await across(t);
+    seed("own", claim.runId, claim.epoch, scope);
+    seed("earlier", claim.runId, claim.epoch, { ...scope, startedAt: scope.startedAt - 1 });
     const revision = { kind: "agentic", body: { tools: ["browser"] } };
-    const plane = route === "runner channel" ? await held.planeBrowsers() : await claimPlaneBrowsers({ store, sealKey: SEAL_KEY }, revision, claim, {});
+    const plane = route === "runner channel" ? await held.planeBrowsers() : await claimPlaneBrowsers({ store, sealKey: SEAL_KEY }, revision, { runId: claim.runId, epoch: claim.epoch, startedAt: scope.startedAt }, {});
+    if (route === "claim-local plane") assert.deepEqual(plane.claim, { runId: claim.runId, epoch: claim.epoch, ...scope });
     const browser = await plane.open("browserbase");
     const mine = await browser.open("tag-1", 60);
-    assert.equal(sessions.get(mine).userMetadata.agentrun_run_server, SERVER);
-    assert.equal(await browser.running("legacy"), true);
-    assert.equal(await browser.running("elsewhere"), false);
-    await browser.close("elsewhere");
-    assert.ok(asked.every(({ path }) => path !== "/v1/sessions/elsewhere"), "the vendor was never asked about the other store's session by id");
+    assert.equal(sessions.get(mine).userMetadata.agentrun_run_server, scope.server);
+    assert.equal(sessions.get(mine).userMetadata.agentrun_run_start, String(scope.startedAt));
+    assert.equal(await browser.running("own"), true);
+    assert.equal(await browser.running("earlier"), false);
     const swept = await browser.releaseUnheld(() => ({ ids: new Set([mine]), tags: new Set() }));
-    assert.deepEqual(swept.released.map(({ id }) => id), ["legacy"]);
-    assert.equal(sessions.get("elsewhere").status, "RUNNING");
+    assert.deepEqual(swept.released.map(({ id }) => id), ["own"]);
+    assert.equal(sessions.get("earlier").status, "RUNNING");
     await browser.close(mine);
   });
 }
@@ -132,6 +133,11 @@ test("a run's process is handed which vendors' keys its runner holds and open(),
   fakeVendors(t);
   const { held } = await across(t);
   assert.deepEqual(Object.keys(await held.planeBrowsers()).sort(), ["held", "open"]);
+});
+
+test("the faux browser receives the runner's claim labels", async (t) => {
+  const { held, claim, scope } = await across(t, { env: { [FAUX_ENV]: "faux" } });
+  assert.deepEqual((await held.planeBrowsers()).claim, { runId: claim.runId, epoch: claim.epoch, ...scope });
 });
 
 test("the plane opens a vendor by its own name alone, holds a vendor only with every key it needs, and never opens one on the claim's environment", { timeout: 60_000 }, async (t) => {
@@ -196,12 +202,10 @@ test("an error a plane browser throws crosses to the run's process with no key t
 });
 
 test("a run reaches only its own run's sessions on the vendor's account: another run's is not running and has no CDP URL, no usage and nothing to close, and the vendor is never asked about it by id", { timeout: 60_000 }, async (t) => {
-  const seed = [
-    { id: "sess-of-another-run", run: "run-someone-else", epoch: 1 },
-    { id: "sess-of-this-run", run: "run-own", epoch: 1 },
-  ];
-  const { asked } = fakeVendors(t, { seed });
-  const { held } = await across(t);
+  const { asked, seed } = fakeVendors(t);
+  const { held, scope } = await across(t);
+  seed("sess-of-another-run", "run-someone-else", 1, scope);
+  seed("sess-of-this-run", "run-own", 1, scope);
   const planes = await held.planeBrowsers();
   const browser = await planes.open("browserbase");
   const other = "sess-of-another-run";
@@ -332,41 +336,42 @@ test("a run's process that asks a session end past the vendor's longest lifetime
   assert.deepEqual(idle.deleted, [`${none}:delete`, `${far}:delete`], "deleted at the vendor's longest lifetime (72 h), not the run's ask");
 });
 
-test("server-scoped run end deletes the run's own plane browser sessions on the runner's keys", { timeout: 60_000 }, async (t) => {
-  const seed = [
-    { id: "sess-left", run: "run-b", epoch: 1 },
-    { id: "sess-here", run: "run-b", epoch: 1, server: "0123456789ab" },
-    { id: "sess-there", run: "run-b", epoch: 1, server: "fedcba987654" },
-    { id: "sess-of-another-run", run: "run-other", epoch: 1 },
-  ];
-  const { asked } = fakeVendors(t, { seed });
+test("once a run is final, its run end deletes the run's plane browser sessions still at the vendor, on the runner's keys, and no other run's", { timeout: 60_000 }, async (t) => {
+  const { asked, seed } = fakeVendors(t);
   const { store } = await storeOn(t);
   await store.settings.put("server_id", { v: 1, id: "0123456789ab" });
   await store.agents.create({ id: "agent-b", name: "b" }, { id: "rev-b", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
   await store.agents.create({ id: "agent-r", name: "r" }, { id: "rev-r", kind: "agentic", body: { instructions: "Read.", tools: ["read"] } });
   await store.runs.create({ id: "run-b", agentId: "agent-b", revisionId: "rev-b" });
   await store.runs.create({ id: "run-other", agentId: "agent-r", revisionId: "rev-r" });
+  const server = await serverIdOf(store);
+  const startedAt = (await store.runs.get("run-b")).startedAt;
+  seed("sess-left", "run-b", 1, { server, startedAt });
+  seed("sess-there", "run-b", 1, { server: "fedcba987654", startedAt });
+  seed("sess-earlier", "run-b", 1, { server, startedAt: startedAt - 1 });
+  seed("sess-of-another-run", "run-other", 1, { server, startedAt: (await store.runs.get("run-other")).startedAt });
   const said = [];
   const end = runEndComputers({ store, computers: { kinds: { PROVIDERS: [] }, providers: {} }, log: (line) => said.push(line), env: { ...RUNNER }, sealKey: SEAL_KEY });
-  await end({ runId: "run-other", epoch: 1 });
+  await end({ runId: "run-other", epoch: 1, startedAt: (await store.runs.get("run-other")).startedAt });
   assert.deepEqual(asked, [], "a run whose revision binds no browser asks no vendor");
   const claim = await store.claim("run-b", "runner-1", { leaseMs: 60_000 });
-  await end({ runId: "run-b", epoch: claim.epoch });
+  await end(claim);
   const released = asked.filter((call) => call.method === "POST" && /^\/v1\/sessions\/[^/]+$/.test(call.path)).map((call) => call.path.split("/").at(-1));
-  assert.deepEqual(released, ["sess-left", "sess-here"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
+  assert.deepEqual(released, ["sess-left"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
 });
 
 test("a run's end whose plane vendor never answers a delete is answered at its bound, the sessions left said in the log", { timeout: 60_000 }, async (t) => {
   const { store } = await storeOn(t);
   await store.agents.create({ id: "agent-h", name: "h" }, { id: "rev-h", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
   await store.runs.create({ id: "run-h", agentId: "agent-h", revisionId: "rev-h" });
+  const labels = runLabels("run-h", 1, await serverIdOf(store), (await store.runs.get("run-h")).startedAt);
   const asked = [];
   const hung = {
     id: "stand-in",
     version: "0",
     capabilities: () => ({ kind: "browser", lifetime: "vendor", maxLifetimeMs: 259_200_000, browser: { timeout: "inactivity" } }),
     check: () => [],
-    list: async () => ({ ok: true, value: [{ ref: { id: "sess-h", name: "sess-h" }, labels: { "agentrun.run": "run-h", "agentrun.epoch": "1" } }] }),
+    list: async () => ({ ok: true, value: [{ ref: { id: "sess-h", name: "sess-h" }, labels }] }),
     create: async () => ({ ok: false, error: { code: "refused", message: "no creates here" } }),
     // A delete the vendor takes and never answers: no signal reaches it, and it sets no timeout of its own.
     release: (ref) => (asked.push(ref.id), new Promise(() => {})),
@@ -375,7 +380,7 @@ test("a run's end whose plane vendor never answers a delete is answered at its b
   const end = runEndComputers({ store, computers: { kinds: { PROVIDERS: [] }, providers: {} }, log: (line) => said.push(line), env: { ...RUNNER }, sealKey: SEAL_KEY, timeoutMs: 300, planeVendor: async () => hung });
   const claim = await store.claim("run-h", "runner-1", { leaseMs: 60_000 });
   const started = Date.now();
-  const answered = await Promise.race([end({ runId: "run-h", epoch: claim.epoch }).then(() => "answered"), new Promise((resolve) => setTimeout(() => resolve("still waiting"), 5_000).unref())]);
+  const answered = await Promise.race([end(claim).then(() => "answered"), new Promise((resolve) => setTimeout(() => resolve("still waiting"), 5_000).unref())]);
   assert.equal(answered, "answered", `the run's end is answered though its vendor never answers the delete: ${said.join(" | ")}`);
   assert.ok(Date.now() - started < 5_000);
   assert.ok(asked.length > 0, `the delete was asked: ${said.join(" | ")}`);
@@ -392,24 +397,22 @@ const laterClaimFrom = (store, from, epoch = 5) => {
 
 test("a run's end after a later claim deletes the sessions of every claim up to its own, and none where a later claim has taken the run", { timeout: 60_000 }, async (t) => {
   // No later claim's session at the vendor yet: nothing there fences the deletes, so only the end's reads of the run do.
-  const { asked, seed } = fakeVendors(t, {
-    seed: [
-      { id: "sess-c1", run: "run-c", epoch: 1 },
-      { id: "sess-c2", run: "run-c", epoch: 2 },
-    ],
-  });
+  const { asked, seed } = fakeVendors(t);
   const { store } = await storeOn(t);
   await store.agents.create({ id: "agent-c", name: "c" }, { id: "rev-c", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
   await store.runs.create({ id: "run-c", agentId: "agent-c", revisionId: "rev-c" }, { body: launchBody({ input: { content: "Browse." }, title: "Browse", place: { mode: "runner" } }) });
+  const scope = { server: await serverIdOf(store), startedAt: (await store.runs.get("run-c")).startedAt };
+  seed("sess-c1", "run-c", 1, scope);
+  seed("sess-c2", "run-c", 2, scope);
   const released = () => asked.filter((call) => call.method === "POST" && /^\/v1\/sessions\/[^/]+$/.test(call.path)).map((call) => call.path.split("/").at(-1));
   const endOn = (on) => runEndComputers({ store: on, computers: { kinds: { PROVIDERS: [] }, providers: {} }, log: () => {}, env: { ...RUNNER }, sealKey: SEAL_KEY });
-  await endOn(laterClaimFrom(store, 1))({ runId: "run-c", epoch: 1 });
+  await endOn(laterClaimFrom(store, 1))({ runId: "run-c", epoch: 1, startedAt: scope.startedAt });
   assert.deepEqual(released(), [], "the first claim's end, the run since claimed again: no session deleted");
-  await endOn(laterClaimFrom(store, 1))({ runId: "run-c", epoch: 2 });
+  await endOn(laterClaimFrom(store, 1))({ runId: "run-c", epoch: 2, startedAt: scope.startedAt });
   assert.deepEqual(released(), [], "a later claim had the run at the end's first read: no session deleted");
-  await endOn(laterClaimFrom(store, 2))({ runId: "run-c", epoch: 2 });
+  await endOn(laterClaimFrom(store, 2))({ runId: "run-c", epoch: 2, startedAt: scope.startedAt });
   assert.deepEqual(released(), [], "a later claim took the run while its computers' end ran: no session deleted");
-  seed({ id: "sess-c3", run: "run-c", epoch: 3 });
-  await endOn(store)({ runId: "run-c", epoch: 2 });
+  seed("sess-c3", "run-c", 3, scope);
+  await endOn(store)({ runId: "run-c", epoch: 2, startedAt: scope.startedAt });
   assert.deepEqual(released().sort(), ["sess-c1", "sess-c2"], "the end of the run's second claim deletes the sessions of its first two claims, not a later one's");
 });

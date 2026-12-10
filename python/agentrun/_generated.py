@@ -940,7 +940,11 @@ __all__ = [
     "ListRevisionsResponseRevisionsItem",
     "ListRevisionsResponseRevisionsItemMcpPinValue",
     "ListRevisionsResponseRevisionsItemMcpPinValueToolsItem",
+    "ListRolloutsResponse",
+    "ListRolloutsResponseRunsItem",
     "ListRunFilesResponse",
+    "ListRunRolloutsResponse",
+    "ListRunRolloutsResponseRolloutsItem",
     "ListRunningComputersResponse",
     "ListRunsResponse",
     "ListSlackDeliveriesResponse",
@@ -1203,6 +1207,7 @@ __all__ = [
     "RevokeRemoteConnectorResponse",
     "RevokeRemoteConnectorResponseConnector",
     "RevokeRemoteConnectorResponseConnectorCapabilities",
+    "RolloutsResource",
     "RotateComposioSecretResponse",
     "RotateTriggerSecretResponse",
     "RotateWebhookSecretResponse",
@@ -1284,7 +1289,11 @@ __all__ = [
     "RunPlace1",
     "RunPlace2",
     "RunRecordingsItem",
+    "RunRefusedMessagesItem",
     "RunResult",
+    "RunResultArtifact",
+    "RunResultArtifactMain",
+    "RunResultArtifactProblem",
     "RunResultCut",
     "RunReview",
     "RunSdk",
@@ -1358,6 +1367,7 @@ __all__ = [
     "SaveHarnessKeyBody",
     "SaveMcpServerBody",
     "SaveMcpServerBodyAuth",
+    "SaveMcpServerBodyToolsItem",
     "SaveMcpServerResponse",
     "SaveMcpServerResponseAuth",
     "SaveMcpServerResponseComposio",
@@ -1984,6 +1994,7 @@ class DefinitionToolSettingsWebSave(TypedDict, total=False):
 class DefinitionToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     models: list[str] | dict[str, float]
+    only_listed: Literal[True]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -2520,6 +2531,7 @@ class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
 class DefinitionInputToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     models: list[str] | dict[str, float]
+    only_listed: Literal[True]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -3853,7 +3865,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
-    unknown: Literal["booking_unread"]
+    unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
     tokens: CostTokens
@@ -7276,6 +7288,7 @@ class Run(_RunRequired, total=False):
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
     paid_calls_refused: list[RunPaidCallsRefusedItem]
+    refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -7305,12 +7318,37 @@ class _RunResultRequired(TypedDict):
 class RunResult(_RunResultRequired, total=False):
     output_error: str
     cut: RunResultCut
+    artifact: RunResultArtifact
 
 
 class RunResultCut(TypedDict):
     reason: Literal["output_limit"]
     output_tokens: int | None
     message: str
+
+
+class RunResultArtifact(TypedDict):
+    main: RunResultArtifactMain | None
+    embeds: list[str]
+    problem: RunResultArtifactProblem | None
+
+
+class _RunResultArtifactMainRequired(TypedDict):
+    kind: Literal["report", "html", "video", "audio", "image", "pdf", "slides", "file"]
+    field: str
+
+
+class RunResultArtifactMain(_RunResultArtifactMainRequired, total=False):
+    path: str
+    content_type: str
+    size_bytes: int
+    title: str
+
+
+class RunResultArtifactProblem(TypedDict):
+    code: Literal["unset", "outside_workspace", "input_file", "missing"]
+    field: str
+    path: str | None
 
 
 class RunSdk(TypedDict):
@@ -7465,6 +7503,12 @@ class RunPaidCallsRefusedItem(TypedDict):
     provider: str
     allowance: Literal["none", "short"] | None
     calls: int
+
+
+class RunRefusedMessagesItem(TypedDict):
+    message_id: str
+    reason: str
+    refused_at: str
 
 
 class RunRecordingsItem(TypedDict):
@@ -8272,6 +8316,8 @@ class _SaveComposioServerResponseServerRequired(TypedDict):
 
 
 class SaveComposioServerResponseServer(_SaveComposioServerResponseServerRequired, total=False):
+    tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: SaveComposioServerResponseServerOauth
     instructions: str
     prices: dict[str, float]
@@ -8281,7 +8327,7 @@ class SaveComposioServerResponseServer(_SaveComposioServerResponseServerRequired
 
 
 class _SaveComposioServerResponseServerAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class SaveComposioServerResponseServerAuth(_SaveComposioServerResponseServerAuthRequired, total=False):
@@ -8864,6 +8910,8 @@ class _GetMcpServerResponseRequired(TypedDict):
 
 
 class GetMcpServerResponse(_GetMcpServerResponseRequired, total=False):
+    tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: GetMcpServerResponseOauth
     instructions: str
     prices: dict[str, float]
@@ -8873,7 +8921,7 @@ class GetMcpServerResponse(_GetMcpServerResponseRequired, total=False):
 
 
 class _GetMcpServerResponseAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class GetMcpServerResponseAuth(_GetMcpServerResponseAuthRequired, total=False):
@@ -8941,6 +8989,8 @@ class _ListMcpServersResponseServersItemRequired(TypedDict):
 
 
 class ListMcpServersResponseServersItem(_ListMcpServersResponseServersItemRequired, total=False):
+    tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: ListMcpServersResponseServersItemOauth
     instructions: str
     prices: dict[str, float]
@@ -8950,7 +9000,7 @@ class ListMcpServersResponseServersItem(_ListMcpServersResponseServersItemRequir
 
 
 class _ListMcpServersResponseServersItemAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class ListMcpServersResponseServersItemAuth(_ListMcpServersResponseServersItemAuthRequired, total=False):
@@ -9011,11 +9061,12 @@ class _PreviewMcpServerBodyObject1Required(TypedDict):
 
 class PreviewMcpServerBodyObject1(_PreviewMcpServerBodyObject1Required, total=False):
     auth: PreviewMcpServerBodyObject1Auth
+    tool_prefix: str | None
     name: str
 
 
 class _PreviewMcpServerBodyObject1AuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class PreviewMcpServerBodyObject1Auth(_PreviewMcpServerBodyObject1AuthRequired, total=False):
@@ -9085,6 +9136,8 @@ class _RefreshMcpServerResponseServerRequired(TypedDict):
 
 
 class RefreshMcpServerResponseServer(_RefreshMcpServerResponseServerRequired, total=False):
+    tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: RefreshMcpServerResponseServerOauth
     instructions: str
     prices: dict[str, float]
@@ -9094,7 +9147,7 @@ class RefreshMcpServerResponseServer(_RefreshMcpServerResponseServerRequired, to
 
 
 class _RefreshMcpServerResponseServerAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class RefreshMcpServerResponseServerAuth(_RefreshMcpServerResponseServerAuthRequired, total=False):
@@ -9151,15 +9204,29 @@ class SaveMcpServerBody(_SaveMcpServerBodyRequired, total=False):
     auth: SaveMcpServerBodyAuth
     prices: dict[str, float]
     toolkit: str | None
+    tool_prefix: str | None
+    tools: list[SaveMcpServerBodyToolsItem]
 
 
 class _SaveMcpServerBodyAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class SaveMcpServerBodyAuth(_SaveMcpServerBodyAuthRequired, total=False):
     token: str
     headers: dict[str, str]
+
+
+class _SaveMcpServerBodyToolsItemRequired(TypedDict):
+    name: str
+    input_schema: dict[str, Any]
+
+
+class SaveMcpServerBodyToolsItem(_SaveMcpServerBodyToolsItemRequired, total=False):
+    title: str
+    description: str
+    output_schema: dict[str, Any]
+    annotations: dict[str, Any]
 
 
 class _SaveMcpServerResponseRequired(TypedDict):
@@ -9177,6 +9244,8 @@ class _SaveMcpServerResponseRequired(TypedDict):
 
 
 class SaveMcpServerResponse(_SaveMcpServerResponseRequired, total=False):
+    tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: SaveMcpServerResponseOauth
     instructions: str
     prices: dict[str, float]
@@ -9187,7 +9256,7 @@ class SaveMcpServerResponse(_SaveMcpServerResponseRequired, total=False):
 
 
 class _SaveMcpServerResponseAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class SaveMcpServerResponseAuth(_SaveMcpServerResponseAuthRequired, total=False):
@@ -9395,6 +9464,21 @@ SetCurrentResponse: TypeAlias = "Agent"
 class GetRevisionSkillsResponse(TypedDict):
     revision: str
     skills: dict[str, str]
+
+
+class ListRolloutsResponse(TypedDict):
+    runs: list[ListRolloutsResponseRunsItem]
+    cursor: str | None
+    has_more: bool
+
+
+class ListRolloutsResponseRunsItem(TypedDict):
+    run_id: str
+    agent_id: str
+    harness: str
+    state: str
+    started_at: str
+    ended_at: str | None
 
 
 class _AnswerApprovalBodyRequired(TypedDict):
@@ -9998,6 +10082,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
     learn: bool
     model_key: str
@@ -10083,6 +10168,20 @@ class ResumeRunResponse(TypedDict):
     run_id: str
     paused: bool
     status: RunStatus
+
+
+class ListRunRolloutsResponse(TypedDict):
+    run_id: str
+    harness: str
+    rollouts: list[ListRunRolloutsResponseRolloutsItem]
+    cursor: str
+    has_more: bool
+
+
+class ListRunRolloutsResponseRolloutsItem(TypedDict):
+    entry_id: int
+    path: str
+    text: str
 
 
 CreateRunBody: TypeAlias = "RunCreate"
@@ -10828,6 +10927,7 @@ class _FeaturesMessagesRequired(TypedDict):
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     said: bool
     learn: bool
+    expect_mode: bool
 
 
 class _FeaturesTimelineRequired(TypedDict):
@@ -10889,7 +10989,7 @@ class FeaturesHarnessKeys(TypedDict):
 
 class _FeaturesMcpClientRequired(TypedDict):
     transports: list[Literal["streamable-http"]]
-    auth: list[Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]]
+    auth: list[Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]]
     at_rest: Literal["sealed"]
     harnesses: list[str]
     composio_per_run: bool
@@ -11773,8 +11873,12 @@ class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     fal: GetTemplateResponseTemplateToolPolicyFal
 
 
-class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
+class _GetTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
     models: list[str] | dict[str, float]
+
+
+class GetTemplateResponseTemplateToolPolicyFal(_GetTemplateResponseTemplateToolPolicyFalRequired, total=False):
+    only_listed: Literal[True]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -11956,8 +12060,12 @@ class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     fal: ImportTemplateResponseTemplateToolPolicyFal
 
 
-class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
+class _ImportTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
     models: list[str] | dict[str, float]
+
+
+class ImportTemplateResponseTemplateToolPolicyFal(_ImportTemplateResponseTemplateToolPolicyFalRequired, total=False):
+    only_listed: Literal[True]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -12119,8 +12227,12 @@ class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
     fal: ListTemplatesResponseTemplatesItemToolPolicyFal
 
 
-class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
+class _ListTemplatesResponseTemplatesItemToolPolicyFalRequired(TypedDict):
     models: list[str] | dict[str, float]
+
+
+class ListTemplatesResponseTemplatesItemToolPolicyFal(_ListTemplatesResponseTemplatesItemToolPolicyFalRequired, total=False):
+    only_listed: Literal[True]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):
@@ -14696,6 +14808,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRevisions": Operation(method="GET", path="/agents/{agent_id}/revisions", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setCurrent": Operation(method="POST", path="/agents/{agent_id}/current", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRevisionSkills": Operation(method="GET", path="/agents/{agent_id}/revisions/{revision}/skills", path_params=("agent_id", "revision"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listRollouts": Operation(method="GET", path="/rollouts", path_params=(), multi_segment=(), query=("after", "limit", "agent", "since"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14721,6 +14834,7 @@ OPERATIONS: dict[str, Operation] = {
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -15497,6 +15611,14 @@ class RevisionsResource(Group):
         return self._call("getRevisionSkills", (agent_id, revision), None, None, timeout=timeout)
 
 
+class RolloutsResource(Group):
+    """client.rollouts: one method per operation."""
+
+    def list(self, *, after: str | None = None, limit: int | None = None, agent: str | None = None, since: str | None = None, timeout: float | None = None) -> ListRolloutsResponse:
+        """EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts)."""
+        return self._call("listRollouts", (), None, {"after": after, "limit": limit, "agent": agent, "since": since}, timeout=timeout)
+
+
 class RunsResource(Group):
     """client.runs: its generated methods (the client adds wait and follow)."""
 
@@ -15587,6 +15709,10 @@ class RunsResource(Group):
     def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""
         return self._call("resumeRun", (run_id,), None, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+    def rollouts(self, run_id: str, *, after: str | None = None, limit: int | None = None, timeout: float | None = None) -> ListRunRolloutsResponse:
+        """EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts)."""
+        return self._call("listRunRollouts", (run_id,), None, {"after": after, "limit": limit}, timeout=timeout)
 
     def start(self, agent_id: str, body: CreateRunBody, *, idempotency_key: str | None = None, agent_run_replay_only: str | None = None, agent_run_fetch_group: str | None = None, agent_run_browser_sends: str | None = None, agent_run_browser_sends_note: str | None = None, timeout: float | None = None) -> CreateRunResponse:
         """Start a run (POST /agents/{agent_id}/runs)."""
@@ -15843,6 +15969,7 @@ class Resources:
     mcp_servers: McpServersResource
     observations: ObservationsResource
     revisions: RevisionsResource
+    rollouts: RolloutsResource
     sdk_runs: SdkRunsResource
     server: ServerResource
     slack: SlackResource
@@ -15870,6 +15997,7 @@ class Resources:
         self.mcp_servers = McpServersResource(call)
         self.observations = ObservationsResource(call)
         self.revisions = RevisionsResource(call)
+        self.rollouts = RolloutsResource(call)
         self.sdk_runs = SdkRunsResource(call)
         self.server = ServerResource(call)
         self.slack = SlackResource(call)

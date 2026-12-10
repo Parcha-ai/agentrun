@@ -196,6 +196,13 @@ function replyTo(context, faux) {
   // With ", then on a retry with this json: <B>", a later message (the output contract's one retry, the server's) is
   // answered with B, its words quoted as "Told: ..."; without it, every message gets the same JSON. "Answer in prose,
   // then on a retry with this json: <B>" answers the first message with no json block at all.
+  // "Save <path>, then answer with this json: <J>" / "Save <path>, then embed it.": a write of <path>, then the answer:
+  // J as its json block, or the file embedded in Markdown (run-artifact.test.mjs: a run's main artifact).
+  const saved = /^Save (\S+), then (?:answer with this json: (.+)|embed it\.)$/.exec(first);
+  if (saved) {
+    if (results === 0) return faux.message(faux.toolCall("write", { path: saved[1], content: "made by the run\n" }), { stopReason: "toolUse" });
+    return faux.message(saved[2] === undefined ? `Here it is.\n\n![The cut](${saved[1]})` : `Here is the answer.\n\n\`\`\`json\n${saved[2]}\n\`\`\``);
+  }
   const [line, ...rest] = first.split("\n");
   const structured = /^Answer (?:with this json: (.+?)|in prose)(?:, then on a retry with this json: (.+))?$/.exec(line ?? "");
   if (structured) {

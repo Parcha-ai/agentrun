@@ -30,11 +30,16 @@ holds: nothing below defends against that.
 | Run ↔ operator's network, by MCP server or calendar | Same address check, https only. An owner may allow named private-network hosts (Settings → MCP servers). **On a shared runner set `AGENTRUN_PRIVATE_HOSTS=none`**: no owner's list is then read or saved, so an owner cannot point an MCP server or a calendar at the operator's private network. A range list (`10.20.0.0/16`) narrows the allowance instead. Loopback, link-local and the machine's own addresses stay refused either way. | `serve/src/mcp-private-hosts.ts`, `serve/test/mcp-private-hosts.test.mjs` |
 | Session's model key ↔ another process of the same user | The model proxy checks who holds the client's socket, read from `/proc`: only the exact process the session's machine spawned (its pid and start time), never its children or the host. A child of that process holds a copy of its socket from fork until exec closes it, so while every other holder is such a child, still running that process's own program (not exec'd yet), the check looks again for about a second; a child that still holds it then, or one that has exec'd, is refused. It refuses such a process with a 403 and logs it (with the session and the reason, never a key). `AGENTRUN_MODEL_PROXY_PEER_CHECK=log` admits it and only logs what it would refuse (`would_refuse`); `off` checks nothing. On Linux, a host whose `/proc` can't be read starts no proxy unless one of those is set. A connection it can't attribute (no holder readable, and another process of the user hides its files too) is admitted under either `enforce` or `log` and logged `unattributed`. | `run-adapters/src/host/peer.ts`, `run-adapters/test/proxy-peer.test.mjs` |
 | Box ↔ operator's network | The box's own egress policy: Daytona's network policy, or `AGENTRUN_BOX_ALLOW` for a Docker box. The URL guard above does not apply to code in a box. | The box provider; the operator's network policy |
+| Run ↔ computer account keys | Computer, browser and Archil account keys stay with the server and the runner. The runner issues the Archil mount credential for the run. | `serve/src/run-secrets.ts` (`SERVER_ONLY`) |
+| Runs on a shared vendor account | Each run computer and browser session carries the server ID and run start. The runner uses both when attaching or cleaning up resources. Render and Orgo use the same scope in provider names. Cleanup of computers from another server allows 15 minutes of clock skew after the deadline. | `serve/src/workspace/computer-for-claim.ts`, `serve/src/browser-computer.ts`, `serve/src/workspace/computer-janitor.ts`, `computer/src/render.ts` |
 
 ## What is not covered
 
-- **Keys the whole account shares** (Archil, Daytona, monid, Parallel) can reach a run's process today. Moving them out is
-  the next isolation step.
+- **Tool keys the whole account shares** (monid and Parallel) reach a run's process when its revision binds the tool that
+  reads them.
+- **A copied store.** A store restored or copied into a second deployment keeps the original's server id, which names its
+  run computers, its agents' own computers and its Archil disks, and its agents' disk rows name the original's disks. A
+  copy serves on computer and Archil accounts of its own, never the original's.
 - **One kernel.** Runs on a runner share the kernel and the process table: a run sees that other processes exist and
   their command lines (never a secret: the custody check holds that), not their memory, environment or descriptors.
   There is no VM boundary between runs.

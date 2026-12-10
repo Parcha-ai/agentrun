@@ -11,7 +11,7 @@
 import { spawn } from "node:child_process";
 import { Agent, request as httpRequest, type IncomingMessage } from "node:http";
 import { createInterface } from "node:readline";
-import { parentWatched, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -65,8 +65,9 @@ export interface OpenCodeServerOptions {
   startMs?: number;
   signal: AbortSignal;
   log?: (message: string, fields?: Record<string, unknown>) => void;
-  /** Told the child's pid as soon as it is spawned, before it can have called anything (the model proxy's admitProcess). */
-  onSpawn?: (pid: number) => void;
+  /** Told the pid OpenCode runs in as soon as it is spawned, before it can have called anything (the model proxy's
+   *  admitProcess): a number under setpriv, a promise of the shim's child under the shim (watchedProcessOf). */
+  onSpawn?: (pid: number | Promise<number | undefined>) => void;
 }
 
 export interface OpenCodeServer {
@@ -86,7 +87,9 @@ export interface OpenCodeServer {
 export async function startOpenCodeServer(options: OpenCodeServerOptions): Promise<OpenCodeServer> {
   const run = confined(parentWatched({ command: options.command, args: options.args }, options.parentWatch), options.confine);
   const child = spawn(run.command, run.args, { cwd: options.cwd, env: childEnv(options.from ?? process.env, options.env), detached: true, stdio: ["ignore", "pipe", "pipe"] });
-  if (child.pid !== undefined) options.onSpawn?.(child.pid);
+  // The process OpenCode runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child
+  // under the shim).
+  if (child.pid !== undefined) options.onSpawn?.(watchedProcessOf(child.pid, options.parentWatch));
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => void (stderr = (stderr + chunk).slice(-STDERR_TAIL)));

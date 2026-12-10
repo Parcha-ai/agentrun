@@ -9,6 +9,7 @@
 // The host's skills (`skills`) are the only skills Codex lists to the model: written into the session's CODEX_HOME at the
 // start of every drive, where Codex finds a user's skills even in a turn with no environment, and Codex's own bundled
 // skills turned off. With no shell, the model reads a skill's files with `read_skill_file`.
+import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
@@ -20,7 +21,8 @@ import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentC
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
-import { codexTarget } from "./binary.js";
+import { type CodeModeHostJail, codeModeHostJailOf, heldBackEnv, hostJailFor, replaceableCodexWords, unjailedHostWords, walkBeyond } from "./host-jail.js";
+import { codexTarget, findCodex } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
@@ -120,6 +122,11 @@ export interface CodexAdapterOptions {
   stateSeed?: { root: string; owner: number } | HeldStateSeed;
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
+  /** The code-mode host's jail (host-jail.ts): off, or required with the jail's binary. Default: serve's script-jail
+   *  setting in this process's environment (AGENTRUN_SCRIPT_JAIL, AGENTRUN_SCRIPT_JAIL_PATH), read when the adapter is
+   *  made. Required: a code-mode model's session opens only with the host's wrapper in Codex's package and the jail there,
+   *  else it is refused in words before Codex starts. Off: the host runs as Codex starts it, and `log` says so once. */
+  codeModeHostJail?: CodeModeHostJail;
 }
 
 /** The adapter's event for a harness live event, if it has one: a tool's by the host's name for it (`hostName`). */
@@ -170,9 +177,33 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`agentrun-harness-codex: ${skillsWrong.join("; ")}`);
   const seed = skills.length ? skillsSeed(skills) : undefined;
+  // The code-mode host's jail: read once, as serve's script jail reads its setting; "off" is said once, at the first
+  // code-mode session that runs its host unjailed.
+  const hostJail = options.codeModeHostJail ?? codeModeHostJailOf();
+  // Under required, a Codex the run user could change runs no code-mode model: its sessions are refused before Codex
+  // starts (hostJailOf). Its classic models still run, and the pin check's --version below still runs it: Codex and
+  // everything it starts run as this process's uid, the run user's (a slot's run makes its adapter in its own process,
+  // serve's codexOf; confine only adds a no_new_privs prefix), so a file the run user swapped runs as the run user, with
+  // nothing it doesn't already have. Off keeps the check as it was.
+  let binary = options.binary;
+  let reachable: string | undefined;
+  if (!options.standIn && hostJail.mode === "required") {
+    // A Codex that isn't there runs nothing either: verifyCodex says it is not installed.
+    const found = options.binary ?? findCodex();
+    if (found && existsSync(found.path)) {
+      const walked = walkBeyond(found.path);
+      if ("why" in walked) {
+        reachable = walked.why;
+        options.log?.(`codex: ${replaceableCodexWords(found.path, walked.why)}`, { codex: found.path });
+      }
+      // Beyond the run user's reach: hashed, run for its version and started by the real path the walk ends at, never a
+      // name a link could point elsewhere by then.
+      else binary = { ...found, path: walked.real };
+    }
+  }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(options.binary).path;
+  const checked = options.standIn ? undefined : verifyCodex(binary).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
@@ -189,6 +220,23 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const heldWhy = !held ? undefined : checked === undefined || !pinnedSha ? "no checked binary" : held.codex !== CODEX_VERSION ? `it was made by Codex ${JSON.stringify(String(held.codex).slice(0, 40))}, and this binary is ${CODEX_VERSION}` : held.sha256 !== pinnedSha ? `it was made by another binary (sha256 ${String(held.sha256).slice(0, 12)}), not this one (${pinnedSha.slice(0, 12)})` : undefined;
   if (held && heldWhy) options.log?.(`codex: no state seed (${heldWhy}); Codex makes its own databases`, { version: CODEX_VERSION });
   const heldSeed = held && !heldWhy ? { files: held.files } : undefined;
+  let saidUnjailed = false;
+  const hostJailOf = (model: string): Record<string, string> => {
+    if (checked === undefined) return {};
+    // A Codex the run user could change (reachable): a code-mode model's session refused, in words, before anything
+    // starts; a classic model's opens, its wrapper (if there) told no jail, so it runs no host if Codex ever started one.
+    if (reachable !== undefined) {
+      if (codexRunsCodeMode(model)) throw new Error(`agentrun-harness-codex: ${unjailedHostWords(`the run user could change Codex: ${reachable}`)}`);
+      return heldBackEnv(checked);
+    }
+    const verdict = hostJailFor(checked, hostJail, codexRunsCodeMode(model));
+    if ("refused" in verdict) throw new Error(`agentrun-harness-codex: ${verdict.refused}`);
+    if (verdict.unjailed && !saidUnjailed) {
+      saidUnjailed = true;
+      options.log?.("codex: the code-mode host runs unjailed: AGENTRUN_SCRIPT_JAIL is off", { model });
+    }
+    return verdict.env;
+  };
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -232,6 +280,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     async open(spec, io) {
       const problems = this.check(spec);
       if (problems.length) throw new Error(`agentrun-harness-codex: ${problems.join("; ")}`);
+      // A code-mode model's host jailed, or the session refused before anything starts.
+      const appServerEnv = hostJailOf(modelFor(spec));
       const dir = io.dir ?? (options.sessionsDir ? join(options.sessionsDir, createHash("sha256").update(spec.key).digest("hex").slice(0, 32)) : undefined);
       if (!dir) throw new Error("agentrun-harness-codex: a session needs a private directory: the host lends one (io.dir), or pass sessionsDir");
 
@@ -295,6 +345,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.standIn ? { test: { command: options.standIn.command, args: options.standIn.args ?? [] } } : {}),
         machine: {
           ...(options.standIn?.env ? { env: options.standIn.env } : {}),
+          ...(Object.keys(appServerEnv).length ? { appServerEnv } : {}),
           acquire: localMachine({
             dir,
             // The host's workspace, when it names one: Codex works where the host's file tools write (io.cwd).

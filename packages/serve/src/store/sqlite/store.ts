@@ -61,6 +61,7 @@ import type { LedgerRow, SpendRow } from "../../learn/ledger.js";
 import { workflowCallsIn } from "../../learning-cost.js";
 import { readProjectCheckpoints } from "./project-checkpoints.js";
 import { aadOf, sealedAt } from "../seal.js";
+import type { PauseRequest } from "../../run-pause-state.js";
 
 /** Registry writers UPDATE/DELETE this same row, so a prepared cutover and a credential/catalog edit serialize. */
 async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly McpGuard[] = []): Promise<void> {
@@ -168,6 +169,8 @@ function triggerSet(patch: TriggerPatch, at: number): { set: string; params: Sql
 const AGENT_COLUMNS = "id, name, description, current_revision, created_at, archived_at, external_ref, purged_at";
 const REVISION_COLUMNS = "id, agent_id, parent_id, kind, body, skills, note, package, created_at, external_version, mcp_pin, monid_pin";
 const COMMAND_COLUMNS = "id, run_id, kind, body, created_at, taken_at, refused, tries";
+/** The newest accepted pause control alone. `commands_by_run (run_id, id)` supplies the order in both stores. */
+export const LATEST_PAUSE_REQUEST_SQL = "SELECT kind FROM commands WHERE run_id = ? AND kind IN ('pause', 'resume') ORDER BY id DESC LIMIT 1";
 const TRIGGER_COLUMNS = "id, agent_id, name, enabled, source, target, next_at, last_run_id, catchup_window_s, failures_in_a_row, disabled, max_active_runs, created_at, updated_at, template_id";
 /** Whether the pane `p.run_id` names has a stop or a cancel asked of it (one the store did not refuse): it is ending, a
  *  pane no start joins (Runs.create `pane`, Runs.livePane). A pane's stop ends it for good (pane-loop.ts paneEnd). */
@@ -1918,6 +1921,25 @@ class SqliteStore implements Store {
         }
         return out;
       },
+      paneRuns: async ({ workspace, agentId, since, after, limit }) => {
+        const pane = d.jsonText(readableJson(d, "l.body"), ["pane"]);
+        const where = [`${pane} IS NOT NULL`, "runs.purged_at IS NULL", "COALESCE(runs.archived_at, agents.archived_at) IS NULL"];
+        const params: SqliteValue[] = [];
+        if (agentId !== undefined) (where.push("runs.agent_id = ?"), params.push(agentId));
+        if (workspace !== undefined) (where.push("COALESCE(runs.workspace, agents.workspace) = ?"), params.push(workspace));
+        if (since !== undefined) (where.push("(runs.started_at >= ? OR runs.state IN ('queued', 'running', 'parked'))"), params.push(since));
+        if (after) (where.push("(runs.started_at < ? OR (runs.started_at = ? AND runs.id < ?))"), params.push(after.startedAt, after.startedAt, after.id));
+        const rows = await db.all<{ id: string; agent_id: string; harness: string; state: RunState; started_at: number | string; ended_at: number | string | null }>(
+          `SELECT runs.id, runs.agent_id, ${pane} AS harness, runs.state, runs.started_at, runs.ended_at
+             FROM runs JOIN agents ON agents.id = runs.agent_id JOIN run_launch l ON l.run_id = runs.id
+            WHERE ${where.join(" AND ")} ORDER BY runs.started_at DESC, runs.id DESC LIMIT ?`,
+          ...params, limit + 1,
+        );
+        return {
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, harness: row.harness, state: row.state, startedAt: Number(row.started_at), endedAt: row.ended_at === null ? null : Number(row.ended_at) })),
+          more: rows.length > limit,
+        };
+      },
       usageMetadata: (runId, options) => readUsageMetadata(db, runId, options),
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
@@ -2343,8 +2365,8 @@ class SqliteStore implements Store {
       },
       claimsOf: async (runner) => {
         const n = clock();
-        const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string }>(`SELECT id, epoch, claimed_until FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
-        return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const }));
+        const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string; started_at: number | string }>(`SELECT id, epoch, claimed_until, started_at FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
+        return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const, startedAt: Number(row.started_at) }));
       },
       claimMany: (runner, k, { leaseMs = DEFAULT_LEASE_MS, except = [] } = {}) => this.#claimRuns(runner, leaseMs, { k, except }),
       update: async (claim, patch, rows = {}) => {
@@ -3408,8 +3430,8 @@ class SqliteStore implements Store {
       const lock = "runId" in pick ? this.#db.dialect.claimOneLock : this.#db.dialect.claimLock;
       const except = "except" in pick && pick.except.length > 0 ? ` AND id NOT IN (${pick.except.map(() => "?").join(", ")})` : "";
       const picked = "runId" in pick
-        ? await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
-        : await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
+        ? await tx.all<{ id: string; state: RunState; runner: string | null; started_at: number | string }>(`SELECT id, state, runner, started_at FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
+        : await tx.all<{ id: string; state: RunState; runner: string | null; started_at: number | string }>(`SELECT id, state, runner, started_at FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
       if (picked.length === 0) return [];
       const stamp = this.#clock();
       const rows = await tx.all<{ id: string; epoch: number; claimed_until: number }>(
@@ -3447,10 +3469,10 @@ class SqliteStore implements Store {
       // A running run that still names its runner was taken from it: that runner's lease ran out mid-run (CLAIMABLE).
       const lostOf = (state: RunState, held: string | null) => (state === "running" && held !== null ? held : undefined);
       const attempts = await this.#attemptsAt(tx, runner, stamp, picked.map(({ id, state, runner: held }) => ({ runId: id, epoch: epochs.get(id)!, from: state, lost: lostOf(state, held) !== undefined })));
-      return picked.map(({ id, state, runner: held }) => {
+      return picked.map(({ id, state, runner: held, started_at }) => {
         const lost = lostOf(state, held);
         const at = attempts.get(id);
-        return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
+        return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, startedAt: Number(started_at), ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
       });
     });
   }
@@ -3798,6 +3820,15 @@ class SqliteStore implements Store {
 
   async commands(runId: string, after: number): Promise<Command[]> {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? ORDER BY id`, runId, after)).map(commandOf);
+  }
+
+  async refusedMessages(runId: string): Promise<Command[]> {
+    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
+  }
+
+  async pauseRequest(runId: string): Promise<PauseRequest> {
+    const row = await this.#db.get<{ kind: "pause" | "resume" }>(LATEST_PAUSE_REQUEST_SQL, runId);
+    return row?.kind ?? "none";
   }
 
   async runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined> {
