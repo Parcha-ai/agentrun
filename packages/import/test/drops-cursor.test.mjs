@@ -3,18 +3,18 @@
 // only to be dropped. A read whose cursor is kept (a state) keeps it as before, trimmed, and either cursor reads on alike.
 // Nor does it copy its whole state for that cursor when the file's last line has no newline yet: that copy (the state as
 // it was before the line, the file's own request index and counts with it) was held beside the live state, the largest
-// file's peak, for a cursor parseHome then dropped. The line still counts as it did, so the totals are a kept pass's.
+// file's peak, for a cursor parseHome then dropped. Home totals wait for a newline.
 import assert from "node:assert/strict";
-import { appendFile } from "node:fs/promises";
+import { appendFile, stat, utimes } from "node:fs/promises";
 import { test } from "node:test";
 import { READERS, readSession } from "../dist/index.js";
-import { anthropicUsage, claudeAnswer, claudeFile, claudeUser, jsonl, parseHome, tempHome, writeJsonl } from "./fixtures.mjs";
+import { anthropicUsage, at, claudeAnswer, claudeFile, claudeUser, codexAnswer, codexContext, codexFile, codexMeta, codexTokens, codexUser, jsonl, openaiUsage, parseHome, tempHome, writeJsonl } from "./fixtures.mjs";
 
 const claude = READERS["claude-code"];
 const STRIDE = 7;
 // The option is the package's own (src/internal.ts), keyed by a symbol no caller's ReadOptions can name. Loaded so, a
 // build from before it still runs the tests below (the first one then fails, as it should).
-const DROPS_CURSOR = await import("../dist/internal.js").then(({ DROPS_CURSOR }) => DROPS_CURSOR, () => undefined);
+const { DROPS_CURSOR, REQUIRE_NEWLINE } = await import("../dist/internal.js").catch(() => ({}));
 const dropping = DROPS_CURSOR === undefined ? {} : { [DROPS_CURSOR]: true };
 
 /** One session file of `n` requests, each a user line and its answer. */
@@ -111,12 +111,17 @@ const opening = [
 const last = claudeAnswer({ uuid: "a2", msg: "msg_2", req: "req_2", usage: anthropicUsage(4, 7), i: 2, session: SESSION });
 
 /** A home of one session whose file's last line has no newline, and a second file that copies that line's record. */
-async function unfinished(t) {
+async function unfinished(t, { prefix = opening, tail = last, withCopy = true } = {}) {
   const dir = await tempHome(t);
-  const file = await writeJsonl(claudeFile(dir, SESSION), opening);
-  await appendFile(file, JSON.stringify(last));
-  await writeJsonl(claudeFile(dir, COPY), [{ ...last, sessionId: COPY }, claudeUser({ uuid: "u3", text: "Another.", i: 3, session: COPY })]);
-  return { dir, file };
+  const file = await writeJsonl(claudeFile(dir, SESSION), prefix);
+  await appendFile(file, JSON.stringify(tail));
+  await utimes(file, 1000, 1000);
+  const copy = claudeFile(dir, COPY);
+  if (withCopy) {
+    await writeJsonl(copy, [{ ...tail, sessionId: COPY }, claudeUser({ uuid: "u3", text: "Another.", i: 3, session: COPY })]);
+    await utimes(copy, 2000, 2000);
+  }
+  return { dir, file, copy };
 }
 
 /** `run` with every structuredClone of a read's state counted. */
@@ -139,9 +144,101 @@ test("parseHome without a state copies no read's state for the cursor it drops, 
   const { result: fresh, clones } = await clonesIn(() => parseHome(dir, { sources: ["claude-code"], catalog: false, threads: 1 }));
   assert.equal(clones, 0, "no copy of a read's state");
   const { result: kept, clones: keptClones } = await clonesIn(() => parseHome(dir, { sources: ["claude-code"], catalog: false, threads: 1, state: {} }));
-  assert.equal(keptClones, 1, "a pass with a state keeps the cursor before the last line: one copy");
+  assert.equal(keptClones, 0, "the ignored suffix needs no cursor copy");
   assert.deepEqual(fresh, kept);
-  assert.equal(fresh.find(({ id }) => id === SESSION).tokens.output, 5 + 7, "the last line is read");
+  assert.equal(fresh.find(({ id }) => id === SESSION).tokens.output, 5, "home totals wait for the last line's newline");
+});
+
+const tailOnly = { prefix: [opening[0]], tail: { ...last, message: { ...last.message, usage: anthropicUsage(10, 7) } } };
+const options = { sources: ["claude-code"], catalog: false };
+const usage = (rows) => rows.map(({ id, calls, tokens }) => [id, calls, tokens.input, tokens.output]).sort(([a], [b]) => a.localeCompare(b));
+
+test("an unterminated answer counts only from its newline-terminated copy", async (t) => {
+  const { dir, file, copy } = await unfinished(t, tailOnly);
+  const state = {};
+  const prefixBytes = Buffer.byteLength(jsonl(tailOnly.prefix));
+  const tailBytes = Buffer.byteLength(JSON.stringify(tailOnly.tail));
+  const copyBytes = (await stat(copy)).size;
+  const offsets = () => [file, copy].map((path) => state.sources["claude-code"].cursors.get(path).offset);
+  const before = [[SESSION, 0, 0, 0], [COPY, 1, 10, 7]];
+
+  await t.test("serial", async () => assert.deepEqual(usage(await parseHome(dir, { ...options, threads: 1 })), before));
+  await t.test("pool", async () => assert.deepEqual(usage(await parseHome(dir, { ...options, threads: 2 })), before));
+  await t.test("saved state", async () => {
+    const first = await parseHome(dir, { ...options, state });
+    assert.deepEqual(offsets(), [prefixBytes, copyBytes], "both cursors reach their last newline");
+    assert.deepEqual(usage(first), before);
+    assert.deepEqual(usage(await parseHome(dir, { ...options, state })), before);
+    assert.deepEqual(offsets(), [prefixBytes, copyBytes], "neither cursor moves on an unchanged read");
+    assert.equal(state.read, tailBytes, "the warm scan reads only the unfinished suffix");
+
+    await appendFile(file, "\n");
+    await utimes(file, 1000, 1000);
+    const sealed = await parseHome(dir, { ...options, state });
+    assert.deepEqual(usage(sealed), [[SESSION, 1, 10, 7], [COPY, 0, 0, 0]]);
+    assert.deepEqual(usage(sealed), usage(await parseHome(dir, options)));
+    assert.deepEqual(offsets(), [prefixBytes + tailBytes + 1, copyBytes]);
+  });
+});
+
+test("an unterminated answer with no copy first counts when its newline arrives", async (t) => {
+  const { dir, file } = await unfinished(t, { ...tailOnly, withCopy: false });
+  const state = {};
+  assert.deepEqual(usage(await parseHome(dir, { ...options, state })), [[SESSION, 0, 0, 0]]);
+  await appendFile(file, "\n");
+  assert.deepEqual(usage(await parseHome(dir, { ...options, state })), [[SESSION, 1, 10, 7]]);
+});
+
+for (const kind of ["plain", "thread-stamped", "thread-stamped with an intermediate ancestor"]) test(`a ${kind} Codex fork counts its sealed copy while an ancestor's usage record is unsealed`, async (t) => {
+  const stamped = kind !== "plain";
+  const dir = await tempHome(t);
+  const parent = "019b76da-a800-7000-8000-00000000000a";
+  const fork = "019b76da-a800-7000-8000-00000000000b";
+  const rollout = (id) => codexFile(dir, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
+  const marker = (thread, i) => ({ type: "event_msg", timestamp: at(i), payload: { type: "thread_settings_applied", thread_id: thread } });
+  const prior = stamped ? 5 : 0;
+  const prefix = stamped ? [codexContext(1), codexUser("Earlier."), codexAnswer("Earlier answer."), codexTokens(openaiUsage(4, 0, 5), openaiUsage(4, 0, 5))] : [];
+  const turn = [...prefix, codexContext(5), codexUser("Example.", 6), codexAnswer("Answer.", 7)];
+  const counted = codexTokens(openaiUsage(10, 0, 7), openaiUsage(stamped ? 14 : 10, 0, prior + 7), 8);
+  const file = await writeJsonl(rollout(parent), [codexMeta(parent), ...turn]);
+  await appendFile(file, JSON.stringify(counted));
+  const intermediate = "019b76da-a800-7000-8000-00000000000c";
+  const ancestor = kind === "thread-stamped with an intermediate ancestor" ? intermediate : parent;
+  if (ancestor === intermediate) {
+    const meta = codexMeta(intermediate);
+    const bridge = await writeJsonl(rollout(intermediate), [{ ...meta, timestamp: at(9), payload: { ...meta.payload, forked_from_id: parent } }]);
+    await utimes(bridge, 1500, 1500);
+  }
+  const opened = codexMeta(fork);
+  const child = await writeJsonl(rollout(fork), [
+    { ...opened, timestamp: at(10), payload: { ...opened.payload, forked_from_id: ancestor } },
+    ...(stamped ? [marker(parent, 11)] : []),
+    ...[...turn, counted].map((record) => ({ ...record, timestamp: at(11) })),
+    ...(stamped ? [marker(fork, 12)] : []),
+    codexUser("Another.", 13),
+  ]);
+  await utimes(file, 1000, 1000);
+  await utimes(child, 2000, 2000);
+  const state = {};
+  const opts = { sources: ["codex"], catalog: false };
+  const output = (rows) => [parent, fork].map((id) => rows.find((row) => row.id === id)?.tokens.output ?? 0);
+
+  const direct = await readSession(file, "codex");
+  assert.equal(direct.turns.at(-1).usage.output, 7, "a direct read still previews its final record");
+  const directFork = await readSession(child, "codex");
+  assert.equal(directFork.turns.reduce((sum, turn) => sum + (turn.usage?.output ?? 0), 0), 0, "direct fork matching can use the preview");
+  const legacy = {
+    ...READERS.codex,
+    read: (locator, cursor, options) => READERS.codex.read(locator, cursor, { ...options, [REQUIRE_NEWLINE]: false }),
+  };
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state, readers: { codex: legacy } })), [prior + 7, 0]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [prior, 7], "a saved preview match is recomputed");
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [prior, 7]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, threads: 2 })), [prior, 7]);
+  await appendFile(file, "\n");
+  await utimes(file, 1000, 1000);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [prior + 7, 0]);
+  assert.deepEqual(output(await parseHome(dir, opts)), [prior + 7, 0]);
 });
 
 test("a read with dropsCursor: the same sessions, no copy of its state", async (t) => {
