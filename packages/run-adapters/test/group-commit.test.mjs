@@ -9,35 +9,29 @@ import { serialWriter } from '@parcha/agentrun-kernel/host';
 
 const COMMIT_MS = 40;
 
-async function slowWriter({ fail, lostAnswer, partial, readFails } = {}) {
+async function slowWriter({ fail, failWith = () => new Error('the store refused the commit'), lostAnswer } = {}) {
   const raw = await memorySessionStore().open('s');
   const commits = [];
-  let failed = false;
-  const writer = { key: raw.key, sync: () => raw.sync(), append: async (records) => {
+  const writer = { key: raw.key, sync: () => raw.sync(), read: () => raw.read(), append: async (records) => {
     commits.push(records.map((r) => r.kind));
     await new Promise((resolve) => setTimeout(resolve, COMMIT_MS));
-    if (fail && records.some(fail)) { failed = true; throw new Error('the store refused the commit'); }
-    if (partial && records.length > 1 && records.some(partial)) { failed = true; await raw.append(records.slice(0, 1)); throw new Error('the store wrote part of the commit'); }
+    if (fail && records.some(fail)) throw failWith();
     await raw.append(records);
-    if (lostAnswer && records.some(lostAnswer)) { failed = true; throw new Error('the store wrote the commit and its answer was lost'); }
-  }, read: async () => {
-    if (readFails && failed) throw new Error('the store cannot be read');
-    return raw.read();
+    if (lostAnswer && records.some(lostAnswer)) throw new Error('the store wrote the commit and its answer was lost');
   } };
   return { raw, writer: serialWriter(writer), commits };
 }
 
-const x = (data) => ({ kind: 'x', data });
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isSubmission = (id) => (r) => r.kind === 'kernel.submission' && r.data.id === id;
+const submitted = async (raw) => (await raw.read()).filter((r) => r.kind === 'kernel.submission').map((r) => r.data.id);
 
-/** x 1 goes alone; x 2 and x 3 queue behind it and go as one commit. */
-async function inFlightThenTwo(drive, second = () => drive.world.store.append([x(2)])) {
-  const first = drive.world.store.append([x(1)]);
+/** p1 goes alone; p2 and p3 queue behind it and go as one commit. */
+async function inFlightThenTwo(drive, second = () => drive.submit({ id: 'p2', kind: 'prompt', text: 'two' })) {
+  const first = drive.submit({ id: 'p1', kind: 'prompt', text: 'one' });
   await pause(COMMIT_MS / 4); // the first commit is in flight
-  return Promise.allSettled([first, second(), drive.world.store.append([x(3)])]);
+  return Promise.allSettled([first, second(), drive.submit({ id: 'p3', kind: 'prompt', text: 'three' })]);
 }
-
-const data = async (raw) => (await raw.read()).filter((r) => r.kind === 'x').map((r) => r.data);
 
 test('effects started together share commits: fewer store commits than records, and the log keeps each effect start before its end', async () => {
   const { raw, writer, commits } = await slowWriter();
@@ -56,14 +50,22 @@ test('effects started together share commits: fewer store commits than records, 
 });
 
 test('a shared commit the store refuses is written again one append at a time: only the append whose own records are refused fails', async () => {
-  const { raw, writer, commits } = await slowWriter({ fail: (r) => r.kind === 'x' && r.data === 2 });
+  const { raw, writer, commits } = await slowWriter({ fail: isSubmission('p2') });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
   const results = await inFlightThenTwo(drive);
   assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled'], 'the neighbour of the refused record is written');
   assert.match(results[1].reason.message, /refused the commit/, 'the refused append gets the store\'s own error');
-  assert.deepEqual(commits.map((c) => c.length), [1, 2, 1, 1], 'one shared commit, read back as not written, then one commit per append');
-  await drive.world.store.append([x(4)]);
-  assert.deepEqual(await data(raw), [1, 3, 4]);
+  assert.deepEqual(commits.map((c) => c.length), [1, 2, 1, 1], 'one shared commit, then one commit per append');
+  assert.deepEqual(await submitted(raw), ['p1', 'p3']);
+  assert.deepEqual(drive.pending().map((s) => s.id), ['p1', 'p3']);
+});
+
+test('a writer that rejects with no reason has refused the commit', async () => {
+  const { raw, writer } = await slowWriter({ fail: isSubmission('p2'), failWith: () => undefined });
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
+  const results = await inFlightThenTwo(drive);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.deepEqual(await submitted(raw), ['p1', 'p3']);
 });
 
 test('an effect whose end shares a commit with a refused end still records its outcome', async () => {
@@ -82,49 +84,68 @@ test('an effect whose end shares a commit with a refused end still records its o
   assert.equal(folded.effects.get('tool:paid').status, 'completed', 'the paid call\'s outcome is in the log, not lost to its neighbour');
 });
 
-test('a shared commit whose answer is lost after the store wrote it succeeds for every append in it, and the drive holds what the store holds', async () => {
-  const { raw, writer, commits } = await slowWriter({ lostAnswer: (r) => r.kind === 'x' && r.data === 3 });
+test('a shared commit whose answer is lost is written again: its records are in the log twice, and the log folds as the drive does', async () => {
+  const { raw, writer, commits } = await slowWriter({ lostAnswer: isSubmission('p3') });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
-  const results = await inFlightThenTwo(drive, () => drive.submit({ id: 'p1', kind: 'prompt', text: 'go' }));
-  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'fulfilled', 'fulfilled']);
-  assert.deepEqual(commits.map((c) => c.length), [1, 2], 'read back as written: not written again');
-  assert.deepEqual(drive.pending().map((s) => s.id), ['p1'], 'the drive folds the submission the store holds');
-  await drive.world.store.append([x(4)]);
-  assert.deepEqual(await data(raw), [1, 3, 4], 'no record is duplicated');
+  const results = await inFlightThenTwo(drive);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'fulfilled', 'rejected'], 'p3 alone is refused again (its answer is lost again)');
+  assert.deepEqual(commits.map((c) => c.length), [1, 2, 1, 1]);
+  assert.deepEqual(await submitted(raw), ['p1', 'p2', 'p3', 'p2', 'p3']);
+  assert.deepEqual(foldSession('s', await raw.read()).submissions.map((s) => s.id), ['p1', 'p2', 'p3'], 'each submission counts once');
 });
 
-test('a refused commit the store holds part of, or that cannot be read back, restarts the drive: nothing is written again', async () => {
-  for (const options of [{ partial: (r) => r.kind === 'x' && r.data === 2 }, { fail: (r) => r.kind === 'x' && r.data === 2, readFails: true }]) {
-    const { writer, commits } = await slowWriter(options);
-    const drive = await openDrive({ writer, signal: new AbortController().signal });
-    const results = await inFlightThenTwo(drive);
-    assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
-    for (const r of results.slice(1)) assert.equal(r.reason.name, 'Restart', 'each caller is told to rebuild from the store');
-    assert.deepEqual(commits.map((c) => c.length), [1, 2]);
-  }
+test('every record kind that shares a commit folds the same written twice in a row', async () => {
+  const at = new Date(0).toISOString();
+  const log = [
+    { kind: 'kernel.submission', data: { id: 'p1', kind: 'prompt', text: 'go', receivedAt: at } },
+    { kind: 'kernel.submission', data: { id: 'w', kind: 'withdraw', target: 'p2', receivedAt: at } },
+    { kind: 'kernel.start', data: { key: 'a', stepId: 'a#0', name: 'tool.a', replay: 'safe', placed: ['p1'], attempt: 0, startedAt: at } },
+    { kind: 'kernel.retry', data: { stepId: 'a#0' } },
+    { kind: 'kernel.start', data: { key: 'a', stepId: 'a#1', name: 'tool.a', replay: 'safe', placed: [], attempt: 1, startedAt: at } },
+    { kind: 'kernel.end', data: { stepId: 'a#1', status: 'completed', output: 'A' } },
+    { kind: 'kernel.start', data: { key: 'b', stepId: 'b#0', name: 'tool.b', replay: 'never', placed: [], attempt: 0, startedAt: at } },
+    { kind: 'kernel.end', data: { stepId: 'b#0', status: 'failed', error: { message: 'no' } } },
+    { kind: 'kernel.blob', data: { hash: 'h', piece: 0, count: 1, text: 't' } },
+  ];
+  const once = foldSession('s', log);
+  const twice = foldSession('s', log.flatMap((r) => [r, r]));
+  assert.deepEqual(twice, once);
 });
 
-test('a halted drive does not write a refused commit again', async () => {
+test('an append of any other record goes as a commit of its own, as before', async () => {
   const { raw, writer, commits } = await slowWriter({ fail: (r) => r.kind === 'x' && r.data === 2 });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
-  const results = await inFlightThenTwo(drive, () => { const second = drive.world.store.append([x(2)]); drive.halt(new Error('stopped')); return second; });
-  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
-  assert.deepEqual(commits.map((c) => c.length), [1, 2]);
-  assert.deepEqual(await data(raw), [1]);
+  const store = drive.world.store;
+  const first = store.append([{ kind: 'x', data: 1 }]);
+  await pause(COMMIT_MS / 4);
+  const results = await Promise.allSettled([first, store.append([{ kind: 'x', data: 2 }]), store.append([{ kind: 'x', data: 3 }])]);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.deepEqual(commits.map((c) => c.length), [1, 1, 1]);
+  assert.deepEqual((await raw.read()).map((r) => r.data), [1, 3]);
 });
 
-test('appends queued behind one commit go in groups of at most 64 records and about 1 MB; a larger append goes alone', async () => {
+test('a halted drive does not write a refused shared commit again', async () => {
+  const { raw, writer, commits } = await slowWriter({ fail: isSubmission('p2') });
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
+  const results = await inFlightThenTwo(drive, () => { const second = drive.submit({ id: 'p2', kind: 'prompt', text: 'two' }); drive.halt(new Error('stopped')); return second; });
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
+  for (const r of results.slice(1)) assert.equal(r.reason.name, 'Restart', 'the halt, not a neighbour\'s store error');
+  assert.deepEqual(commits.map((c) => c.length), [1, 2]);
+  assert.deepEqual(await submitted(raw), ['p1']);
+});
+
+test('appends queued behind one commit go in groups of at most 64 records and 1 MB of JSON; a larger append goes alone', async () => {
   const { raw, writer, commits } = await slowWriter();
   const drive = await openDrive({ writer, signal: new AbortController().signal });
   const store = drive.world.store;
-  const first = store.append([x(0)]);
+  const first = drive.submit({ id: 's0', kind: 'prompt', text: 'go' });
   await pause(COMMIT_MS / 4);
-  const rest = Array.from({ length: 100 }, (_, i) => store.append([x(i + 1)]));
-  const big = store.append(Array.from({ length: 70 }, (_, i) => ({ kind: 'y', data: i })));
-  const wide = Array.from({ length: 3 }, (_, i) => store.append([{ kind: 'z', data: String(i).repeat(400_000) }]));
+  const rest = Array.from({ length: 100 }, (_, i) => drive.submit({ id: `s${i + 1}`, kind: 'prompt', text: 'go' }));
+  const big = store.append(Array.from({ length: 70 }, (_, i) => ({ kind: 'kernel.retry', data: { stepId: `none#${i}` } })));
+  const wide = Array.from({ length: 3 }, (_, i) => store.append([{ kind: 'kernel.blob', data: { hash: `h${i}`, piece: 0, count: 1, text: 'é'.repeat(200_000) } }]));
   await Promise.all([first, ...rest, big, ...wide]);
-  assert.deepEqual(commits.map((c) => c.length), [1, 64, 36, 70, 2, 1], '400 KB records go two to a commit');
-  assert.deepEqual(await data(raw), Array.from({ length: 101 }, (_, i) => i), 'in call order');
+  assert.deepEqual(commits.map((c) => c.length), [1, 64, 36, 70, 2, 1], '400 KB of UTF-8 each: two to a commit');
+  assert.deepEqual(await submitted(raw), Array.from({ length: 101 }, (_, i) => `s${i}`), 'in call order');
 });
 
 test('a shared commit refused by a fence is not written again: every append in it is refused', async () => {
@@ -134,7 +155,7 @@ test('a shared commit refused by a fence is not written again: every append in i
   const writer = serialWriter({ key: raw.key, sync: () => raw.sync(), read: () => raw.read(), append: async (records) => { commits.push(records.length); return raw.append(records); } });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
   await sessions.open('s'); // a newer holder takes the session
-  const results = await Promise.allSettled([drive.world.store.append([{ kind: 'x', data: 1 }]), drive.world.store.append([{ kind: 'x', data: 2 }])]);
+  const results = await Promise.allSettled([drive.submit({ id: 'p1', kind: 'prompt', text: 'a' }), drive.submit({ id: 'p2', kind: 'prompt', text: 'b' })]);
   assert.deepEqual(results.map((r) => r.status), ['rejected', 'rejected']);
   assert.match(String(results[1].reason?.message), /agentrun-kernel/, 'each caller is told to rebuild the drive');
   assert.deepEqual(commits, [2], 'one commit, not retried');

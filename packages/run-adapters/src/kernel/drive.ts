@@ -8,8 +8,10 @@
 // ("it may or may not have taken effect") and is never run again. Input is a `kernel.submission` record; an effect that
 // names submissions in `placed` takes them out of `pending()` at its intent, and a withdraw written before that wins:
 // that placement places nothing and its effect throws `Restart`.
+import { Buffer } from "node:buffer";
 import { SessionFenced } from "../errors.js";
 import type { SessionRecord, SessionWriter } from "../types.js";
+import { BLOB_RECORD } from "./blobs.js";
 import { EffectFailure, EffectInterrupted, Fatal, Restart } from "./errors.js";
 import type { DriveContext, EffectIO, EffectOptions, EffectRecord, HostToolIO, SessionState, Submission } from "./types.js";
 
@@ -129,20 +131,31 @@ export interface Drive extends DriveContext {
   submit(submission: Omit<Submission, "receivedAt"> & { receivedAt?: Date }): Promise<void>;
 }
 
-/** The most records, and the most characters of their serialized data, that the appends queued behind one commit put
- *  in the next: a burst of large outputs stays within what one store transaction takes. An append larger than either
- *  goes as a commit of its own, as every append did before appends were grouped. */
+/** The most records, and the most bytes of their JSON, that the appends queued behind one commit put in the next: a burst
+ *  of large outputs stays within what one store transaction takes. An append larger than either goes as a commit of its
+ *  own, as every append did before appends were grouped. */
 const GROUP_RECORDS = 64;
-const GROUP_CHARS = 1024 * 1024;
+const GROUP_BYTES = 1024 * 1024;
 
-/** The size of records as a store that serializes them would write them; one that cannot be serialized counts as too
- *  large to share a commit, so its own commit gets the writer's answer for it alone. */
-function serializedChars(records: readonly SessionRecord[]): number {
-  try {
-    return records.reduce((total, record) => total + (JSON.stringify(record)?.length ?? 0), 0);
-  } catch {
-    return Number.POSITIVE_INFINITY;
+/** The record kinds that fold the same written once or twice in a row: a submission counts once by its id, a start or a
+ *  retry only while its step is running, an end only for the running step it names, and a blob piece once per layout. */
+const SHARED_KINDS: ReadonlySet<string> = new Set([...Object.values(KERNEL_RECORDS), BLOB_RECORD]);
+
+function shareable(records: readonly SessionRecord[]): boolean {
+  return records.every((record) => SHARED_KINDS.has(record.kind));
+}
+
+/** An append's size as JSON, measured only when it could join a group (a lone append is never measured), and once. A
+ *  record that cannot be serialized counts as too large to share a commit. */
+function bytesOf(part: { readonly records: readonly SessionRecord[]; bytes?: number }): number {
+  if (part.bytes === undefined) {
+    try {
+      part.bytes = part.records.reduce((total, record) => total + Buffer.byteLength(JSON.stringify(record) ?? ""), 0);
+    } catch {
+      part.bytes = Number.POSITIVE_INFINITY;
+    }
   }
+  return part.bytes;
 }
 
 /** Open the session's drive: fold its records and resolve whatever a dead process left open. */
@@ -164,65 +177,60 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   };
   // Appends go to the writer one commit at a time, in call order, so the state folds records in the order the log holds
   // them even when a submit's input and an effect's intent are written at once and a writer resolves them out of order.
-  // The appends that arrive while a commit is in flight join the next one, up to GROUP_RECORDS records and GROUP_CHARS
-  // of serialized data: calls running side by side share a round trip instead of each waiting for its own. A failed
-  // commit fails no append for a neighbour's sake and is never written again blindly. A fence refuses every append in
-  // it. Any other refusal is read back from the store: the whole commit there (its answer was lost) is a success for
-  // every append in it, and the drive takes the store's log; none of it there is written again one append at a time, so
-  // each append fails only for its own records, as a lone append always has. Anything else (part of it there, or a read
-  // that fails) restarts the drive, which rebuilds from what the store holds. A halted drive writes nothing again.
+  // The appends of the kernel's own records that arrive while a commit is in flight join the next one, up to
+  // GROUP_RECORDS records and GROUP_BYTES of JSON: calls running side by side share a round trip instead of each waiting
+  // for its own. A shared commit the writer refuses (not a fence) is written again one append at a time, so an append
+  // fails only for its own records, as it did when each append was a commit of its own. The store may hold the refused
+  // commit (an answer lost after it wrote it), so the records are then in the log twice; only records that fold the same
+  // once or twice share a commit (SHARED_KINDS), and an append of any other record goes as a commit of its own. A fence
+  // refuses every append in the commit, and a drive halted or aborted writes nothing again.
   const controller = new AbortController();
-  type Part = { readonly records: SessionRecord[]; readonly resolve: () => void; readonly reject: (error: unknown) => void };
-  type Group = { parts: Part[]; size: number; chars: number };
+  type Part = { readonly records: SessionRecord[]; bytes?: number; readonly resolve: () => void; readonly reject: (error: unknown) => void };
+  type Group = { readonly parts: Part[]; readonly shared: boolean };
   let queue: Promise<unknown> = Promise.resolve();
   let open: Group | undefined;
-  const heldBack = async (known: number, sent: number): Promise<"all" | "none" | undefined> => {
-    let log: SessionRecord[];
+  const halted = () => controller.signal.aborted || options.signal.aborted;
+  type Written = { readonly ok: true } | { readonly ok: false; readonly error: unknown };
+  const write = async (parts: readonly Part[]): Promise<Written> => {
     try {
-      log = await writer.read();
-    } catch {
-      return undefined;
-    }
-    if (log.length === known) return "none";
-    if (log.length !== known + sent) return undefined;
-    records = log;
-    state = foldSession(key, records);
-    return "all";
-  };
-  const commit = async (parts: Part[]): Promise<void> => {
-    const known = records.length;
-    const written = parts.flatMap((part) => part.records);
-    let failure: unknown;
-    try {
-      await appendNow(written);
+      await appendNow(parts.flatMap((part) => part.records));
+      return { ok: true };
     } catch (error) {
-      failure = error;
+      return { ok: false, error };
     }
-    if (failure === undefined) return void parts.forEach((part) => part.resolve());
-    if (failure instanceof Restart) return void parts.forEach((part) => part.reject(failure));
-    const held = await heldBack(known, written.length);
-    if (held === "all") return void parts.forEach((part) => part.resolve());
-    if (held === undefined) {
-      const restart = new Restart(`agentrun-kernel: the store's answer to a commit was lost (${failure instanceof Error ? failure.message : String(failure)})`);
-      return void parts.forEach((part) => part.reject(restart));
+  };
+  const commit = async (group: Group): Promise<void> => {
+    if (open === group) open = undefined;
+    const shared = await write(group.parts);
+    if (shared.ok) return void group.parts.forEach((part) => part.resolve());
+    if (group.parts.length === 1 || shared.error instanceof Restart) return void group.parts.forEach((part) => part.reject(shared.error));
+    let stop: Restart | undefined;
+    for (const part of group.parts) {
+      if (!stop && halted()) stop = new Restart("agentrun-kernel: the drive stopped before a refused shared commit was written again; its records may or may not be in the log");
+      if (stop) {
+        part.reject(stop);
+        continue;
+      }
+      const alone = await write([part]);
+      if (alone.ok) part.resolve();
+      else part.reject(alone.error);
+      if (!alone.ok && alone.error instanceof Restart) stop = alone.error;
     }
-    if (parts.length === 1 || controller.signal.aborted || options.signal.aborted) return void parts.forEach((part) => part.reject(failure));
-    for (const part of parts) await commit([part]);
+  };
+  const joins = (group: Group, part: Part): boolean => {
+    if (!group.shared || !shareable(part.records)) return false;
+    if (group.parts.reduce((n, p) => n + p.records.length, 0) + part.records.length > GROUP_RECORDS) return false;
+    return group.parts.reduce((n, p) => n + bytesOf(p), 0) + bytesOf(part) <= GROUP_BYTES;
   };
   const append = (written: SessionRecord[]): Promise<void> =>
     new Promise<void>((resolve, reject) => {
       const part: Part = { records: [...written], resolve, reject };
-      const chars = serializedChars(part.records);
-      if (open && open.size + part.records.length <= GROUP_RECORDS && open.chars + chars <= GROUP_CHARS) {
-        open.parts.push(part);
-        open.size += part.records.length;
-        open.chars += chars;
-        return;
-      }
-      const group: Group = (open = { parts: [part], size: part.records.length, chars });
-      queue = queue.then(() => {
-        if (open === group) open = undefined;
-        return commit(group.parts);
+      if (open && joins(open, part)) return void open.parts.push(part);
+      const group: Group = (open = { parts: [part], shared: shareable(part.records) });
+      queue = queue.then(() => commit(group)).catch((error: unknown) => {
+        // commit settles every part itself; this is only for a throw it did not expect, so no caller waits forever and
+        // the queue still serves the appends after it.
+        for (const p of group.parts) p.reject(error);
       });
     });
   // One drive holds the session: an intent with no outcome belongs to a process that is gone.
