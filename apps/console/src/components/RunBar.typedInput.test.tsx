@@ -85,6 +85,17 @@ describe("RunBar, an agent with typed input", () => {
     expect(m.starts).toEqual([{ input: { company: "Globex", limit: 10, topics: ["pricing", "hiring"] } }]);
   });
 
+  // A list default its lines can't hold as it is (an entry with a line break, a blank or padded one) is never reshaped:
+  // the field starts empty, its default shown as a hint, as before.
+  it("leaves a list empty when its default would not come back the same from its lines", () => {
+    for (const topics of [["first\nsecond"], ["pricing", ""], [" pricing"]]) {
+      const m = mount(agent({ ...SCHEMA, properties: { ...SCHEMA.properties, topics: { type: "array", items: { type: "string" }, default: topics } } }));
+      expect(m.at("topics").querySelector("textarea")!.value).toBe("");
+      act(() => root?.unmount());
+      document.body.innerHTML = "";
+    }
+  });
+
   it("says a refusal's input.company issue at its field, lists one it has no field for, and drops the field's once it is fixed", async () => {
     const refusal = Object.assign(new ClientError(422, "input_invalid", "The run's input is not valid."), { fields: [
       { field: "input.company", reason: "missing", message: "input.company is required" },
