@@ -380,7 +380,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
     // The turn in flight: what the event stream tells it.
     // `cut`: the newest finished answer's, when OpenCode records it as cut at the output limit (finish "length").
-    let turn: { messageID: string; busy: boolean; accepted: boolean; error?: string; cut?: ReturnType<typeof cutOf>; text: Map<string, string>; finalText: string; end: (outcome: Outcome) => void } | undefined;
+    let turn: { messageID: string; busy: boolean; accepted: boolean; catchUpOwed?: boolean; error?: string; cut?: ReturnType<typeof cutOf>; text: Map<string, string>; finalText: string; end: (outcome: Outcome) => void } | undefined;
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
     let interrupting: (() => void) | undefined;
@@ -518,7 +518,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // A turn whose end may have passed while the stream was being opened again: OpenCode's status says.
       const caughtUp = async () => {
         const current = turn;
-        if (!current?.accepted || !sessionID) return;
+        if (!current || !sessionID) return;
+        if (!current.accepted) {
+          current.catchUpOwed = true;
+          return;
+        }
         const status = await live.request("GET", "/session/status", undefined, signal).catch(() => undefined);
         const mine = isPlain(status?.body) ? status.body[sessionID] : undefined;
         if (status?.status !== 200) return;
@@ -669,7 +673,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           await journal.flush();
           return refusedTurn;
         }
-        if (turn) turn.accepted = true;
+        if (turn) {
+          turn.accepted = true;
+          if (turn.catchUpOwed) {
+            turn.catchUpOwed = false;
+            // The stream reconnected while the prompt reply was pending. Read back that gap without delaying a stop.
+            void caughtUp();
+          }
+        }
         const stop = new Promise<Outcome>((resolve) => signal.addEventListener("abort", () => resolve({ status: "interrupted" }), { once: true }));
         let outcome = await Promise.race([ended, stop]);
         const said = turn?.finalText ?? "";

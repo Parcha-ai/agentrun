@@ -27,8 +27,9 @@
 // FAKE_OPENCODE_SLOW_START=<ms>: the first prompt is taken, then the event stream ends and the turn starts <ms> later: a
 //   stream opened again meanwhile finds the session idle, the prompt recorded, and no answer yet.
 // FAKE_OPENCODE_IGNORE_ABORT=1: `POST /session/:id/abort` answers 200 and the turn goes on: OpenCode does not end it.
-// FAKE_OPENCODE_PROMPT_REPLY_GATE=<url>: hold the first prompt reply until the test's gate answers. When used with
-// DROP_EVENTS_IN_TURN, send a diagnostic frame after reconnect so the test can observe when Serve parsed the stream.
+// FAKE_OPENCODE_PROMPT_REPLY_GATE=<origin>: wait for the test on /prompt-reply. A reconnect emits a diagnostic frame
+// after server.connected so the test can observe when Serve parsed it. GATED_BUSY reconnects with a request still in
+// flight and gates /status. GATED_LATE_ANSWER replays the answer during the mirror and gates /late-stream.
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -46,8 +47,12 @@ let dropInTurn = process.env.FAKE_OPENCODE_DROP_EVENTS_IN_TURN === "1";
 let dropBusy = process.env.FAKE_OPENCODE_DROP_BUSY === "1";
 let slowStart = Number(process.env.FAKE_OPENCODE_SLOW_START ?? 0);
 const goneAfter = Number(process.env.FAKE_OPENCODE_EVENTS_GONE ?? 0);
-let promptReplyGate = process.env.FAKE_OPENCODE_PROMPT_REPLY_GATE;
+const turnGate = process.env.FAKE_OPENCODE_PROMPT_REPLY_GATE;
+const gatedBusy = process.env.FAKE_OPENCODE_GATED_BUSY === "1";
+const gatedLateAnswer = process.env.FAKE_OPENCODE_GATED_LATE_ANSWER === "1";
+let holdPromptReply = Boolean(turnGate);
 let markReconnect = false;
+let replayAnswer;
 let goneOpened = false;
 let goneWaited = false;
 /** While set, a new event-stream request waits for it before it is answered. */
@@ -60,6 +65,14 @@ const subscribers = new Set();
 const emit = (type, properties) => {
   const data = `data: ${JSON.stringify({ id: id("evt"), type, properties })}\n\n`;
   for (const res of subscribers) res.write(data);
+};
+const reachGate = async (path) => { await fetch(new URL(path, turnGate), { method: "POST" }); };
+const dropStream = () => {
+  for (const res of subscribers) res.end();
+  subscribers.clear();
+};
+const marker = () => {
+  for (const res of subscribers) res.write("data: fixture stream marker\n\n");
 };
 
 /** The session's state, rebuilt from its sync events alone. */
@@ -194,12 +207,9 @@ async function loop(sid, user) {
   let release;
   if (dropInTurn) {
     dropInTurn = false;
-    markReconnect = Boolean(promptReplyGate);
-    held = new Promise((resolve) => (release = resolve));
-    for (const res of [...subscribers]) {
-      subscribers.delete(res);
-      res.end();
-    }
+    markReconnect = holdPromptReply;
+    if (!gatedBusy) held = new Promise((resolve) => (release = resolve));
+    dropStream();
     note({ dropped: "/event" });
   }
   let error;
@@ -286,7 +296,7 @@ const server = createServer(async (req, res) => {
     res.write(`data: ${JSON.stringify({ id: id("evt"), type: "server.connected", properties: {} })}\n\n`);
     if (markReconnect) {
       markReconnect = false;
-      res.write("data: fixture reconnect marker\n\n");
+      res.write("data: fixture stream marker\n\n");
     }
     subscribers.add(res);
     req.on("close", () => subscribers.delete(res));
@@ -302,6 +312,22 @@ const server = createServer(async (req, res) => {
     if (goneAfter && !goneWaited) {
       goneWaited = true;
       await new Promise((resolve) => setTimeout(resolve, goneAfter));
+    }
+    if (replayAnswer) {
+      const s = replayAnswer;
+      replayAnswer = undefined;
+      for (const { info, parts } of s.messages) {
+        if (info.role !== "assistant") continue;
+        emit("message.updated", { sessionID: info.sessionID, info });
+        for (const part of parts) {
+          if (part.type !== "text") continue;
+          emit("message.part.updated", { sessionID: info.sessionID, part: { ...part, text: "" } });
+          emit("message.part.delta", { sessionID: info.sessionID, messageID: info.id, partID: part.id, field: "text", delta: part.text });
+        }
+        status(info.sessionID, "idle");
+      }
+      marker();
+      await reachGate("/late-stream");
     }
     const exclude = body ?? {};
     const all = [...sessions.values()].flatMap((s) => s.events).filter((e) => !(e.aggregate_id in exclude && e.seq <= exclude[e.aggregate_id]));
@@ -323,7 +349,9 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { directory: process.cwd(), project: { id: "global", directory: worktree } });
   }
   if (req.method === "GET" && path === "/session/status") {
-    return json(res, 200, Object.fromEntries([...running.keys()].map((sid) => [sid, { type: "busy" }])));
+    const active = Object.fromEntries([...running.keys()].map((sid) => [sid, { type: "busy" }]));
+    if (gatedBusy) await reachGate("/status");
+    return json(res, 200, active);
   }
   const one = /^\/session\/([^/]+)$/.exec(path);
   if (one && req.method === "GET") {
@@ -335,12 +363,21 @@ const server = createServer(async (req, res) => {
     const [, sid, action] = m;
     const s = sessions.get(sid);
     if (!s) return json(res, 404, { error: "no session" });
-    if (action === "message" && req.method === "GET") return json(res, 200, s.messages);
+    if (action === "message" && req.method === "GET") {
+      if (gatedLateAnswer) replayAnswer = s;
+      return json(res, 200, s.messages);
+    }
     if (action === "abort" && req.method === "POST") {
       if (process.env.FAKE_OPENCODE_IGNORE_ABORT !== "1") running.get(sid)?.abort();
       return json(res, 200, true);
     }
     if (action === "prompt_async" && req.method === "POST" && process.env.FAKE_OPENCODE_REJECT_PROMPT === "1") {
+      if (holdPromptReply) {
+        holdPromptReply = false;
+        markReconnect = true;
+        dropStream();
+        await reachGate("/prompt-reply");
+      }
       return json(res, 400, { name: "BadRequest", data: { message: "agent hands is not configured" } });
     }
     if (action === "prompt_async" && req.method === "POST") {
@@ -362,11 +399,10 @@ const server = createServer(async (req, res) => {
         setTimeout(() => void loop(sid, user), ms);
       } else {
         const continuing = loop(sid, user);
-        if (promptReplyGate) {
-          const gate = promptReplyGate;
-          promptReplyGate = undefined;
-          await continuing;
-          await fetch(gate, { method: "POST" });
+        if (holdPromptReply) {
+          holdPromptReply = false;
+          if (!gatedBusy) await continuing;
+          await reachGate("/prompt-reply");
         }
       }
       return json(res, 204);
