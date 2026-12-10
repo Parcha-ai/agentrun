@@ -258,7 +258,10 @@ export function knowsRunToolDenies(version: string | null, server: string = RUNN
 
 /** Refuses a start that carries `tool_settings` (a run's own denies) while a runner that does not know them
  *  (knowsRunToolDenies) is there, by refuseLearnWhileEarlierRunner's rule: such a runner could claim the run and run the
- *  tools its start denied. 503 `unavailable`, retryable: nothing is written. */
+ *  tools its start denied. 503 `unavailable`, retryable: nothing is written. Read at the start alone, as for
+ *  expect_mode, learn: false and said: a runner claims with its own build's query (store runs.claimMany, claimableIn),
+ *  so one of an earlier build that comes up while the run is still queued claims it, and nothing this server writes
+ *  keeps that query from it but a raised runner floor (a migration that marks the runners it breaks). */
 export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
   await refuseWhileEarlierRunner(runners, build, knowsRunToolDenies, "tool_settings", RUN_TOOL_DENIES_FLOOR, "it could claim this run and run the tools its start denies");
 }
