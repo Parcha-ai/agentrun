@@ -285,6 +285,18 @@ test("the agent's own computer's start is kept as its provider's last start: mad
   assert.deepEqual(kept(), { at: "number", ok: true }, "attached");
 });
 
+test("an agent's own computer whose create throws as it is (an SDK's raw throw) is kept as its provider's failed start", async () => {
+  const { store, provider, claim } = await setup();
+  store.rows.set("computer.last_start.orgo", { at: 1, ok: true });
+  const raw = new TypeError("fetch failed");
+  provider.create = async () => { throw raw; };
+  await assert.rejects(claim("run-1"), /Orgo could not start a desktop computer/);
+  const row = store.rows.get("computer.last_start.orgo");
+  assert.equal(row?.ok, false, JSON.stringify(row));
+  assert.ok(row.at > 1, "the stale ok replaced");
+  assert.doesNotMatch(row.words, /fetch failed/, "serve's sentence, never the provider's words");
+});
+
 test("a launch that fails lets go of the hold, so the agent's next run is not refused", async () => {
   const { store, provider, claim } = await setup();
   const create = provider.create;

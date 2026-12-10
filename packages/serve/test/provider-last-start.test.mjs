@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { createComputerRoutes } from "../dist/computers.js";
 import { CapacityRefused } from "../dist/computer-capacity.js";
 import { ownWords, providerError } from "../dist/workspace/provider-error-words.js";
-import { clearLastStart, KEEP_WAIT_MS, lastStartKey, lastStartsOf, noteStart } from "../dist/workspace/provider-last-start.js";
+import { byProvider, clearLastStart, KEEP_WAIT_MS, lastStartKey, lastStartsOf, noteStart } from "../dist/workspace/provider-last-start.js";
 import { fakeFactories, KINDS, PROVIDERS, tools } from "./fixtures/computer-kinds.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
@@ -28,6 +28,7 @@ function settingsOf() {
     rows,
     puts,
     get: async (key) => rows.get(key),
+    put: async (key, value) => void (puts.push([key, value]), rows.set(key, value)),
     putIfAbsent: async (key, value) => (rows.has(key) ? rows.get(key) : (puts.push([key, value]), rows.set(key, value), value)),
     replaceIf: async (key, was, value) => same(key, was) && (puts.push([key, value]), rows.set(key, value), true),
     removeIf: async (key, was) => same(key, was) && rows.delete(key),
@@ -141,25 +142,73 @@ test("a write that hangs holds the start's end no longer than KEEP_WAIT_MS, and 
   assert.equal(answered, "made");
 });
 
-test("keys saved clear any last start; a passing account test clears a key refused or a provider not reached, never a capacity, quota or newer row", async () => {
+test("keys saved clear any last start; a passing account test clears a key refused alone (a provider not reached may be its machine's connect)", async () => {
   const settings = settingsOf();
   const key = lastStartKey("orgo");
+  const now = () => AT + 1;
   for (const [kept, cleared] of [
     [{ at: AT, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key" }, true],
-    [{ at: AT, ok: false, words: DOWN, class: "down" }, true],
+    [{ at: AT, ok: false, words: DOWN, class: "down" }, false],
     [{ at: AT, ok: false, words: "x", class: "capacity" }, false],
     [{ at: AT, ok: false, words: "x", class: "quota" }, false],
     [{ at: AT, ok: false, words: "x" }, false],
     [{ at: AT, ok: true }, false],
   ]) {
     settings.rows.set(key, kept);
-    await clearLastStart(settings, "orgo", "test");
-    assert.equal(settings.rows.has(key), !cleared, JSON.stringify(kept));
+    await clearLastStart(settings, "orgo", "test", { now });
+    assert.deepEqual(settings.rows.get(key), cleared ? { at: AT + 1, cleared: true } : kept, JSON.stringify(kept));
     settings.rows.set(key, kept);
-    await clearLastStart(settings, "orgo", "keys");
-    assert.equal(settings.rows.has(key), false, `keys saved: ${JSON.stringify(kept)}`);
+    await clearLastStart(settings, "orgo", "keys", { now });
+    assert.deepEqual(settings.rows.get(key), { at: AT + 1, cleared: true }, `keys saved: ${JSON.stringify(kept)}`);
+    assert.deepEqual([...(await lastStartsOf(settings))], [], "a cleared row is no last start");
   }
   await clearLastStart(undefined, "orgo", "keys");
+});
+
+test("a clear that fails is said on the log and throws nothing", async () => {
+  const logged = [];
+  const broken = { get: async () => ({ at: AT, ok: false, words: "x", class: "key" }), put: async () => { throw new Error("SQLITE_BUSY: database is locked"); }, replaceIf: async () => { throw new Error("SQLITE_BUSY: database is locked"); } };
+  await clearLastStart(broken, "orgo", "keys", { log: (line) => logged.push(line) });
+  await clearLastStart(broken, "orgo", "test", { log: (line) => logged.push(line) });
+  assert.deepEqual(logged, ["orgo's last start could not be cleared for the provider list: SQLITE_BUSY: database is locked", "orgo's last start could not be cleared for the provider list: SQLITE_BUSY: database is locked"]);
+});
+
+test("a start that began before its keys were saved is not kept after: one that began after is", async () => {
+  const settings = settingsOf();
+  const key = lastStartKey("orgo");
+  let clock = AT;
+  const now = () => clock;
+  // The start begins under the old keys; the keys are saved while it runs; its failure ends after.
+  let fail;
+  const ending = noteStart(new Promise((_, reject) => (fail = reject)), note(settings, { now }));
+  clock = AT + 10;
+  await clearLastStart(settings, "orgo", "keys", { now });
+  clock = AT + 20;
+  fail(providerError({ code: "denied", message: "Orgo answered 401" }));
+  await assert.rejects(ending);
+  assert.deepEqual(settings.rows.get(key), { at: AT + 10, cleared: true }, "the old keys' refusal does not come back");
+  // A start that began after the save is kept.
+  clock = AT + 30;
+  await assert.rejects(noteStart(Promise.reject(providerError({ code: "denied", message: "Orgo answered 401" })), note(settings, { now })));
+  assert.deepEqual(settings.rows.get(key), { at: AT + 30, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key" });
+});
+
+test("what a provider's call threw as it is (an SDK's raw throw), marked by byProvider, is kept as the provider's failure, unchanged otherwise", async () => {
+  const settings = settingsOf();
+  const raw = new TypeError("fetch failed");
+  const thrown = await byProvider(async () => { throw raw; }).catch((error) => error);
+  assert.equal(thrown, raw, "the same error, passed on");
+  assert.equal(Object.keys(thrown).length, 0, "nothing enumerable added");
+  await assert.rejects(noteStart(Promise.reject(thrown), note(settings)), (error) => error === raw);
+  assert.equal(settings.puts.length, 1, JSON.stringify(settings.puts));
+  assert.deepEqual({ ...settings.puts[0][1], words: typeof settings.puts[0][1].words }, { at: AT, ok: false, words: "string", class: settings.puts[0][1].class });
+  // A sync throw is the provider's too; serve's words over it, two causes deep, keep it.
+  const sync = await byProvider(() => { throw new Error("socket hang up"); }).catch((error) => error);
+  await assert.rejects(noteStart(Promise.reject(new Error("the start failed", { cause: new Error("its create failed", { cause: sync }) })), note(settings)));
+  assert.equal(settings.puts.length, 2);
+  // The same raw throw from no provider's call (serve's own) keeps nothing.
+  await assert.rejects(noteStart(Promise.reject(new TypeError("fetch failed")), note(settings)));
+  assert.equal(settings.puts.length, 2);
 });
 
 test("a last start that can't be kept is said on the log, and changes neither the value nor the error", async () => {
@@ -179,7 +228,8 @@ test("through the routes: a saved key clears the provider's last start; a passin
   const refusedKey = { at: AT, ok: false, words: "E2B refused its key. Check the E2B key in Settings.", class: "key" };
   await store.settings.put(key, refusedKey);
   await routes.saveKeys("e2b", { E2B_API_KEY: "bad-e2b" });
-  assert.equal(await store.settings.get(key), undefined, "a key saved clears it");
+  assert.equal((await store.settings.get(key))?.cleared, true, "a key saved clears it");
+  assert.equal((await routes.view()).kinds.flatMap((kind) => kind.providers).find((one) => one.id === "e2b").last_start, null);
   await store.settings.put(key, refusedKey);
   assert.equal((await routes.test("e2b")).ok, false);
   assert.deepEqual(await store.settings.get(key), refusedKey, "a test that fails leaves it");
@@ -187,5 +237,28 @@ test("through the routes: a saved key clears the provider's last start; a passin
   await routes.saveKeys("e2b", { E2B_API_KEY: "good-e" });
   await store.settings.put(key, refusedKey);
   assert.deepEqual(await routes.test("e2b"), { ok: true, detail: "e2b: 2 computers" });
-  assert.equal(await store.settings.get(key), undefined, "a passing test clears a key refused");
+  assert.equal((await store.settings.get(key))?.cleared, true, "a passing test clears a key refused");
+  // A provider not reached is left: it may be its machine's connect, which the account read does not reach.
+  const down = { at: AT, ok: false, words: "E2B couldn't be reached. Try again, or pick another place in Settings.", class: "down" };
+  await store.settings.put(key, down);
+  assert.equal((await routes.test("e2b")).ok, true);
+  assert.deepEqual(await store.settings.get(key), down);
+  // A save that changes no key a run reads leaves it: nothing given, or a key the environment's value wins over.
+  await routes.saveKeys("e2b", {});
+  assert.deepEqual(await store.settings.get(key), down);
+  const overridden = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", env: { E2B_API_KEY: "from-env" } });
+  await overridden.saveKeys("e2b", { E2B_API_KEY: "saved" });
+  assert.deepEqual(await store.settings.get(key), down);
+});
+
+test("through the routes: a clear the store refuses leaves the save and the test answered, said on the log", async (t) => {
+  const { store } = await storeOn(t);
+  const routes = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local" });
+  await store.settings.put(lastStartKey("e2b"), { at: AT, ok: false, words: "x", class: "key" });
+  t.mock.method(store.settings, "put", async () => { throw new Error("SQLITE_BUSY: database is locked"); });
+  t.mock.method(store.settings, "replaceIf", async () => { throw new Error("SQLITE_BUSY: database is locked"); });
+  const warned = t.mock.method(console, "warn", () => {});
+  assert.equal((await routes.saveKeys("e2b", { E2B_API_KEY: "good-e" })).id, "e2b", "the save answers");
+  assert.deepEqual(await routes.test("e2b"), { ok: true, detail: "e2b: 2 computers" }, "the test answers");
+  assert.equal(warned.mock.calls.filter((call) => /last start could not be cleared/.test(call.arguments[0])).length, 2);
 });

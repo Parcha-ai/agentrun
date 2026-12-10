@@ -61,7 +61,7 @@ export type FolderMode = "local" | "disk";
 export interface ComputerRoutesOptions {
   /** The server's one store: its sealed keys, and its settings, where each provider's last start is kept
    *  (provider-last-start.ts; absent, none is shown), and cleared once its keys are saved or its account test passes. */
-  readonly store: Pick<Store, "sealedKeys"> & { readonly settings?: Pick<Store["settings"], "all" | "get" | "remove" | "removeIf"> };
+  readonly store: Pick<Store, "sealedKeys"> & { readonly settings?: Pick<Store["settings"], "all" | "get" | "put" | "replaceIf"> };
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
   readonly kinds: KindRegistry;
@@ -327,8 +327,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
       if (value === null) await removeSealedKey(store, name);
       else await putSealedKey(store, sealKey, name, value as string);
     }
-    // A start kept under the keys before is another setup's: the list shows none until the next start.
-    await clearLastStart(store.settings, providerId, "keys");
+    // A start kept under the keys before is another setup's: the list shows none until the next start. A save that
+    // changes no key a run reads (none given, or each one the environment's value wins over) leaves it.
+    if (Object.keys(body).some((name) => envValue(env, name) === undefined)) await clearLastStart(store.settings, providerId, "keys");
     return (await view()).kinds.flatMap((kind) => kind.providers).find((one) => one.id === providerId);
   }
 
@@ -362,7 +363,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const answer = await testConnection(providerId, { keys, ...(signal ? { signal } : {}) }, factories, settings, keyTable);
     const cut = (text: string): string => redacted(text, Object.values(keys));
     if (!answer.ok) return { ok: false, why: cut(answer.error.message) };
-    // The account read answers a key refused or a provider not reached as past: a last start that failed so is cleared.
+    // The account read took the key: a last start whose key was refused is cleared.
     await clearLastStart(store.settings, providerId, "test");
     return { ok: true, detail: cut(answer.value.detail) };
   }

@@ -75,7 +75,7 @@ import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } fr
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
-import { noteStart, type StartNote } from "./provider-last-start.js";
+import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
@@ -934,7 +934,7 @@ async function providerLaunch(
     const budget = times === 0 ? undefined : AbortSignal.timeout(Math.max(1, budgetLeft()));
     const cut = budget ? (signal ? AbortSignal.any([signal, budget]) : budget) : signal;
     at = stepNow();
-    const created = await provider.create(creating, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) });
+    const created = await byProvider(() => provider.create(creating, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
       void ahead?.drop();
@@ -967,7 +967,7 @@ async function providerLaunch(
     interval.meter?.start(entry, ref.id, figures, ahead);
     const ended = () => writes.ended(entry, ref.id);
     at = stepNow();
-    const connected = await provider.connect(ref);
+    const connected = await byProvider(() => provider.connect(ref));
     mark("computer.connect", at, vendor);
     if (!connected.ok) {
       const { released, refused } = await unconnectedLetGo(provider, ref, ended, tripwire);
@@ -1359,7 +1359,7 @@ async function ownedStart(
   const call = signal ? { signal } : {};
   const { store, agentId, note } = context;
   await releaseOlderClaims(provider, claim, signal, context.owner.server);
-  const listed = await provider.list(ownerFilter(context.owner), call);
+  const listed = await byProvider(() => provider.list(ownerFilter(context.owner), call));
   if (!listed.ok) throw failed(listed.error);
   const record = await agentComputerOf(store, agentId);
   const found = listed.value.find((info) => info.ref.id === record?.id) ?? listed.value[0];
@@ -1375,13 +1375,13 @@ async function ownedStart(
         throw ownWords(`this agent's computer ${found.ref.name} is held by run ${holder}, which is still ${row?.state ?? "going"}: an agent's own computer serves one run at a time. Start this run again once that one ends`);
       }
     }
-    const attached = await provider.attach({ id: found.ref.id }, { claim: { run: claim.runId, epoch: claim.epoch }, ...call });
+    const attached = await byProvider(() => provider.attach({ id: found.ref.id }, { claim: { run: claim.runId, epoch: claim.epoch }, ...call }));
     if (!attached.ok) throw failed(attached.error);
     ref = { id: found.ref.id, name: found.ref.name };
     made = false;
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
-    const created = await provider.create(spec, { ...call, requestId: claimRequestId(claim) });
+    const created = await byProvider(() => provider.create(spec, { ...call, requestId: claimRequestId(claim) }));
     if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
@@ -1430,7 +1430,7 @@ async function ownedStart(
     // A later claim of this run (or another run, this one's row ended) that took the hold over while this one attached
     // or made the computer has it now: its record is that claim's to write.
     if (!(await hold.recordHeld(computer))) throw ownWords(`fenced: this agent's computer ${ref.name} was taken over by a later claim while run ${claim.runId}'s claim at epoch ${claim.epoch} ${made ? "made" : "attached"} it; it is left to that claim`);
-    const opened = await provider.connect(ref);
+    const opened = await byProvider(() => provider.connect(ref));
     if (!opened.ok) throw failed(opened.error);
     connected = opened.value;
   } catch (error) {
@@ -1633,7 +1633,7 @@ export async function computerForClaim(
   const buildPinned = async (entry: ProviderEntry, provider: ComputerProvider, spec: ImageSpec, account: string, had: PinnedImage | undefined, signal: AbortSignal | undefined): Promise<string> => {
     if (provider.buildImage === undefined) throw ownWords(`${entry.label} builds no image from a spec`);
     deps.onImageWait?.("build", spec.from);
-    const built = await provider.buildImage(spec, { ...(signal ? { signal } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}) });
+    const built = await byProvider(() => provider.buildImage!(spec, { ...(signal ? { signal } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}) }));
     if (!built.ok) throw failed(built.error);
     const settings = store.settings;
     return settings ? (await pinImage(settings, entry.id, spec, { id: built.value, account }, had)).id : built.value;
@@ -1645,7 +1645,7 @@ export async function computerForClaim(
   const healOf = (entry: ProviderEntry, provider: ComputerProvider, keys: Readonly<Record<string, string>>): ImageHeal => async (image, signal) => {
     const pinned = fromPins.get(image);
     if (pinned === undefined || provider.hasImage === undefined) return undefined;
-    const held = await provider.hasImage(image, signal ? { signal } : {});
+    const held = await byProvider(() => provider.hasImage!(image, signal ? { signal } : {}));
     if (!held.ok || held.value) return undefined;
     fromPins.delete(image);
     tell.log(`run ${launch.runId}: ${entry.label}'s image ${image} built for this spec is gone; built again from the spec`);
@@ -1715,7 +1715,7 @@ export async function computerForClaim(
       // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
       const { ref, connected, ended, tripwire } = await noteStart((async () => {
         const ahead = await meter?.before(entry.id, figuresOf(spec));
-        const created = await provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) });
+        const created = await byProvider(() => provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) }));
         if (!created.ok) {
           void ahead?.drop();
           throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
@@ -1727,7 +1727,7 @@ export async function computerForClaim(
         await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
         meter?.start(entry.id, ref.id, figures, ahead);
         const ended = () => writes.ended(entry.id, ref.id);
-        const connected = await provider.connect(ref);
+        const connected = await byProvider(() => provider.connect(ref));
         if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
         return { ref, connected: connected.value, ended, tripwire };
       })(), startNote(entry, "sandbox", deps.signal));
