@@ -23,13 +23,16 @@ const canonical = value => JSON.stringify(value, (_key, item) => item && typeof 
 
 test("source authority keeps its setting bytes, guards and conditional writes", async t => {
   const { storeOn } = await import("./store-helpers.mjs");
+  const { raw } = await import("./store-target.mjs");
   const { StoreConstraint } = await import("../dist/store/index.js");
   const { SourceSync } = await import("../dist/source-sync/registry.js");
   const { LocalSources, sourceLocalConsent } = await import("../dist/source-sync/local.js");
   const { nativeMachineId } = await import("../dist/native/discovery.js");
   const { bindSourceTool, destinationPreparation } = await import("../dist/source-sync/destination.js");
   const { acknowledgeProjects, unresolvedProjects } = await import("../dist/source-sync/checkpoint-gate.js");
-  const { store, dir } = await storeOn(t);
+  const { store, dir, file } = await storeOn(t);
+  const sql = await raw(file, { readOnly: true });
+  t.after(() => sql.close());
   const project = join(dir, "project");
   await mkdir(project);
   const source = { runtime: "codex", machine_id: await nativeMachineId(), project, selector: { kind: "project" } };
@@ -53,7 +56,10 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
     return replace(...args);
   }).mock;
   const calls = () => writes.calls.map(call => call.arguments);
-  const sameRow = async (key, expected) => assert.equal(JSON.stringify(await settings.get(key)), JSON.stringify(expected), key);
+  const sameRow = async (key, expected) => {
+    const row = await sql.get("SELECT value FROM settings WHERE key = ?", key);
+    assert.equal(row?.value, JSON.stringify(expected), key);
+  };
 
   const grant = await local.grant(id, consent);
   const first = await settings.get(localKey);
@@ -109,12 +115,17 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
   await sameRow(registry, { ...concurrent, enabled: false, generation: disabled.generation, sequence: -1 });
   beforeReplace = () => settings.put(connection, { ...cli, active: false });
   await assert.rejects(sync.setEnabled(id, true), StoreConstraint);
+  assert.deepEqual(calls().at(-1).slice(3), [undefined, currentGuards]);
   await sameRow(registry, disabled);
   await settings.put(connection, cli);
   const enabled = await sync.setEnabled(id, true);
   const published = await sync.publish(id, { generation: enabled.generation, sequence: 0, snapshot });
   await sameRow(registry, { ...enabled, sequence: 0, snapshot: snapshot.digest, attempt: { digest: snapshot.digest, blockers: [] } });
   assert.deepEqual(calls().at(-1), [registry, enabled, published, undefined, currentGuards]);
+  beforeReplace = () => settings.put(connection, { ...cli, active: false });
+  await assert.rejects(sync.publish(id, { generation: enabled.generation, sequence: 1, snapshot }), StoreConstraint);
+  await sameRow(registry, published);
+  await settings.put(connection, cli);
 
   const moved = t.mock.method(store.agents, "addRevision").mock;
   beforeMove = () => settings.put(bindingKey, { ...binding, requirement: "changed" });
@@ -124,12 +135,12 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
   assert.deepEqual(writesForMove.settingsGuards, [{ key: registry, fields: { id: record.id, generation: enabled.generation,
     enabled: true, snapshot: snapshot.digest, sequence: 0 } }, ...currentGuards,
   { key: bindingKey, fields: binding }]);
-  assert.deepEqual(writesForMove.mcpGuards, [{ name: mcp.name, url: mcp.url, auth: mcp.auth,
-    credentialChangedAt: mcp.credentialChangedAt, tools: mcp.tools, sealed: mcp.sealed }]);
   await bindSourceTool(store, id, tool, mcp.name);
   beforeMove = () => store.mcp.put({ ...mcp, url: `${mcp.url}/changed` });
   await assert.rejects(sync.move(id), StoreConstraint);
   assert.equal((await store.agents.get(id)).currentRevision, "capture");
+  assert.deepEqual(writesForMove.mcpGuards, [{ name: mcp.name, url: mcp.url, auth: mcp.auth,
+    credentialChangedAt: mcp.credentialChangedAt, tools: mcp.tools, sealed: mcp.sealed }]);
 
   const receipt = { run_id: "run.one", entry_id: 4 };
   const read = async () => [{ runId: receipt.run_id, entryId: receipt.entry_id, status: "conflict", reason: "fixture" }];
