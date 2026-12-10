@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { scrub } from "../dist/secret-cut.js";
 
-const fresh = (hex = randomBytes(6).toString("hex")) => `pw${hex}Zq`;
+const fresh = (hex = randomBytes(6).toString("hex")) => `pw${hex}0Zq`;
 
 test("the synthetic prose value has a digit or symbol even when its random body has letters alone", () => {
   assert.match(fresh("abcdefabcdef"), /[^A-Za-z]/);
