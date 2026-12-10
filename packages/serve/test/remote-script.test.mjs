@@ -1,0 +1,272 @@
+// POST /v2/scripts (remote-script.ts): a backend in front of this server runs a script in this server's jail, and answers
+// each call the script makes itself. The answer is a stream of lines: the script's id, each call as the script makes it,
+// and its end. Each call is answered with POST /v2/scripts/{id}/answers; DELETE /v2/scripts/{id}, or the stream's close,
+// kills the script. A script runs jailed or not at all.
+//
+// Against the real jail where AGENTRUN_SCRIPT_JAIL_PATH names a built agentrun-jail (CI's jailed codemode job), else a
+// stand-in that runs the script host as the jail would exec it, unconfined: the routes, the stream and the kill are the
+// same either way; the jail's own confinement is script-jail.test.mjs's.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, afterEach, before, test } from "node:test";
+import { until } from "./runner-support.mjs";
+import { serve } from "./support.mjs";
+
+const { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
+const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
+const { ANSWER_BODY_MAX, SCRIPTS_PER_WORKSPACE } = await import("../dist/remote-script.js");
+
+const LINUX = process.platform === "linux";
+const OPERATOR = randomBytes(24).toString("hex");
+const WORKSPACE = "org:acme";
+const was = { mode: process.env[SCRIPT_JAIL_ENV], path: process.env[SCRIPT_JAIL_PATH_ENV] };
+const dir = mkdtempSync(join(tmpdir(), "remote-script-test-"));
+/** The jail: the real one when the environment names it, else a stand-in that skips the jail's own arguments and execs
+ *  what follows `--`, as the real one does once it has confined itself. */
+const JAIL = was.path || join(dir, "jail");
+
+before(() => {
+  if (was.path) return;
+  writeFileSync(JAIL, '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n');
+  chmodSync(JAIL, 0o755);
+});
+const jailed = () => {
+  process.env[SCRIPT_JAIL_ENV] = "required";
+  process.env[SCRIPT_JAIL_PATH_ENV] = JAIL;
+};
+afterEach(() => {
+  for (const [name, value] of [[SCRIPT_JAIL_ENV, was.mode], [SCRIPT_JAIL_PATH_ENV, was.path]]) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+after(() => {
+  keepWarmChild(false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** An API-only server, as a hosted deployment runs one, its token's every request in a workspace. */
+const hosted = (t) => serve(t, { runner: false, apiOnly: true, tokens: [{ id: "ops", token: OPERATOR }], workspaceTokens: ["ops"] });
+
+const ECHO = { name: "echo", description: "Answers what it is given.", input_schema: { type: "object" } };
+const headers = (workspace) => ({ authorization: `Bearer ${OPERATOR}`, "AgentRun-Workspace": workspace });
+
+/** POST /v2/scripts: its refusal ({status, body}), or its stream: the script's id, `next()` the stream's next line (ticks
+ *  skipped; undefined at its end) and `close()`, which closes it. */
+async function open(server, body, workspace = WORKSPACE) {
+  const stop = new AbortController();
+  const res = await fetch(`${server.url}/v2/scripts`, { method: "POST", headers: { ...headers(workspace), "content-type": "application/json" }, body: JSON.stringify(body), signal: stop.signal });
+  if (!String(res.headers.get("content-type")).startsWith("application/x-ndjson")) {
+    const text = await res.text();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, body: json ?? text };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let held = "";
+  const next = async () => {
+    for (;;) {
+      const newline = held.indexOf("\n");
+      if (newline >= 0) {
+        const line = JSON.parse(held.slice(0, newline));
+        held = held.slice(newline + 1);
+        if (line.t !== "tick") return line;
+        continue;
+      }
+      const { value, done } = await reader.read();
+      if (done) return undefined;
+      held += decoder.decode(value, { stream: true });
+    }
+  };
+  const first = await next();
+  assert.equal(first?.t, "script", JSON.stringify(first));
+  return { status: res.status, id: first.id, next, close: () => stop.abort() };
+}
+
+/** POST /v2/scripts/{id}/answers with `body` (a string sent as it is). */
+async function answer(server, id, body, workspace = WORKSPACE) {
+  const res = await fetch(`${server.url}/v2/scripts/${encodeURIComponent(id)}/answers`, { method: "POST", headers: { ...headers(workspace), "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, body: json ?? text };
+}
+
+const stopScript = (server, id, workspace = WORKSPACE) => fetch(`${server.url}/v2/scripts/${encodeURIComponent(id)}`, { method: "DELETE", headers: headers(workspace) });
+
+/** This process's children that are a script host, by pid. */
+function hosts() {
+  return readdirSync(`/proc/${process.pid}/task`)
+    .flatMap((task) => readFileSync(`/proc/${process.pid}/task/${task}/children`, "utf8").trim().split(/\s+/).filter(Boolean))
+    .filter((pid) => {
+      try {
+        return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").some((arg) => arg.endsWith("/script-host.js"));
+      } catch {
+        return false;
+      }
+    })
+    .map(Number);
+}
+
+/** Whether process `pid` runs (not a zombie). */
+function running(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[0] !== "Z";
+  } catch {
+    return false;
+  }
+}
+
+test("a script is refused (503 script_jail_off) unless AGENTRUN_SCRIPT_JAIL is required: none runs out of the jail", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  const server = await hosted(t);
+  for (const mode of [undefined, "off"]) {
+    if (mode === undefined) delete process.env[SCRIPT_JAIL_ENV];
+    else process.env[SCRIPT_JAIL_ENV] = mode;
+    const refused = await open(server, { code: "return 1;", calls: [ECHO] });
+    assert.deepEqual([refused.status, refused.body?.error?.code], [503, "script_jail_off"], JSON.stringify(refused.body));
+    assert.deepEqual(hosts(), [], "no script host was started");
+  }
+});
+
+test("a script's call comes out on its stream, and its answer, posted, is what the script reads; the script's end is the stream's last line", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: 'const got = await tools.echo({ word: "hi" });\nlet failed;\ntry { await tools.echo({ word: "no" }); } catch (error) { failed = error.message; }\nreturn `${got.said}|${failed}`;', calls: [ECHO] });
+  assert.equal(script.status, 200);
+  assert.match(script.id, /^scr_[A-Za-z0-9_-]{22,}$/);
+  assert.deepEqual(await script.next(), { t: "call", n: 1, name: "echo", args: { word: "hi" } });
+  assert.equal((await answer(server, script.id, { n: 1, ok: true, value: { said: "hi back" } })).status, 204);
+  assert.deepEqual(await script.next(), { t: "call", n: 2, name: "echo", args: { word: "no" } });
+  assert.equal((await answer(server, script.id, { n: 2, ok: false, message: "echo refused it" })).status, 204);
+  const end = await script.next();
+  assert.equal(end.t, "end", JSON.stringify(end));
+  assert.equal(end.is_error, undefined, end.text);
+  assert.equal(end.text, "hi back|echo refused it");
+  assert.equal(await script.next(), undefined, "the stream ends after its end line");
+  // An ended script is gone: its id is no script's.
+  assert.equal((await answer(server, script.id, { n: 3, ok: true, value: 1 })).status, 404);
+});
+
+test("a script's concurrent calls are all on its stream before any is answered, and each answer goes to its own call, in whatever order", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: "const [a, b] = await Promise.all([tools.echo({ i: 1 }), tools.echo({ i: 2 })]);\nreturn `${a.i}-${b.i}`;", calls: [ECHO] });
+  const calls = [await script.next(), await script.next()];
+  assert.deepEqual(calls.map((call) => [call.t, call.n, call.args.i]).sort(), [["call", 1, 1], ["call", 2, 2]]);
+  assert.equal((await answer(server, script.id, { n: 2, ok: true, value: { i: 20 } })).status, 204);
+  assert.equal((await answer(server, script.id, { n: 1, ok: true, value: { i: 10 } })).status, 204);
+  const end = await script.next();
+  assert.deepEqual([end.t, end.text], ["end", "10-20"]);
+});
+
+test("an answer to a call the script did not make, or to one already answered, is 409 and changes nothing", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: 'const first = await tools.echo({});\nconst second = await tools.echo({});\nreturn `${first}${second}`;', calls: [ECHO] });
+  assert.equal((await script.next()).n, 1);
+  const unasked = await answer(server, script.id, { n: 7, ok: true, value: "x" });
+  assert.deepEqual([unasked.status, unasked.body?.error?.code], [409, "script_call_unasked"], JSON.stringify(unasked.body));
+  assert.equal((await answer(server, script.id, { n: 1, ok: true, value: "a" })).status, 204);
+  const again = await answer(server, script.id, { n: 1, ok: true, value: "z" });
+  assert.deepEqual([again.status, again.body?.error?.code], [409, "script_call_unasked"], JSON.stringify(again.body));
+  assert.equal((await script.next()).n, 2);
+  assert.equal((await answer(server, script.id, { n: 2, ok: true, value: "b" })).status, 204);
+  assert.deepEqual(await script.next(), { t: "end", text: "ab", structured: "ab" });
+});
+
+test("another workspace's request names no script by its id (404): it neither answers nor stops it", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: "return (await tools.echo({})).v;", calls: [ECHO] });
+  assert.equal((await script.next()).n, 1);
+  const answered = await answer(server, script.id, { n: 1, ok: true, value: { v: "theirs" } }, "org:other");
+  assert.deepEqual([answered.status, answered.body?.error?.code], [404, "not_found"], JSON.stringify(answered.body));
+  assert.equal((await stopScript(server, script.id, "org:other")).status, 404);
+  assert.equal((await answer(server, script.id, { n: 1, ok: true, value: { v: "ours" } })).status, 204);
+  assert.deepEqual(await script.next(), { t: "end", text: "ours", structured: "ours" });
+});
+
+test("a stream's close kills its script's child, and no process of it is left; DELETE kills one too, its stream ending in words", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  keepWarmChild(false);
+  t.after(() => keepWarmChild(true));
+  const server = await hosted(t);
+  const script = await open(server, { code: "await tools.echo({});\nreturn 1;", calls: [ECHO] });
+  assert.equal((await script.next()).n, 1);
+  const children = hosts();
+  assert.equal(children.length, 1, `one script host while the script waits: ${children}`);
+  script.close();
+  await until(() => children.every((pid) => !running(pid)), "the script's child is gone", 10_000);
+  await until(async () => (await answer(server, script.id, { n: 1, ok: true, value: 1 })).status === 404, "the script is gone", 10_000);
+  assert.deepEqual(hosts(), [], "no script host is left");
+
+  const stopped = await open(server, { code: "await tools.echo({});\nreturn 1;", calls: [ECHO] });
+  assert.equal((await stopped.next()).n, 1);
+  const its = hosts();
+  assert.equal((await stopScript(server, stopped.id)).status, 204);
+  const end = await stopped.next();
+  assert.deepEqual([end.t, end.is_error], ["end", true]);
+  assert.match(end.text, /stopped/);
+  await until(() => its.every((pid) => !running(pid)), "the stopped script's child is gone", 10_000);
+  assert.equal((await stopScript(server, stopped.id)).status, 204, "a stop of a script that is gone is a stop");
+});
+
+test("past MAX_SCRIPTS scripts at once, or past the most a workspace runs at once, a script is refused 429 too_many_scripts", { skip: !LINUX && "a jail is Linux's", timeout: 180_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const waiting = { code: "await tools.echo({});\nreturn 1;", calls: [ECHO] };
+  const open_ = [];
+  t.after(() => {
+    for (const one of open_) one.close();
+  });
+  const workspaces = Math.ceil(MAX_SCRIPTS / SCRIPTS_PER_WORKSPACE);
+  for (let w = 0; w < workspaces; w += 1) {
+    for (let i = 0; i < SCRIPTS_PER_WORKSPACE && open_.length < MAX_SCRIPTS; i += 1) {
+      const one = await open(server, waiting, `org:w${w}`);
+      assert.equal(one.status, 200, JSON.stringify(one.body));
+      open_.push(one);
+    }
+  }
+  const past = await open(server, waiting, "org:another");
+  assert.deepEqual([past.status, past.body?.error?.code], [429, "too_many_scripts"], JSON.stringify(past.body));
+  const ownMost = await open(server, waiting, "org:w0");
+  assert.deepEqual([ownMost.status, ownMost.body?.error?.code], [429, "too_many_scripts"], JSON.stringify(ownMost.body));
+  // A script's place frees once it ends: its stream's close.
+  open_.shift().close();
+  await until(async () => {
+    const one = await open(server, waiting, "org:another");
+    if (one.status !== 200) return false;
+    open_.push(one);
+    return true;
+  }, "a place is free once a script ends", 10_000);
+});
+
+test("a script past its time ends with its end line, in words, its unanswered call left", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: "await tools.echo({});\nreturn 1;", calls: [ECHO], ms: 4000 });
+  assert.equal((await script.next()).n, 1);
+  const end = await script.next();
+  assert.deepEqual([end.t, end.is_error], ["end", true], JSON.stringify(end));
+  assert.match(end.text, /ran past 4000 ms/);
+  assert.equal(await script.next(), undefined);
+});
+
+test(`an answer over ${ANSWER_BODY_MAX} bytes is refused 413, and the script still waits on its call`, { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: "return (await tools.echo({})).length;", calls: [ECHO] });
+  assert.equal((await script.next()).n, 1);
+  const big = await answer(server, script.id, JSON.stringify({ n: 1, ok: true, value: "x".repeat(ANSWER_BODY_MAX) }));
+  assert.deepEqual([big.status, big.body?.error?.code], [413, "payload_too_large"], JSON.stringify(big.body).slice(0, 300));
+  assert.equal((await answer(server, script.id, { n: 1, ok: true, value: "x".repeat(1000) })).status, 204);
+  assert.deepEqual(await script.next(), { t: "end", text: "1000", structured: 1000 });
+});
