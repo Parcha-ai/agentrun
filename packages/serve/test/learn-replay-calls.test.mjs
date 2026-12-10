@@ -109,3 +109,45 @@ test("the hint names the tools, the first two and how many more past three", () 
   assert.equal(toolWord("mcp:web/browse"), "browse");
   assert.equal(toolWord("bash"), "bash");
 });
+
+test("a read cut before it answers is not shared: its retry runs live again, never getting the cut attempt's late answer or its abort", async () => {
+  const replay = replayCalls(new Map(), (tool) => toolClassOf(tool));
+  const node = { label: "fetch", tool: "web_fetch" };
+  const cut = new AbortController();
+  let late;
+  const first = replay.call(node, { url: "u" }, () => new Promise((resolve) => { late = resolve; }), cut.signal);
+  cut.abort();
+  const retry = replay.call(node, { url: "u" }, async () => "FRESH", new AbortController().signal);
+  late("LATE");
+  assert.equal(await retry, "FRESH", "the retry ran live, not the cut attempt's promise");
+  assert.equal(await first, "LATE", "the cut attempt still settles for its own caller");
+  assert.equal(replay.live, 2);
+  assert.equal(await replay.call(node, { url: "u" }, async () => "THIRD"), "FRESH", "an uncut read is still shared");
+});
+
+test("a read joining another's in-flight read of the same call runs it again when that one is cut, and is never failed by its abort", async () => {
+  const replay = replayCalls(new Map(), (tool) => toolClassOf(tool));
+  const node = { label: "fetch", tool: "web_fetch" };
+  const short = new AbortController();
+  const first = replay.call(node, { url: "u" }, () => new Promise((_, reject) => short.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true })), short.signal);
+  const joined = replay.call(node, { url: "u" }, async () => "OWN", new AbortController().signal);
+  short.abort();
+  await assert.rejects(first, (error) => error.name === "AbortError", "the cut caller ends with its cut");
+  assert.equal(await joined, "OWN", "the joiner, not cut, ran the read itself");
+  assert.equal(replay.live, 2);
+});
+
+test("a read joining another's in-flight read runs it again the moment that one is cut: it neither waits on the cut read nor takes its late answer", async () => {
+  const replay = replayCalls(new Map(), (tool) => toolClassOf(tool));
+  const node = { label: "search", tool: "web_search" };
+  const short = new AbortController();
+  let late;
+  // The starter ignores its signal: it answers only when `late` is called.
+  const first = replay.call(node, { q: "x" }, () => new Promise((resolve) => { late = resolve; }), short.signal);
+  const joined = replay.call(node, { q: "x" }, async () => "OWN", new AbortController().signal);
+  short.abort();
+  const waited = await Promise.race([joined, new Promise((resolve) => setTimeout(() => resolve("STILL WAITING"), 200))]);
+  late("LATE");
+  assert.equal(waited, "OWN", "the joiner ran the read itself once the starter was cut");
+  assert.equal(await first, "LATE", "the cut starter still settles for its own caller");
+});

@@ -465,3 +465,29 @@ test("a hook body that does not arrive whole within the hook's time is 408 at on
   assert.match(answer, /^HTTP\/1\.1 408 /, answer);
   assert.match(answer, /request_timeout/);
 });
+
+// One lookup of the path's trigger, whatever it is: an id that names no trigger, one that is on, and one that is off
+// each cost the hook the same one read before its check, so how long a request takes tells nothing of the id.
+test("a trigger's hook path looks its trigger up once, whether the id names none, one that is on or one that is off", async (t) => {
+  const secret = `whsec_${randomBytes(32).toString("base64")}`;
+  const ids = { on: "trg_0a0a0a0a0a0a0a0a0a0a0a0a", off: "trg_0b0b0b0b0b0b0b0b0b0b0b0b", none: "trg_0c0c0c0c0c0c0c0c0c0c0c0c" };
+  const triggers = { [ids.on]: { source: { kind: "webhook" }, on: true }, [ids.off]: { source: { kind: "webhook" }, on: false } };
+  const lookups = [];
+  const deps = {
+    adapters: TRIGGER_ADAPTERS,
+    hooked: async (id) => { lookups.push(id); return triggers[id]; },
+    scoped: async () => [],
+    setting: (adapterId, scope, field) => (adapterId === "webhook" && field === "secret" && (scope === ids.on || scope === ids.off) ? secret : undefined),
+    receive: async (id, key) => ({ created: true, firing: { key, trigger: id } }),
+    refused: () => {},
+    say: () => {},
+  };
+  const base = await hookOnly(t, deps);
+  const answers = {};
+  for (const [which, id] of Object.entries(ids)) {
+    lookups.length = 0;
+    const res = await post(base, `/hooks/${id}`, JSON.stringify({ hello: which }), { secret });
+    answers[which] = [res.status, lookups.length];
+  }
+  assert.deepEqual(answers, { on: [202, 1], off: [409, 1], none: [401, 1] });
+});

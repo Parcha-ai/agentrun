@@ -886,6 +886,10 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
   };
   return {
     recovery, signal: controller.signal, resumed: journal.existing,
+    /** Whether this run's journal can take back a read's admission (RecoveryJournal.retract). A host declares a call a
+     *  read (WorkflowDeps.effectOf) only on a journal that can: on one that cannot, a cut read's admission stays unknown
+     *  and its resume refuses it, so the run's own failure must count it uncertain too (withRecovery drops effectOf). */
+    retracts: journal.retract !== undefined,
     /** This process's generation of the run: a request this process makes is named with it, so a
      *  process that asks again never reuses an earlier process's invocation. */
     get generation() { return generation; },

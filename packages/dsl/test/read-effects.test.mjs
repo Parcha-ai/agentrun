@@ -89,6 +89,38 @@ test('a read cut by its own deadline is a timeout its retry takes, and the late 
   assert.equal(writes, 1);
 });
 
+test('a read that answers as its deadline cuts it, before the cut is read, is still a timeout its retry takes', async () => {
+  const workflow = { v: 2, name: 'racing', schemas: SCHEMAS, output: { schemaId: 'Any' }, root: call('pages', 'pdf_pages', { deadline_s: 0.05, retry: { attempts: 2, on: ['timeout'], backoff_s: 0 } }) };
+  // The first attempt answers in its abort handler: settled after the cut, before the interpreter looks at it.
+  const answersAtCut = (signal) => new Promise((resolve) => signal.addEventListener('abort', () => resolve({ pages: 9 }), { once: true }));
+  let calls = 0;
+  const events = [];
+  const out = await runWorkflow(workflow, {}, { runEffect: async ({ signal }) => (++calls === 1 ? answersAtCut(signal) : { pages: 1 }), effectOf: readsOnly, onEvent: (event) => events.push(event) });
+  assert.equal(out.status, 'complete');
+  assert.equal(calls, 2, 'the timeout was retried');
+  assert.deepEqual(out.state.pages, { pages: 1 }, 'the retry answered');
+  const failed = events.find((event) => event.type === 'effect.failed');
+  assert.deepEqual([failed.detail.retry_class, failed.detail.retrying, failed.detail.effect], ['timeout', true, 'read']);
+  // A write that answers so is a late effect, never retried in process (the control).
+  let writes = 0;
+  await assert.rejects(runWorkflow(workflow, {}, { runEffect: async ({ signal }) => (++writes === 1 ? answersAtCut(signal) : { pages: 1 }) }), (error) => error.name === 'EffectDeadlineExceededError');
+  assert.equal(writes, 1);
+});
+
+test('a read that answers past its deadline before its deadline cut it keeps its answer: nothing cut it', async () => {
+  const workflow = { v: 2, name: 'busy', schemas: SCHEMAS, output: { schemaId: 'Any' }, root: call('pages', 'pdf_pages', { deadline_s: 0.05, retry: { attempts: 2, on: ['timeout'], backoff_s: 0 } }) };
+  // The event loop is busy past the deadline, so its timer has not fired when the answer is read.
+  const busyPast = () => { const until = performance.now() + 120; while (performance.now() < until); return { pages: 9 }; };
+  let calls = 0;
+  const out = await runWorkflow(workflow, {}, { runEffect: async () => (++calls === 1 ? busyPast() : { pages: 1 }), effectOf: readsOnly });
+  assert.equal(out.status, 'complete');
+  assert.deepEqual([calls, out.state.pages], [1, { pages: 9 }], 'the answer stands, and nothing ran again');
+  // A write that answers so is still a late effect, never retried in process (the control).
+  let writes = 0;
+  await assert.rejects(runWorkflow(workflow, {}, { runEffect: async () => (++writes === 1 ? busyPast() : { pages: 1 }) }), (error) => error.name === 'EffectDeadlineExceededError');
+  assert.equal(writes, 1);
+});
+
 test('a collecting map collects an item whose read its deadline cut, and the other items finish', async () => {
   const workflow = {
     v: 2, name: 'each', schemas: SCHEMAS, input: { schemaId: 'In' }, output: { schemaId: 'Any' },

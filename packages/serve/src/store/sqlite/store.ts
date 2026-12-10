@@ -2951,6 +2951,18 @@ class SqliteStore implements Store {
       remove: async (provider, sessionId) => {
         await db.write([{ sql: "DELETE FROM computer_ledger WHERE provider = ? AND session_id = ?", params: [provider, sessionId] }]);
       },
+      consume: (provider, was, into) => db.transaction(async (tx) => {
+        const taken = await tx.all<{ session_id: string }>(
+          "DELETE FROM computer_ledger WHERE provider = ? AND session_id = ? AND labels = ? AND detail = ? RETURNING session_id",
+          provider, was.sessionId, JSON.stringify(was.labels), JSON.stringify(was.detail),
+        );
+        if (taken.length === 0) return false;
+        if (into && into.sessionId !== was.sessionId) await tx.run(
+          "INSERT INTO computer_ledger (provider, session_id, labels, detail, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider, session_id) DO NOTHING",
+          provider, into.sessionId, JSON.stringify(into.labels), JSON.stringify(into.detail), now(),
+        );
+        return true;
+      }),
       // The row is compared as the JSON text put wrote: a row read and parsed gives the same text back, its keys in order.
       swap: async (provider, sessionId, was, labels, detail) => {
         const [result] = await db.write([{

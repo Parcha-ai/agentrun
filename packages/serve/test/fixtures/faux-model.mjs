@@ -391,7 +391,7 @@ function replyTo(context, faux) {
   const followHeld = /^Hold the follow-up until (\S+)\.$/.exec(first);
   if (followHeld) return users.length === 1 ? faux.message("First.") : untilExists(followHeld[1]).then(() => faux.message("Followed."));
   // "Fail once <file> exists.": works until the test makes the file, then the provider refuses the request.
-  const failOnce = /^Fail once (\S+) exists\.$/.exec(first);
+  const failOnce = /^Fail once (.+?) exists\.$/.exec(first);
   if (failOnce && users.length === 1) return untilExists(failOnce[1]).then(() => faux.message("", { stopReason: "error", errorMessage: "the provider refused the request" }));
   // A follow-up whose answer stops at its length (max output tokens): text, no tool call, stopReason "length".
   if (first.includes("Stop the follow-up at its length") && users.length > 1) return faux.message("The follow-up's answer, cut at its length", { stopReason: "length" });
