@@ -55,6 +55,7 @@ test("pi: a turn that ends with no answer is asked once, in the same session, to
   const asked = continuesOf(rows);
   assert.equal(asked.length, 1, "asked once");
   assert.equal(asked[0].origin, "server", "the server's message, never shown as the person's");
+  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 0, "a first turn with no tool call: nothing was called");
 });
 
 test("pi: a second turn with no answer fails the run with no answer, never completed: run_failed, details.reason no_answer", { timeout: 120_000 }, async (t) => {
@@ -73,6 +74,7 @@ test("pi with an output schema: an empty answer is asked to go on, never told it
   assert.equal(went.run.status, "completed", JSON.stringify(went.run.error));
   assert.deepEqual(went.run.result.output, MET, "the answer after the continue is the run's output");
   assert.deepEqual([continuesOf(went.rows).length, retriesOf(went.rows).length], [1, 0], "one continue, no schema retry");
+  assert.equal(went.rows.filter((row) => row.kind === "tool_use").length, 0, "a first turn with no tool call: nothing was called");
   const mute = await ranOn(api, "digest", "Answer with nothing.");
   assert.deepEqual([mute.run.status, mute.run.error?.details], ["failed", { reason: "no_answer" }], JSON.stringify(mute.run.error));
   assert.deepEqual([continuesOf(mute.rows).length, retriesOf(mute.rows).length], [1, 0], "no answer is never asked for its json");

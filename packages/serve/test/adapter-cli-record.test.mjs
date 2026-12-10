@@ -14,6 +14,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { callsOf, journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { runViewOverStore } = await import("../dist/store-view.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { CONTINUE_WORDS, deniedText } = await import("../dist/runner/loop-contract.js");
@@ -684,6 +685,9 @@ test("a CLI turn its output limit cut with no text (turn_end stopReason length) 
   assert.equal(row.state, "ended", JSON.stringify(row));
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   assert.equal(entries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data?.cut, "length", "the turn's end keeps the cut");
+  const { view } = await runViewOverStore(opened.server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  // As a reader sees it: completed with no answer, as such a run read before a turn could be asked to go on.
+  assert.deepEqual({ status: view.status, output: view.result?.output, final_answer: view.result?.final_answer, error: view.error, stopped_for: view.stopped_for }, { status: "completed", output: null, final_answer: null, error: null, stopped_for: null });
 });
 
 test("a continue whose turn ended with no answer, its runner lost before the run's end, is never sent again: the next claim fails the run with no answer", async (t) => {
