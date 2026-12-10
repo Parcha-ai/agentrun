@@ -13,7 +13,7 @@ import { writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { within } from "./runner-support.mjs";
+import { promisify } from "node:util";
 import { FAUX, printed, scratch } from "./support.mjs";
 import { connectionsLeft, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
@@ -57,18 +57,25 @@ async function listener(t) {
     for (const socket of sockets) socket.destroy();
   });
   t.after(close);
-  return { port: server.address().port, close };
+  const connections = promisify(server.getConnections.bind(server));
+  return { port: server.address().port, close, connections };
 }
 
 test("the forwarder closes while a peer keeps its write side open", async (t) => {
   const forwarder = await listener(t);
   const peer = connect({ host: "127.0.0.1", port: forwarder.port, allowHalfOpen: true });
+  peer.on("error", () => undefined);
   try {
-    const ended = once(peer, "end");
+    const signal = AbortSignal.timeout(5_000);
+    const ended = once(peer, "end", { signal });
+    const failed = once(peer, "error", { signal }).then(([error]) => { throw error; });
     peer.resume();
-    await within(ended, "the forwarder ends its side of the connection");
-    assert.equal(peer.writableEnded, false);
-    await within(forwarder.close(), "the forwarder closes before its peer ends the connection");
+    await Promise.race([ended, failed]);
+    assert.equal(await forwarder.connections(), 1, "the peer stays connected after the forwarder sends FIN");
+    const timeout = once(AbortSignal.timeout(5_000), "abort").then(() => false);
+    const closed = await Promise.race([forwarder.close().then(() => true), timeout]);
+    assert.equal(closed, true, "the forwarder closes before its peer ends the connection");
+    assert.equal(await forwarder.connections(), 0, "the forwarder destroyed the retained connection");
   } finally {
     peer.destroy();
   }
