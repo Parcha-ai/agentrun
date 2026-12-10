@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { foldSession, openDrive } from "@parcha/agentrun-kernel/kernel";
-import { journalRecords, transcriptOf } from "@parcha/agentrun-kernel/process";
+import { journalRecords, NativeJournal, transcriptOf } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
 import { INTERRUPT_MS, openCodeHarness, SYNC_STREAM } from "../dist/harness-opencode/harness.js";
@@ -285,6 +285,32 @@ test("managed close keeps the OpenCode history recorded before child disposal", 
   assert.equal(typeof release, "function");
   assert.equal((await s.transcript()).filter((entry) => entry.type === "turn").length, 0);
 });
+
+for (const preparationStarted of [false, true]) {
+  const when = preparationStarted ? "being prepared" : "queued";
+  test(`managed close keeps ordinary journal records ${when} at halt`, options, async (t) => {
+    const appends = t.mock.method(NativeJournal.prototype, "append");
+    const s = await start(t, { busy: true, gateHistory: 3, closeTail: true });
+    await s.providerStarted;
+    await s.recordCloseTail();
+    const journal = appends.mock.calls.find(({ arguments: args }) => args[0] === SYNC_STREAM).this;
+    const queued = { type: "message", role: "assistant", text: "Queued before close." };
+    const during = { type: "message", role: "assistant", text: "Queued during close." };
+    assert.equal(journal.message(queued), true);
+    if (preparationStarted) await Promise.resolve(); // Let the pump take the batch and begin preparing its records.
+    const closing = s.session.close();
+    const release = await Promise.race([s.history, closing.then(() => undefined)]);
+    assert.equal(typeof release, "function");
+    journal.message(during);
+    release();
+    await closing;
+    assert.deepEqual({
+      transcript: await s.transcript(),
+      tail: (await s.mirror()).filter(({ data }) => data.part?.id === "close-tail").map(({ data }) => data.part.text),
+    }, { transcript: [queued, during], tail: ["Kept on close."] });
+    assert.equal(journal.poisoned, undefined);
+  });
+}
 
 test("managed close expires while the OpenCode history reply is held", options, async (t) => {
   const s = await start(t, { busy: true, gateHistory: 3, closeTail: true });
