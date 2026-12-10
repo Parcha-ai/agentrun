@@ -262,6 +262,7 @@ export interface components {
       meta?: boolean;
       sandbox_only?: boolean;
       runner_only?: boolean;
+      by_default?: boolean;
       available: boolean;
       reason?: string;
       missing?: string[];
@@ -306,6 +307,7 @@ export interface components {
           note?: string;
           route?: "parallel" | "openrouter";
           models?: string[];
+          closed?: boolean;
         }[];
       };
     };
@@ -357,7 +359,7 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
-    unknown?: "booking_unread";
+    unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
     tokens?: {
@@ -520,6 +522,7 @@ export interface components {
       fal?: {
         permission?: "allow" | "ask" | "deny";
         models?: string[] | Record<string, number>;
+        only_listed?: true;
       };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
@@ -598,6 +601,7 @@ export interface components {
       } | {
         permission?: "allow" | "ask" | "deny";
         models?: string[] | Record<string, number>;
+        only_listed?: true;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -683,6 +687,7 @@ export interface components {
       steer_workflow_runs: boolean;
       said?: boolean;
       learn?: boolean;
+      expect_mode?: boolean;
     };
     timeline: {
       long_poll: boolean;
@@ -767,6 +772,10 @@ export interface components {
     fetch_budget?: {
       header: "AgentRun-Fetch-Group";
       groups: true;
+    };
+    browser_sends?: {
+      header: "AgentRun-Browser-Sends";
+      note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
       routes: boolean;
@@ -913,6 +922,7 @@ export interface components {
   MessageCreate: {
     content: string;
     question_asked_at?: string;
+    expect_mode?: "steer" | "answer" | "follow_up";
     said?: string;
     learn?: boolean;
     model_key?: string;
@@ -1135,6 +1145,11 @@ export interface components {
       provider: string;
       allowance: "none" | "short" | null;
       calls: number;
+    }[];
+    refused_messages?: {
+      message_id: string;
+      reason: string;
+      refused_at: string;
     }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
@@ -1538,6 +1553,22 @@ export interface components {
       reason: "output_limit";
       output_tokens: number | null;
       message: string;
+    };
+    artifact?: {
+      main: {
+        kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+        path?: string;
+        content_type?: string;
+        size_bytes?: number;
+        field: string;
+        title?: string;
+      } | null;
+      embeds: string[];
+      problem: {
+        code: "unset" | "outside_workspace" | "input_file" | "missing";
+        field: string;
+        path: string | null;
+      } | null;
     };
   };
   RunState: "working" | "waiting" | "idle";
@@ -4290,6 +4321,7 @@ export interface operations {
         parent_id: string | null;
         name: string;
         agent_label: string | null;
+        tier?: string;
         started_at: components["Timestamp"];
         ended_at: string | null;
         status: "ok" | "failed" | "refused" | "interrupted" | "waiting" | "running";
@@ -4376,6 +4408,10 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
       }[] | null;
+      browser_sends: {
+        count: number;
+        refused: number;
+      } | null;
       computer_intervals: {
         provider: string;
         provider_id: string;
@@ -4747,6 +4783,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5419,6 +5456,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -6463,6 +6501,21 @@ export interface operations {
       next_cursor: string | null;
     };
   };
+  listRollouts: {
+    body: never;
+    answer: {
+      runs: {
+        run_id: string;
+        agent_id: string;
+        harness: string;
+        state: string;
+        started_at: string;
+        ended_at: string | null;
+      }[];
+      cursor: string | null;
+      has_more: boolean;
+    };
+  };
   listRunFiles: {
     body: never;
     answer: components["RunFileList"];
@@ -6471,6 +6524,20 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRollouts: {
+    body: never;
+    answer: {
+      run_id: string;
+      harness: string;
+      rollouts: {
+        entry_id: number;
+        path: string;
+        text: string;
+      }[];
+      cursor: string;
+      has_more: boolean;
     };
   };
   listRuns: {
@@ -6635,6 +6702,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;

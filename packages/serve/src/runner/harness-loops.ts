@@ -18,7 +18,7 @@ import { harnessOf, planRecipeOf } from "../harness-table.js";
 import { harnessKeysSaved, RECIPE_SIGN_IN_PERSON_ONLY } from "../harness-keys.js";
 import type { SealedKeys, Settings } from "../store/index.js";
 import { hostMemory, neverFits } from "../host.js";
-import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd } from "../harness-allow.js";
+import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd, runnerHarnessRefusal } from "../harness-allow.js";
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
@@ -37,6 +37,7 @@ import { SECRET_NAMES } from "../secrets.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
+import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 
@@ -66,11 +67,13 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
 /** Refuses at its claim a run of a harness this runner does not offer (harness-allow.ts): by its own environment's
  *  AGENTRUN_SERVE_HARNESSES, else, unset, by whether its server serves others or it can't prove it doesn't
  *  (AdapterSpecDeps.serverFacts), on every path a claim takes in a runner (run-child-host.ts staysInRunner, and here):
- *  first, before anything of the run is read, made or started. The run fails with harness_not_allowed, for good. */
+ *  first, before anything of the run is read, made or started. The run fails with harness_not_allowed, for good, in the
+ *  runner's words (runnerHarnessRefusal), since its server can still offer the harness. */
 export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts" | "env">, harness: string): Promise<void> {
   let why: string | undefined;
   try {
-    why = harnessRefusal(harnessAllow(deps.env ?? {}, await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)), harness);
+    const off = harnessRefusal(harnessAllow(deps.env ?? {}, await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)), harness);
+    why = off === undefined ? undefined : runnerHarnessRefusal(harness);
   } catch (error) {
     if (!(error instanceof HarnessListInvalid)) throw error;
     why = error.message;
@@ -171,7 +174,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   // revision to tell it apart from an agentic pi run (in a run's own process, its runner's claim read).
   const { revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
-  if (revision) launch = await underServerCeilings(deps, launch, revision as unknown as Revision);
+  if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
   if (revision && isWorkflowRevision(revision)) {
     // A workflow run on the workflow loop: its claim-time spec (workflow-spec.ts) resolves each tier's model the one way
     // the runner resolves any (routeProviderOf over the route, the default when no providerOf is given).

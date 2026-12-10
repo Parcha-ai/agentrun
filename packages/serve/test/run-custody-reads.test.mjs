@@ -8,10 +8,11 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { WITHHELD_SIGN_IN, WITHHELD_TITLE } from "../dist/run-view.js";
-import { marked, pointerOf, reads, runSaying as said, saved, server as served, sha } from "./custody-support.mjs";
+import { REFUSED_WITHHELD } from "../dist/store-view.js";
+import { marked, pointerOf, reads, runSaying as said, saved, server as served, sha, written } from "./custody-support.mjs";
 
-/** The shared server, its agent `alpha` of `tools`. */
-const server = (t, { tools = ["browser"], env = {} } = {}) => served(t, { agentTools: tools, env });
+/** The shared server, its agent `alpha` of `tools` (`more` beside them in its definition). */
+const server = (t, { tools = ["browser"], more = {}, env = {} } = {}) => served(t, { agentTools: tools, agentMore: more, env });
 /** A run of alpha repeating `text`, ended: its id. */
 const runSaying = async (s, text) => (await said(s, text)).runId;
 
@@ -54,8 +55,38 @@ test("a run whose hand can't be read back here is withheld: its answer, its titl
   }
 });
 
+/** A steer run `runId` refused after its 202 (message `msg-1`), its reason repeating `pointer`, as a runner's refusal
+ *  that quotes its error leaves the row. */
+const refusedSaying = (s, runId, pointer) =>
+  written(s, "INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'steer', ?, ?, ?, ?)", runId, JSON.stringify({ text: "And check it.", message_id: "msg-1" }), Date.now(), Date.now(), `the steer was not placed: ${pointer} was refused`);
+
+test("a message the run refused reads its reason cut by the run's one cut, fixed words when the run is withheld, and on the run read alone", { timeout: 120_000 }, async (t) => {
+  const s = await server(t);
+  const pointer = pointerOf();
+  const cutRun = await runSaying(s, pointer);
+  await saved(s, pointer);
+  await marked(s, cutRun, [sha(pointer)]);
+  await refusedSaying(s, cutRun, pointer);
+  const cut = await reads(s, cutRun);
+  assert.deepEqual(cut.view.refused_messages.map(({ message_id, reason }) => [message_id, reason]), [["msg-1", "the steer was not placed: [redacted] was refused"]]);
+  for (const row of cut.lists) assert.equal("refused_messages" in row, false, "a list's item carries none");
+
+  // The agent's sign-in is now another: this run's hash opens to nothing kept, so the run is withheld, its refusals' words too.
+  const lost = pointerOf("LOST");
+  const withheldRun = await runSaying(s, lost);
+  await marked(s, withheldRun, [sha(lost)]);
+  await refusedSaying(s, withheldRun, lost);
+  const withheld = await reads(s, withheldRun);
+  assert.equal(withheld.view.title, WITHHELD_TITLE);
+  assert.deepEqual(withheld.view.refused_messages.map(({ message_id, reason }) => [message_id, reason]), [["msg-1", REFUSED_WITHHELD]]);
+  for (const [where, shown] of Object.entries({ cut, withheld })) {
+    assert.ok(!JSON.stringify(shown).includes(pointer) && !JSON.stringify(shown).includes(lost), `${where} holds a pointer`);
+  }
+});
+
 test("a run marked handed with no vendor browser on its launch is withheld alike: its words, title and Timeline", { timeout: 120_000 }, async (t) => {
-  const s = await server(t, { tools: [] });
+  // The browser is on by default on this keyed server, so an agent with no vendor browser on its launch denies it.
+  const s = await server(t, { tools: [], more: { tool_settings: { browser: { permission: "deny" } } } });
   const pointer = pointerOf();
   const runId = await runSaying(s, pointer);
   await saved(s, pointer);

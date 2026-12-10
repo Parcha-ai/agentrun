@@ -98,7 +98,7 @@ if [ -n "$two" ]; then
   done
   net="--network $name-net"
   store_kind=postgres
-  store="postgres://agentrun:$canary-store@$name-pg:5432/agentrun"
+  store="postgres://agentrun:${canary}-store@$name-pg:5432/agentrun"
 fi
 # Names and canaries have no spaces, so the -e arguments go as one word list.
 secrets=

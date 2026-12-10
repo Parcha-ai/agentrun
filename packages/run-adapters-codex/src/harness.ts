@@ -29,7 +29,7 @@ import {
   type SessionProcess,
   settleAbandonedModelSteps,
   type ToolResult,
-  toolBridge,
+  toolBridges,
   toolKey,
   transcriptOf,
   type TranscriptEntry,
@@ -209,6 +209,8 @@ export interface CodexMachine {
   acquire: AcquireMachine;
   /** `sandbox({ env })`: non-secret variables for app-server and for the model's commands (`shell_environment_policy.set`). */
   env?: Readonly<Record<string, string>>;
+  /** Variables for app-server alone, never its commands: what the code-mode host's wrapper is told (host-jail.ts). */
+  appServerEnv?: Readonly<Record<string, string>>;
   /** `sandbox({ network })`: the gateway handler refuses what would reach past it through the provider. Default `allow-all`. */
   network?: 'allow-all' | 'deny-all' | { readonly allow: readonly string[] };
   /** `sandbox({ commandTimeoutMs })`: a built-in command's longest run, within the time left in the invocation. */
@@ -265,6 +267,29 @@ export const KEY_ENV = 'HARNESS_CODEX_GATEWAY_KEY';
 export const LAGGING_NOTE = "[harness] The previous tool call was not run: the session's log had not caught up with it yet. Nothing happened; make the same call again.";
 /** A dynamic tool's result when its call was declined for the same reason. */
 export const LAGGING_RESULT = "Not run: the session's log had not caught up with this call yet. Nothing happened; make the same call again.";
+/** How many of a code-mode script's replay-safe calls run at once. One at a time, a script's 300 workspace reads took
+ *  minutes (each about 0.45 s), and the model ended the script before they were done. */
+export const NESTED_SLOTS = 8;
+
+/** At most `size` tasks at once; the rest wait, in the order they came. */
+export class Slots {
+  private running = 0;
+  private readonly waiting: (() => void)[] = [];
+  constructor(private readonly size: number) {}
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.running < this.size) this.running += 1;
+    // A slot handed on by a task that ended (the count stays).
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.running -= 1;
+    }
+  }
+}
+
 /** A command still running this close to the invocation's end is stopped, with a definite outcome (the kernel's 15 s margin, and time to record it). */
 const COMMAND_MARGIN_MS = 25_000;
 /** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
@@ -371,6 +396,8 @@ function turnIndex(state: SessionState): number {
 interface Invocation {
   /** One app tool at a time, across re-attaches too. */
   fg: Mutex;
+  /** A code-mode script's replay-safe calls: NESTED_SLOTS at a time, beside the one app tool (`fg`), across re-attaches too. */
+  nested: Slots;
   /** The app's tool calls still running (in the Function): a re-attach waits for them. */
   inflight: Set<Promise<unknown>>;
   /** The sandbox's notes went to the model in a turn of this invocation (they are not sent again). */
@@ -455,7 +482,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       if (!spec) throw sandboxRequired('this harness was given no sandbox machine.');
       const deadline = await invocationDeadline(ctx);
-      const invocation: Invocation = { fg: new Mutex(), inflight: new Set(), notesShown: false, notesAcknowledged: false };
+      const invocation: Invocation = { fg: new Mutex(), nested: new Slots(NESTED_SLOTS), inflight: new Set(), notesShown: false, notesAcknowledged: false };
       // A link to the VM lost mid-drive: the drive is rebuilt from the log on a re-attached machine, in this invocation.
       for (let relinks = 0; ; relinks++) {
         const held: { lost?: boolean } = {};
@@ -564,6 +591,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       signal: ctx.signal,
       env: {
         ...(spec.env ?? {}),
+        ...(spec.appServerEnv ?? {}),
         HOME: home,
         CODEX_HOME: dirs['codex-home'],
         TMPDIR: dirs.tmp,
@@ -766,7 +794,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The host's gate first, inside the bridge: after the call's line is in the log (the barrier) and before its intent, so
       // a refused or parked call leaves no intent, and a parked one's line is there for the resume to settle it.
       // A code-mode script's calls (Codex's own `exec-<uuid>` ids) answer the script, not the model: outside the turn's split.
-      const bridge = toolBridge(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
+      // `fanBridge`: the same tools unserialized, for a script's replay-safe calls, which `invocation.nested` bounds (each its
+      // own effect under its own key, which the kernel runs beside others; one cut short by a stop runs again on resume).
+      // A call's images and value are taken from either (code-mode.ts `take`).
+      const { serial: bridge, fan: fanBridge } = toolBridges(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
       /** What the model must hear about this attach (a lost Drive), once per invocation, with its first message; acknowledged after that turn. */
       let notes = machine.notes.length && !invocation.notesShown ? machine.notes.map((n) => `[Sandbox] ${n}`).join('\n') : undefined;
       if (resume) {
@@ -874,7 +905,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
       const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
-        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,
@@ -1133,7 +1164,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             const text = takeSaid(active);
             journal.message({ type: 'message', role: 'assistant', text, toolCalls: [{ id: callId, name: String(p.tool) }] });
             // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
-            const run = invocation.fg.run(() => bridge.call(String(p.tool), p.arguments ?? {}, callId));
+            // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
+            const fans = NESTED_CALL.test(callId) && tool?.replay === 'safe';
+            // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
+            // turn's script made a call from that order. Calls arriving together share the commit.
+            const run = fans
+              ? invocation.nested.run(async () => {
+                  await journal.flush();
+                  return fanBridge.call(String(p.tool), p.arguments ?? {}, callId);
+                })
+              : invocation.fg.run(() => bridge.call(String(p.tool), p.arguments ?? {}, callId));
             invocation.inflight.add(run);
             void run.then(
               () => invocation.inflight.delete(run),

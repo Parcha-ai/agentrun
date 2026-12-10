@@ -171,6 +171,6 @@ export function usageOf(run: Pick<Run, "run_id" | "ended_at" | "cost">, model: s
   return {
     run_id: run.run_id, ended_at: run.ended_at, currency: "USD", total: { usd },
     lines: [{ meter: "tokens", model: name, provider, charged_by: null, quantity: tokens.input + tokens.output + tokens.cache_read + tokens.cache_write, unit: "token", basis: "estimate", attempt: 1, billable: true, usd, requests: tokens.requests ?? 1, tokens: { input: tokens.input, output: tokens.output, cache_read: tokens.cache_read, cache_write: tokens.cache_write }, unmetered_requests: 0 }],
-    browser_sessions: [], computer_intervals: [], infra_usd: 0, reason: run.ended_at ? null : "running",
+    browser_sessions: [], browser_sends: { count: 0, refused: 0 }, computer_intervals: [], infra_usd: 0, reason: run.ended_at ? null : "running",
   };
 }

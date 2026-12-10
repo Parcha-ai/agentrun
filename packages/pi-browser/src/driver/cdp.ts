@@ -44,16 +44,20 @@ const COMMAND_MS = 30_000;
 /**
  * One element's box once it is scrolled into view, in CSS pixels from the top page's viewport corner, or how many a
  * selector matches. An element in a same-origin iframe (an id from the snapshot) gets each enclosing frame's
- * content-box offset added, and the viewport is the top page's, as the screenshot's clip is.
+ * content-box offset added, and the viewport is the top page's, as the screenshot's clip is. `page` is the top document's
+ * whole size and its device pixels per CSS pixel, by which a full page over the size budget is captured as tiles (this
+ * driver captures a pageClip beyond the viewport: images.ts captureParams).
  */
 const LOCATE_JS = `function(selector){
   let top = (this && this.ownerDocument ? this.ownerDocument : document).defaultView;
   while (top.frameElement) top = top.parent;
   const viewport = { width: top.innerWidth, height: top.innerHeight };
+  const root = top.document.documentElement, body = top.document.body;
+  const page = { width: Math.max(root ? root.scrollWidth : 0, body ? body.scrollWidth : 0), height: Math.max(root ? root.scrollHeight : 0, body ? body.scrollHeight : 0), scale: top.devicePixelRatio || 1 };
   const found = selector === null ? null : selector === undefined ? this : document.querySelectorAll(selector);
-  if (found === null) return { viewport };
+  if (found === null) return { viewport, page };
   const list = found instanceof NodeList ? [...found] : [found.nodeType === 1 ? found : found.parentElement];
-  if (list.length !== 1 || !list[0]) return { viewport, matches: list.filter(Boolean).length };
+  if (list.length !== 1 || !list[0]) return { viewport, page, matches: list.filter(Boolean).length };
   list[0].scrollIntoView({ block: 'center', inline: 'center' });
   const r = list[0].getBoundingClientRect();
   let x = r.x, y = r.y;
@@ -62,7 +66,7 @@ const LOCATE_JS = `function(selector){
     x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
   }
-  return { viewport, matches: 1, box: { x, y, width: r.width, height: r.height } };
+  return { viewport, page, matches: 1, box: { x, y, width: r.width, height: r.height } };
 }`;
 
 type Tab = { targetId: string; url: string; openerId?: string };
@@ -83,7 +87,7 @@ export type CdpPageDriver = PageDriver & { run(input: Omit<Parameters<PageDriver
 
 /** The raw-CDP page driver: snapshot ids and actions only, as its factory says of itself (`actionsOnly`). */
 export function cdpDriver(): DriverFactory<CdpPageDriver> {
-  const open: DriverFactory<CdpPageDriver> = async (target, signal) => {
+  const open: DriverFactory<CdpPageDriver> = async (target, signal, options) => {
     signal?.throwIfAborted();
     const cdp = await CDP.open(openDial(target), COMMAND_MS);
     let page: Page;
@@ -170,6 +174,17 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
       }
     };
 
+    /** An action that puts the agent's input into the page, told to the host's send watch (DriverOptions.input) for as long
+     *  as it runs. */
+    const asInput = async (act: () => Promise<string>): Promise<string> => {
+      const end = options?.input?.();
+      try {
+        return await act();
+      } finally {
+        end?.();
+      }
+    };
+
     const runOne = async (action: PageAction, signal: AbortSignal | undefined): Promise<string> => {
       const driven = { cdp, page, ax, signal };
       switch (action.op) {
@@ -182,17 +197,17 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
           return `[ok] goto ${action.url} -> ${await ax.change(before, settled.probe)}`;
         }
         case "click":
-          return ax.click(action.id);
+          return asInput(() => ax.click(action.id));
         case "hover":
           return ax.hover(action.id);
         case "fill":
-          return ax.fill(action.id, action.value);
+          return asInput(() => ax.fill(action.id, action.value));
         case "type":
-          return ax.type(action.id, action.text, action.delay);
+          return asInput(() => ax.type(action.id, action.text, action.delay));
         case "press":
-          return ax.press(action.id, action.key);
+          return asInput(() => ax.press(action.id, action.key));
         case "select":
-          return ax.select(action.id, action.values);
+          return asInput(() => ax.select(action.id, action.values));
         case "scroll":
           return scroll(driven, action, action.id ? ax.nodeOf(action.id) : undefined);
         case "wait":
@@ -286,6 +301,7 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
           title: document.title,
           text: document.body ? document.body.innerText : "",
           html: document.documentElement ? document.documentElement.outerHTML : "",
+          contentType: document.contentType,
         })),
 
       // The browser keeps running: custody releases it through the provider.

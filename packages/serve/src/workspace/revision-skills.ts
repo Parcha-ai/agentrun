@@ -1,5 +1,6 @@
 // A revision's skills laid in a run's folder, through the run's Workspace, at each claim, where a run that reads its
-// files finds them. A run whose computer is a desktop or a phone gets that kind's skill beside them (kind-skills.ts).
+// files finds them. A run whose computer is a desktop or a phone gets that kind's skill beside them, and a run the
+// browser is bound to the browser's (kind-skills.ts).
 // This is the one writer of the run's .agents/skills/, and at every claim it makes that folder the claim's skills
 // exactly: a file whose bytes differ is written again, a file or a folder they do not have is removed, and a link or
 // anything else at one of their paths is replaced. The run's computer can write there (its shell writes the folder it
@@ -8,7 +9,7 @@
 // returns, the revision's and the kind's. The run's own read answers a path there from the same texts (readingSkills),
 // since the computer can still rewrite the folder mid-claim.
 import type { SkillTexts } from "../skills.js";
-import { kindSkillOf } from "./kind-skills.js";
+import { BROWSER_SKILL, kindSkillOf } from "./kind-skills.js";
 import { grepTexts } from "./local.js";
 import { foldedBelow, foldedName } from "./folded.js";
 import { AGENTS_DIR, relativeSegments } from "./paths.js";
@@ -31,7 +32,8 @@ const bytesOf = (file: string | Uint8Array): Uint8Array => (typeof file === "str
  *
  *  `computer`: the run's computer kind. A desktop or a phone brings its kind's skill (desktop-computer, phone-computer),
  *  laid as `<name>/SKILL.md` beside the agent's own, unless one of the agent's skills has that name (the agent's stays,
- *  and the kind's is not laid).
+ *  and the kind's is not laid). `browser`: the browser is bound to the run (granted, or its computer), and its skill
+ *  (`browser`) is laid the same way.
  *
  *  A file whose name folds to SKILL.md but is not exactly SKILL.md is skipped (shadowsSkillFile). This includes case
  *  variants, e.g. `cite/skill.md`, and trailing dots, e.g. `cite/SKILL.md.`. The file is never laid or returned.
@@ -46,15 +48,16 @@ const bytesOf = (file: string | Uint8Array): Uint8Array => (typeof file === "str
  *  Returns the run's skill files by path: the revision's, and the kind's `<name>/SKILL.md` where the kind brings one, so
  *  the run's skill list (the prompt's, or a harness's own) names it as it names the revision's. These, never the
  *  folder's files, are what the run's harness, its prompt and its read get at every claim. */
-export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string; readonly modes?: SkillModes; readonly folders?: readonly string[] } = {}): Promise<SkillTexts> {
+export async function layOwnSkills(work: Workspace, skills: SkillTexts, options: { readonly computer?: string; readonly browser?: boolean; readonly modes?: SkillModes; readonly folders?: readonly string[] } = {}): Promise<SkillTexts> {
   const dirs = options.folders ?? [];
   for (const path of [...Object.keys(skills), ...dirs]) {
     if (relativeSegments(path).length === 0) throw new WorkspaceError("ESCAPE", `the skill path ${JSON.stringify(path)} names no file under ${RUN_SKILLS_DIR}/`, { path });
   }
   const files = Object.entries(skills).filter(([path]) => !shadowsSkillFile(path));
-  const kind = kindSkillOf(options.computer);
   const own = new Set(files.map(([path]) => relativeSegments(path)[0]));
-  if (kind !== undefined && !own.has(kind.name)) files.push([`${kind.name}/SKILL.md`, kind.text]);
+  for (const kind of [kindSkillOf(options.computer), options.browser ? BROWSER_SKILL : undefined]) {
+    if (kind !== undefined && !own.has(kind.name)) files.push([`${kind.name}/SKILL.md`, kind.text]);
+  }
   // Each file an own property of a plain object: assigned, a file named __proto__ would set the prototype instead.
   const texts: SkillTexts = Object.fromEntries(files);
   try {

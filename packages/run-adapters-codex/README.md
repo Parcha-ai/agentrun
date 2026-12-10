@@ -57,6 +57,17 @@ const runNode = createHarnessRunner(
   directory of the session's. Codex keeps nothing there, and takes no instructions from an `AGENTS.md` in it
   (`test/developer-messages.test.mjs`). Codex's environment is an allowlist (`PATH`, `LANG`, `TZ`, its own homes and the proxy key); nothing else of the host's
   reaches it, and its process group ends with the session.
+- **The code-mode host, jailed when the script jail is.** A code-mode model's scripts run in Codex's own
+  `codex-code-mode-host`, which Codex looks for first at `codex-resources/codex-code-mode-host` in its package. No
+  setting names another host. `installHostWrapper(codexPath)` (`@parcha/agentrun-harness-codex/host-jail`) writes a
+  wrapper there. The wrapper runs the package's real host (`bin/codex-code-mode-host`) under `agentrun-jail`, with no
+  environment, no_new_privs, Landlock to the host alone, the script seccomp filter with one AF_UNIX socketpair, and
+  `--group-leader-ok --unix-pairs --threads-hard-ok --memory 2 TiB --data 4 GiB --cpu 86400 --threads 8192`. The adapter checks the
+  wrapper against `CODE_MODE_HOST_WRAPPER_SHA256` and the real host against `CODE_MODE_HOST_SHA256`. `codeModeHostJail`
+  defaults to the process's `AGENTRUN_SCRIPT_JAIL` (and `AGENTRUN_SCRIPT_JAIL_PATH`), and the adapter tells the wrapper
+  the setting through `AGENTRUN_CODE_MODE_HOST_JAIL`:
+  - required: a code-mode model's session opens only when the wrapper is in place, the jail is there, and the run user (the adapter's process's uid, which Codex and its host run as) can't change Codex, the wrapper, the real host or the jail: none is its own, none is writable by it, and neither is any folder above them up to `/` (a sticky folder aside). Each is walked link by link (`walkBeyond`), so a link or a folder link anywhere on the way is held to the same rule, and the adapter tells the wrapper the real jail and the real host the walks end at (`AGENTRUN_CODE_MODE_HOST_JAIL`, `AGENTRUN_CODE_MODE_HOST_PATH`), which it execs: a name retargeted after the check is never followed. Under required, Codex is hashed and started by its real path too. Otherwise the run user could swap the wrapper between the adapter's check and Codex's start. Any other case is refused in words before Codex starts. A Codex the run user could change runs no code-mode model: the adapter says so once when it is made, and each code-mode session is refused in words before Codex starts. Its classic models still run, the wrapper (if there) told no jail. The pin check still runs it (`--version`): Codex and all it starts run as the adapter's process's uid, the run user's, so a swapped Codex runs nothing the run user can't already. So a runner whose runs share its own uid runs Codex's classic models with the jail required, and its code-mode models only from a root-owned install (a bake). With Codex out of reach, a classic model's session opens without the wrapper or the jail.
+  - off: the host runs as Codex starts it, and `log` says so once.
 - **A state seed, copied in.** Codex creates and migrates five SQLite databases in an empty `CODEX_HOME` before it answers
   `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them afresh: a seed already in `<root>/<version>`
   is removed first, never taken, since its stamp proves only that someone wrote it; one another make puts there while
@@ -94,8 +105,8 @@ const runNode = createHarnessRunner(
 
 **Tool schemas.** Codex sanitizes the schema its model is given (measured on the pinned binary, recorded in `test/fixtures/schema-column.json`). The adapter refuses, when a session is checked, the shapes Codex drops or retypes (a tuple `items`, `prefixItems`, `patternProperties`, `if`/`then`/`else`, `not`, a non-scalar or untyped non-string `enum`/`const`, a boolean `items`, constraints inside `allOf`), naming the tool, the JSON pointer and the keyword. The keywords Codex only strips (bounds, patterns, formats, titles, defaults, examples) are listed in the tool's description, so the model still reads them; the tool's own server checks its arguments, as on any harness. `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` Codex drops whole, keeping the node's type: they are listed in the description with their value written out, and the adapter checks each call to such a tool against the original schema before it runs, so a call that breaks one is answered with an error and never run. Two shapes Codex would change, it is offered in a form of the same meaning that it carries unchanged: an array with no `items` (which Codex makes an array of strings) is given `items: {}`, and a position with no `type` and none of `anyOf`, `oneOf`, `allOf`, `$ref`, `enum` or `const` (which Codex forwards as `{}`, losing its description, or types from its keywords: `maximum` a number, `format` a string, `properties` an object) is given every JSON type. Only Codex's copy changes; the check and each call use the host's schema. A schema object reused in two places is described at its first path.
 
-The adapter is pinned to Codex 0.164.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
-here (`npm install --save-exact @openai/codex@0.164.0`). `codexAdapter()` checks the binary against the pins when it is
+The adapter is pinned to Codex 0.174.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
+here (`npm install --save-exact @openai/codex@0.174.0`). `codexAdapter()` checks the binary against the pins when it is
 made and throws `CodexNotInstalled` or `CodexPinMismatch` before any run starts. `CODEX_BIN` names another path to the
 same build.
 

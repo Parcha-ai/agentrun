@@ -165,7 +165,7 @@ test("a trigger moved to another agent forgets its conversations in the move's o
   assert.equal((await store.commands("run-1", 0)).length + (await store.commands("run-2", 0)).length, 0, "no message written to either run");
   // A run of the agent it left, started for one of its firings after the move: never the conversation's run.
   await store.runs.create({ id: "run-old", agentId: "agent-1", revisionId: "rev-1" });
-  await store.triggers.settle("trg-1", "k-late", { status: "started", runId: "run-old", from: "due" });
+  await store.triggers.settle("trg-1", "k-late", { status: "started", runId: "run-old" });
   assert.equal(await store.triggers.conversation("trg-1", "C3"), undefined, "a run of another agent is never linked");
 });
 
@@ -186,7 +186,7 @@ test("max_active_runs counts runs, not firings: a conversation's run opened agai
   assert.equal((await store.runs.get("run-1")).state, "running");
   // Another conversation's opener, waiting for room: there is none while run-1 runs.
   await store.triggers.record("trg-1", [due("k-b", "CB")]);
-  await store.triggers.settle("trg-1", "k-b", { waitsOn: "run-1", reason: "waiting", from: "due" });
+  await store.triggers.settle("trg-1", "k-b", { waitsOn: "run-1", reason: "waiting" });
   const free = async () => (await store.triggers.waiting(clock.now)).find((f) => f.key === "k-b")?.free;
   assert.equal(await free(), false, "run-1, opened again, holds the one place");
   assert.deepEqual(await store.triggers.roomTaken("trg-1", clock.now), [{ id: "run-1", keys: ["k-a2"] }], "the run, with the firing that reached it");
@@ -237,7 +237,7 @@ test("a conversation's opener: recorded with its firing only on the row as read,
   // The opener's own start (here through settle, as a host's run found under its key is) sets the run and clears it.
   await store.triggers.record("trg-1", [due("k-c", "C1")]);
   await store.runs.create({ id: "run-c", agentId: "agent-1", revisionId: "rev-1" });
-  await store.triggers.settle("trg-1", "k-c", { status: "started", runId: "run-c", from: "due" });
+  await store.triggers.settle("trg-1", "k-c", { status: "started", runId: "run-c" });
   assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).runId, (await store.triggers.conversation("trg-1", "C1")).opener], ["run-c", null]);
   // Its run failed: the next opener reopens it on the row as read, the run gone from the row until its start.
   await store.triggers.record("trg-1", [due("k-d", "C1")], { conversation: { key: "C1", was: { runId: "run-c", opener: null }, opener: "k-d", at: at + 2 } });
@@ -264,7 +264,7 @@ test("a message firing its launch hook's host took (sent to its run, with a star
   await store.triggers.fire({ triggerId: "trg-1", key: "k-1", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   await store.triggers.record("trg-1", [due("k-2")]);
   const startBy = clock.now + 600_000;
-  const taken = await store.triggers.settle("trg-1", "k-2", { status: "sent", runId: "run-1", keepAttrs: true, startBy, from: "due" }, { reset: true });
+  const taken = await store.triggers.settle("trg-1", "k-2", { status: "sent", runId: "run-1", startBy }, { reset: true });
   assert.deepEqual([taken.firing.status, taken.firing.runId, taken.firing.startBy, taken.firing.attrs], ["sent", "run-1", startBy, { conversation: "C1" }]);
 
   // Past the history, within its start_by: kept with its attrs (its conversation), which the host's delivery reads.
@@ -286,6 +286,72 @@ test("a message firing its launch hook's host took (sent to its run, with a star
   assert.equal(await store.triggers.message(firing, "run-1", steer, bound, sealed), undefined, "a second delivery takes nothing");
   assert.equal(seen.length, 1);
   assert.equal((await store.commands("run-1", 0)).length, 1, "one message");
-  assert.equal(await store.triggers.settle("trg-1", "k-2", { status: "skipped", reason: "waits on a person", from: "sent", startByWas: startBy }), undefined, "a refusal read before the delivery leaves it delivered");
+  assert.equal(await store.triggers.settle("trg-1", "k-2", { status: "skipped", reason: "waits on a person", receipt: { kind: "awaiting_host_delivery", runId: "run-1", startBy } }), undefined, "a refusal read before the delivery leaves it delivered");
   assert.equal((await store.triggers.firing("trg-1", "k-2")).status, "sent");
+});
+
+for (const mode of ["queue", "reopen"]) test(`host delivery checks the deadline in the ${mode} transaction`, async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  const triggerId = "trg-1";
+  const began = clock.now;
+  const startBy = began + 600_000;
+  const seed = { agentId: "agent-1", revisionId: "rev-1" };
+  const command = { kind: "steer", body: { text: "Continue the thread." } };
+  const bound = { max: 5, reason: "full" };
+  await store.runs.create({ id: "other-recipient", ...seed });
+  const cases = [
+    ["the deadline is inclusive", 0],
+    ["a delivery checked in time can commit later", 1, 0],
+    ["a fresh expired delivery writes nothing", 1, undefined, "firing"],
+    ["a delivery checked too late writes nothing", 2, 1, "firing"],
+    ["another recipient's receipt is refused", 0, undefined, "recipient"],
+    ["a moved conversation is refused", 0, undefined, "conversation"],
+  ];
+  if (mode === "reopen") cases.push(["a stale end is refused", 0, undefined, "end"]);
+  for (const [i, [name, later, checked, refusal]] of cases.entries()) await t.test(name, async () => {
+    const key = `delivery-${i}`;
+    const conversation = `thread-${i}`;
+    const runId = `recipient-${i}`;
+    clock.now = began;
+    await store.runs.create({ id: runId, ...seed }, { body: { input: { content: "Open the thread." } }, sealed: new Uint8Array([4]) });
+    if (mode === "reopen") await store.runs.update(await store.claim(runId, "runner", { leaseMs: 30_000 }), { state: "ended", outcome: "completed" });
+    await store.triggers.keepConversation({ triggerId, key: conversation, runId: refusal === "conversation" ? "other-recipient" : runId, at: began });
+    await store.triggers.record(triggerId, [{ key, by: "webhook", nominalAt: began, status: "due", attrs: { conversation }, payload: "{}" }]);
+    await store.triggers.settle(triggerId, key, { status: "sent", runId: refusal === "recipient" ? "other-recipient" : runId, startBy });
+    const before = await store.runs.get(runId);
+    const receipt = await store.triggers.firing(triggerId, key);
+    const conversationBefore = await store.triggers.conversation(triggerId, conversation);
+    const launch = await store.runs.launch(runId);
+    const trigger = await store.triggers.get(triggerId);
+    const firing = { triggerId, key, conversation, ...(checked === undefined ? {} : { admittedAt: startBy + checked }) };
+    let seals = 0;
+    const seal = () => (++seals, new Uint8Array([7]));
+    clock.now = startBy + later;
+    const write = () => mode === "queue"
+      ? store.triggers.message(firing, runId, command, bound, seal)
+      : store.runs.reopen(runId, command, { firing, launchSealed: seal, endedAt: before.endedAt + (refusal === "end" ? 1 : 0) });
+    if (refusal) {
+      if (refusal === "conversation") await assert.rejects(write, stored.ConversationMoved);
+      else if (refusal === "end") await assert.rejects(write, stored.RunFinal);
+      else if (mode === "reopen") await assert.rejects(write, stored.FiringMoved);
+      else assert.equal(await write(), undefined, "the delivery left no command");
+      assert.deepEqual(await store.runs.get(runId), before);
+      assert.deepEqual(await store.runs.launch(runId), launch);
+      assert.deepEqual(await store.triggers.firing(triggerId, key), receipt);
+      assert.deepEqual(await store.triggers.conversation(triggerId, conversation), conversationBefore);
+      assert.deepEqual(await store.triggers.get(triggerId), trigger);
+      assert.deepEqual(await store.commands(runId, 0), []);
+      return;
+    }
+    assert.ok(await write());
+    assert.deepEqual((await store.triggers.firing(triggerId, key)).state, { kind: "delivered", runId });
+    if (mode === "reopen") {
+      assert.equal((await store.runs.get(runId)).state, "running");
+      await assert.rejects(write, stored.RunFinal);
+    } else assert.equal(await write(), undefined, "the second delivery writes nothing");
+    assert.equal(seals, 1);
+    assert.equal((await store.commands(runId, 0)).length, 1);
+    assert.deepEqual((await store.runs.launch(runId)).sealed, new Uint8Array([7]));
+  });
 });

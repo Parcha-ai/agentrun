@@ -20,7 +20,7 @@ export class FakeProviderError extends Error {
 }
 
 export type LedgerRow = { n: number; op: string; [field: string]: unknown };
-export type FixturePage = { url: string; title: string; text: string; html: string };
+export type FixturePage = { url: string; title: string; text: string; html: string; contentType?: string };
 export const fixturePage = (url: string, text: string, title = "Fixture"): FixturePage => ({ url, title, text, html: `<main><p>${text}</p></main>` });
 
 export type BrokerConnection = { name: string; startUrl: string | null; fields: Array<{ name: string; type: "text" | "email" | "password" | "totp" }>; allowedOrigins: string[]; enrollment: boolean };
@@ -46,7 +46,7 @@ export type FakeBackendOptions = {
 };
 
 export type FakeBox = { x: number; y: number; width: number; height: number };
-export type FakeScreenshotOptions = { fullPage?: boolean; type?: "png" | "jpeg"; quality?: number; scale?: number; clip?: FakeBox };
+export type FakeScreenshotOptions = { fullPage?: boolean; type?: "png" | "jpeg"; quality?: number; scale?: number; clip?: FakeBox; pageClip?: FakeBox };
 
 /** A PNG or JPEG whose header declares `width` x `height`: enough for a reader that decodes the header, not a picture. */
 export function fakeImage(type: "png" | "jpeg", width: number, height: number): Buffer {
@@ -393,28 +393,31 @@ export class FakeDriverFace {
     return this.session(id).url;
   }
 
-  /** Header-only image of the viewport (or full page) times the device scale and the asked scale, rounded as Chrome
-   *  rounds; each capture is a dispatched row. */
+  /** Header-only image of the viewport (or full page, or a clip or page clip) times the device scale and the asked scale,
+   *  rounded as Chrome rounds; each capture is a dispatched row. */
   async screenshot(id: string, options: FakeScreenshotOptions = {}): Promise<{ data: string; mimeType: string; width: number; height: number }> {
     await this.call(id, "screenshot", "screenshot", { options });
     const { viewport = { width: 1288, height: 711 }, fullPageHeight = 8319, deviceScale = 1 } = this.b.opts;
     const factor = deviceScale * (options.scale ?? 1);
-    const width = Math.round((options.clip ? options.clip.width : viewport.width) * factor);
-    const height = Math.round((options.clip ? options.clip.height : options.fullPage ? fullPageHeight : viewport.height) * factor);
+    const region = options.pageClip ?? options.clip;
+    const width = Math.round((region ? region.width : viewport.width) * factor);
+    const height = Math.round((region ? region.height : options.fullPage ? fullPageHeight : viewport.height) * factor);
     const type = options.type ?? "jpeg";
     await this.b.after("driver.screenshot");
     return { data: fakeImage(type, width, height).toString("base64"), mimeType: `image/${type}`, width, height };
   }
 
   /** No `dispatched` row: where an element is is not a read of the page. */
-  async locate(id: string, target?: { id?: string; selector?: string }): Promise<{ viewport: { width: number; height: number }; matches?: number; box?: FakeBox | null }> {
+  async locate(id: string, target?: { id?: string; selector?: string }): Promise<{ viewport: { width: number; height: number }; page: { width: number; height: number; scale: number }; matches?: number; box?: FakeBox | null }> {
     await this.b.before("driver.locate");
     this.session(id);
     const viewport = this.b.opts.viewport ?? { width: 1288, height: 711 };
-    if (!target) return { viewport };
+    // The whole page: the viewport's width, fullPageHeight high, at the device scale.
+    const page = { width: viewport.width, height: this.b.opts.fullPageHeight ?? 8319, scale: this.b.opts.deviceScale ?? 1 };
+    if (!target) return { viewport, page };
     const found = this.b.opts.elements?.[target.id ?? target.selector ?? ""];
     const boxes = found === undefined ? [] : Array.isArray(found) ? found : [found];
-    return { viewport, matches: boxes.length, box: boxes.length === 1 ? boxes[0] : null };
+    return { viewport, page, matches: boxes.length, box: boxes.length === 1 ? boxes[0] : null };
   }
 
   async page(id: string): Promise<FixturePage> {

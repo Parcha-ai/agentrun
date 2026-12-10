@@ -21,7 +21,7 @@ const newRequest = (context = {}) => ({ requestId: `orgo-provider-${++requests}`
 const orgo = await import("../dist/orgo.js");
 const { create, OrgoProvider } = orgo;
 const { ORGO } = await import("../dist/descriptors/orgo.js");
-const { orgoName } = await import("../dist/orgo-names.js");
+const { claimProblem, orgoName } = await import("../dist/orgo-names.js");
 
 const RUN = "run-7f3a";
 const SPEC = { image: "linux", lifetimeMs: 30 * 60_000, network: "none", labels: { "agentrun.run": RUN, "agentrun.epoch": "3", team: "a" } };
@@ -56,6 +56,18 @@ function seeded({ api, channel }, { labels = SPEC.labels, status = "running", de
 	box.init = { deadline, user: "2510:2510", uid: 2510, gid: 2510, display: ":99", max, ownNetwork: true };
 	return { record, box, ref: { id: record.id, name: record.name } };
 }
+
+test("Orgo preserves the epoch fence when a claim or the owner's labels lack the run start", () => {
+	const start = Date.UTC(2026, 11, 7);
+	for (const [heldStart, nextStart] of [[undefined, start], [start, undefined]]) {
+		const labels = { "agentrun.run": RUN, "agentrun.epoch": "3", ...(heldStart === undefined ? {} : { "agentrun.run.start": String(heldStart) }) };
+		const entry = { labels };
+		assert.match(claimProblem("computer", "owner", entry, { run: RUN, epoch: 2, start: nextStart }) ?? "", /fenced:.*epoch 3/);
+		assert.equal(claimProblem("computer", "owner", entry, { run: RUN, epoch: 4, start: nextStart }), undefined);
+	}
+	const labels = { "agentrun.run": RUN, "agentrun.epoch": "3", "agentrun.run.start": String(start) };
+	assert.equal(claimProblem("computer", "owner", { labels }, { run: RUN, epoch: 2, start: start + 1 }), undefined);
+});
 
 test("Orgo: the provider takes its key and workspace as options, reads no environment, and says what is missing without the key", async () => {
 	const api = fakeOrgoApi();

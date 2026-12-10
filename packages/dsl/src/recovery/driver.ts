@@ -276,6 +276,8 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
   /** The effects this process admitted, landed or still queued on the commit chain: an item's record lists each one it
    *  owns, even one whose admission has not landed when the record is built. */
   const queued = new Set<string>();
+  /** The reads whose admission the driver is taking back or took back (`retract` in wrapEffect), by effect id. */
+  const retracting = new Map<string, Promise<void>>();
   const deltas = new WeakMap<object, StateDelta>();
   const digests = new WeakMap<object, string>();
   const digestOf = (state: object): string => { let digest = digests.get(state); if (digest === undefined) { digest = hash(state); digests.set(state, digest); } return digest; };
@@ -819,6 +821,8 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
       const at = placed(executionPath, doc);
       const { item } = collectingItem(at, doc);
       if (frame.failures?.[item]) throw pathFault(at, "An item ends on its failure once");
+      // A read the item admitted and cut is retracted, not uncertain: wait for those retractions to land first.
+      await Promise.allSettled([...retracting.values()]);
       // An effect the item admitted and never completed may have happened: that is uncertainty, reconciled before the
       // run goes on, and never an item failure. A call that threw is one: the driver never certifies a thrown dispatch.
       const uncertain = journal.effects().find((effect) => effect.status === "unknown" && isWithin(frozenEffectPath(effect.id)?.path ?? "", item));
@@ -1124,6 +1128,25 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
       return snapshot.pin.input !== null;
     },
     wrapEffect(run: (params: RecoveryEffectParams) => Promise<unknown>): NonNullable<WorkflowDeps["runEffect"]> {
+      /** Take back a read's admission (`journal.retract`), with the outside calls it kept as the note's evidence, once per
+       *  admission. It decides at its turn on the commit chain: an effect already gone, or completed (its receipt landed
+       *  first, as when a deadline fires while the receipt is written), is left as it is. Its attempt clock goes in the
+       *  same commit, so the read that runs again is a new attempt with a deadline of its own, and no process can end
+       *  between the two. */
+      const retract = (id: string, label: string, why: string): Promise<void> => {
+        const started = retracting.get(id);
+        if (started) return started;
+        const done = persist(async () => {
+          const known = journal.effect(id);
+          if (!known || known.status === "completed") return;
+          queued.delete(id);
+          delete snapshot.clocks[`attempt:${id}`];
+          const write = writeOf();
+          await journal.retract!(id, { id, label, why, ...(known.calls?.length ? { calls: known.calls } : {}) }, write.state, write.parts);
+        });
+        retracting.set(id, done);
+        return done;
+      };
       return async params => {
         await seam();
         const { tag, doc } = active();
@@ -1134,7 +1157,16 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
         const id = frozenEffectId(tag, at, ordinal);
         const argsHash = hash({ input: params.input, node: params.node, idempotencyKey: params.idempotencyKey });
         const existing = journal.effect(id);
-        if (existing) {
+        // Only a call the host declared a read is ever retracted, and only by a journal that can.
+        const retractable = params.readOnly === true && journal.retract !== undefined;
+        // A read changed nothing outside the run: an earlier process that ended mid-read leaves nothing to reconcile, so
+        // its admission is taken back and the read runs again. A write is refused until the host reconciles it.
+        if (retractable && existing && existing.argsHash === argsHash && existing.status !== "completed") {
+          await retract(id, String(params.node.label), "resumed: the previous process ended mid-read");
+          // The read is admitted again below, under the same id: that admission is retracted on its own if it is cut.
+          retracting.delete(id);
+        }
+        else if (existing) {
           if (existing.argsHash !== argsHash) throw failure("FROZEN_INPUT_CHANGED", "Recovered effect arguments changed");
           if (existing.status !== "completed") throw failure("FROZEN_EFFECT_UNKNOWN", `Reconcile ${id} before resuming; it will not be repeated`);
           const receipt = existing.result as { value: unknown; files: Record<string, string> };
@@ -1145,6 +1177,10 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
           return receipt.value;
         }
         if (params.produces.some(reserved)) throw failure("RUN_CONTROL_UNSUPPORTED", "Effect declares a host-owned output path");
+        // A read whose admission was taken back is a new attempt with a deadline of its own, whatever clock a commit after
+        // the retraction carried back (a sibling's completion can write state read before it): no admission, and a note of
+        // its retraction, is a clock left from the attempt that is over.
+        if (retractable && !journal.effect(id) && journal.notes().some((note) => note.kind === "effect_retracted" && (note.detail as { id?: unknown } | null)?.id === id)) delete snapshot.clocks[`attempt:${id}`];
         // The effect's own clock: the node's deadline, and the poll window when it is a poll.
         const deadline = Math.min(snapshot.clocks[`poll:${key}`] ?? Infinity,
           clock(`attempt:${id}`, params.node.deadline_s * 1000));
@@ -1157,11 +1193,13 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
         // never left without its dispatch.
         inFlight += 1;
         let deadlineTimer: LongTimer | undefined;
+        let admittedHere = false;
         try {
           // The driver's state and the admission are one transaction.
           const admission = writeOf(id);
           const admitted = await persist(() => journal.admit(id, String(params.node.label), argsHash, admission.state, driver, external, params.input ?? null, admission.parts, admission.owner));
           if (admitted !== "new") throw failure("FROZEN_EFFECT_UNKNOWN", `Reconcile ${id} before dispatch`);
+          admittedHere = true;
           // The admission durable before the dispatch, where the host's store needs a barrier for it (afterAdmit).
           if (options.afterAdmit) await persist(options.afterAdmit);
           // What landed while the admission was being committed still counts: after a cancel, the caller's own
@@ -1179,17 +1217,24 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
           // `runEffect` that ignores its signal and stays pending would otherwise leave this process alive until the
           // deadline — hours or days out — because the `finally` runs only when the dispatch settles.
           signal.addEventListener("abort", () => deadlineTimer?.clear(), { once: true });
+          // A read is retracted the moment it is cut, not when its adapter settles: the interpreter abandons it at once, and
+          // a collecting map's failItem waits for this retraction (never one that hangs on an adapter that ignores its
+          // signal). Not once the driver has stopped or failed; the next process retracts it on resume.
+          if (retractable) signal.addEventListener("abort", () => { if (!fatal) retract(id, String(params.node.label), "abandoned").catch(() => undefined); }, { once: true });
           // A thrown/aborted call remains UNKNOWN, including transient failures: no blind retry. Each outside call the effect
           // makes is kept on its record as it ends, on the driver's commit chain, so a process killed mid-effect keeps the
           // calls it made and a commit that fails is the run's failure, which aborts the effect at once.
           const calls: unknown[] = [];
-          const keep = (record: unknown) => { calls.push(record); const held = [...calls]; persist(() => journal.called(id, held)).catch(() => undefined); };
+          // A read whose retraction started has no admission to record on: what it reports after (a stopped call, from its
+          // abort handler) stays with the dispatch, and the retraction's note holds what was kept before.
+          const keep = (record: unknown) => { calls.push(record); if (retracting.has(id)) return; const held = [...calls]; persist(() => journal.called(id, held)).catch(() => undefined); };
           let value: unknown;
           try { value = await run({ ...params, signal, call: keep, effect: { id, argsHash } }); }
           catch (error) {
             // The host's one signal that it cannot know the outcome: what it observed is kept for the operator, without
             // certifying completion. Any other throw leaves the effect unknown too, with nothing observed.
-            if (error instanceof RecoveryError && error.code === "FROZEN_EFFECT_UNKNOWN") {
+            // A read's is not kept: it is retracted below, and there is nothing to reconcile.
+            if (!retractable && error instanceof RecoveryError && error.code === "FROZEN_EFFECT_UNKNOWN") {
               if (calls.length) await flush();
               if (error.cause !== undefined) { (snapshot.unknownResponses ??= {})[id] = error.cause; await save(); await flush(); }
               throw failure("FROZEN_EFFECT_UNKNOWN", `Reconcile ${id}: the host reported an unknown outcome`);
@@ -1207,6 +1252,13 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
           const completion = writeOf();
           await persist(() => journal.complete(id, { value, files, ...(intent ? { intent } : { args: params.input ?? null }) }, completion.state, completion.parts));
           return value;
+        } catch (error) {
+          // A read that threw or was cut changed nothing outside the run, so its admission is taken back rather than left
+          // unknown, and a resume runs it again. Not once the driver has stopped or failed: nothing commits after that, and
+          // the next process retracts it on resume. A retraction that fails is the run's failure, and the read stays unknown.
+          if (admittedHere && retractable && !fatal) await retract(id, String(params.node.label), "abandoned").catch(() => undefined);
+          // A read whose retraction started is never completed, whatever its adapter answers after: its admission is gone.
+          throw error;
         } finally { deadlineTimer?.clear(); settled(); }
       };
     },

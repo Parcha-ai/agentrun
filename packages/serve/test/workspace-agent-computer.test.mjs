@@ -14,7 +14,7 @@ import { after, test } from "node:test";
 import { ownerLabels, readBackOf } from "@parcha/agentrun-computer";
 import { computerIssues } from "../dist/computer-setting.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { holdAgentComputer } from "../dist/workspace/agent-computer.js";
+import { deleteUnderHold, holdAgentComputer } from "../dist/workspace/agent-computer.js";
 import { agentComputerOf, agentComputerView, computerForClaim, localWorkspace, ownerGoneOf, reconcileAgentComputer, serverIdOf, sweepServerComputers } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -33,6 +33,10 @@ function scratch() {
 }
 
 const PERSISTENT = { kind: "desktop", provider: "orgo", persistent: true };
+/** Each run's row's start (runs.started_at), whose run a claim's computer is with the server's id. */
+const STARTED = 1_764_547_200_000;
+/** The label a run's computer, and the agent's own while a run holds it, carries that run's start in. */
+const START = "agentrun.run.start";
 const KEYS = { ORGO_API_KEY: "fake-test-key", ORGO_WORKSPACE_ID: "ws-fake" };
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
 
@@ -56,9 +60,13 @@ function memoryStore(setting = PERSISTENT) {
     settings: {
       get: async (key) => rows.get(key),
       put: async (key, value) => void rows.set(key, structuredClone(value)),
-      async moveAgentComputerRecord(agent, expected, value) {
+      agentComputerRecordText: async (agent) => JSON.stringify(rows.get(`agent_computer:${agent}`)),
+      async moveAgentComputerRecord(agent, expected, change) {
         if (JSON.stringify(rows.get(`agent_computer_hold:${agent}`)) !== expected) return false;
-        await this.put(`agent_computer:${agent}`, value);
+        const key = `agent_computer:${agent}`;
+        if (change.kind !== "publish" && JSON.stringify(rows.get(key)) !== change.expected) return false;
+        if (change.kind === "remove") return rows.delete(key);
+        await this.put(key, change.value);
         return true;
       },
       putIfAbsent: async (key, value) => (rows.has(key) ? rows.get(key) : (rows.set(key, structuredClone(value)), value)),
@@ -103,7 +111,11 @@ function keeperProvider(root, computers, calls) {
       if (!one) return { ok: false, error: { code: "not_found", message: `no computer ${id}` } };
       one.state = "running";
       delete one.detachedAt;
-      if (claim) Object.assign(one.labels, { "agentrun.run": claim.run, "agentrun.epoch": String(claim.epoch) });
+      // Taken under the claim, as Orgo's: its run, its epoch and its run's start (none where the claim names none).
+      if (claim) {
+        delete one.labels["agentrun.run.start"];
+        Object.assign(one.labels, { "agentrun.run": claim.run, "agentrun.epoch": String(claim.epoch), ...(claim.start === undefined ? {} : { "agentrun.run.start": String(claim.start) }) });
+      }
       return { ok: true, value: { id, name: one.name, spec: { image: "linux", user: "2510:2510", network: "none" } } };
     },
     async connect({ id }) {
@@ -113,8 +125,8 @@ function keeperProvider(root, computers, calls) {
     async release(ref, how, { claim } = {}) {
       calls.push(["release", ref.id, how, ...(claim ? [claim] : [])]);
       const one = computers.get(ref.id);
-      // A delete under a claim, as Orgo's: only while the computer carries exactly that claim's run and epoch.
-      if (how === "delete" && claim && one && (one.labels["agentrun.run"] !== claim.run || one.labels["agentrun.epoch"] !== String(claim.epoch))) {
+      // A delete under a claim, as Orgo's: only while the computer carries exactly that claim's run, epoch and start.
+      if (how === "delete" && claim && one && (one.labels["agentrun.run"] !== claim.run || one.labels["agentrun.epoch"] !== String(claim.epoch) || one.labels["agentrun.run.start"] !== (claim.start === undefined ? undefined : String(claim.start)))) {
         return { ok: false, error: { code: "refused", message: `fenced: ${one.name} carries run "${one.labels["agentrun.run"]}" at epoch ${one.labels["agentrun.epoch"]}, not this claim's` } };
       }
       if (how === "delete") {
@@ -140,8 +152,10 @@ async function setup(setting = PERSISTENT, keys = KEYS, store = memoryStore(sett
   const notes = [];
   const provider = keeperProvider(root, computers, calls);
   const providers = { orgo: () => provider };
-  const claim = (runId, epoch = 1, extra = {}) =>
-    computerForClaim({ runId, epoch, agentId: "agent-1", computer: setting }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch }, onComputerNote: (words) => notes.push(words), ...extra });
+  // Whose each run is (computer-for-claim.ts ClaimIdentity): this server's id, and the run row's start.
+  const whose = { server: await serverIdOf(store), startedAt: STARTED };
+  const claim = (runId, epoch = 1, extra = {}, launch = {}) =>
+    computerForClaim({ runId, epoch, ...whose, agentId: "agent-1", computer: setting, ...launch }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch }, onComputerNote: (words) => notes.push(words), ...extra });
   return { store, computers, calls, notes, provider, claim };
 }
 
@@ -153,7 +167,7 @@ test("a persistent setting's first run makes the agent's computer under its owne
   const server = await serverIdOf(store);
   assert.deepEqual(spec.owner, { agent: "agent-1", server });
   assert.equal(spec.lifetimeMs, undefined, "an agent's computer has no run deadline");
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1" });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.run.server": server, [START]: String(STARTED) });
   assert.match(notes[0], /^Made this agent's own computer computer-c-1/);
   assert.deepEqual(agentComputerView(await agentComputerOf(store, "agent-1")), { provider: "orgo", image: "linux", id: "c-1", name: "computer-c-1", state: "held", run_id: "run-1", since: agentComputerView(await agentComputerOf(store, "agent-1")).since });
   await first.release();
@@ -168,11 +182,67 @@ test("the agent's next run attaches the same computer under its claim, and says 
   await (await claim("run-1")).release();
   const second = await claim("run-2");
   assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "one computer, made once");
-  assert.deepEqual(calls.find(([verb]) => verb === "attach"), ["attach", "c-1", { run: "run-2", epoch: 1 }]);
+  assert.deepEqual(calls.find(([verb]) => verb === "attach"), ["attach", "c-1", { run: "run-2", epoch: 1, start: STARTED }]);
   assert.equal(notes[1], "Attached this agent's computer computer-c-1, kept from its last run.");
   const record = await agentComputerOf(store, "agent-1");
   assert.deepEqual([record.id, record.state, record.run], ["c-1", "held", "run-2"]);
   await second.release();
+});
+
+test("a vendor whose list ignores the owner filter: the agent's claim never attaches another agent's computer, nor another server's agent's of the same id, and makes its own", async () => {
+  const { store, computers, calls, claim, provider } = await setup();
+  const server = await serverIdOf(store);
+  const other = "ba9876543210";
+  computers.set("c-a", { id: "c-a", name: "computer-c-a", labels: { ...ownerLabels({ agent: "agent-0", server }) }, state: "stopped", owned: true });
+  computers.set("c-b", { id: "c-b", name: "computer-c-b", labels: { ...ownerLabels({ agent: "agent-1", server: other }) }, state: "stopped", owned: true });
+  computers.set("c-x", { id: "c-x", name: "computer-c-x", labels: { "agentrun.run": "run-0", "agentrun.epoch": "1", "agentrun.run.server": server }, state: "running" });
+  const ignoring = { ...provider, list: async () => provider.list({}) };
+  const first = await claim("run-1", 1, { providers: { orgo: () => ignoring } });
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach"), [], "no other owner's computer is attached");
+  assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "the agent's own is made");
+  const record = await agentComputerOf(store, "agent-1");
+  assert.ok(!["c-a", "c-b", "c-x"].includes(record.id), `the record names the one made: ${record.id}`);
+  await first.release();
+  assert.deepEqual(["c-a", "c-b", "c-x"].map((id) => computers.get(id)?.state), ["stopped", "stopped", "running"], "the others are left as they were");
+  // Its next run attaches its own, through the same list.
+  const second = await claim("run-2", 1, { providers: { orgo: () => ignoring } });
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach").map(([, id]) => id), [record.id]);
+  await second.release();
+});
+
+test("a run made again under a freed id: the old run's hold of the agent's computer at a later epoch (10) never fences the new run's claims, which take that computer under their own start", async () => {
+  const { computers, calls, claim } = await setup();
+  // The old run-1 held the agent's computer at its tenth claim, and its row was removed with the computer still on it.
+  await claim("run-1", 10);
+  const held = { ...computers.get("c-1").labels };
+  // Run-1 made again, a minute later: its first claim to reach a computer is its second (its first lost before it).
+  const later = { startedAt: STARTED + 60_000 };
+  const second = await claim("run-1", 2, {}, later);
+  assert.deepEqual([held["agentrun.epoch"], held[START]], ["10", String(STARTED)], "the old run held it at epoch 10, under its start");
+  assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "the agent's one computer, never made again");
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach").at(-1), ["attach", "c-1", { run: "run-1", epoch: 2, start: later.startedAt }], "attached under the new run's claim and start");
+  assert.equal(computers.get("c-1").labels[START], String(later.startedAt), "it carries the new run's start now");
+  await second.release();
+  // The new run's next claim takes it again from its own epoch 2.
+  const third = await claim("run-1", 3, {}, later);
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach").at(-1), ["attach", "c-1", { run: "run-1", epoch: 3, start: later.startedAt }]);
+  await third.release();
+});
+
+test("a hold keeps its epoch fence when a runner or the stored row lacks the run start", async () => {
+  for (const [heldStart, nextStart] of [[undefined, STARTED], [STARTED, undefined]]) {
+    const store = memoryStore();
+    const key = "agent_computer_hold:agent-1";
+    const live = async () => true;
+    const held = await holdAgentComputer(store, "agent-1", "run-1", live, { epoch: 3, started: heldStart });
+    const row = store.rows.get(key);
+    await assert.rejects(holdAgentComputer(store, "agent-1", "run-1", live, { epoch: 2, started: nextStart }), /epoch 3/);
+    assert.deepEqual(store.rows.get(key), row, "the hold remains with its current claim");
+    const next = await holdAgentComputer(store, "agent-1", "run-1", live, { epoch: 4, started: nextStart });
+    await held.letGo();
+    assert.equal(store.rows.get(key).epoch, 4, "a later claim can still resume the run");
+    await next.letGo();
+  }
 });
 
 test("the agent's own computer is not kept by a run's park (computer-kept.ts): its park detaches it as the run's end does, with no kept row", async () => {
@@ -397,7 +467,8 @@ async function publishFixture(t) {
   const reader = await raw(file);
   t.after(() => reader.close());
   const read = (key = RECORD_KEY) => reader.get("SELECT value, updated_at FROM settings WHERE key = ?", key);
-  return { ...await setup(PERSISTENT, KEYS, store), other, clock, read };
+  const replaceRecordText = (value) => reader.run("UPDATE settings SET value = ? WHERE key = ?", value, RECORD_KEY);
+  return { ...await setup(PERSISTENT, KEYS, store), other, clock, read, replaceRecordText };
 }
 
 function gate() {
@@ -428,7 +499,7 @@ for (const [name, attach, epoch, publish] of [
   const pending = gate();
   const move = store.settings.moveAgentComputerRecord;
   t.mock.method(store.settings, "moveAgentComputerRecord", async (...args) => {
-    if (args[0] === "agent-1" && args[2].state === "held") await pending.pause();
+    if (args[0] === "agent-1" && args[2].kind === "publish" && args[2].value.state === "held") await pending.pause();
     return move(...args);
   });
   const attempt = claim("run-1").then((answer) => ({ answer }), (error) => ({ error }));
@@ -499,7 +570,7 @@ test("a claim that loses its hold to a resume while it makes the computer delete
       return create(spec);
     };
     await assert.rejects(claim("run-1", 1), (error) => /fenced: .* taken over by a later claim while run run-1's claim at epoch 1 made it; .*computer-c-3, which this claim made, was deleted/.test(error.message));
-    assert.deepEqual(calls.filter(([verb, , how]) => verb === "release" && how === "delete").map(([, id, , claimed]) => [id, claimed]), [["c-3", { run: "run-1", epoch: 1 }]], "exactly the desktop it made, under its claim");
+    assert.deepEqual(calls.filter(([verb, , how]) => verb === "release" && how === "delete").map(([, id, , claimed]) => [id, claimed]), [["c-3", { run: "run-1", epoch: 1, start: STARTED }]], "exactly the desktop it made, under its claim");
     assert.deepEqual([...computers.keys()], ["c-1"], "the resume's desktop alone is left");
     assert.equal(computers.get("c-1").state, "running");
     const record = await agentComputerOf(store, "agent-1");
@@ -536,7 +607,7 @@ test("a launch whose record cannot be saved lets go of exactly what it acquired:
     return put(key, value);
   };
   await assert.rejects(claim("run-1"), (error) => /the store is down; computer-c-1, which this claim made, was deleted/.test(error.message));
-  assert.deepEqual(calls.filter(([verb]) => verb === "release").map(([, id, how, claimed]) => [id, how, claimed]), [["c-1", "delete", { run: "run-1", epoch: 1 }]]);
+  assert.deepEqual(calls.filter(([verb]) => verb === "release").map(([, id, how, claimed]) => [id, how, claimed]), [["c-1", "delete", { run: "run-1", epoch: 1, start: STARTED }]]);
   assert.equal(computers.size, 0, "no desktop left running");
   assert.equal(await agentComputerOf(store, "agent-1"), undefined);
   assert.equal(store.rows.has("agent_computer_hold:agent-1"), false, "the hold goes");
@@ -631,13 +702,127 @@ test("a record written while a delete was under way (a replacement) is never era
   }
 });
 
+test("failed launch cleanup preserves a successor's record of the same machine", { timeout: 15_000 }, async (t) => {
+  const { other, claim, provider, read } = await publishFixture(t);
+  const paused = gate();
+  t.mock.method(provider, "connect", async () => ({ ok: false, error: { code: "vendor", message: "could not connect" } }));
+  const release = provider.release;
+  t.mock.method(provider, "release", async (...args) => {
+    const result = await release(...args);
+    if (args[1] === "delete") await paused.pause();
+    return result;
+  });
+  const failed = assert.rejects(claim("run-1"), /Orgo could not start a desktop computer/);
+  try {
+    await Promise.race([paused.entered, failed.then(() => { throw new Error("launch cleanup did not wait"); })]);
+    await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    await other.settings.put(RECORD_KEY, nextRecord("c-1"));
+    const record = await read();
+    const hold = await read(HOLD_KEY);
+    paused.resume();
+    await failed;
+    assert.deepEqual(await read(), record, "failed launch cleanup preserves the successor's exact record");
+    assert.deepEqual(await read(HOLD_KEY), hold);
+  } finally {
+    paused.resume();
+    await failed;
+  }
+});
+
+for (const [name, janitor, moved, succeeded] of [
+  ["janitor completion preserves a same-machine record under a different hold", true, true, true],
+  ["janitor completion compares the record from before the provider call", true, false, true],
+  ["reconcile completion cannot remove a record after the hold moves", false, true, true],
+  ["reconcile failure cannot update a record after the hold moves", false, true, false],
+  ["reconcile completion preserves a replacement under its still-current hold", false, false, true],
+  ["reconcile failure preserves a replacement under its still-current hold", false, false, false],
+]) test(name, { timeout: 15_000 }, async (t) => {
+  const { store, other, claim, clock, read } = await publishFixture(t);
+  t.mock.method(Date, "now", () => clock.now);
+  await (await claim("run-1")).release();
+  await store.agents.archive("agent-1", true);
+  const paused = gate();
+  const release = async () => {
+    await paused.pause();
+    return succeeded ? { ok: true, value: undefined } : { ok: false, error: { code: "vendor", message: "provider unavailable" } };
+  };
+  const deletion = janitor
+    ? deleteUnderHold(store, "agent-1", "c-1", async () => true, release)
+    : reconcileAgentComputer(store, "agent-1", async () => ({ release }));
+  try {
+    await Promise.race([paused.entered, deletion.then(() => { throw new Error("provider delete did not wait"); })]);
+    if (moved) {
+      clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
+      await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    }
+    if (janitor || !moved) await other.settings.put(RECORD_KEY, nextRecord("c-1"));
+    const record = await read();
+    const hold = await read(HOLD_KEY);
+    paused.resume();
+    await deletion;
+    assert.deepEqual(await read(), record, "delete bookkeeping leaves the exact record after a crossing");
+    if (moved) assert.deepEqual(await read(HOLD_KEY), hold);
+  } finally {
+    paused.resume();
+    await deletion;
+  }
+});
+
+for (const [name, detach, moved] of [
+  ["reconcile cannot mark deleting after its janitor hold moves", false, true],
+  ["reconcile cannot mark deleting after its releasing hold moves", true, true],
+  ["reconcile cannot mark a byte-changed record deleting under its still-current hold", false, false],
+]) test(name, { timeout: 15_000 }, async (t) => {
+  const { store, other, claim, provider, clock, read, replaceRecordText } = await publishFixture(t);
+  t.mock.method(Date, "now", () => clock.now);
+  const run = await claim("run-1");
+  if (!detach) await run.release();
+  await store.agents.archive("agent-1", true);
+  const paused = gate();
+  const move = store.settings.moveAgentComputerRecord;
+  t.mock.method(store.settings, "moveAgentComputerRecord", async (agent, expected, change) => {
+    if (agent === "agent-1" && change.kind === "replace" && change.value.state === "deleting") await paused.pause();
+    return move(agent, expected, change);
+  });
+  const releases = t.mock.method(provider, "release");
+  const deletion = detach ? run.release() : reconcileAgentComputer(store, "agent-1", async () => provider);
+  try {
+    await Promise.race([paused.entered, deletion.then(() => { throw new Error("deleting mark did not wait"); })]);
+    if (moved) {
+      clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
+      await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    } else {
+      await replaceRecordText((await read()).value.replace('{"v":1,', '{ "v":1.0, '));
+    }
+    const record = await read();
+    paused.resume();
+    await deletion;
+    assert.deepEqual(await read(), record, "reconcile leaves the exact record when its deleting mark loses");
+    assert.equal(releases.mock.calls.filter(({ arguments: [, how] }) => how === "delete").length, 0);
+  } finally {
+    paused.resume();
+    await deletion;
+  }
+});
+
+test("reconcile accepts an exact record with noncanonical JSON", async (t) => {
+  const { store, claim, provider, replaceRecordText, read } = await publishFixture(t);
+  await (await claim("run-1")).release();
+  const { value } = await read();
+  await replaceRecordText(value.replace('{"v":1,', '{ "v":1.0, '));
+  await store.agents.archive("agent-1", true);
+  assert.deepEqual(await reconcileAgentComputer(store, "agent-1", async () => provider), { deleted: "computer-c-1" },
+    "reconcile compares the observed record text rather than encoding a parsed record");
+  assert.equal(await read(), undefined);
+});
+
 test("a persistent run needs its agent: without one it is refused in words, with nothing made", async () => {
   const { store, calls } = await setup();
   const root = scratch();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(KEYS)) await putSealedKey(store, sealKey, name, value);
   await assert.rejects(
-    computerForClaim({ runId: "run-1", epoch: 1, computer: PERSISTENT }, store, { mode: 1, kinds: KINDS, sealKey, providers: { orgo: () => keeperProvider(root, new Map(), calls) }, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
+    computerForClaim({ runId: "run-1", epoch: 1, server: await serverIdOf(store), startedAt: STARTED, computer: PERSISTENT }, store, { mode: 1, kinds: KINDS, sealKey, providers: { orgo: () => keeperProvider(root, new Map(), calls) }, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
     (error) => error.code === "computer_unavailable" && /persistent off/.test(error.message),
   );
   assert.deepEqual(calls, []);
@@ -773,7 +958,7 @@ test("the claim refuses a persistent setting on a configuration that keeps none,
   const root = scratch();
   const store = memoryStore({ kind: "sandbox", provider: "docker", persistent: true });
   await assert.rejects(
-    computerForClaim({ runId: "run-1", epoch: 1, agentId: "agent-1", computer: { kind: "sandbox", provider: "docker", persistent: true } }, store, { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
+    computerForClaim({ runId: "run-1", epoch: 1, server: await serverIdOf(store), startedAt: STARTED, agentId: "agent-1", computer: { kind: "sandbox", provider: "docker", persistent: true } }, store, { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
     (error) => error.code === "computer_unavailable" && /keeps no computer for an agent between runs/.test(error.message),
   );
   assert.deepEqual(calls, []);

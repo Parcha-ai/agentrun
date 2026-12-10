@@ -242,6 +242,7 @@ export type DefinitionInput = {
     fal?: {
       permission?: "allow" | "ask" | "deny";
       models?: Array<string> | Record<string, number>;
+      only_listed?: true;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -653,7 +654,7 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
-  unknown?: "booking_unread";
+  unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
   tokens?: {
@@ -897,6 +898,11 @@ export type Run = {
     provider: string;
     allowance: "none" | "short" | null;
     calls: number;
+  }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
   }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -1146,6 +1152,22 @@ export type RunResult = {
     output_tokens: number | null;
     message: string;
   };
+  artifact?: {
+    main: {
+      kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+      path?: string;
+      content_type?: string;
+      size_bytes?: number;
+      field: string;
+      title?: string;
+    } | null;
+    embeds: Array<string>;
+    problem: {
+      code: "unset" | "outside_workspace" | "input_file" | "missing";
+      field: string;
+      path: string | null;
+    } | null;
+  };
 };
 
 export type CancelResult = {
@@ -1234,6 +1256,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   question_asked_at?: string;
+  expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1568,6 +1591,7 @@ export type Capabilities = {
     meta?: boolean;
     sandbox_only?: boolean;
     runner_only?: boolean;
+    by_default?: boolean;
     available: boolean;
     reason?: string;
     missing?: Array<string>;
@@ -1612,6 +1636,7 @@ export type Capabilities = {
         note?: string;
         route?: "parallel" | "openrouter";
         models?: Array<string>;
+        closed?: boolean;
       }>;
     };
   };
@@ -1667,6 +1692,7 @@ export type Features = {
     steer_workflow_runs: boolean;
     said?: boolean;
     learn?: boolean;
+    expect_mode?: boolean;
   };
   timeline: {
     long_poll: boolean;
@@ -1751,6 +1777,10 @@ export type Features = {
   fetch_budget?: {
     header: "AgentRun-Fetch-Group";
     groups: true;
+  };
+  browser_sends?: {
+    header: "AgentRun-Browser-Sends";
+    note_header: "AgentRun-Browser-Sends-Note";
   };
   api_keys?: {
     routes: boolean;
@@ -6176,6 +6206,26 @@ export type GetRevisionSkillsResponse = {
   skills: Record<string, string>;
 };
 
+/** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+export interface ListRolloutsParams {
+  after?: string;
+  limit?: number;
+  agent?: string;
+  since?: string;
+}
+export type ListRolloutsResponse = {
+  runs: Array<{
+    run_id: string;
+    agent_id: string;
+    harness: string;
+    state: string;
+    started_at: string;
+    ended_at: string | null;
+  }>;
+  cursor: string | null;
+  has_more: boolean;
+};
+
 /** Answer a tool call that waits for the owner's approval (POST /runs/{run_id}/approvals/{approval_id}). */
 export type AnswerApprovalBody = {
   decision: "allow" | "deny";
@@ -6220,6 +6270,8 @@ export interface CreateInlineRunParams {
   "Idempotency-Key"?: string;
   "AgentRun-Replay-Only"?: string;
   "AgentRun-Fetch-Group"?: string;
+  "AgentRun-Browser-Sends"?: string;
+  "AgentRun-Browser-Sends-Note"?: string;
 }
 export type CreateInlineRunResponse = Run;
 
@@ -6619,12 +6671,31 @@ export type ResumeRunResponse = {
   status: RunStatus;
 };
 
+/** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+export interface ListRunRolloutsParams {
+  after?: string;
+  limit?: number;
+}
+export type ListRunRolloutsResponse = {
+  run_id: string;
+  harness: string;
+  rollouts: Array<{
+    entry_id: number;
+    path: string;
+    text: string;
+  }>;
+  cursor: string;
+  has_more: boolean;
+};
+
 /** Start a run (POST /agents/{agent_id}/runs). */
 export type CreateRunBody = RunCreate;
 export interface CreateRunParams {
   "Idempotency-Key"?: string;
   "AgentRun-Replay-Only"?: string;
   "AgentRun-Fetch-Group"?: string;
+  "AgentRun-Browser-Sends"?: string;
+  "AgentRun-Browser-Sends-Note"?: string;
 }
 export type CreateRunResponse = Run;
 
@@ -6666,6 +6737,7 @@ export type GetRunTraceResponse = {
     parent_id: string | null;
     name: string;
     agent_label: string | null;
+    tier?: string;
     started_at: Timestamp;
     ended_at: string | null;
     status: "ok" | "failed" | "refused" | "interrupted" | "waiting" | "running";
@@ -6754,6 +6826,10 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
   }> | null;
+  browser_sends: {
+    count: number;
+    refused: number;
+  } | null;
   computer_intervals: Array<{
     provider: string;
     provider_id: string;
@@ -7317,6 +7393,7 @@ export type GetTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7443,6 +7520,7 @@ export type ImportTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7562,6 +7640,7 @@ export type ListTemplatesResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -9326,12 +9405,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRevisions: {"method":"GET","path":"/agents/{agent_id}/revisions","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setCurrent: {"method":"POST","path":"/agents/{agent_id}/current","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRevisionSkills: {"method":"GET","path":"/agents/{agent_id}/revisions/{revision}/skills","pathParams":["agent_id","revision"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRollouts: {"method":"GET","path":"/rollouts","pathParams":[],"multiSegment":[],"query":["after","limit","agent","since"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9351,7 +9431,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9770,6 +9851,10 @@ export function resources(call: Call) {
       /** Read all skill files saved with one agent revision (GET /agents/{agent_id}/revisions/{revision}/skills). */
       skills: (agentId: string, revision: string, options?: RequestOptions): Promise<GetRevisionSkillsResponse> => call("getRevisionSkills", [agentId, revision], undefined, undefined, options),
     },
+    rollouts: {
+      /** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+      list: (params?: ListRolloutsParams, options?: RequestOptions): Promise<ListRolloutsResponse> => call("listRollouts", [], undefined, params, options),
+    },
     runs: {
       /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
@@ -9813,6 +9898,8 @@ export function resources(call: Call) {
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
+      /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+      rollouts: (runId: string, params?: ListRunRolloutsParams, options?: RequestOptions): Promise<ListRunRolloutsResponse> => call("listRunRollouts", [runId], undefined, params, options),
       /** Start a run (POST /agents/{agent_id}/runs). */
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */

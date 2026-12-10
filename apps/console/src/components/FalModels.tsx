@@ -31,13 +31,13 @@ export function withFalIds(settings: ToolSettings, ids: readonly string[]): Tool
 }
 
 const why = (e: unknown): string => (e instanceof ClientError || e instanceof Error ? e.message : String(e));
-/** The price a gateway model's job is held and booked at, read-only: the operator's, never the agent's. */
+/** The price a gateway model's job is held at where the operator sets one, read-only: never the agent's. */
 const perJob = (usd: number) => `${dollars(usd)} a job`;
 
 /** The Tools step's fal models, for an agent that grants `fal`: the models it may make a job on, and the priced models to
- *  pick more from (GET /v2/settings/fal/models). A pick adds an id alone. Each model's price is the server's: on the model
- *  gateway the operator's price of one job, shown read-only; on a server's own fal key, fal's list price for each job's
- *  input. Nothing here takes a price. `search`: the console's call of the listing. */
+ *  pick more from (GET /v2/settings/fal/models). A pick adds an id alone. Each model's price is the server's: fal's list
+ *  price for each job's input, priced when it runs (on the model gateway, the operator's price of one job where it sets
+ *  one, shown read-only). Nothing here takes a price. `search`: the console's call of the listing. */
 export function FalModels({ settings, onChange, search }: {
   settings: ToolSettings; onChange: (next: ToolSettings) => void; search?: (query: FalModelsQuery, signal?: AbortSignal) => Promise<FalModelsPage>;
 }) {
@@ -68,8 +68,8 @@ export function FalModels({ settings, onChange, search }: {
         if (controller.signal.aborted) return;
         setFound({ page, models: page.models, ...(page.next_cursor ? { next: page.next_cursor } : {}) });
         setRoute(page.route);
-        // A search of the operator's list answers part of it: the prices it names are added to those known.
-        if (page.route === "gateway") setPrices((was) => new Map([...(query.q ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
+        // A search or a category answers part of the operator's list: the prices it names are added to those known.
+        if (page.route === "gateway") setPrices((was) => new Map([...(query.q || query.category ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
       },
       (e: unknown) => { if (!controller.signal.aborted) setFailed(why(e)); },
     );
@@ -92,9 +92,6 @@ export function FalModels({ settings, onChange, search }: {
 
   const gateway = route === "gateway";
   const direct = route === "direct";
-  // On the gateway, a listed model the operator does not price: every job on it is refused unsent. Known only once the
-  // whole operator list has been read (no search text).
-  const whole = gateway && !query.q;
 
   return (
     <section aria-label="fal models" className="space-y-3">
@@ -120,7 +117,7 @@ export function FalModels({ settings, onChange, search }: {
                 <li key={id} className="flex flex-wrap items-center gap-2 px-3 py-2" data-listed={id}>
                   <span className="min-w-0 flex-[1_1_16rem] truncate font-mono text-small" title={id}>{id}</span>
                   {gateway && price !== undefined && <Chip tone="plain">{perJob(price)}</Chip>}
-                  {whole && price === undefined && <Chip tone="warning">no operator price: refused</Chip>}
+                  {gateway && price === undefined && <Chip tone="muted">priced when it runs</Chip>}
                   {direct && <Chip tone="muted">fal's list price</Chip>}
                   <Button type="button" variant="ghost" size="xs" aria-label={`Remove ${id}`} onClick={() => remove(id)}><X aria-hidden /></Button>
                 </li>
@@ -131,8 +128,8 @@ export function FalModels({ settings, onChange, search }: {
       {search && (
         <div className="space-y-2">
           <form className="flex max-w-3xl flex-wrap items-start gap-2" role="search" aria-label="Search fal models" onSubmit={(e) => { e.preventDefault(); setQuery((q) => ({ ...q, q: text.trim() || undefined })); }}>
-            <Input aria-label="Search fal models" value={text} onChange={(e) => setText(e.target.value)} placeholder={gateway ? "Search the operator's models: flux, veo…" : "Search fal's catalog: flux, veo, kling…"} className="min-w-0 flex-[1_1_16rem]" spellCheck={false} autoComplete="off" />
-            {direct && (
+            <Input aria-label="Search fal models" value={text} onChange={(e) => setText(e.target.value)} placeholder="Search fal's catalog: flux, veo, kling…" className="min-w-0 flex-[1_1_16rem]" spellCheck={false} autoComplete="off" />
+            {(direct || gateway) && (
               <Picker label="Category" small value={query.category ?? EVERY} onChange={(value) => setQuery((q) => ({ ...q, category: value === EVERY ? undefined : value }))}
                 options={[{ value: EVERY, label: "Every category" }, ...CATEGORIES.map((c) => ({ value: c, label: c }))]} className="w-48" />
             )}
@@ -141,9 +138,9 @@ export function FalModels({ settings, onChange, search }: {
           {failed && <p className="font-mono text-small text-destructive-text" role="alert">{failed}</p>}
           {!failed && found === null && <p className="text-small text-muted-foreground" role="status">Reading the models this server prices…</p>}
           {found?.page.note && <p className="font-mono text-small text-warning-text" role="status">{found.page.note}</p>}
-          {found && !found.page.note && found.models.length === 0 && <p className="text-small text-muted-foreground" role="status">{gateway ? "The operator prices no fal model for this search." : "fal's catalog has no priced image, video or audio model for this search."}</p>}
+          {found && !found.page.note && found.models.length === 0 && <p className="text-small text-muted-foreground" role="status">fal's catalog has no priced image, video or audio model for this search.</p>}
           {found && found.models.length > 0 && (
-            <ul aria-label={gateway ? "The operator's priced fal models" : "fal's priced models"} className="divide-y border">
+            <ul aria-label="fal's priced models" className="divide-y border">
               {found.models.map((m) => {
                 const listed = ids.includes(m.id);
                 return (
@@ -152,7 +149,7 @@ export function FalModels({ settings, onChange, search }: {
                       {m.name && <p className="truncate text-small">{m.name}</p>}
                       <p className="truncate font-mono text-label text-muted-foreground" title={m.id}>{m.id}</p>
                     </div>
-                    {typeof m.price_usd === "number" && <Chip tone="plain">{perJob(m.price_usd)}</Chip>}
+                    {typeof m.price_usd === "number" ? <Chip tone="plain">{perJob(m.price_usd)}</Chip> : gateway && <Chip tone="muted">priced when it runs</Chip>}
                     {m.featured && <Chip tone="active">featured</Chip>}
                     {m.category && <Chip tone="muted">{m.category}</Chip>}
                     {m.retires_at && <Chip tone="warning" title={m.replacement ? `fal names ${m.replacement} in its place` : undefined}>retires {m.retires_at.slice(0, 10)}</Chip>}
