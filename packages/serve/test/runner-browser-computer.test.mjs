@@ -277,7 +277,7 @@ const whileRunning = (server, check) => async () => {
 const mouseOf = (page) => page.calls.filter((call) => call.method === "Input.dispatchMouseEvent").map((call) => call.params.type);
 const CLICK = ["mouseMoved", "mousePressed", "mouseReleased"];
 
-test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent, pdf_pages and llm are still pi's, refused in words on each", { timeout: 30_000 }, async () => {
+test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent is still pi's and pdf_pages and llm are call-only, each refused in words on each", { timeout: 30_000 }, async () => {
   const { harnessTable } = await import("../dist/harness-table.js");
   const { adapterBinds } = await import("../dist/tool-list.js");
   const adapters = Object.entries(harnessTable({})).filter(([, entry]) => entry.facts).map(([id]) => id);
@@ -294,7 +294,7 @@ test("the adapter harnesses driven here are every one the table has: the browser
       assert.equal(adapterBinds(tool), false, `${tool} is no tool a CLI harness binds`);
       const refused = await blockersOf(env, { kind: "agentic", instructions: "Work.", harness, tools: [tool], model: named }, {}, {});
       // subagent is an agent's to name, refused as pi's; pdf_pages and llm run only in a workflow's nodes, no agent's tool.
-      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} is not a tool here: grant one of`;
+      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} runs only in a workflow's call node (capabilities' call_only): no agentic agent names it.`;
       assert.ok(refused.some((one) => one.field === "definition.tools[0]" && one.message.startsWith(words)), `${tool} is refused on ${harness} in words: ${JSON.stringify(refused)}`);
     }
   }
