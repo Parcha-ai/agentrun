@@ -22,9 +22,10 @@ ARG NODE_VERSION=26.13.0
 ARG NODE_SIGNER=C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
 RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
-# Node 26's binary links libatomic, which Debian's slim base lacks. Each stage that takes this Node also takes the library
-# from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes read
-# /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin.
+# Node 26's binary links libatomic, which Debian's slim base lacks. Each build stage that takes this Node also takes the
+# library from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes
+# read /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin. The shipped
+# image installs Debian's libatomic1 instead (its last stage), so a scanner sees the package.
 # npm 11.21.3 in place of the 11.20.0 this Node ships: 11.20.0 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
@@ -343,7 +344,8 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
-RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
+# Node's libatomic comes from Debian's libatomic1 below (apt), not copied: the image ships it, so it has a dpkg record and
+# an image scanner reports its advisories. Nothing before that step runs Node.
 # The node user (1000:1000) the official node image has, which the server runs as and /data belongs to.
 RUN groupadd --gid 1000 node && useradd --uid 1000 --gid node --shell /bin/bash --create-home node
 # A run's process runs as a user of its own: slot s of a runner as uid and gid 1001 + s (s < 256, the helper's compiled
@@ -365,10 +367,12 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # run's Docker box is a container beside this one.
 # ca-certificates: git's HTTPS (a run's pull request checkout, runner/pr-checkout.ts) trusts nothing without them, and the
 # slim base purges them. libcap2-bin: setcap gives the run helper its capabilities below, and getcap checks them.
+# libatomic1: Node 26 links it (the node stage's comment); installed, not copied, so this image's package list holds it.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
+ && dpkg -s libatomic1 >/dev/null && node --version >/dev/null \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }
