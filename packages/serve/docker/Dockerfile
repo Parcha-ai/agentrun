@@ -368,11 +368,13 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # ca-certificates: git's HTTPS (a run's pull request checkout, runner/pr-checkout.ts) trusts nothing without them, and the
 # slim base purges them. libcap2-bin: setcap gives the run helper its capabilities below, and getcap checks them.
 # libatomic1: Node 26 links it (the node stage's comment); installed, not copied, so this image's package list holds it.
+# The build then checks that the libatomic Node loads is that package's file (dpkg -S on ldd's path), not another copy.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
- && dpkg -s libatomic1 >/dev/null && node --version >/dev/null \
+ && a="$(readlink -f "$(ldd /usr/local/bin/node | awk '/libatomic/{print $3}')")" \
+ && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }
