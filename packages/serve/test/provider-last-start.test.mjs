@@ -61,10 +61,14 @@ test("the provider list shows each provider's last start beside ready: a failure
 
 test("a kept row of another shape is no last start", async () => {
   const settings = settingsOf();
-  for (const kept of [null, "failed", { at: "today", ok: false, words: DOWN }, { at: AT, ok: false }, { at: AT, ok: "yes" }, { at: Number.NaN, ok: true }]) {
+  for (const kept of [null, "failed", { at: "today", ok: false, words: DOWN }, { at: AT, ok: false }, { at: AT, ok: "yes" }, { at: Number.NaN, ok: true }, { at: 1e20, ok: true }, { at: -1e20, ok: false, words: DOWN }]) {
     settings.rows.set(lastStartKey("orgo"), kept);
     assert.deepEqual([...(await lastStartsOf(settings))], [], JSON.stringify(kept));
   }
+  // A row whose time no Date holds is skipped alone: the other providers' rows still show.
+  settings.rows.set(lastStartKey("orgo"), { at: 1e20, ok: true });
+  settings.rows.set(lastStartKey("e2b"), { at: AT, ok: true });
+  assert.deepEqual([...(await lastStartsOf(settings))], [["e2b", { at: "2026-12-09T17:07:29.000Z", ok: true, words: null }]]);
   assert.deepEqual([...(await lastStartsOf({ all: async () => { throw new Error("the store broke"); } }))], [], "a read that fails shows none");
 });
 
@@ -190,7 +194,22 @@ test("a start that began before its keys were saved is not kept after: one that 
   // A start that began after the save is kept.
   clock = AT + 30;
   await assert.rejects(noteStart(Promise.reject(providerError({ code: "denied", message: "Orgo answered 401" })), note(settings, { now })));
-  assert.deepEqual(settings.rows.get(key), { at: AT + 30, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key" });
+  assert.deepEqual(settings.rows.get(key), { at: AT + 30, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key", clearedAt: AT + 10 }, "kept, with the clear's time");
+});
+
+test("a start under the old keys is not kept after a start under the new keys has replaced the clear", async () => {
+  const settings = settingsOf();
+  const key = lastStartKey("orgo");
+  settings.rows.set(key, { at: AT + 10, cleared: true });
+  // Under the new keys (read at +15) a start works and ends at +20: it replaces the clear, and keeps the clear's time.
+  await noteStart(Promise.resolve("made"), note(settings, { now: () => AT + 20, keysAt: AT + 15 }));
+  assert.deepEqual(settings.rows.get(key), { at: AT + 20, ok: true, clearedAt: AT + 10 });
+  // An older claim under the old keys (read at +5) fails later, at +30: a later end, but under keys saved over since.
+  await assert.rejects(noteStart(Promise.reject(providerError({ code: "denied", message: "Orgo answered 401" })), note(settings, { now: () => AT + 30, keysAt: AT + 5 })));
+  assert.deepEqual(settings.rows.get(key), { at: AT + 20, ok: true, clearedAt: AT + 10 }, "the old keys' refusal does not come back");
+  // A later start under the new keys still replaces it, the clear's time carried on.
+  await assert.rejects(noteStart(Promise.reject(providerError({ code: "denied", message: "Orgo answered 401" })), note(settings, { now: () => AT + 40, keysAt: AT + 15 })));
+  assert.deepEqual(settings.rows.get(key), { at: AT + 40, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key", clearedAt: AT + 10 });
 });
 
 test("a start under keys read before a clear is not kept, though it began after the clear", async () => {

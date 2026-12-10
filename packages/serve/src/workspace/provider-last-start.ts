@@ -9,7 +9,8 @@
 // server stopped or refused itself (a cancel, the run's stop, a tripwire, its cap, its store, a server that can't take its
 // machines' dial) is no start of the provider's and leaves the row as it was. A key saved, or a passing account test after
 // a key refused, clears it (computers.ts, archil-routes.ts): the row then holds when it was cleared, so a start that began
-// before is not kept after. Every `at` is the clock of the process that wrote it (a claim's runner, the server): the order
+// before is not kept after, nor after a later start replaces the clear (its row keeps the clear's time, `clearedAt`).
+// Every `at` is the clock of the process that wrote it (a claim's runner, the server): the order
 // of two ends is as good as those clocks agree, best effort.
 import { CAPACITY_WORDS, CapacityRefused } from "../computer-capacity.js";
 import type { Settings } from "../store/index.js";
@@ -39,8 +40,9 @@ const PREFIX = lastStartKey("");
 /** How a failed start is sorted: the provider's error class, or a refusal for capacity. */
 export type LastStartClass = ProviderErrorClass | "capacity";
 
-/** A provider's last start as it is kept: when it ended (ms), and on a failure serve's words for it and its class. */
-export type LastStart = { readonly at: number; readonly ok: true } | { readonly at: number; readonly ok: false; readonly words: string; readonly class: LastStartClass };
+/** A provider's last start as it is kept: when it ended (ms), and on a failure serve's words for it and its class. A row
+ *  written over a clear keeps when the clear was (`clearedAt`), so a start under the keys before it is still not kept. */
+export type LastStart = ({ readonly at: number; readonly ok: true } | { readonly at: number; readonly ok: false; readonly words: string; readonly class: LastStartClass }) & { readonly clearedAt?: number };
 
 /** The row once its provider's keys are saved, or a key refused is past its account test: when (ms). No last start. */
 type Cleared = { readonly at: number; readonly cleared: true };
@@ -97,15 +99,27 @@ const keptAt = (kept: unknown): number | undefined => {
 
 const isCleared = (kept: unknown): boolean => keptAt(kept) !== undefined && (kept as { cleared?: unknown }).cleared === true;
 
+/** When a kept row's provider was last cleared (ms): a Cleared row's own time, or the time a start written over one
+ *  kept; undefined for a row never cleared. */
+const clearedAtOf = (kept: unknown): number | undefined => {
+  if (isCleared(kept)) return keptAt(kept);
+  const at = keptAt(kept) === undefined ? undefined : (kept as { clearedAt?: unknown }).clearedAt;
+  return typeof at === "number" && Number.isFinite(at) ? at : undefined;
+};
+
 /** `kept` (a start under keys read at `began`) written under `key` unless the row holds a later end, or was cleared after
- *  those keys were read: of two starts that end at once the later stays, and one under keys saved since is not kept. */
+ *  those keys were read: of two starts that end at once the later stays, and one under keys saved since is not kept,
+ *  even after a start under the new keys has replaced the clear (it carries the clear's time on). */
 async function keep(settings: NonNullable<StartNote["settings"]>, key: string, kept: LastStart, began: number): Promise<void> {
   for (let tries = 0; tries < KEEP_TRIES; tries++) {
     const was = await settings.get(key);
-    if ((keptAt(was) ?? Number.NEGATIVE_INFINITY) > (isCleared(was) ? began : kept.at)) return;
+    const clearedAt = clearedAtOf(was);
+    if (clearedAt !== undefined && clearedAt > began) return;
+    if (!isCleared(was) && (keptAt(was) ?? Number.NEGATIVE_INFINITY) > kept.at) return;
+    const row: LastStart = clearedAt === undefined ? kept : { ...kept, clearedAt };
     if (was === undefined) {
-      if (JSON.stringify(await settings.putIfAbsent(key, kept)) === JSON.stringify(kept)) return;
-    } else if (await settings.replaceIf(key, was, kept)) return;
+      if (JSON.stringify(await settings.putIfAbsent(key, row)) === JSON.stringify(row)) return;
+    } else if (await settings.replaceIf(key, was, row)) return;
   }
   throw new Error(`its row changed under each of ${KEEP_TRIES} tries`);
 }
@@ -142,10 +156,12 @@ export async function noteStart<T>(launching: Promise<T>, note: StartNote | unde
 /** A kept row as the provider list shows it, or null where it is no last start (a row of another shape). */
 function viewOf(kept: unknown): LastStartView | null {
   const at = keptAt(kept);
-  if (at === undefined) return null;
+  // A time past what a Date holds (±8.64e15 ms) has no ISO form: the row is skipped, never the whole list.
+  const date = at === undefined ? undefined : new Date(at);
+  if (date === undefined || Number.isNaN(date.getTime())) return null;
   const { ok, words } = kept as { ok?: unknown; words?: unknown };
-  if (ok === true) return { at: new Date(at).toISOString(), ok: true, words: null };
-  if (ok === false && typeof words === "string") return { at: new Date(at).toISOString(), ok: false, words };
+  if (ok === true) return { at: date.toISOString(), ok: true, words: null };
+  if (ok === false && typeof words === "string") return { at: date.toISOString(), ok: false, words };
   return null;
 }
 

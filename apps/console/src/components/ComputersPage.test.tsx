@@ -322,10 +322,29 @@ describe("Settings → Computers", () => {
     const { v2, calls } = server([view(true)], (c) => json(200, c.path.endsWith("/orgo/test") ? { ok: true, detail: "Orgo answered: 3 computers on this account" } : { ok: false, why: REFUSED }));
     const { row, click } = await open(v2);
     await click(row("Desktop", "Orgo"), /^Test connection$/);
-    expect(calls.at(-1)).toMatchObject({ method: "POST", path: "/v2/computers/orgo/test" });
+    expect(calls.filter((c) => c.method === "POST").at(-1), "a passing test reads the providers after").toMatchObject({ method: "POST", path: "/v2/computers/orgo/test" });
     expect(row("Desktop", "Orgo").querySelector("[data-test]")?.textContent).toMatch(/^Passed · .+ · Orgo answered: 3 computers on this account$/);
     await click(row("Sandbox", "E2B"), /^Test connection$/);
     for (const k of ["Sandbox", "Desktop"]) expect(row(k, "E2B").querySelector("[data-test]")?.textContent, k).toMatch(new RegExp(`^Failed · .+ · ${REFUSED}$`));
+  });
+
+  it("a passing test reads the providers again, so a refused key's last start the server cleared goes; a failing one reads nothing", async () => {
+    const WORDS = "Orgo refused its key. Check the Orgo key in Settings.";
+    const refused = view(true);
+    refused.kinds = refused.kinds.map((one) => ({ ...one, providers: one.providers.map((p) => (p.id === "orgo" ? { ...orgo, last_start: { at: "2026-12-09T17:07:29.000Z", ok: false, words: WORDS } } : p)) }));
+    let passes = false;
+    const { v2, calls } = server([refused, view(true)], () => json(200, passes ? { ok: true, detail: "Orgo answered" } : { ok: false, why: WORDS }));
+    const { row, click } = await open(v2);
+    const reads = () => calls.filter((c) => c.method === "GET" && c.path.endsWith("/v2/computers")).length;
+    expect(reads()).toBe(1);
+    await click(row("Desktop", "Orgo"), /^Test connection$/);
+    expect(reads(), "a failing test reads nothing again").toBe(1);
+    expect(row("Desktop", "Orgo").querySelector("[data-last-start]")?.textContent).toContain(WORDS);
+    passes = true;
+    await click(row("Desktop", "Orgo"), /^Test connection$/);
+    expect(reads(), "a passing test reads the providers again").toBe(2);
+    expect(row("Desktop", "Orgo").querySelector("[data-last-start]")).toBeNull();
+    expect(row("Desktop", "Orgo").querySelector("[data-test]")?.textContent).toMatch(/^Passed · .+ · Orgo answered$/);
   });
 
   it("says on a ready provider's row that its last start failed, when, and why in the server's words; one whose last start worked, or with none kept, says nothing", async () => {
@@ -405,7 +424,7 @@ describe("Settings → Computers", () => {
     await p.type(p.row("Sandbox", "E2B"), "E2B_API_KEY", FAKE);
     await p.submit(p.row("Sandbox", "E2B").querySelector("form")!);
     await p.click(p.row("Sandbox", "E2B"), /^Test connection$/);
-    expect(calls.at(-1)).toMatchObject({ method: "POST", path: "/v2/computers/e2b/test" });
+    expect(calls.filter((c) => c.method === "POST").at(-1), "a passing test reads the providers after").toMatchObject({ method: "POST", path: "/v2/computers/e2b/test" });
     expect(p.row("Sandbox", "E2B").querySelector("[data-test]")?.textContent).toMatch(/^Passed · .+ · E2B answered$/);
     await p.click(p.key(p.row("Sandbox", "E2B"), "E2B_API_KEY"), /^Replace$/);
     await p.type(p.row("Sandbox", "E2B"), "E2B_API_KEY", FAKE);

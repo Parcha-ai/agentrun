@@ -109,6 +109,8 @@ export function ComputersPage({ v2, writable, whyNot = "sign_in" }: {
     }
     if ((keyChanges.current[provider.id] ?? 0) === keys) setTested((t) => ({ ...t, [provider.id]: next }));
     setTesting((s) => { const left = new Set(s); left.delete(provider.id); return left; });
+    // A test that passed clears a refused key's last start on the server: read the providers again so it goes here too.
+    if (next.ok) load();
   };
 
   return (
