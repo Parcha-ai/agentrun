@@ -122,6 +122,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
   // front's commands run there too.
   const procs = new Map();
+  const boxStarts = [];
   let n = 0;
   const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
@@ -140,7 +141,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       if (method === "process.start") {
         const id = `p${++n}`;
         const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
-        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [], execServer: params.argv.includes("exec-server"), in: "" };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
         // exec-server's stdout, line by line, as a hosted box's.
         let partial = "";
@@ -153,7 +154,20 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         return { ok: true, value: { id } };
       }
       const p = procs.get(params?.id);
-      if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      if (method === "process.write") {
+        // What Codex asks the box's exec-server to start, as it reaches it (after the relay), line by line.
+        if (p.execServer) {
+          const lines = (p.in + Buffer.from(params.data, "base64").toString("utf8")).split("\n");
+          p.in = lines.pop();
+          for (const line of lines) {
+            try {
+              const frame = JSON.parse(line);
+              if (frame?.method === "process/start") boxStarts.push(frame.params ?? {});
+            } catch {}
+          }
+        }
+        return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      }
       if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
       if (method === "process.read") {
         if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
@@ -366,6 +380,19 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     walk(join(root, "home", "sessions"));
     assert.ok(rollouts.some((text) => text.includes("call-key")), "the rollout has the command");
     for (const [where, text] of [["a model request", requests.join("\n")], ["a rollout", rollouts.join("\n")], ["the client", JSON.stringify(got)], ["a log line", lines.join("\n")]]) assert.equal(text.includes(value), false, `the value reached ${where}`);
+  });
+
+  await t.test("a command Codex starts in the box is sent none of app-server's own environment: no model key, no pane token, no runner folder", async () => {
+    // Codex sends exec-server its own few variables and the policy (envPolicy); exec-server applies the policy to the
+    // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY), the
+    // pane MCP server's token when there is one, and the runner's folders (HOME, CODEX_HOME, TMPDIR).
+    assert.ok(boxStarts.length > 0, "the turns above started commands in the box");
+    const runnerDirs = [join(root, "home"), join(root, "dir")];
+    for (const started of boxStarts) {
+      const env = started.env ?? {};
+      assert.deepEqual(Object.keys(env).filter((name) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME"), [], `a command's environment names: ${Object.keys(env).join(", ")}`);
+      assert.deepEqual(Object.entries(env).filter(([, value]) => runnerDirs.some((dir) => String(value).includes(dir))).map(([name]) => name), [], "a command's environment names a runner folder");
+    }
   });
 
   await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {
