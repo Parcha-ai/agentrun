@@ -48,7 +48,11 @@ test("a claude-agent turn of text, a host tool's call, then text keeps that orde
   assert.equal((await api("POST", "/agents", { ...agent("reader", { harness: "claude-agent", model: `anthropic/${MODEL}`, skills: ["cite"] }), skills })).status, 201);
   const run = await api("POST", "/agents/reader/runs", { input: { content: "Check, then answer." } });
   await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
-  assert.deepEqual(recordOf(journalOf(data, run.body.run_id)), ['message:person:"Check, then answer."', "turn", 'message:model:"Let me check."', "call:read_skill_file", 'message:model:"Primary sources first."', "end"]);
+  const entries = journalOf(data, run.body.run_id);
+  assert.deepEqual(recordOf(entries), ['message:person:"Check, then answer."', "turn", 'message:model:"Let me check."', "call:read_skill_file", 'message:model:"Primary sources first."', "end"]);
+  // The host's own start, not one of the CLI's own: a host tool's call never nests.
+  const start = entries.find((e) => e.kind === "agentrun.call.start" && e.data?.tool === "read_skill_file");
+  assert.equal(start?.data?.nests, undefined, `the host tool's start is the host's: ${JSON.stringify(start?.data)}`);
 });
 
 test("a claude-agent turn of text, the CLI's own WebSearch, then text has the search's call on the run's record between the two texts, and on its Timeline", { timeout: 180_000, skip }, async (t) => {
@@ -73,5 +77,6 @@ test("a claude-agent turn of text, the CLI's own WebSearch, then text has the se
   assert.deepEqual(recordOf(journalOf(data, run.body.run_id)), ['message:person:"Search, then answer."', "turn", 'message:model:"Let me search."', "call:web_search", 'message:model:"Paris."', "end"]);
   const call = rows.find((row) => row.kind === "tool_use" && row.tool_name === "web_search");
   assert.ok(call, `the search is on the Timeline: ${JSON.stringify(rows.map((row) => [row.kind, row.tool_name]))}`);
-  assert.ok(rows.some((row) => row.kind === "tool_result" && row.tool_use_id === call.tool_use_id), "with its end");
+  const result = rows.find((row) => row.kind === "tool_result" && row.tool_use_id === call.tool_use_id);
+  assert.match(JSON.stringify(result ?? null), /example\.com\/paris/, "with its end, and what the search found");
 });

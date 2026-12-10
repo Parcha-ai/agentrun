@@ -562,10 +562,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const live = (event: unknown) => {
         const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown };
         if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta });
-        // A call of the CLI's own, its intent in the session's records (the host's tools say theirs through the bridge): on
-        // the host's record at its start, under the host's name for it, after what the model said before it, and ended
-        // with its end, as Codex's own calls are (SessionIO.ownCalls).
-        if (e?.type === "tool_start" && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId)) {
+        // A call of the CLI's own, its intent in the session's records: on the host's record at its start, under the host's
+        // name for it, after what the model said before it, and ended with its end and what it returned, as Codex's own
+        // calls are (SessionIO.ownCalls). The host's tools are on this stream too, and say theirs through the bridge.
+        if (e?.type === "tool_start" && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId) && !tools.some((tool) => tool.name === e.name)) {
           own.add(e.callId);
           void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {});
         }

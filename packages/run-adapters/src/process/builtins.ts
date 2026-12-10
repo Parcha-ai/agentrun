@@ -203,14 +203,14 @@ export class BuiltinCalls {
       return around ? around(call, body, hostToolIO(io, this.ctx)) : body();
     });
     const done = effect.then(
-      () => {
+      (text) => {
         // A call its wrapper settled without letting it run never started, on the live stream either.
-        if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId });
+        if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId, result: String(text ?? '') });
       },
       (err) => {
         if (err instanceof EffectFailure) {
           // Nor one its wrapper failed before it ran.
-          if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId, isError: true });
+          if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId, isError: true, result: err.message });
           return;
         }
         // Not this call's outcome: the drive stopped, or a write failed. Stop the drive.
