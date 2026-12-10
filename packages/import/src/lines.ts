@@ -3,7 +3,7 @@
 // the file's identity (device, inode), the byte after the last whole line read, and the read's state, so a later read
 // takes only the bytes written since.
 import { addRequest, type Counts, counts, trimmed } from "./counts.js";
-import { DROPS_CURSOR, type InternalReadOptions, NO_READ_AHEAD } from "./internal.js";
+import { DROPS_CURSOR, type InternalReadOptions, NO_READ_AHEAD, REQUIRE_NEWLINE } from "./internal.js";
 import { type Env, type Locator, type Reader, type ReadOptions, type ReadResult, rememberUser } from "./reader.js";
 import { type Fields, fieldsOf, type Shape, scan } from "./scan.js";
 import { openSession, type SessionHandle } from "./session-file.js";
@@ -165,7 +165,7 @@ const overlay = (base: Set<string>): Set<string> => {
 };
 
 /** One session file of `spec`'s source, read from its start or from `cursor`. */
-async function readLines<S extends string, O>(spec: LineSource<S, O>, shape: Fields | undefined, file: string, cursor: FileCursor | undefined, { turns: keep = true, totals: asked = false, seen, keepsCursor = true, [DROPS_CURSOR]: dropsCursor = false, [NO_READ_AHEAD]: inTurn = false, maxLine = Infinity, chain = false }: InternalReadOptions = {}): Promise<ReadResult<S, FileCursor>> {
+async function readLines<S extends string, O>(spec: LineSource<S, O>, shape: Fields | undefined, file: string, cursor: FileCursor | undefined, { turns: keep = true, totals: asked = false, seen, keepsCursor = true, [DROPS_CURSOR]: dropsCursor = false, [NO_READ_AHEAD]: inTurn = false, [REQUIRE_NEWLINE]: requireNewline = false, maxLine = Infinity, chain = false }: InternalReadOptions = {}): Promise<ReadResult<S, FileCursor>> {
   const { source } = spec;
   const totals = totalsRead(spec, keep, asked);
   const fields = totals ? shape : undefined;
@@ -281,7 +281,7 @@ async function readLines<S extends string, O>(spec: LineSource<S, O>, shape: Fie
     // A caller that drops the cursor (DROPS_CURSOR) gets one on the read's own state, that line in it: no copy of the
     // whole state (the file's request index and counts with it) is made to leave the line out.
     let kept = state;
-    if (rest.length) {
+    if (rest.length && !requireNewline) {
       if (!dropsCursor) kept = structuredClone(state);
       if (keepsCursor) context.seen = overlay(context.seen);
       const last = Buffer.concat(rest);

@@ -25,6 +25,7 @@ import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/
 import { fetchOptions, robotsOf } from "./web-run.js";
 import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";
+import { builtInEffect } from "./read-tools.js";
 import { localFolderOf } from "./workspace/local.js";
 import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_INPUT_SCHEMA, LLM_OUTPUT_SCHEMA, LLM_TOOL } from "./llm.js";
@@ -556,7 +557,7 @@ const browserTool: ToolEntry = {
   // grant costs nothing.
   byDefault: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -595,12 +596,15 @@ const browserTool: ToolEntry = {
       : await (async (): Promise<{ browser: ClaimBrowser } | { refused: InstanceType<typeof BrowserFailureError> }> => {
           try {
             if (computer) return { browser: computer };
-            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], host.claim, { sweep: false }) };
+            const run = host.planeBrowsers?.claim;
+            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], run, { sweep: false }) };
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
             if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
-            const serverId = host.claim ? await browserServerOf(host.store) : undefined;
-            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { serverId }) };
+            // Under a claim, its sessions carry this server's id and the run's start beside the run's labels; a claim with no
+            // identity to label them by opens none.
+            if (host.claim && !run) return { refused: new BrowserFailureError(browserFailure("browser_unavailable", "The browser does not run here: this run's claim names no server and start to label its sessions with.")) };
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), run, { sweep: true }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
             // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.
@@ -975,13 +979,13 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
   // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
   // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), or on the gateway
-  // any other model fal's catalog has that the server can price (falFind), held at fal's
+  // any other model fal's catalog has that the server can price (falFind) unless fal.only_listed holds it to its own, held at fal's
   // list price for its input (on the gateway, the operator's price where AGENT_FAL_PRICES names it), its outputs saved as
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
   // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price, at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
-    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price, at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
     needs: [],
     needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],
     nodes: false,
@@ -1143,7 +1147,8 @@ export const needsWords = (entry: ToolEntry | undefined, missing: readonly strin
  *  shell for here (shellTools: bash on Archil's exec in Mode 2), which need no box. `refused`: the variables of the keys this server was started with
  *  that their provider refused at the start (tool-keys-store.ts refused), each with why: a tool that needs one is unavailable,
  *  saying that. Each tool also gives its permission under the server's settings (tool-gate.ts), the owner's default
- *  and the permissions it may be set to. */
+ *  and the permissions it may be set to, and whether it only reads (`effect`, read-tools.ts builtInEffect: the list the
+ *  workflow engine's effectOf reads). */
 export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}, noBox?: string, refused: Readonly<Record<string, string>> = {}, runnerShell: ReadonlySet<string> = new Set()) => {
   const views = explainsView(env, settings);
   const picked = withDefaults(settings);
@@ -1168,11 +1173,11 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, effect: builtInEffect(name), ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).
-  const meta = [...META_TOOLS].map((name) => ({ name, summary: META_SUMMARY[name]!, blurb: blurbOf(name)!, nodes: false, calls: false, meta: true as const, available: true, harnesses: [...everyHarness], ...serverGate(name, settings) }));
+  const meta = [...META_TOOLS].map((name) => ({ name, summary: META_SUMMARY[name]!, blurb: blurbOf(name)!, nodes: false, calls: false, effect: builtInEffect(name), meta: true as const, available: true, harnesses: [...everyHarness], ...serverGate(name, settings) }));
   return [...table, ...meta];
 };
 

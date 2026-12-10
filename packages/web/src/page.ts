@@ -8,7 +8,10 @@ import { linksOf } from "./text-urls.js";
  *  stopped resolving links early). `html_chars` and `cut_bytes` mark a page cut before reading (its HTML, or its body
  *  past PAGE_MAX_BYTES), so its parts are only the page's start. `converted: "text"` means markdown conversion timed out
  *  and the text is plain. */
-export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; links: string[]; links_omitted?: number; links_truncated?: true; refused?: string; error?: string };
+export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; links: string[]; links_omitted?: number; links_truncated?: true; refused?: string; refused_code?: RefusedCode; error?: string };
+/** Why a page was refused, typed, where a next step follows from it: `pdf`, a PDF (by its type or its bytes) web_fetch
+ *  can't read as text; `not_text`, any other body that is not text. */
+export type RefusedCode = "pdf" | "not_text";
 
 /** The most text one answer holds, the default part size, and the least max_chars a call may ask for. */
 export const TEXT_CAP = 50_000;

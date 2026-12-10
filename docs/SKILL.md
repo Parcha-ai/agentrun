@@ -322,9 +322,12 @@ The new-agent choices do not override an existing agent's harness or model.
    prove tool access. Report an unavailable connection or tool as a setup issue instead of claiming it is ready.
 8. Offer a first task using only the copied content. Run it only when requested, on the verified harness and model,
    with no invented spend cap. Check the connected credential's actual scopes and the workspace's funding before
-   starting paid work. If its scopes do not allow starting runs, open the agent page for the person to submit the
-   task with **Run agent**; do not create a replacement key automatically. Follow the result and give the person
-   the Console link and reported cost. Otherwise
+   starting paid work. The key the CLI's device sign-in saved starts runs as well as deploying agents: run
+   `~/.agentrun/bin/agentrun runs start "$AGENT_ID" --base-url "$BASE" --wait --timeout 600 --body '{"input":{"content":"<task>"}}'`.
+   If its scopes do not allow starting runs, or the server refuses that start, open the agent page for the person to
+   submit the task with **Run agent**; do not create a replacement key automatically. Follow the result and give the
+   person the Console link and reported cost. When they want the agent to run on a schedule and send what it finds,
+   follow [A report on a schedule](https://github.com/Parcha-ai/agentrun/blob/main/packages/agentrun/skills/agentrun-cli/references/scheduled-report.md) after that first run. Otherwise
    finish with the verified agent link. Cloud setup ends here: skip the local connection, history and model-key steps
    below. Do not enable learning or import further content without their request.
 
@@ -629,6 +632,10 @@ the fastest way to a finished result.
 ```
 
 If they want an agent to use a service such as Sentry, GitHub or Slack, follow [Give an agent tools](https://github.com/Parcha-ai/agentrun/blob/main/docs/connect-tools.md): connect it as an MCP server in the console and give the agent its tools, never a token in the box.
+
+If they want an agent to run on a schedule and send what it finds ("every morning at 7, search the web for X and post
+what's new to Slack or email me"), follow [A report on a schedule](https://github.com/Parcha-ai/agentrun/blob/main/packages/agentrun/skills/agentrun-cli/references/scheduled-report.md), writing `~/.agentrun/bin/agentrun` where it
+writes `agentrun`.
 
 ## 8. Hand over
 

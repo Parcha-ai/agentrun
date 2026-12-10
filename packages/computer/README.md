@@ -1312,19 +1312,38 @@ the runner that made it, in decimal. A new claim is epoch + 1, and its first ste
 a lower epoch. The labels sit outside each provider's own `agentrun.computer` namespace, so every provider takes them
 as a caller's labels, with no code of its own: Docker writes them with `--label` and lists them with `--filter`.
 
-- `runLabels(run, epoch)` gives the two labels for `ComputerSpec.labels`. A run id is a non-empty string with no NUL
-  byte, the strictest rule the providers share for a label's value (`runProblem`); an epoch is a whole number from 0
-  to 2^53 - 1 (`epochProblem`). Anything else throws, in words.
+- `runLabels(run, epoch, server?, start?)` gives the two labels for `ComputerSpec.labels`, a third, `agentrun.run.server`
+  (`RUN_SERVER_LABEL`), with a server: the id of the server whose run it is, and a fourth, `agentrun.run.start`
+  (`RUN_START_LABEL`), with a start too: when the server made the run, in whole milliseconds. A run id is a caller's,
+  one run's within one server's store, and a store may remove a run and make another under its id, so serve gives
+  every computer of its runs its server's id and the run's start, lists and releases them by the run, the server and
+  the start together, and folds the server's id and the run's start into the create's request id: two servers on one
+  vendor account never take, attach or delete each other's computer for a run of the same id, and a run made again
+  under a removed run's id never adopts that run's computer, nor is fenced by its epoch. A run id (and a server id) is
+  a non-empty string with no NUL byte, the strictest rule the providers share for a label's value (`runProblem`); an
+  epoch is a whole number from 0 to 2^53 - 1 (`epochProblem`); a start is a whole number of milliseconds, 0 or more,
+  given only beside a server. Anything else throws, in words.
+- A provider that keeps only a hash of the run (Orgo's names) keeps `runHashOf(run, server?, start?)`: of the run, with
+  its server's id and its start where the computer carries them, so a listing by the run, the server and the start is
+  read from the name, and a listing with no run to match gives the hash as `agentrun.run.hash` (`RUN_HASH_LABEL`).
+  Render's sandbox names carry the same hash beside the run's labels file: a listing by the run and a server leaves
+  another server's sandbox of the run id out by its name, never reading its file (the guest's root may rewrite it),
+  and a file whose run, server or start is not its name's is not read.
+- An agent's persistent computer attached or released under a claim (`ComputerClaim`, `{ run, epoch, start? }`) is
+  fenced only by a claim of the same run and start at a higher epoch: a hold of an earlier run of the id never fences.
 - `epochOf(labels)` reads a computer's epoch: decimal digits with no sign, leading zero or space, up to 2^53 - 1. A
   missing label is `not_found`; anything else is `invalid`, in words naming what the label reads.
-- `releaseOlder(provider, run, epoch, { signal? })` (in `src/janitor.ts`) lists the run's computers by
-  `agentrun.run` and deletes each with a lower epoch, and each whose epoch label is missing or unreadable, since it
-  cannot prove it is current (named in `unproven`, with why). It keeps the run's computers of this epoch. It holds
-  each listed computer to the run's label again, so a computer of another run is never touched, whatever `list` gives.
-  It returns `{ released, kept, unproven }`.
-- `releaseUnheld(provider, run, epoch, held, { signal? })` is the claim's own sweep, for when it lets the run go: it
-  lists the run's computers by `agentrun.run` and deletes each of this epoch that `held(info)` refuses, keeping every
-  one of another epoch, another run, or the agent's tenure. A browser one create of a request made and then lost, kept
+- `releaseOlder(provider, run, epoch, { signal?, labels? })` (in `src/janitor.ts`) lists the run's computers by
+  `agentrun.run` (and by each of `labels`, such as `{ "agentrun.run.server": id, "agentrun.run.start": start }`) and
+  deletes each with a lower epoch, and each whose epoch label is missing or unreadable, since it cannot prove it is
+  current (named in `unproven`, with why). It keeps the run's computers of this epoch. It holds each listed computer to
+  the run's label and to every one of `labels` again, so a computer of another run, of another server's run of the
+  same id, or of an earlier run of the id, is never touched (nor counted as a later claim's), whatever `list` gives. It
+  returns `{ released, kept, unproven }`.
+- `releaseUnheld(provider, run, epoch, held, { signal?, labels? })` is the claim's own sweep, for when it lets the run
+  go: it lists the run's computers by `agentrun.run` (and by each of `labels`, held to every one again as
+  `releaseOlder` does) and deletes each of this epoch that `held(info)` refuses, keeping every one of another epoch,
+  another run, another server's run of the id or an earlier run of it, or the agent's tenure. A browser one create of a request made and then lost, kept
   by its recovery, is one: nothing holds it, and the vendor alone would end it. It returns
   `{ released, held, failed }`, each released computer with its labels and, when the listing gives it, `createdAt`,
   from which its time is charged; a release that fails is named in `failed` and the rest go on. Its options may carry
@@ -1342,14 +1361,14 @@ as a caller's labels, with no code of its own: Docker writes them with `--label`
   the computer through the provider's own exec, and a deleted computer holds no mount.
 
 ```ts
-import { releaseOlder, runLabels } from "@parcha/agentrun-computer";
+import { releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
 
 const docker = new DockerProvider({ daemonPath: "dist/computerd-linux-amd64", env: process.env });
 // A claim at epoch 3 takes the run over: the computers of epochs 1 and 2 go first.
-const older = await releaseOlder(docker, "r1", 3);
+const older = await releaseOlder(docker, "r1", 3, { labels: { [RUN_SERVER_LABEL]: "0123456789ab", [RUN_START_LABEL]: "1764547200000" } });
 if (!older.ok) throw new Error(older.error.message); // fenced, or a computer that could not be released
-await docker.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none", labels: runLabels("r1", 3) }, { requestId: "r1#3" });
+await docker.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none", labels: runLabels("r1", 3, "0123456789ab", 1764547200000) }, { requestId: "0123456789ab:1764547200000:r1#3" });
 ```
 
 ### Waiting for a vendor: `waitUntil`

@@ -38,6 +38,7 @@
 // said as its status in words, never as markup. Every answer reaches the model as JSON, cut at CLIP
 // characters, the whole of it then filed under the run's work/evidence/monid/.
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { wireName } from "./catalog.js";
 import { BUILT_IN_WEB_REASON, builtInWebWords, formatToolName, monidNameOf, parseToolName, sameWireWords, type ToolName } from "./tool-names.js";
@@ -127,6 +128,7 @@ export type MonidOptions = {
   /** How long monid's reads of an async run may keep failing (no answer, a 429 or a 5xx), from when the first failing
    *  one was sent, before the wait ends early and the run is asked to stop (UNREAD_MS). */
   unreadMs?: number;
+  /** A sleep waits until `ms` passes on the wall clock, the monotonic budget of `ms` plus clock slack is spent, or `signal` aborts. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** When a save's reads (the listing, an inspect) stop being sent (epoch ms); READ_BUDGET_MS after the first, unset. */
   readsEnd?: number;
@@ -134,10 +136,23 @@ export type MonidOptions = {
   pace?: MonidPace;
 };
 
-const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
-});
+/** Two milliseconds of timer slack plus 1,000 ppm of clock slew. */
+const CLOCK_SLACK = (ms: number): number => 2 + ms / 1_000;
+
+const pause = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  const cap = ms + CLOCK_SLACK(ms);
+  const started = performance.now();
+  const target = Date.now() + ms;
+  try {
+    while (!signal?.aborted) {
+      const left = Math.min(target - Date.now(), cap - (performance.now() - started));
+      if (left <= 0) break;
+      await delay(left, undefined, { signal });
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "AbortError") throw error;
+  }
+};
 
 /** An amount monid reports (`{value, currency, unit?}`), in its currency: a micro-dollar amount in dollars. */
 const money = (amount: unknown) => (isObject(amount) && typeof amount.value === "number" ? { value: amount.unit === "MICRO_DOLLAR" ? amount.value / 1e6 : amount.value, currency: String(amount.currency ?? "USD") } : undefined);
@@ -300,19 +315,24 @@ export function monidClient(options: MonidOptions) {
       // Since when monid's reads of the run have failed (no answer, a 429 or a 5xx), and the last one's status.
       let unreadSince: number | undefined;
       let unread = 0;
+      const unreadLeftAt = (at: number) => unreadSince === undefined ? unreadMs : unreadMs - (at - unreadSince);
+      const tooShortForRead = (left: number) => unreadSince !== undefined && left < MIN_READ_MS;
       for (let record = first.body; ; ) {
         if (TERMINAL.includes(String(record.status))) return outcome(200, record, key);
         if (signal?.aborted) return stop(runId, "was stopped by the caller");
         if (Date.now() >= deadline) return stop(runId, `did not end in ${waitMs / 1000} s`);
-        if (unreadSince !== undefined && Date.now() - unreadSince >= unreadMs) return stop(runId, `could not be read for ${Math.round(unreadMs / 1000)} s (monid's last read: ${unread || "no answer"})`);
-        // What is left of the time the reads may keep failing: a read that hangs counts from when it was sent, so a
-        // sleep and a read are each held to it, and the stop goes UNREAD_MS after the first failing read was sent.
-        const unreadLeft = () => (unreadSince === undefined ? unreadMs : unreadMs - (Date.now() - unreadSince));
-        await sleep(Math.max(0, Math.min(pollMs, deadline - Date.now(), unreadSince === undefined ? pollMs : unreadLeft())), signal);
+        const left = unreadLeftAt(performance.now());
+        if (unreadSince !== undefined && left <= 0) return stop(runId, `could not be read for ${Math.round(unreadMs / 1000)} s (monid's last read: ${unread || "no answer"})`);
+        // Count from the first failed read's send time, on the same clock as the read timer. If another read cannot
+        // fit its minimum, wait for the rest of the unread window without polling.
+        const wait = unreadSince === undefined ? pollMs : tooShortForRead(left) ? left : Math.min(pollMs, left);
+        await sleep(Math.max(0, Math.min(wait, deadline - Date.now())), signal);
         // Past the deadline, or stopped, the stop goes now: a read here would hold it while the paid run goes on.
-        if (signal?.aborted || Date.now() >= deadline || unreadLeft() <= 0) continue;
-        const sent = Date.now();
-        const polled = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, Math.min(requestMs, Math.max(MIN_READ_MS, deadline - sent), Math.max(MIN_READ_MS, unreadLeft())));
+        const wall = Date.now();
+        const sent = performance.now();
+        const remaining = unreadLeftAt(sent);
+        if (signal?.aborted || wall >= deadline || remaining <= 0 || tooShortForRead(remaining)) continue;
+        const polled = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, Math.min(requestMs, Math.max(MIN_READ_MS, deadline - wall), Math.max(MIN_READ_MS, Math.ceil(remaining))));
         // A read is safe to repeat: no answer, a 429 or a 5xx is read again until the deadline; any other refusal ends it.
         if (polled.status === 200) (record = polled.body), (unreadSince = undefined);
         else if (polled.status >= 400 && polled.status < 500 && polled.status !== 429) return { ...failure(polled.status, polled.body), runId };
@@ -439,18 +459,18 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
   /** When each read inside the last window went or is to go, in order. */
   const sends: number[] = [];
   let heldUntil = 0;
-  const due = (after = 0) => {
-    const now = Date.now();
+  const dueAt = (now: number, after: number) => {
     while (sends.length && sends[0]! <= now - windowMs) sends.shift();
     // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
     return Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
   };
+  const due = (after = 0) => dueAt(Date.now(), after);
   return {
     due,
     async slot(end, sleep, signal, after = 0) {
       for (;;) {
         const now = Date.now();
-        const at = due(after);
+        const at = dueAt(now, after);
         if (at >= end || signal?.aborted) return false;
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;

@@ -13,6 +13,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
 import { localMachine } from '../dist/host/machine.js';
+import { parentWatchHere } from '@parcha/agentrun-kernel/host';
 // The host's switch, by the name a deployment sets (the kernel's PEER_CHECK_ENV).
 const PEER_CHECK_ENV = 'AGENTRUN_MODEL_PROXY_PEER_CHECK';
 
@@ -30,12 +31,12 @@ const skip = (() => {
 })();
 
 /** A machine whose proxy enforces the check, or only logs it (`enforce: false`, the default with no switch). */
-async function machineFor(t, { enforce = true } = {}) {
+async function machineFor(t, { enforce = true, watch } = {}) {
   const forwarded = [];
   const logged = [];
   if (enforce) process.env[PEER_CHECK_ENV] = 'enforce';
   else delete process.env[PEER_CHECK_ENV];
-  const acquire = localMachine({ dir: mkdtempSync(join(ROOT, 'm-')), proxy: {
+  const acquire = localMachine({ dir: mkdtempSync(join(ROOT, 'm-')), ...(watch ? { parentWatch: watch } : {}), proxy: {
     log: (message, detail) => logged.push(JSON.stringify([message, detail ?? null])),
     hooks: { beforeRequest: async () => {}, afterRequest: async () => {} },
     tools: [],
@@ -97,3 +98,18 @@ test("without the host's switch the check only logs: the outsider is admitted, a
   assert.deepEqual(lines.map((d) => [d.verdict, d.reason, d.session]), [['would_refuse', 'pid-chain', 'r-peer']]);
   assert.equal(logged.join('\n').includes(machine.modelKey), false, "the session's key is in no line");
 });
+
+// Codex starts under the parent watch: setpriv execs it in place (the pid spawned is app-server's), the shim forks it
+// (the pid spawned is the shim's, and app-server is its child). Either way the process pinned is the one Codex runs in.
+for (const how of ['shim', 'pdeathsig']) {
+  const under = how === 'shim' ? 'the parent-watch shim, which forks Codex' : 'setpriv, which execs it in place';
+  test(`(launched under ${under}) the process Codex runs in is admitted with the session's key; its child is refused`, { skip: skip || (how === 'pdeathsig' && parentWatchHere() !== 'pdeathsig' && 'no setpriv with --pdeathsig here'), timeout: 60_000 }, async (t) => {
+    const { machine, forwarded, logged } = await machineFor(t, { watch: how });
+    assert.equal(await viaMachine(machine), '200', "app-server's place, under the watch");
+    assert.equal(forwarded.length, 1);
+    assert.equal(await viaMachine(machine, 1), '403', "a child of app-server's place (code-mode's host)");
+    assert.equal(await outsider(machine), '403', 'and an outsider');
+    assert.equal(forwarded.length, 1, 'neither reached the provider');
+    assert.deepEqual(logged.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line)[1].verdict), ['refused', 'refused']);
+  });
+}

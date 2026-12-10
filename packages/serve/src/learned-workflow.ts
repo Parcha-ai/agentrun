@@ -45,6 +45,7 @@ import { ARGS_PREVIEW_BYTES, deniedText, type SettingFrom } from "./tool-gate.js
 import type { DenyFrom } from "./refusal-words.js";
 import { allows, CALL_TOOLS, learnedDraftTools, toolOf, workflowTools } from "./tools.js";
 import { isMcpName } from "./tool-names.js";
+import { builtInEffect } from "./read-tools.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
@@ -458,12 +459,26 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // (`answered`), so an attempt that recorded nothing (a throw of `fixed`'s work) leaves its key to the next attempt, and
   // a rerun, reading the same answers in the same order, reaches the same keys. Only one node runs at one place, so no
   // other node's runs move the count.
+  // A read call node's attempt cut before it answered (`signal`, given for a READ_TOOLS call only: its deadline, a
+  // sibling's failure, the call's stop) records nothing and moves no count, whatever it answers after: a read cut at its
+  // deadline is retried at the same key while the cut attempt may still be running, and the retry's answer is the one
+  // recorded, and the one a rerun reads. Every other node (a model node, a decision, any write) records what it answered
+  // whenever it answers: its work was done and paid for, so a rerun never does it again, and a write that landed is
+  // never reported as one that did not.
   const seen = new Map<string, number>();
   const at = (key: string): string => (seen.get(key) ? `${key}-${seen.get(key)}` : key);
   const answered = (key: string): void => void seen.set(key, (seen.get(key) ?? 0) + 1);
-  const fixed = async <T>(key: string, work: () => Promise<T>): Promise<T> => {
+  const cut = (signal: AbortSignal | undefined): void => {
+    if (signal?.aborted) throw signal.reason ?? new Error("The operation was aborted");
+  };
+  const fixed = async <T>(key: string, work: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     if (!nested) return work();
-    const box = (await nested.memo(at(key), async () => JSON.parse(JSON.stringify({ value: await work() })) as JsonValue)) as { value?: T };
+    const box = (await nested.memo(at(key), async () => {
+      const value = await work();
+      cut(signal);
+      return JSON.parse(JSON.stringify({ value })) as JsonValue;
+    })) as { value?: T };
+    cut(signal);
     answered(key);
     return box.value as T;
   };
@@ -550,8 +565,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // An MCP node's answer is its nested call's record; any other call node's is fixed as a model node's is.
   const runEffect = async (request: EffectRequest) => {
     const tool = request.node.via === "tool" ? request.node.tool : undefined;
-    const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request)) : liveEffect(request));
-    return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work);
+    const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request), request.signal) : liveEffect(request));
+    // Only a read is given its signal (a cut read records nothing; see `fixed`).
+    return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work, builtInEffect(tool) === "read" ? request.signal : undefined);
   };
   // A replay's write with no recording stops the whole workflow there: nothing after it runs.
   const stopped = replay ? (signal ? AbortSignal.any([signal, replay.stop]) : replay.stop) : signal;
@@ -574,7 +590,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   };
   try {
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
-    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
+    // A built-in that only reads (read-tools.ts) is abandoned when cut; an MCP tool is a write here for now.
+    const effectOf = (node: { tool?: unknown }) => builtInEffect(node.tool);
+    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, effectOf, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
     const skipped = skippedWords();
     if (skipped) return skipped;
     if (result.status === "escalated") return { text: learnedText(handedBackText(flow.name, result.escalation, result.state, nodes)), isError: true, nodes, ended: "escalated" };

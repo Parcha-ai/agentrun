@@ -8,6 +8,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -46,13 +48,17 @@ const DISK_FULL = "process.stdin.once(\"data\", () => { process.stderr.write(\"a
 
 /** The computer's screen, as provider.watch gives it: each watch's handlers and signal, a frame shown to the newest one
  *  (answering how many acks it got back right away), and each watch's close. */
-function screen() {
+function screen(beforeClose) {
   const watches = [];
   let seq = 0;
   const watch = async (handlers, options) => {
     const one = { handlers, signal: options.signal, closed: false };
     watches.push(one);
-    return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close: async () => void (one.closed = true) } };
+    const close = async () => {
+      await beforeClose?.();
+      one.closed = true;
+    };
+    return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close } };
   };
   const show = (frame) => {
     let acks = 0;
@@ -73,12 +79,16 @@ async function until(check, what, ms = 5_000) {
 }
 
 /** A recording of `kind` into a fresh recordings folder, its timeline's lines and operator's lines kept. */
-function recording({ ffmpeg, kind = "desktop", limits, folder, keep } = {}) {
-  const tv = screen();
+function recording({ ffmpeg, kind = "desktop", limits, folder, keep, onSay, beforeClose } = {}) {
+  const tv = screen(beforeClose);
   const lines = [];
   const logged = [];
   const at = folder ?? join(scratch(), "recordings");
-  const recorder = startRecording({ watch: tv.watch, folder: at, tag: "c1", kind, say: (words) => void lines.push(words), ffmpeg, ...(limits ? { limits } : {}), ...(keep ? { keep } : {}), log: (line) => void logged.push(line) });
+  const say = (words) => {
+    lines.push(words);
+    onSay?.(words);
+  };
+  const recorder = startRecording({ watch: tv.watch, folder: at, tag: "c1", kind, say, ffmpeg, ...(limits ? { limits } : {}), ...(keep ? { keep } : {}), log: (line) => void logged.push(line) });
   recorders.push(recorder);
   return { tv, lines, logged, folder: at, recorder };
 }
@@ -267,6 +277,56 @@ test("ffmpeg's own end (a crash, a full disk) or no ffmpeg at all ends the recor
   await recorder.stop("ended");
 });
 
+test("an ffmpeg file without execute permission ends the recording with the spawn error", async () => {
+  const ffmpeg = join(scratch(), "ffmpeg");
+  writeFileSync(ffmpeg, "#!/usr/bin/env node\n", { mode: 0o600 });
+  const { tv, recorder, lines } = recording({ ffmpeg });
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().ended, "ffmpeg refused to start");
+  assert.equal(recorder.facts().ended, "ffmpeg could not start (EACCES)");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: ffmpeg could not start (EACCES)."]);
+  await recorder.stop("ended");
+});
+
+test("a file at the recordings folder path ends the recording with the folder error", async () => {
+  const folder = join(scratch(), "recordings");
+  writeFileSync(folder, "a file");
+  const { tv, recorder, lines } = recording({ folder });
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().ended, "the folder error");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: its folder could not be made (EEXIST)."]);
+  await recorder.stop("ended");
+});
+
+test("a local listing error on an existing directory reports file preparation", async (t) => {
+  const folder = join(scratch(), "recordings");
+  mkdirSync(folder);
+  const { tv, recorder, lines } = recording({ folder, kind: "phone" });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  const original = fs.readdir;
+  let calls = 0;
+  const mock = t.mock.method(fs, "readdir", async (path, ...args) => {
+    if (path !== folder) return original(path, ...args);
+    calls++;
+    assert.equal((await fs.stat(path)).isDirectory(), true);
+    throw Object.assign(new Error(`denied ${path}`), { code: "EACCES" });
+  });
+  syncBuiltinESMExports();
+  try {
+    tv.show(frame("jpeg", [1]));
+    await until(() => recorder.facts().ended, "the listing failure");
+    await recorder.stop("ended");
+    assert.equal(calls, 1);
+    assert.deepEqual(recorder.facts().files, []);
+    assert.deepEqual(readdirSync(folder), []);
+    assert.deepEqual(lines, ["The recording of the phone stopped: its next file could not be prepared (EACCES)."]);
+    assert.equal(recorder.facts().ended, "its next file could not be prepared (EACCES)");
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("a stop during a change of format returns once the file before it is finished, and opens no next file", async () => {
   const dir = scratch();
   // Takes 300 ms to finish its file once its input ends, then leaves a mark beside it.
@@ -296,6 +356,83 @@ test("a watch that ends is opened again; one whose computer is gone ends the rec
   await until(() => recorder.facts().ended, "the end");
   assert.equal(lines.at(-1), "The recording of the desktop stopped: the computer is gone. recordings/c1.mp4 keeps what was recorded until then.");
   await recorder.stop("ended");
+});
+
+test("the recording says when its screen watch stops answering and cannot reopen", async () => {
+  const { tv, recorder, lines } = recording({ limits: { rewatches: 0 } });
+  tv.watches[0].handlers.ended({ code: "unreachable", message: "the connection dropped" });
+  await until(() => recorder.facts().ended, "the watch ended");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: its screen stopped answering."]);
+  await recorder.stop("ended");
+});
+
+test("a stop from the gone notice keeps the first reason", async () => {
+  let joined;
+  let reasonDuringStop;
+  const { tv, recorder, lines } = recording({ onSay: () => {
+    joined = recorder.stop("released");
+    reasonDuringStop = recorder.facts().ended;
+  } });
+  await new Promise(setImmediate);
+
+  tv.watches[0].handlers.ended({ code: "gone", message: "no computer c1" });
+  assert.ok(joined, "the notice called stop");
+  await joined;
+  await recorder.stop("ended");
+
+  assert.deepEqual(lines, ["The recording of the desktop stopped: the computer is gone."]);
+  assert.equal(recorder.facts().ended, "the computer is gone");
+  assert.equal(reasonDuringStop, "the computer is gone");
+});
+
+test("a stop from the abort listener joins the same watch close", async () => {
+  const closing = Promise.withResolvers();
+  let closes = 0;
+  const { tv, recorder } = recording({ beforeClose: () => { closes += 1; return closing.promise; } });
+  await new Promise(setImmediate);
+  const watch = tv.watches[0];
+  const done = [];
+  let joined;
+  watch.signal.addEventListener("abort", () => {
+    joined = recorder.stop("ended").then(() => done.push("joined"));
+  }, { once: true });
+
+  const first = recorder.stop("released").then(() => done.push("first"));
+  try {
+    assert.ok(joined, "the abort listener called stop");
+    await new Promise(setImmediate);
+    assert.equal(closes, 1);
+    assert.deepEqual([...done], [], "both stops wait for watch close");
+  } finally {
+    closing.resolve();
+    await Promise.all([first, joined]);
+  }
+
+  assert.equal(watch.closed, true);
+  assert.deepEqual(done.sort(), ["first", "joined"]);
+});
+
+test("a watch opened after stop is closed and late frames are still acked", async () => {
+  const opening = Promise.withResolvers();
+  let closed = false;
+  let handlers;
+  const recorder = startRecording({
+    folder: join(scratch(), "recordings"),
+    tag: "c1",
+    kind: "desktop",
+    say: () => {},
+    watch: (into) => { handlers = into; return opening.promise; },
+  });
+  recorders.push(recorder);
+  await recorder.stop("released");
+
+  let acked = false;
+  handlers.frame(frame("jpeg", [1]), () => { acked = true; });
+  opening.resolve({ ok: true, value: { close: async () => { closed = true; } } });
+  await new Promise(setImmediate);
+  assert.equal(acked, true);
+  assert.deepEqual(recorder.facts().files, []);
+  assert.equal(closed, true);
 });
 
 test("playback: real frames through this machine's ffmpeg make an H.264 file ffprobe reads, frames and a duration, one per image format", async (t) => {

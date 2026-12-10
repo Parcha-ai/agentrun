@@ -9,9 +9,11 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 const { openSqliteStore, RunFinal, StoreLaunchMissing } = await import("../dist/store/index.js");
-const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON } = await import("../dist/runs-over-store.js");
+const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON, modeNotExpected, takesAs } = await import("../dist/runs-over-store.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { momentOverStore } = await import("../dist/store-view.js");
+const { momentOverStore, refusedMessagesOf: refusedOf } = await import("../dist/store-view.js");
+/** The messages run `id` refused, as the run read lists them (its words uncut: no secret in these). */
+const refusedMessagesOf = async (store, id) => refusedOf(await store.refusedMessages(id), (text) => text);
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
 const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
@@ -158,6 +160,115 @@ async function endedRun(store, id, patch) {
   await queuedRun(store, id);
   await store.runs.update(await store.claim(id, "runner-a", { leaseMs: 30_000 }), patch);
 }
+
+test("a steer-only message (expect_mode steer) to a run its moment read working that has ended since never reopens it: 412 mode_not_expected, nothing written", async () => {
+  // The route reads the run working and decides a steer; the run ends before the steer's write. Without steerOnly the
+  // store reopens it as a follow-up turn (the test above); a host that holds no turn for a steer must never see that.
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a");
+  await store.runs.update(claim, { state: "ended" });
+
+  await assert.rejects(message(store, moment({ id }), "check the totals", { steerOnly: true }), (error) => {
+    assert.equal(error.code, "precondition_failed");
+    assert.equal(error.status, 412);
+    assert.deepEqual(error.extra.details, { reason: "mode_not_expected", mode: "follow_up" });
+    return true;
+  });
+  assert.equal((await store.runs.get(id)).state, "ended", "not reopened");
+  assert.deepEqual(await commandsOf(store, id), [], "nothing written");
+  assert.deepEqual(modeNotExpected("steer").extra.details, { reason: "mode_not_expected", mode: "steer" });
+});
+
+test("a steer-only message to a run that is still working is written as its steer", async () => {
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const answer = await message(store, moment({ id }), "do the thing", { steerOnly: true });
+  assert.equal(answer.mode, "steer");
+  assert.deepEqual((await commandsOf(store, id)).map((row) => row.kind), ["steer"]);
+});
+
+test("a steer-only message to a working run that takes no message mid-turn (steers false) is written in the same run, marked to never reopen it; left untaken at the run's end, the end refuses it and the run stays ended", async () => {
+  // The order a host that bills each turn relies on: the queued steer runs while the run still reads working (inside the
+  // turn the host holds), or the end refuses it. Never "completed, then opened again" for it.
+  assert.equal(takesAs({ working: true, steers: false, awaitingAnswer: false }, "steer"), true, "a working run takes a steer, mid-turn or right after");
+  assert.equal(takesAs({ working: false, steers: false, awaitingAnswer: false }, "steer"), false, "an ended run never does");
+  assert.equal(takesAs({ working: false, steers: true, awaitingAnswer: true }, "steer"), false, "nor one waiting on its person");
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  const answer = await message(store, moment({ id, steers: false }), "check the totals", { steerOnly: true });
+  assert.equal(answer.mode, "follow_up", "taken after the turn in flight, in the same run");
+  const [row] = await commandsOf(store, id);
+  assert.deepEqual([row.kind, row.body.reopens], ["steer", false]);
+
+  await store.runs.update(claim, { state: "ended" });
+
+  assert.equal((await store.runs.get(id)).state, "ended", "the end did not open the run again for the steer");
+  const [settled] = await commandsOf(store, id);
+  assert.ok(settled.takenAt !== null && /ended/.test(settled.refused ?? ""), `the end refused it: ${JSON.stringify(settled)}`);
+});
+
+test("a steer the run's end refused names the message it was: its message_id, the end's reason and when, so a host that read it delivered can say it was not", async () => {
+  // The 202 a steer-only message got said it was written, not that the run took it: when the end refuses it, its host reads
+  // the refusal back by the id the 202 answered (refused_messages), and tells its person to send it again.
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  const answer = await message(store, moment({ id, steers: false }), "check the totals", { steerOnly: true, requestId: "steer-key-1" });
+  assert.equal(answer.messageId, "steer-key-1");
+  const [row] = await commandsOf(store, id);
+  assert.equal(row.body.message_id, "steer-key-1", "the row keeps the id its 202 answered");
+  assert.deepEqual(await refusedMessagesOf(store, id), [], "nothing refused while the run works");
+
+  await store.runs.update(claim, { state: "ended" });
+
+  const refused = await refusedMessagesOf(store, id);
+  assert.equal(refused.length, 1, JSON.stringify(refused));
+  assert.equal(refused[0].message_id, "steer-key-1");
+  assert.match(refused[0].reason, /ended before/);
+  assert.ok(!Number.isNaN(Date.parse(refused[0].refused_at)), `refused_at is a time: ${refused[0].refused_at}`);
+});
+
+test("a message that opened its ended run again was taken, never refused: refused_messages stays empty", async () => {
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  await message(store, moment({ id, steers: false }), "check the totals", { requestId: "plain-1" });
+  await store.runs.update(claim, { state: "ended" });
+  assert.equal((await store.runs.get(id)).state, "running", "opened again with the message");
+  assert.deepEqual(await refusedMessagesOf(store, id), []);
+});
+
+test("a message that declined a parked approval, then lost to a cancel that won the run, is listed refused by the id its 202 answered", async () => {
+  // A person's message while a tool call waits declines it (a deny `by` message), and its 202 says it was written: when a
+  // cancel wins the run first, that deny is refused, and its host reads it back by the same id as a refused steer.
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  const answer = await message(store, moment({ id, waitingApprovalId: "call-7" }), "no, don't");
+  assert.equal(answer.mode, "answer");
+  const [deny] = await commandsOf(store, id);
+  assert.deepEqual([deny.kind, deny.body.by, deny.body.message_id], ["deny", "message", answer.messageId]);
+  // A deny a person's approval answer wrote is no message, and is never listed, refused or not.
+  await sendCommand(store, id, { kind: "deny", body: { approval: "call-8" } });
+  assert.equal(await cancel(store, moment({ id })), true);
+
+  await store.runs.update(claim, { state: "ended" });
+
+  const refused = await refusedMessagesOf(store, id);
+  assert.deepEqual(refused.map(({ message_id }) => message_id), [answer.messageId], JSON.stringify(refused));
+  assert.ok(refused[0].reason.length > 0);
+});
+
+test("a plain message left untaken at a completed run's end still opens it again as its next turn (no expect_mode)", async () => {
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  await message(store, moment({ id, steers: false }), "check the totals");
+  await store.runs.update(claim, { state: "ended" });
+  assert.equal((await store.runs.get(id)).state, "running", "opened again with the message");
+});
 
 test("a message to an agentic run a person stopped reopens it with the message as its next turn", async () => {
   const store = await freshStore();
@@ -1148,11 +1259,14 @@ test("launchless run controls preserve message, stop and cancel commands", async
   for (const action of ["message", "stop", "cancel"]) {
     const id = await queuedRun(store, `legacy-${action}`);
     await assert.rejects(store.runs.launch(id), StoreLaunchMissing);
-    if (action === "message") assert.equal((await message(store, moment({ id }), "Keep going.")).mode, "steer");
-    else if (action === "stop") assert.equal(await stop(store, moment({ id })), true);
+    let sent;
+    if (action === "message") {
+      sent = await message(store, moment({ id }), "Keep going.");
+      assert.equal(sent.mode, "steer");
+    } else if (action === "stop") assert.equal(await stop(store, moment({ id })), true);
     else assert.equal(await cancel(store, moment({ id })), true);
     const rows = await commandsOf(store, id);
-    assert.deepEqual(rows.map(({ kind, body }) => [kind, body]), [action === "message" ? ["steer", { text: "Keep going." }] : [action, {}]]);
+    assert.deepEqual(rows.map(({ kind, body }) => [kind, body]), [action === "message" ? ["steer", { text: "Keep going.", message_id: sent.messageId }] : [action, {}]]);
   }
 });
 

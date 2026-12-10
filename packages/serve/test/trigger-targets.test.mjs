@@ -315,6 +315,45 @@ test("a conversation's follow-up read while its run was completed, the run opene
   assert.equal((await store.triggers.firing("t1", "k-next")).status, "due");
 });
 
+test("a conversation's follow-up (expect_mode follow_up) read completed, then working inside its write turn, whose run completed again before its row was written, is retried as the follow-up it is: the run opens again with it, its firing sent", async () => {
+  // The catch decides on the run the write turn read (working: the queue's door, RunFinal there), never on the read before
+  // it (completed), which would throw the RunFinal to the host as a failed delivery.
+  const store = await freshStore();
+  await store.triggers.create({ id: "t1", agentId: "a1", name: "thread", enabled: true, source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a1", input: { content: "Answer." } }, nextAt: null, catchupWindowS: 3600 });
+  const due = (key) => ({ key, by: "webhook", nominalAt: 0, status: "due", attrs: { conversation: "C1" } });
+  await store.triggers.record("t1", [due("k-open"), due("k-again")]);
+  await store.triggers.fire({ triggerId: "t1", key: "k-open" }, { id: "run-1", agentId: "a1", revisionId: "r1" });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended" });
+  const completed = moment({ terminal: true, terminalKind: "completed", working: false, steers: false });
+  const reads = [completed, moment({ steers: false })];
+  const t = triggerTargets(store, deps({ momentOf: async () => reads.shift() ?? completed }));
+  const target = { kind: "message_run", run_id: "run-1", input: {} };
+  const hook = { ...from, source: "webhook", owner: false };
+
+  assert.equal(await t.message(target, { content: "Also this." }, "k-again", hook, { max: 20, reason: "full" }, { conversation: "C1", expectMode: "follow_up" }), undefined);
+
+  assert.equal((await store.runs.get("run-1")).state, "running", "opened again with the follow-up");
+  assert.deepEqual([(await store.triggers.firing("t1", "k-again")).status, (await store.triggers.firing("t1", "k-again")).runId], ["sent", "run-1"]);
+});
+
+test("a message_run firing's delivery sent as a steer (expect_mode steer) whose run ended just before its row was written is 412 mode_not_expected (follow_up), never a RunFinal: its host sends it on as the follow-up it is", async () => {
+  const store = await freshStore();
+  await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "ended" });
+  await dueFirings(store);
+  // Read working (before and inside its write turn); the store holds it ended by the insert.
+  const t = triggerTargets(store, deps({ momentOf: async () => moment({ steers: true }) }));
+
+  await assert.rejects(
+    t.message({ kind: "message_run", run_id: "run-1", input: { content: "hi" } }, { content: "hi" }, "f1", from, BOUND, { handed: { admittedAt: 0, values: [] }, expectMode: "steer" }),
+    (error) => error instanceof ApiError && error.code === "precondition_failed" && error.extra.details?.reason === "mode_not_expected" && error.extra.details?.mode === "follow_up",
+  );
+  assert.equal((await store.commands("run-1", 0)).length, 0, "nothing written");
+  assert.equal((await store.triggers.firing("t1", "f1")).status, "due", "the firing stays due");
+});
+
 test("a firing's message to a run on a plan-billed harness recipe is skipped in words at each firing, nothing written and its firing not sent: a server started with the recipe since the trigger was made never runs its turn on the sign-in", async () => {
   const store = await freshStore();
   await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });

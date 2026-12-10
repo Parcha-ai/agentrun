@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { AttachHub, MemoryMachineTokens, releaseOlder, runHash } from "../dist/index.js";
+import { AttachHub, MemoryMachineTokens, releaseOlder, runHash, runHashOf, runLabels } from "../dist/index.js";
 import { boxImageRef, boxRecipeHash } from "../dist/box-image.js";
 import { codeOfError } from "../dist/hosted/process.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
@@ -628,6 +628,104 @@ test("a listing by run reads only that run's sandboxes: another run's wedged gue
 	assert.equal(own.render.sandboxes.get(ours.id).record.status, "running", "nothing released");
 });
 
+test("two servers' sandboxes of one run id in one workspace: each server's releaseOlder, listing by the run and its server, releases its own alone", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	/** computer-<n> of run-1 at epoch 1, as `server`'s claim makes it (serve labels it with its server's id). */
+	const ofServer = (n, server) => {
+		const request = runRequest(n, "run-1", 1);
+		return { ...request, labels: { ...request.labels, "agentrun.run.server": server } };
+	};
+	const { id: mine } = await maker.create(ofServer(1, "0123456789ab"), CTX);
+	const { id: theirs } = await maker.create(ofServer(2, "ba9876543210"), CTX);
+	// A restarted server's next claim of its run-1, at epoch 2: it lists by the run and its own server.
+	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.run.server": "0123456789ab" } });
+	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
+	assert.deepEqual(released.value.released.map(({ name }) => name), ["computer-000000000001"]);
+	assert.equal(render.sandboxes.get(mine).record.status, "terminated");
+	assert.equal(render.sandboxes.get(theirs).record.status, "running", "another server's sandbox of the same run id is left as it is");
+});
+
+test("a run made again under a freed id: its releaseOlder, listing by the run, its server and its start, reads each sandbox's labels file and leaves the earlier run's at a later epoch (10), unfenced", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const SERVER = "0123456789ab";
+	const [EARLIER, LATER] = ["1764547200000", "1764547260000"];
+	/** computer-<n> of run-1 at `epoch`, as the claim of the run made at `start` makes it (serve labels it with both). */
+	const ofStart = (n, start, epoch) => {
+		const request = runRequest(n, "run-1", epoch);
+		return { ...request, labels: { ...request.labels, "agentrun.run.server": SERVER, "agentrun.run.start": start } };
+	};
+	const { id: old } = await maker.create(ofStart(1, EARLIER, 10), CTX);
+	const { id: one } = await maker.create(ofStart(2, LATER, 1), CTX);
+	const { id: two } = await maker.create(ofStart(3, LATER, 2), CTX);
+	// A restarted server's claim of the run made again, at epoch 2: no process memory, so each start is its file's.
+	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.run.server": SERVER, "agentrun.run.start": LATER } });
+	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
+	assert.deepEqual([released.value.released.map(({ name }) => name), released.value.kept.map(({ name }) => name)], [["computer-000000000002"], ["computer-000000000003"]]);
+	assert.deepEqual([old, one, two].map((id) => render.sandboxes.get(id).record.status), ["running", "terminated", "running"], "the earlier run's sandbox is left for its lifetime");
+});
+
+// ---- The server label is in the name: a run's sandbox name carries the hash of its run with its server and its run's
+// start (runHashOf), as Orgo's do, so another server's sandbox of the same run id is left out by its name before its
+// labels file is read only after its vendor name matches the requested scope. ----
+const [SA, SB] = ["0123456789ab", "ba9876543210"];
+/** create's request for computer-<n> of run-1 at `epoch`, as `server`'s claim makes it (serve labels it with its server). */
+const ofServer = (n, server, epoch) => {
+	const request = runRequest(n, "run-1", epoch);
+	return { ...request, labels: { ...request.labels, "agentrun.run.server": server } };
+};
+
+test("a Render listing keeps the scope attested by the vendor name", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const { id: aSbx } = await maker.create(ofServer(1, SA, 5), CTX); // A's run-1 reached epoch 5
+	const { id: bSbx } = await maker.create(ofServer(2, SB, 1), CTX); // B's run-1, epoch 1
+	// Unmodified: B's takeover at epoch 2 releases B's epoch-1 sandbox and is not fenced by A's epoch 5.
+	const clean = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.run.server": SB } });
+	assert.equal(clean.ok, true, clean.ok ? "" : clean.error.message);
+	assert.deepEqual(clean.value.released.map(({ id }) => id), [bSbx]);
+	// A's guest root rewrites its labels file: the name's run and epoch kept (so misnamed() passes), the server B's.
+	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.run.server": SB }));
+	const { id: b3 } = await maker.create(ofServer(3, SB, 3), CTX); // B's run-1 at epoch 3 now
+	const fenced = await releaseOlder(provider(restarted(render)), "run-1", 3, { labels: { "agentrun.run.server": SB } });
+	assert.equal(fenced.ok, true, `B's takeover is fenced by A's sandbox: ${fenced.ok ? "" : fenced.error.message}`);
+	assert.equal(render.sandboxes.get(b3).record.status, "running");
+});
+
+test("a Render listing by server skips unrelated runs even when their metadata disagrees", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const { id: aSbx } = await maker.create(ofServer(1, SA, 1), CTX);
+	await maker.create(ofServer(2, SB, 1), CTX);
+	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.epoch": "9" }));
+	const listed = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.run.server": SB } });
+	assert.equal(listed.ok, true, `B's takeover fails on A's sandbox: ${listed.ok ? "" : listed.error.message}`);
+});
+
+test("a Render sandbox's vendor name binds the server and run start across listings", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const START = "1764547200000";
+	const started = ofServer(1, SA, 1);
+	const { id: aSbx } = await maker.create({ ...started, labels: { ...started.labels, "agentrun.run.start": START } }, CTX);
+	const { id: bSbx } = await maker.create(ofServer(2, SB, 1), CTX);
+	assert.equal(render.sandboxes.get(aSbx).record.name, `computer-000000000001-v3-${runHashOf("run-1", SA, START)}-1-${Number.parseInt(SA, 16).toString(36)}`, "the name carries the run's hash with its server and its start");
+	assert.equal(render.sandboxes.get(bSbx).record.name, `computer-000000000002-v2-${runHash("run-1")}-1-${Number.parseInt(SB, 16).toString(36)}`, "and with its server alone where it carries no start");
+	// A listing by the run and B's server: A's sandbox is left out by its name, its guest never asked.
+	const before = render.runs().length;
+	const listed = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.run.server": SB }, CTX);
+	assert.deepEqual(listed.map(({ id }) => id), [bSbx]);
+	assert.equal(render.runs().slice(before).some(({ url }) => url.hostname.startsWith(`${aSbx}.`)), false, "A's guest is never read");
+	// The vendor name is the authority for the server. The file still supplies the matching run start.
+	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.run.server": SB }));
+	const owner = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.run.server": SA }, CTX);
+	assert.deepEqual(owner.map(({ id, labels }) => [id, labels["agentrun.run.server"], labels["agentrun.run.start"]]), [[aSbx, SA, START]]);
+});
+
 test("prepareImage shares an import only between providers of one key: a wrong key's refusal is its own", async () => {
 	const render = fakeRender();
 	const [wrong, right] = await Promise.all([provider(render, { apiKey: "not-a-secret" }).prepareImage(), provider(render).prepareImage()]);
@@ -638,7 +736,7 @@ test("prepareImage shares an import only between providers of one key: a wrong k
 
 test("a labels file its guest rewrote to another run or epoch than its name's is unread: a listing by run fails closed on it, naming it, and get answers the name's", async () => {
 	for (const [what, rewrite, said] of [
-		["another run", { "agentrun.run": "run-9" }, `run: the name's run hash "${runHash("run-1")}" is not the labels file's run "run-9"`],
+		["another run", { "agentrun.run": "run-9" }, `run: the name's run hash "${runHash("run-1")}" is not the labels file's run "run-9" (server nothing, start nothing)`],
 		["another epoch", { "agentrun.epoch": "7" }, `epoch: the name says "1", the labels file "7"`],
 	]) {
 		const render = fakeRender();
@@ -910,6 +1008,21 @@ test("a create that fails after Render made the sandbox terminates it, in the cr
 		assert.equal(render.sandboxes.get(SBX).record.status, "terminated", `${status}: a sandbox create made is never left running`);
 		assert.deepEqual(render.runs(), [], "agentrun-dial was never started");
 	}
+});
+
+test("a failed Render create releases the scoped sandbox when the response has no id", async () => {
+	const render = fakeRender();
+	const fetch = async (url, init) => {
+		const response = await render.fetch(url, init);
+		return init?.method === "POST" && new URL(url).pathname === "/v1/sandboxes"
+			? json(503, { message: "the create response was interrupted" })
+			: response;
+	};
+	const made = provider({ ...render, fetch }, { dial: dialServer(), daemonPath: fileURLToPath(import.meta.url) });
+	const labels = runLabels("run-1", 3, "0123456789ab", 1_764_547_200_000);
+	const result = await made.create({ image: BUILD, lifetimeMs: 600_000, network: "none", labels }, { requestId: "fixture-scoped-create" });
+	assert.equal(result.ok, false);
+	assert.equal(render.sandboxes.get(SBX).record.status, "terminated");
 });
 
 test("check holds a size to Render's plans and an image to a Render build: Render's base image has no agentrun-dial", () => {

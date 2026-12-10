@@ -15,7 +15,8 @@ test("the message route's decline of a waiting call is a deny row marked as the 
   const said = await message(server, moment, "use the cached sum instead");
   assert.equal(said.mode, "answer");
   const [row] = await server.commands("run-1", 0);
-  assert.deepEqual([row.kind, row.body], ["deny", { approval: "c1", note: "use the cached sum instead", by: "message" }]);
+  // Its row keeps the id its 202 answered (`message_id`), so a cancel that wins the run and refuses it is listed by it.
+  assert.deepEqual([row.kind, row.body], ["deny", { approval: "c1", note: "use the cached sum instead", by: "message", message_id: said.messageId }]);
 });
 
 test("a call its answer says a message declined reads Declined by your message; a direct deny reads as asked", () => {
