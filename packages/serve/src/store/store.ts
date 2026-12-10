@@ -15,6 +15,7 @@ import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
+import type { PauseRequest } from "../run-pause-state.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
@@ -2531,6 +2532,8 @@ export interface Store {
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
+  /** The newest pause or resume request accepted for the run, without reading its command history. */
+  pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;

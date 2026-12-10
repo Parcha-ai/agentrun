@@ -40,7 +40,7 @@ test("the operator's token is answered the job's price by serve's pricer: the co
     assert.deepEqual(answer.body, expected);
     assert.deepEqual(Object.keys(answer.body).sort(), ["unit", "units", "usd", "words"]);
   }
-  assert.equal((await quote(server, FLUX)).body.usd, 0.012);
+  assert.equal((await quote(server, FLUX)).body.usd, 0.006, "two square_hd images: 1024x1024 is fal's megapixel, 2 at $0.003");
   assert.equal((await quote(server, KLING)).body.usd, 1.68);
 });
 
@@ -99,5 +99,5 @@ test("on a full server, the server's own token reaches it", { timeout: 120_000 }
   const server = await serve(t, { runner: false });
   const answer = await quote(server, FLUX, { token: server.token });
   assert.equal(answer.status, 200, answer.text);
-  assert.equal(answer.body.usd, 0.012);
+  assert.equal(answer.body.usd, 0.006);
 });
