@@ -128,7 +128,7 @@ export type MonidOptions = {
   /** How long monid's reads of an async run may keep failing (no answer, a 429 or a 5xx), from when the first failing
    *  one was sent, before the wait ends early and the run is asked to stop (UNREAD_MS). */
   unreadMs?: number;
-  /** A sleep resolves when the wall clock reaches its start time plus `ms`, or when `signal` aborts. */
+  /** A sleep waits until `ms` passes on the wall clock, the monotonic budget of `ms` plus clock slack is spent, or `signal` aborts. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** When a save's reads (the listing, an inspect) stop being sent (epoch ms); READ_BUDGET_MS after the first, unset. */
   readsEnd?: number;
@@ -136,10 +136,17 @@ export type MonidOptions = {
   pace?: MonidPace;
 };
 
+/** Two milliseconds of timer slack plus 1,000 ppm of clock slew. */
+const CLOCK_SLACK = (ms: number): number => 2 + ms / 1_000;
+
 const pause = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  const cap = ms + CLOCK_SLACK(ms);
+  const started = performance.now();
   const target = Date.now() + ms;
   try {
-    for (let left = target - Date.now(); left > 0 && !signal?.aborted; left = target - Date.now()) {
+    while (!signal?.aborted) {
+      const left = Math.min(target - Date.now(), cap - (performance.now() - started));
+      if (left <= 0) break;
       await delay(left, undefined, { signal });
     }
   } catch (error) {
