@@ -77,6 +77,10 @@ const runNode = createHarnessRunner(
   whose databases hold any row but the ones the binary writes itself (state-seed.ts `STATE_SEED_ROWS`), any trigger
   but the binary's own (`STATE_SEED_TRIGGERS`), or any view, is refused. The files
   and a stamp (Codex's version, the binary's sha256, each file's sha256) are left read-only under `<root>/<version>`.
+  The server's runner runs the binary for its make, and for its check's `--version`, as itself, so it first walks the
+  path with `walkBeyondOthers(path)`. Every entry must be root's or the runner's, in a folder that neither its group
+  nor other users may write unless the folder is sticky, and the binary must be writable by neither. When the walk fails,
+  the runner runs nothing of that Codex and makes no seed, and says why in one line.
   `codexAdapter({ stateSeed: { root, owner } })` gives each session a copy: new files of its own, mode 0600, written
   into its `CODEX_HOME`, never linked. The session uses the seed only if `readStateSeed` finds the folder and files
   owned by `owner`, nothing writable by group or others, no link, each file a regular file with one name, exactly the
