@@ -58,3 +58,16 @@ test('the state a drive folds append by append is the state one fold of its whol
   await drive.refresh();
   assert.deepEqual(strip(drive.state()), strip(whole));
 });
+
+test('a record the fold cannot read breaks the drive loudly: that append rejects, and so does every append and refresh after it', async () => {
+  const { writer } = await longSession(1);
+  const drive = await openDrive({ writer, signal });
+  // A kernel.start without its `placed` list: the fold throws on it, partway through the batch, after the writer took it.
+  const bad = [{ kind: KERNEL_RECORDS.submission, data: { id: 'p0', kind: 'prompt', text: 'zero', receivedAt: new Date(0).toISOString() } }, { kind: KERNEL_RECORDS.start, data: { key: 'tool:bad', stepId: 'bad#0' } }];
+  await assert.rejects(drive.world.store.append(bad), TypeError);
+  // On a whole refold the broken record stays in the log, so every later fold throws: the incremental fold must too, not
+  // carry on from a half-applied batch.
+  await assert.rejects(drive.submit({ id: 'p1', kind: 'prompt', text: 'one' }), TypeError);
+  await assert.rejects(drive.effect('tool:next', { name: 'tool.write', replay: 'safe', input: {} }, async () => 'x'), TypeError);
+  await assert.rejects(drive.refresh(), TypeError);
+});

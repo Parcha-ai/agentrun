@@ -150,7 +150,11 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   let fold = sessionFold(key);
   fold.add(records);
   let state = fold.state;
+  // A record the fold could not read, once it threw partway through a batch: the state holds part of that batch, so
+  // every later append and refresh throws it again, as a fold of the whole log (which holds the record) would.
+  let broken: { error: unknown } | undefined;
   const appendNow = async (written: SessionRecord[]) => {
+    if (broken) throw broken.error;
     try {
       await writer.append(written);
     } catch (error) {
@@ -159,7 +163,12 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
       throw error;
     }
     records.push(...written);
-    fold.add(written);
+    try {
+      fold.add(written);
+    } catch (error) {
+      broken = { error };
+      throw error;
+    }
   };
   // Appends go to the writer one at a time, in call order, so the state folds records in the order the log holds
   // them even when a submit's input and an effect's intent are written at once and a writer resolves them out of order.
@@ -200,8 +209,10 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
     // No read: this drive is the session's only writer, so its records are the whole log, and a read that resolved
     // after a newer append would put older state back.
     async refresh() {
-      fold = sessionFold(key);
-      fold.add(records);
+      if (broken) throw broken.error;
+      const next = sessionFold(key);
+      next.add(records);
+      fold = next;
       state = fold.state;
     },
     live: (event) => options.live?.(event),
