@@ -83,8 +83,13 @@ export interface OpenCodeServer {
   kill(): void;
 }
 
-/** Start `opencode serve` and resolve once it says where it listens. */
-export async function startOpenCodeServer(options: OpenCodeServerOptions): Promise<OpenCodeServer> {
+type ListenFailure = { kind: "failed"; reason: "spawn-error" | "close" | "timeout"; error: Error };
+type ListenResult = { kind: "listening"; url: string } | ListenFailure;
+type ListenState = { kind: "waiting" } | ListenResult;
+type OpenCodeStart = { kind: "listening"; server: OpenCodeServer } | ListenFailure;
+
+/** Start `opencode serve` and report its listening endpoint or the reason startup failed. */
+export async function startOpenCodeServer(options: OpenCodeServerOptions): Promise<OpenCodeStart> {
   const run = confined(parentWatched({ command: options.command, args: options.args }, options.parentWatch), options.confine);
   const child = spawn(run.command, run.args, { cwd: options.cwd, env: childEnv(options.from ?? process.env, options.env), detached: true, stdio: ["ignore", "pipe", "pipe"] });
   // The process OpenCode runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child
@@ -94,9 +99,11 @@ export async function startOpenCodeServer(options: OpenCodeServerOptions): Promi
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => void (stderr = (stderr + chunk).slice(-STDERR_TAIL)));
   let done = false;
+  let startupExit: "spawn-error" | "close" = "close";
   const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
     child.once("error", (err) => {
       stderr = (stderr + `\n${String(err.message)}`).slice(-STDERR_TAIL);
+      startupExit = "spawn-error";
       done = true;
       resolve({ code: null, signal: null });
     });
@@ -116,26 +123,34 @@ export async function startOpenCodeServer(options: OpenCodeServerOptions): Promi
   if (options.signal.aborted) kill();
   else options.signal.addEventListener("abort", kill, { once: true });
 
-  // The port, from the line OpenCode prints when it listens; everything else it prints is kept for a failure's message.
-  const url = await new Promise<string>((resolve, reject) => {
+  // Only the transport decodes the pinned child's announcement. Keep draining stdout for diagnostics and to avoid
+  // blocking the child on its pipe after the endpoint is known.
+  const listening = await new Promise<ListenResult>((resolve) => {
+    let state: ListenState = { kind: "waiting" };
     let out = "";
     const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-    const timer = setTimeout(() => finish(new Error(`OpenCode did not say it listens within ${Math.round((options.startMs ?? 60_000) / 1000)} s`)), options.startMs ?? 60_000);
-    const finish = (result: string | Error) => {
+    const startMs = options.startMs ?? 60_000;
+    const timer = setTimeout(() => fail("timeout", `OpenCode did not say it listens within ${Math.round(startMs / 1000)} s`), startMs);
+    const finish = (result: ListenResult) => {
+      if (state.kind !== "waiting") return;
+      state = result;
       clearTimeout(timer);
-      if (typeof result === "string") resolve(result);
-      else {
-        kill();
-        reject(new Error(`opencode: ${result.message}: ${(out + stderr).trim().slice(-600) || "it printed nothing"}`));
-      }
+      if (result.kind === "failed") kill();
+      resolve(result);
     };
+    const fail = (reason: ListenFailure["reason"], message: string) => finish({
+      kind: "failed", reason, error: new Error(`opencode: ${message}: ${(out + stderr).trim().slice(-600) || "it printed nothing"}`),
+    });
     lines.on("line", (line) => {
       out = (out + line + "\n").slice(-STDERR_TAIL);
-      const listening = LISTENING.exec(line);
-      if (listening) finish(listening[1]!);
+      if (state.kind !== "waiting") return;
+      const match = LISTENING.exec(line);
+      if (match) finish({ kind: "listening", url: match[1]! });
     });
-    void exited.then(({ code, signal }) => finish(new Error(`OpenCode exited before it listened (${signal ?? `code ${code}`})`)));
+    void exited.then(({ code, signal }) => fail(startupExit, `OpenCode exited before it listened (${signal ?? `code ${code}`})`));
   });
+  if (listening.kind === "failed") return listening;
+  const { url } = listening;
 
   const auth = `Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`;
   // The drive's own connections, ended with its OpenCode: a connection kept alive for a server that is gone is never used
@@ -204,5 +219,5 @@ export async function startOpenCodeServer(options: OpenCodeServerOptions): Promi
     kill();
     agent.destroy();
   };
-  return { url, pid: child.pid, request, events, exited, alive: () => !done, stderrTail: () => stderr, kill: end };
+  return { kind: "listening", server: { url, pid: child.pid, request, events, exited, alive: () => !done, stderrTail: () => stderr, kill: end } };
 }
