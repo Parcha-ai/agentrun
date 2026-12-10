@@ -371,10 +371,10 @@ export function script(spec, session = {}) {
   if (wait) return [{ call: "read", args: { path: "a.txt" }, usd: 0.002 }, ...(existsSync(wait) ? [] : [{ hang: true }]), { say: "Done after the wait.", usd: 0.004 }];
   // A run's end read from its turn's end, not from its rows (turn-record.test.mjs).
   // One answer asks for two fetches, both fail (no such tool here: the bridge has no result text for them, "The tool
-  // failed."), and the turn then ends with no text. `booked late`: the answer's cost comes in after its calls ran, as the
-  // Claude CLI's does when a tool ends before its response: the results are written before their calls.
-  const fetches = /Fetch two pages at once and both fail( \(booked late\))?, then stop\./.exec(text);
-  if (fetches) return [{ calls: [{ call: "web_fetch", args: { url: "http://a.example/" } }, { call: "web_fetch", args: { url: "http://b.example/" } }], usd: 0.001, ...(fetches[1] ? { bookAfter: true } : {}) }, { end: true, usd: 0.001 }];
+  // failed."), and the turn then ends with no text, or says so. `booked late`: the answer's cost comes in after its calls
+  // ran, as the Claude CLI's does when a tool ends before its response: the results are written before their calls.
+  const fetches = /Fetch two pages at once and both fail( \(booked late\))?, then (stop|say so)\./.exec(text);
+  if (fetches) return [{ calls: [{ call: "web_fetch", args: { url: "http://a.example/" } }, { call: "web_fetch", args: { url: "http://b.example/" } }], usd: 0.001, ...(fetches[1] ? { bookAfter: true } : {}) }, ...(fetches[2] === "say so" ? [{ say: "Both failed.", usd: 0.001 }] : [{ end: true, usd: 0.001 }])];
   // A turn the harness ends interrupted on its own, no stop or cancel asked for it, after a call and no text.
   if (/The turn ends interrupted\./.test(text)) return [{ call: "read", args: { path: "a.txt" }, usd: 0.001 }, { end: true, turn: "interrupted", usd: 0.001 }];
   // A long tool phase: two fetches, each held until its file exists (faux-web-hold.mjs), then the answer.

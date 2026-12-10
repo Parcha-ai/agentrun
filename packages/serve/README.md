@@ -6471,15 +6471,17 @@ left out: 2 sessions still being written: they come in next time
      on Archil's serverless exec in Mode 2; in Mode 1 a run with no such computer has the file tools alone. The run is
      `queued` until its first message shows. The timeline is read from the run's journal. When the turn ends on the
      agent's answer, the loop writes the run's end and the runner releases the claim. A model error ends it `failed`
-     (`run_failed`). A turn the model ends of its own accord with no answer (no text and no tool call) is not one: the
+     (`run_failed`). A turn the model ends of its own accord with no answer (on pi, a last message with no text and no
+     tool call; on the other harnesses, a turn with no text at all) is not one: the
      server asks the same session once to go on, a message of its own on the timeline ("Your last turn ended without an
      answer. If the task is not finished, finish it with your tools first. Then reply with your final answer."), sent
      only once the turn is over, so every tool call's result is in the history the model reads it with, and booked
      under the run's cap like any turn. When that turn gives no answer either, the run ends `failed`: `run_failed`,
      `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A turn
-     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person has
-     written in since its input (a follow-up, a steer, an answer to its question: a CLI's `/compact` shows nothing by
-     design) are not asked, and end as they did. A host that bills a run on what it delivered maps this end to no
+     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
+     trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
+     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
+     that finds the continue's turn ended on the record never asks again. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
      [below](#spend-cap)). A

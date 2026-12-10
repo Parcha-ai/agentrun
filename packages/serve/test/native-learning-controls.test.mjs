@@ -125,6 +125,20 @@ for(const scenario of ['empty-once','empty']){
  });
 }
 
+test('native retry-empty: an answer of nothing to the output retry is asked once to go on, and a second fails the run with no answer', {timeout:60_000},async t=>{
+ const {api,id,home}=await fixture(t,'retry-empty');
+ const outputSchema={type:'object',additionalProperties:false,required:['ready'],properties:{ready:{type:'boolean'}}};
+ assert.equal((await api('PUT',`/agents/${id}/definition`,{definition:{instructions:'',learning:false,output_schema:outputSchema}})).status,200);
+ const start=await api('POST',`/agents/${id}/runs`,{input:{content:'Check the release.'}});assert.equal(start.status,202);
+ await follow(api,start.body.run_id,['completed','failed']);
+ const calls=(await readFile(join(home,'fixture-calls.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
+ assert.equal(calls.length,3,'the task, its one retry and its one continue');assert.equal(new Set(calls.map(call=>call.session)).size,1);
+ assert.match(calls[1].prompt,/^Your final JSON did not match the output schema:/);
+ assert.equal(calls[2].prompt,'Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.');
+ const run=(await api('GET',`/runs/${start.body.run_id}`)).body;
+ assert.equal(run.status,'failed');assert.deepEqual([run.error.code,run.error.details],['run_failed',{reason:'no_answer'}],JSON.stringify(run.error));
+});
+
 test('native mixed text and typed input reaches the source session and durable person message intact', {timeout:30_000},async t=>{
  const {api,id,home,store}=await fixture(t,'plain');
  const input={content:'Review this company.',company:'Acme',employees:42,notes:'Keep ``` inside this field.'};

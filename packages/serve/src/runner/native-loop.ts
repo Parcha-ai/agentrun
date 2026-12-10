@@ -242,20 +242,26 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
      if(result.permission_denials?.length)throw new Error(`Native permission required: ${result.permission_denials.join(', ')}. This connection cannot answer interactive approvals.`);
      return result;
     };
-    let result=await task(content);
-    // An answer of nothing is asked once, in the same session, to go on (adapter-loop.ts sendContinue's rule): the task's
-    // turn is over, so what it did is in the session it is read with. A second answer of nothing fails the run with no
-    // answer (cause no_answer), never completed, and is never asked for its json.
-    if(!result.answer.trim()){
+    // An answer of nothing, to the task or to its output retry, is asked once per run, in the same session, to go on
+    // (adapter-loop.ts sendContinue's rule): the turn is over, so what it did is in the session it is read with. An answer
+    // of nothing after that fails the run with no answer (cause no_answer), never completed, and is never asked for its json.
+    let wentOn=false;
+    const answered=async(prompt:string)=>{
+     const said=await task(prompt);
+     if(said.answer.trim())return said;
+     if(wentOn)throw new NoAnswer();
+     wentOn=true;
      await append(KINDS.message,{role:'person',text:CONTINUE_WORDS,at:Date.now(),origin:{kind:'server',reason:'continue'}});
-     result=await task(CONTINUE_WORDS);
-     if(!result.answer.trim())throw new NoAnswer();
-    }
+     const next=await task(CONTINUE_WORDS);
+     if(!next.answer.trim())throw new NoAnswer();
+     return next;
+    };
+    let result=await answered(content);
     const miss=outputSchema===undefined?undefined:outputMiss(result.answer,outputSchema);
     if(miss){
      const retry=outputRetryWords(redact(miss));
      await append(KINDS.message,{role:'person',text:retry,at:Date.now(),origin:{kind:'server',reason:'output_retry'}});
-     result=await task(retry);
+     result=await answered(retry);
     }
     const end=automaticLearningUnavailable?undefined:learningEndOfRun(launch,{store:host.store,data:host.data,env:process.env,stored:()=>storeSecrets(host.store,host.sealKey,host.data)});
     if(end){reflect=true;also=(await end({runId:claim.runId,agentId,claim,outcome:'completed',signal,ask:async(prompt,opts)=>{

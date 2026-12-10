@@ -77,11 +77,19 @@ const continued = (entries: readonly { readonly kind?: string; readonly data?: u
   const at = continueAt(entries);
   return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
 };
-/** Whether a person wrote in the run after its first input (a follow-up, a steer, an answer to its question, a declined
- *  approval's words): pi's user entries the person typed (no origin, MESSAGE_ORIGIN read as the Timeline reads it) and a
- *  CLI record's person and steer messages with no origin of someone else's. A run a person is in is theirs to watch: a
- *  turn of theirs that shows nothing (a CLI's /compact) ends as it is, never asked to go on. */
-const personSpoke = (entries: readonly EntryRecord[]): boolean => {
+/** Whether the continue's turn ran to its end on the record a claim finds (read before it writes anything): the model's
+ *  answer after it, or its turn's end on a CLI's record. A claim that finds it so never sends it again, even when that
+ *  turn gave no answer: the model was asked once. */
+const continueRan = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => {
+  const at = continueAt(entries);
+  return continued(entries) || (at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === KINDS.turnEnd));
+};
+/** Whether anyone wrote in the run after its first input (a person's follow-up, steer, answer to its question or declined
+ *  approval's words, or a trigger's message): pi's user entries with no origin or a trigger's (MESSAGE_ORIGIN read as the
+ *  Timeline reads it) and a CLI record's person, steer and trigger messages. The server's own messages (a raised cap, an
+ *  approval, a handback, a retry, a continue) are not. A run someone wrote in is theirs to watch: a turn of theirs that
+ *  shows nothing (a CLI's /compact, a trigger's message that needs no reply) ends as it is, never asked to go on. */
+const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   const originAt = originMatcher();
   let inputs = 0;
   for (const entry of entries) {
@@ -91,7 +99,7 @@ const personSpoke = (entries: readonly EntryRecord[]): boolean => {
     inputs += 1;
     if (inputs === 1) continue;
     const origin = entry.kind === "pi.user" ? marked : originOf(data?.origin);
-    if (origin === undefined || (origin.kind === "server" && origin.reason === "approval_declined")) return true;
+    if (origin === undefined || origin.kind === "trigger" || origin.reason === "approval_declined") return true;
   }
   return false;
 };
@@ -2152,7 +2160,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  answer, sent once the turn is over (every call's result in the session's history) as a turn of its own on the same
    *  session, its requests admitted and booked by the run's one cap as any turn's. Written and placed once under its
    *  request id, as the output retry is: sent at most once by this loop (continueSent), and by a later claim only when
-   *  the record has it unanswered (continued). Its turn's end is what this gives. */
+   *  the record it found has the continue's turn never ended (continueRan). Its turn's end is what this gives. */
   const sendContinue = async (): Promise<TurnEnd> => {
     continueSent = true;
     await cliRecord?.followUp(CONTINUE_WORDS, CONTINUE_REQUEST, CONTINUE_ORIGIN);
@@ -3662,6 +3670,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
+        if (continueRan(foundEntries)) continueSent = true;
         // The run's desktop or phone: its hold's changes go to the run's journal, through this pass's Harness (under its
         // fence), and the computer shows up, the agent driving.
         computerNow?.detach();
@@ -4293,8 +4303,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A turn that ended of the model's own accord with no answer (saidNothing: no text and no call) is none to end
             // on. The model is asked once to go on, in the same session (sendContinue): the turn is over, so every call it
             // made has its result in the history the continue is read with. Only on such a natural stop: not once the run
-            // is at its cap (the cap's end, which ends the run as before), and not in a run a person has written
-            // in since its input (personSpoke: a turn of theirs may show nothing by design); a stop, a cancel, a lost
+            // is at its cap (the cap's end, which ends the run as before), and not in a run a person or a trigger has
+            // written in since its input (someoneWrote: a turn of theirs may show nothing by design); a stop, a cancel, a lost
             // claim, a failed or cut turn never reach here. A run asked once whose turn gives no answer again fails with
             // no answer (cause no_answer), never completed. Read past the narrowing TypeScript did before the delivery.
             const stopNow = stopReason as StopReason | undefined;
@@ -4305,9 +4315,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // At its cap: wound down under the cap it has now (its model told to wrap up, or a call refused: the view's
             // stopped_for "budget", windDownOf), or wrapping up as its spend reads now.
             const atCap = (): Promise<boolean> => (windDownOf(settledEntries, capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
-            const silent = empty && stopNow === undefined && !deps.signal.aborted && !personSpoke(settledEntries) && !(await atCap());
-            // A continue on the record whose turn never ran (a runner lost between a CLI's record and its send) is sent by
-            // this claim, under the same request id, so it is written once.
+            const silent = empty && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries) && !(await atCap());
+            // A continue on the record whose turn no claim saw end (a runner lost between a CLI's record and its send, or
+            // during its turn) is sent by this claim, under the same request id, so it is written once; one whose turn an
+            // earlier claim saw end is had (continueRan, read as this claim found the record), answered or not.
             const unsent = !continueSent && stopNow === undefined && !deps.signal.aborted && continueWritten(settledEntries) && !continued(settledEntries);
             if (unsent || (silent && !continueSent && !continued(settledEntries))) {
               turn = sendContinue();

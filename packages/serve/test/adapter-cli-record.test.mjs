@@ -632,6 +632,89 @@ test("a continue written on the record but never sent is sent by the next claim,
   ], "written once, answered once");
 });
 
+test("a continue whose turn ended with no answer, its runner lost before the run's end, is never sent again: the next claim fails the run with no answer", async (t) => {
+  const opened = await stores({ runners: 2 });
+  await queue(opened.server, "run-1");
+  const sent = [];
+  const adapter = {
+    id: "stand-in-cli",
+    capabilities: () => ({}),
+    check: () => [],
+    async open(_spec, io) {
+      let state = (await io.writer.read()).some((record) => record.kind === "stand-in.sent") ? "idle" : "new";
+      let turn;
+      return {
+        get state() { return state; },
+        async send(text) {
+          sent.push(text);
+          await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+          state = "idle";
+          // Every turn ends with no answer.
+          turn = (async () => {
+            io.onEvent({ type: "turn_end", status: "completed" });
+            return { status: "completed" };
+          })();
+        },
+        async recover() {},
+        async settleOpenTurn() { state = "idle"; },
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  const createLoop = createAdapterLoop(() => ({
+    adapter,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    input: "Say hello.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    record: "loop",
+    hooks: quiet,
+    gate: () => "allow",
+  }));
+  const journalOf = async (row) => journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  // The first runner dies once the continue's turn end is stored: every write after it (the run's end) fails.
+  const died = recorder();
+  const base = opened.runners[0];
+  const journalHook = (claim) => {
+      const journal = base.journal(claim);
+      return new Proxy(journal, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (property !== "commit") return typeof value === "function" ? value.bind(target) : value;
+          return async (...args) => {
+            const result = await value.apply(target, args);
+            const row = await opened.server.runs.get("run-1");
+            const { entries } = await journalOf(row);
+            const at = entries.findLastIndex((entry) => entry.kind === KINDS.input && entry.data?.origin?.reason === "continue");
+            if (at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === KINDS.turnEnd)) died.dead = true;
+            return result;
+          };
+        },
+      });
+  };
+  const dying = new Proxy(base, { get: (target, property) => (property === "journal" ? journalHook : typeof target[property] === "function" ? target[property].bind(target) : target[property]) });
+  const first = startRunner({ store: observed(dying, died), createLoop, name: "runner-a", ...STEADY });
+  await until(async () => died.dead === true, "the continue's turn ended on the record", 10_000);
+  first.kill();
+  const lost = await opened.server.runs.get("run-1");
+  assert.equal(lost.state, "running", `the first runner died before the run's end: ${JSON.stringify(lost)}`);
+  opened.clock.skewMs += STEADY.leaseMs * 2;
+  const next = startRunner({ store: observed(opened.runners[1], recorder()), createLoop, name: "runner-b", ...STEADY });
+  t.after(async () => {
+    await next.close();
+    await release(opened);
+  });
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
+  }, "the run ended and released", 10_000);
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.deepEqual(sent, ["Say hello.", CONTINUE_WORDS], "the continue reached the session once: the next claim never sent it again");
+  const end = (await journalOf(row)).entries.findLast((entry) => entry.kind === KINDS.end);
+  assert.equal(end?.data?.cause, "no_answer", JSON.stringify(end));
+});
+
 /** A CLI stand-in whose first turn's call is still running when a person stops the run: the call never answers, so its
  *  end never lands before the run's (Codex's code-mode write the stop cut mid-flight), and the turn ends interrupted. Its
  *  resume log keeps that the turn was sent: a session opened again finds it open. `log` counts what the loop did with
