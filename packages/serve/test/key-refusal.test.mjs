@@ -617,3 +617,17 @@ test("kr-11: control padding after a word, with no held value split around it, i
   const text = wrapped("json", `${body}see ${PY_HEAD} ${"\u0000".repeat(300)}zzzzzzzzzzzzzzzz more`);
   assert.equal(redactedCall(text, [`${PY_HEAD}${PY_REST}`], 200).startsWith(`{"a": "word word`), true);
 });
+
+test("a provider's failure status is read from each harness's own envelope at the head of a run's error, never from its words", async () => {
+  const { providerStatus } = await import("../dist/key-refusal.js");
+  for (const said of Object.values(SAID)) assert.equal(providerStatus(said), 401, said);
+  assert.equal(providerStatus("fireworks API error (404): Model not found, inaccessible, and/or not deployed"), 404);
+  assert.equal(providerStatus("claude-agent: API Error: 529 Overloaded"), 529);
+  assert.equal(providerStatus("codex: unexpected status 404 Not Found: the model was not found, url: http://127.0.0.1:1/v1/responses"), 404);
+  assert.equal(providerStatus('429 {"error":{"message":"rate limited"}}'), 429);
+  // Only a failure's status, and only where an envelope puts it: the words the provider wrote after it are never read.
+  assert.equal(providerStatus("200 tokens were left when the turn ended"), undefined);
+  assert.equal(providerStatus("the provider refused the request: it answered 404"), undefined);
+  assert.equal(providerStatus("the harness could not reach its door"), undefined);
+  assert.equal(providerStatus(undefined), undefined);
+});
