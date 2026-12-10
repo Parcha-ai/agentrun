@@ -78,16 +78,12 @@ test("an agent that names it, or whose computer is a browser, has it already: no
   assert.ok(blockers.some((b) => b.field === "definition.tools[1]" && b.host === true && /The tool browser does not run here on pi: it needs/.test(b.message)), JSON.stringify(blockers));
 });
 
-test("a sandbox place does not take the browser today, by the same rule an explicit grant is refused by (tools.ts placeRefusal)", async () => {
-  // This flips when a sandbox place takes the browser (the runner-only rule lifted): placeRefusal is the one rule both
-  // read, so the default widens to sandbox agents with no change here. Then this test says granted: ["browser"].
+test("a sandbox place gets the browser by an explicit grant only: no default there, and naming it is not refused", async () => {
   const { granted, leftOut } = defaultTools(BB, PLAIN, SANDBOX, {});
   assert.deepEqual(granted, []);
-  assert.deepEqual(leftOut.map((one) => one.tool), ["browser"]);
-  assert.match(leftOut[0].why, /^browser is on by default, and this run has none: browser does not run in a sandbox place yet/);
+  assert.deepEqual(leftOut, [{ tool: "browser", why: "browser is on by default, and this run has none: browser is given to an agent in a sandbox place only when it names it" }]);
   const blockers = await blockersOf(BB, { kind: "agentic", instructions: "Answer.", tools: ["browser"], place: SANDBOX }, {}, { offers: [{ id: "pi", available: true }] });
-  const refusal = blockers.find((b) => b.field === "definition.tools[0]");
-  assert.equal(refusal.message, `${leftOut[0].why.replace(/^browser is on by default, and this run has none: /, "")}. Give it to an agent whose place is the runner.`, "the same words as the explicit grant's refusal");
+  assert.equal(blockers.find((b) => b.field === "definition.tools[0]" && b.reason === "not_an_option"), undefined, JSON.stringify(blockers));
 });
 
 test("under a dollar cap, a browser whose session time has no price is left out, never given to end the run at its first call", () => {

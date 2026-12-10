@@ -65,7 +65,7 @@ const whyFor = (tool: Json, why: Json): Json => {
   }));
 };
 const TOOL: Allowlist = {
-  facts: ["name", "summary", "blurb", "permission", "default_permission", "ask_needs", "provider", "default_provider", "key", "harnesses", "permissions", "providers", "missing"],
+  facts: ["name", "summary", "blurb", "effect", "permission", "default_permission", "ask_needs", "provider", "default_provider", "key", "harnesses", "permissions", "providers", "missing"],
   words: { reason: (tool) => (tool.available === false ? notAvailable(tool) : `${String(tool.name)} is available on this server.`) },
 };
 function toolFor(tool: Json): Json {

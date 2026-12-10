@@ -167,20 +167,103 @@ export interface OpenTurn {
 }
 
 /**
+ * The counted transcript, kept per session state and extended as the state grows, so finding the open turn costs the
+ * turn, not the session. It holds the batches `journalBatches` counts (journal:0 up to the first that is missing, not
+ * completed or not a journal batch), the last `turn` entry of their transcript (`end`), and the transcript entries after
+ * it (`tail`), each as `journalRecords` gives it.
+ *
+ * Extending it rather than rebuilding it gives the same answer because of how a state is folded (kernel/drive.ts): an
+ * effect only joins `effectOrder` at its end, so a position never changes; and a completed effect stays completed with
+ * the same name and input (a later intent for its key is skipped, an outcome or a release applies only to a running
+ * one). So the counted batches only ever grow at the cut, the ones counted never change, and neither do their entries'
+ * stream positions or `at`. If the state does not match what the index saw (its last counted batch or last indexed
+ * effect is not where it was), the index is rebuilt from the start.
+ */
+interface TranscriptIndex {
+  cut: number;
+  last: EffectRecord | undefined;
+  order: Map<EffectRecord, number>;
+  indexed: number;
+  seq: number;
+  end: JournalRecord<TranscriptEntry> | undefined;
+  tail: JournalRecord<TranscriptEntry>[];
+}
+const transcriptIndexes = new WeakMap<SessionState, TranscriptIndex>();
+
+function transcriptIndex(state: SessionState): TranscriptIndex {
+  let ix = transcriptIndexes.get(state);
+  const order = state.effectOrder;
+  const stale =
+    !ix ||
+    ix.indexed > order.length ||
+    (ix.indexed > 0 && ix.order.get(order[ix.indexed - 1]!) !== ix.indexed - 1) ||
+    (ix.cut > 0 && (state.effects.get(journalKey(ix.cut - 1)) !== ix.last || ix.last?.status !== 'completed' || ix.last?.name !== JOURNAL));
+  if (stale) {
+    ix = { cut: 0, last: undefined, order: new Map(), indexed: 0, seq: 0, end: undefined, tail: [] };
+    transcriptIndexes.set(state, ix);
+  }
+  const index = ix!;
+  for (; index.indexed < order.length; index.indexed++) index.order.set(order[index.indexed]!, index.indexed);
+  for (;;) {
+    const record = state.effects.get(journalKey(index.cut));
+    if (!record || record.status !== 'completed' || record.name !== JOURNAL) break;
+    const batch = record.input as JournalBatch;
+    const at = index.order.get(record) ?? -1;
+    const streams = batch.streams ?? {};
+    // As journalRecords reads a batch: its own streams only (Object.entries), the transcript's entries in order.
+    const part = Object.hasOwn(streams, TRANSCRIPT) ? streams[TRANSCRIPT] : undefined;
+    for (const entry of part?.entries ?? []) {
+      const r: JournalRecord<TranscriptEntry> = {
+        stream: TRANSCRIPT,
+        seq: index.seq++,
+        ...(entry.id !== undefined ? { id: entry.id } : {}),
+        data: entry.data as TranscriptEntry,
+        ...(entry.blob ? { blob: entry.blob } : {}),
+        batch: batch.n,
+        stepId: record.stepId,
+        at,
+      };
+      if (r.data?.type === 'turn') {
+        index.end = r;
+        index.tail = [];
+      } else index.tail.push(r);
+    }
+    index.last = record;
+    index.cut++;
+  }
+  return index;
+}
+
+/**
  * The turn that has not ended: everything after the last `turn` entry of
  * the transcript. `undefined` when the last turn ended and nothing happened
  * since (nothing to recover; new submissions start a new turn as usual).
+ *
+ * It costs the open turn, not the session: the transcript's end and the
+ * entries after it come from `transcriptIndex`, and the last `unavailable`
+ * is looked for only above that end. Below it, its exact place matters only
+ * to an entry after the end that sits at or below the end's position, which
+ * a session written in order never has; then the whole log is searched.
  */
 export function openTurn(state: SessionState): OpenTurn | undefined {
-  const transcript = transcriptOf(state);
-  const end = transcript.findLast((r) => r.data?.type === 'turn');
-  const failed = lastUnavailable(state);
-  const since = Math.max(end?.at ?? -1, failed);
+  const { end, tail } = transcriptIndex(state);
+  const endAt = end?.at ?? -1;
+  let failed = -1;
+  for (let i = state.effectOrder.length - 1; i > endAt; i--) {
+    if (state.effectOrder[i]!.name === 'unavailable') {
+      failed = i;
+      break;
+    }
+  }
+  // Not found above the end: the last `unavailable` is at or below it, so `since` is the end's, and an entry above the
+  // end is after it either way. Only an entry at or below the end needs its exact place.
+  if (failed === -1 && tail.some((r) => r.at <= endAt)) failed = lastUnavailable(state);
+  const since = Math.max(endAt, failed);
   const after = state.effectOrder.slice(since + 1);
   // A crash drill's own step places its chaos submission: that is not a turn.
   const placed = after.filter((e) => e.placed.length > 0 && !e.name.startsWith('tool.') && e.name !== 'chaos').flatMap((e) => e.placed);
   const calls = after.filter((e) => e.name.startsWith('tool.'));
-  const entries = transcript.filter((r) => (end ? r.seq > end.seq : true) && r.at > failed);
+  const entries = tail.filter((r) => r.at > failed).map((r) => ({ ...r }));
   if (placed.length === 0 && calls.length === 0 && entries.length === 0) return undefined;
   return { since, placed, calls, entries };
 }

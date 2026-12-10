@@ -23,7 +23,7 @@ import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
 import { codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
@@ -161,7 +161,7 @@ function inside(base: string, rel: string): string {
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number) => void): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const run = confined(parentWatched({ command: options.command, args: options.args ?? [] }, watch), confine);
   const child = spawnChild(run.command, run.args, {
@@ -170,8 +170,10 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything.
-  if (child.pid !== undefined) admit?.(child.pid);
+  // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything: the
+  // process Codex runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child under
+  // the shim).
+  if (child.pid !== undefined) admit?.(watchedProcessOf(child.pid, watch));
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {
@@ -445,6 +447,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     let open = 0;
     const rolloutListeners: ((line: string) => void)[] = [];
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
+    const answerListeners: ((exec?: string) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
     // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
@@ -465,10 +468,12 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
             response: () => {
               open += 1;
               announced = open > 1 ? UNWATCHED : undefined;
+              for (const listener of answerListeners) listener();
             },
             exec: (callId, input) => {
               script = { callId, input: input ?? "" };
               announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
+              for (const listener of answerListeners) listener(callId);
             },
             failed: () => void (announced = UNWATCHED),
             end: () => void (open = Math.max(0, open - 1)),
@@ -531,6 +536,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
       onRolloutLine: (listener) => void rolloutListeners.push(listener),
       onCut: (listener) => void cutListeners.push(listener),
+      onAnswer: (listener) => void answerListeners.push(listener),
       openTurn: () => proxy.openTurn(),
       ...(search || catalog ? {
         configure: (config: Record<string, TomlValue>) => {

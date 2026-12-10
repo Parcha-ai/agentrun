@@ -22,7 +22,7 @@ import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailur
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
-import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeCeilingMessage, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
+import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
 import { codeRunner } from "./code-wasm.js";
@@ -635,7 +635,7 @@ export function parkOnRefusal(before: BeforeRequest, hooks: Pick<WorkflowHostHoo
     // ends the run even there: it is for good, every free request after it is refused too, and the run never resumes,
     // so no effect is left to resume; its call's failure would end the run as the call's ("failed at <node>"), not in
     // the limit's words and code.
-    if (verdict && "refuse" in verdict && (flight.count === 0 || freeCeilingMessage((verdict as Refusal).refuse) !== undefined)) {
+    if (verdict && "refuse" in verdict && (flight.count === 0 || (verdict as Refusal).limit === "requests")) {
       const refusal = verdict as Refusal;
       // Its node: the one workflow step under way (every model request goes through the run's one port, which names no
       // node); none when several run at once, as a map's items do.
@@ -1012,7 +1012,9 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
         // Keyed by the effect the driver admitted, so a later claim never writes a second hold under the same id.
         const id = `${call}#${params.effect?.id ?? `hold${(seq += 1)}`}`;
         try {
-          await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}) });
+          // An `llm` call's hold is a reserve: given back before its model request is written (runEffectOf's completeHeld), so
+          // a runner lost holding it sent nothing under it, and the next claim gives it back (bookCut), never books it cut.
+          await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}), ...(hold.llm ? { reserve: true as const } : {}) });
         } catch (error) {
           if (error instanceof CapRefused && !error.forGood) {
             // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.

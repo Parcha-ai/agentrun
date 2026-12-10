@@ -725,7 +725,7 @@ describe("AgentPage current server settings", () => {
     expect(interactive.host.textContent).not.toContain("Unattended");
   });
 
-  it("resolves the server default computer and runner-only tools without overriding an explicit place", async () => {
+  it("resolves the server default computer without overriding an explicit place, the browser beside a shell tool included", async () => {
     const fixture = agentFixture("invoice-checker");
     const base = { ...fixture, definition: { ...fixture.definition, tools: ["read", "bash"] } };
     const places: Places = { modes: ["runner", "sandbox"], boxes: [{ id: "docker", available: true }], defaultPlace: { mode: "sandbox", box: "docker" } };
@@ -735,6 +735,9 @@ describe("AgentPage current server settings", () => {
     expect((await open(plain, { places })).fact("Runs")?.textContent).toBe("On the server (server default)");
     const browser = { ...base, definition: { ...base.definition, tools: ["browser"] } };
     expect((await open(browser, { places })).fact("Runs")?.textContent).toBe("On the server (server default)");
+    // A shell tool and the browser: the box, the browser running beside it (before, the browser kept the agent on the server).
+    const both = { ...base, definition: { ...base.definition, tools: ["bash", "browser"] } };
+    expect((await open(both, { places })).fact("Runs")?.textContent).toBe("In a docker box (server default)");
     const explicit = { ...base, definition: { ...base.definition, place: { mode: "runner" as const } } };
     expect((await open(explicit, { places })).fact("Runs")?.textContent).toBe("On the server");
   });

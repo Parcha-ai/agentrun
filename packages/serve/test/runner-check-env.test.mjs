@@ -8,10 +8,12 @@
 //   - no value it was given is ever printed: the store URL's password, the seal key, a tool key.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { FAUX, printed, scratch } from "./support.mjs";
 import { connectionsLeft, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
@@ -43,12 +45,49 @@ const baseEnv = (root) => ({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
 
 /** A TCP listener on loopback (a forwarder's stand-in): its port, and its close. */
 async function listener(t) {
-  const server = createServer((socket) => socket.end());
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    // A peer may send data before it closes. Drain it so the socket can end.
+    socket.resume();
+    socket.end();
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const close = () => new Promise((resolve) => server.close(() => resolve()));
+  const close = () => new Promise((resolve) => {
+    server.close(() => resolve());
+    for (const socket of sockets) socket.destroy();
+  });
   t.after(close);
-  return { port: server.address().port, close };
+  const connections = promisify(server.getConnections.bind(server));
+  return { port: server.address().port, close, connections };
 }
+
+test("the forwarder listener fixture closes while a peer keeps its write side open", async (t) => {
+  const forwarder = await listener(t);
+  const peer = connect({ host: "127.0.0.1", port: forwarder.port, allowHalfOpen: true });
+  peer.on("error", () => undefined);
+  let timeout;
+  try {
+    const ended = once(peer, "end", { signal: AbortSignal.timeout(5_000) }).catch((cause) => {
+      throw new Error("the peer did not receive FIN from the forwarder", { cause });
+    });
+    peer.resume();
+    await ended;
+    assert.equal(await forwarder.connections(), 1, "the peer stays connected after the forwarder sends FIN");
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        peer.destroy();
+        reject(new Error("the forwarder did not close within 5000 ms while its peer held the connection open"));
+      }, 5_000);
+    });
+    await Promise.race([forwarder.close(), deadline]);
+  } finally {
+    clearTimeout(timeout);
+    peer.destroy();
+  }
+});
 
 /** The row of `name` in the check's stdout: `<state> <name> <why>`. */
 const rowOf = (out, name) => out.split("\n").find((line) => new RegExp(`^\\S+\\s+${name}\\s`).test(line));

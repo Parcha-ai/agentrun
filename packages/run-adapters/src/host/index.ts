@@ -11,7 +11,7 @@ export { launcherPeers, PEER_CHECK_ENV, peerModeOf, trustHostPeers } from "./pee
 export type { PeerMode, ProcessPin } from "./peer.js";
 export { processAlive } from "./alive.js";
 export { serialWriter } from "./serial.js";
-export { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from "./parent-death.js";
+export { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV, watchedProcessOf } from "./parent-death.js";
 export type { LaunchCommand, ParentWatch, ParentWatchOptions } from "./parent-death.js";
 export { BoxError } from "./box.js";
 export type { BoxErrorCode, BoxRecord } from "./box.js";

@@ -22,6 +22,7 @@ import { PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { mcpHeaderProblem } from "./mcp-gateway.js";
+import { META_TOOLS } from "./meta-tool-names.js";
 import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
 import { wireName } from "./catalog.js";
 import type { MonidPinBody } from "./store/agent-body.js";
@@ -148,8 +149,8 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   }
   // The sandbox-only tools a run on the runner has a shell for here, where its computer setting ({kind: none} for a place
   // alone) has its shell now (shellOf): bash on Archil's serverless exec in Mode 2 ("local"); none in Mode 1, which has no
-  // shell. A computer that mounts the folder from a runner place (a desktop) is not let here: its shell would share this
-  // server's folder with the runner-only tools, which the runnerOnly check below holds to a sandbox place alone.
+  // shell. A computer that mounts the folder from a runner place (a desktop) is not let here: a runner place's shell tools
+  // are the runner's own shell alone, and a shell in a computer is a sandbox place's.
   const onRunner = revision.kind === "agentic" && shellOf && (place?.mode ?? "runner") === "runner";
   const runnerShell = onRunner && (await shellOf(revision.computer ?? { kind: "none" })) === "local" ? shellTools("local") : new Set<string>();
   /** A shell tool the runner does not run. One that names no place, on a runner with no shell (Mode 1), is there only
@@ -163,14 +164,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     if (noExec !== undefined && !named) return { ...noExecIssue(noExec, asker), host: false, tool };
     if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} runs only in a box, and this agent's place is the runner, which has no shell here: ${noExecWords(noExec)}, and the docker box can't mount Archil. Give it a sandbox computer (a box), or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
     const fresh = newAgentPlace(boxes);
-    if (!named && !runnerShell.size && "reason" in fresh) {
-      // A tool the box refuses (the browser) keeps this agent out of every box, so naming one is no way out: its words
-      // say that it is one tool or the other.
-      const boxless = (revision.tools ?? []).filter((one) => toolOf(one)?.runnerOnly);
-      if (!boxless.length) return { ...noPlaceIssue(boxes), host: false, tool };
-      const them = new Intl.ListFormat("en", { type: "conjunction" }).format(boxless.map((one) => `"${one}"`));
-      return { field, reason: "not_an_option", message: `${tool} runs only in a box, and ${boxless.join(", ")} never ${boxless.length > 1 ? "run" : "runs"} in one, so no place runs this agent with both: remove "${tool}" from definition.tools to keep it on the runner, or remove ${them} and name a box.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
-    }
+    if (!named && !runnerShell.size && "reason" in fresh) return { ...noPlaceIssue(boxes), host: false, tool };
     const where = named ? "this agent's place is the runner" : "this agent names no place, so it runs on the runner";
     const has = runnerShell.size ? `whose shell here runs ${[...runnerShell].join(", ")} alone` : "which has no shell";
     const box = boxAvailability(boxes).find((b) => b.available);
@@ -233,7 +227,11 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
         if (blocker) out.push(blocker);
         return;
       }
-      if (!allows(BOUND_TOOLS, tool)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} is not a tool here: grant one of ${BOUND_TOOLS.join(", ")}, an MCP server's tool as mcp:<server>/<tool>, or a monid endpoint as monid:<provider>/<endpoint>.`, host: false, tool });
+      // Capabilities lists these two kinds with the server's tools, flagged (`meta`, `call_only`), and no agent names
+      // either: the refusal says which it is, so a client that offered one from that list reads why, not "no tool here".
+      if (META_TOOLS.has(tool)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} is no grant: it is a host tool over the run's own tools (capabilities' meta), which no agent names. A run offers it where it applies; Settings → Tools, or this agent's definition.tool_settings, sets it: allow, or deny to leave it out.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
+      else if (toolOf(tool)?.callOnly) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} runs only in a workflow's call node (capabilities' call_only): no agentic agent names it.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
+      else if (!allows(BOUND_TOOLS, tool)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} is not a tool here: grant one of ${BOUND_TOOLS.join(", ")}, an MCP server's tool as mcp:<server>/<tool>, or a monid endpoint as monid:<provider>/<endpoint>.`, host: false, tool });
       // A shell runs in a box; on the runner (no place names one) only what its shell here runs (runnerShell).
       // One that names no place is refused once, whatever shell tools it names: at its place (Mode 1), or at its computer
       // on a Mode 2 region with no exec.
@@ -244,8 +242,8 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
       // Its writes into work/ go by path from this machine, and a box's command could swap a link in on their way.
       else if (placeRefusal(tool, place)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${placeRefusal(tool, place)}. Give it to an agent whose place is the runner.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
       // Another harness gets the host tools (host-tools.ts: the file tools, ask_person, web_fetch and web_search) and the
-      // browser (tool-list.ts adapterBinds): any other tool this host binds (subagent, pdf_pages, llm) is pi's here and
-      // refuses the run, never runs without it.
+      // browser (tool-list.ts adapterBinds): any other tool this host binds for an agent (subagent) is pi's here and
+      // refuses the run, never runs without it. pdf_pages and llm are call-only, refused above.
       else if (onAdapter(env, harness) && !adapterBinds(tool)) out.push({ field: `definition.tools[${index}]`, reason: NOT_SET_UP, message: `${tool} runs on pi here; on ${harness} it is not bound yet.`, host: true, tool });
       else {
         unset(`definition.tools[${index}]`, tool);

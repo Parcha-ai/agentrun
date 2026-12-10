@@ -256,6 +256,7 @@ export interface components {
       blurb?: string;
       nodes: boolean;
       calls: boolean;
+      effect: "read" | "write";
       output_schema?: Record<string, unknown>;
       input_schema?: Record<string, unknown>;
       call_only?: boolean;
@@ -522,6 +523,7 @@ export interface components {
       fal?: {
         permission?: "allow" | "ask" | "deny";
         models?: string[] | Record<string, number>;
+        only_listed?: true;
       };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
@@ -600,6 +602,7 @@ export interface components {
       } | {
         permission?: "allow" | "ask" | "deny";
         models?: string[] | Record<string, number>;
+        only_listed?: true;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -650,7 +653,7 @@ export interface components {
       detail: string;
     }[];
   };
-  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy";
+  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy";
   ExternalRef: {
     source: string;
     kind: string;
@@ -746,7 +749,7 @@ export interface components {
     };
     mcp_client?: {
       transports: "streamable-http"[];
-      auth: ("none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run")[];
+      auth: ("none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway")[];
       at_rest: "sealed";
       harnesses: string[];
       composio_key_envs?: string[];
@@ -1147,6 +1150,11 @@ export interface components {
       provider: string;
       allowance: "none" | "short" | null;
       calls: number;
+    }[];
+    refused_messages?: {
+      message_id: string;
+      reason: string;
+      refused_at: string;
     }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
@@ -3823,8 +3831,10 @@ export interface operations {
       url: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
+      tool_prefix?: string;
+      tools_from?: "declared" | "listed";
       auth: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         headers?: string[];
         api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };
@@ -4786,6 +4796,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5458,6 +5469,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -6409,8 +6421,10 @@ export interface operations {
         url: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
+        tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
-          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
           api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
@@ -6703,6 +6717,7 @@ export interface operations {
           bash?: "read-only";
           fal?: {
             models: string[] | Record<string, number>;
+            only_listed?: true;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -7175,10 +7190,11 @@ export interface operations {
     body: {
       url: string;
       auth?: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         token?: string;
         headers?: Record<string, string>;
       };
+      tool_prefix?: string | null;
       name?: string;
     } | {
       name: string;
@@ -7706,8 +7722,10 @@ export interface operations {
         url: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
+        tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
-          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
           api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
@@ -8117,8 +8135,10 @@ export interface operations {
         url: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
+        tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
-          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
           api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
@@ -8255,20 +8275,31 @@ export interface operations {
     body: {
       url: string;
       auth?: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         token?: string;
         headers?: Record<string, string>;
       };
       prices?: Record<string, number>;
       toolkit?: string | null;
+      tool_prefix?: string | null;
+      tools?: {
+        name: string;
+        title?: string;
+        description?: string;
+        input_schema: Record<string, unknown>;
+        output_schema?: Record<string, unknown>;
+        annotations?: Record<string, unknown>;
+      }[];
     };
     answer: {
       name: string;
       url: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
+      tool_prefix?: string;
+      tools_from?: "declared" | "listed";
       auth: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         headers?: string[];
         api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };

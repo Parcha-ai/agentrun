@@ -37,8 +37,9 @@ import type { Store } from "../store/index.js";
 import { mcpNameOf } from "../tool-names.js";
 import { UNUSABLE, unconnectedWords } from "../mcp-probe.js";
 import { type ApprovalPrice, mcpToolName, permissionKeys, pinnedEffect, type ToolEffect } from "../tool-gate.js";
+import { pinAnnotations } from "../learn/replay-calls.js";
 import type { Claim } from "./loop-contract.js";
-import { mcpClaim, type McpClaimStep } from "./mcp-claim.js";
+import { mcpClaim, type McpClaimOptions, type McpClaimStep } from "./mcp-claim.js";
 import { registryListing } from "../mcp-pin-first.js";
 import type { GithubAppAccess, GithubTimer } from "./mcp-github.js";
 import type { GithubAppStore } from "./github-app.js";
@@ -111,6 +112,9 @@ export interface McpForClaimOptions {
    *  filedBy): each answer of such a tool is filed whole in the run's files and the tool's result is its summary. A run's
    *  own process passes none: its runner reads them from the revision it reads itself (run-child-host.ts). */
   readonly toolSettings?: unknown;
+  /** The run's model gateway (mcp-claim.ts McpClaimOptions.modelGateway): its base as this runner names it and the run's
+   *  own model key, for a gateway server. None: such a server's calls are refused unsent, in words. */
+  readonly modelGateway?: McpClaimOptions["modelGateway"];
 }
 
 /** What a spec builder gives a claim's MCP for its metered jobs (`capped` and `media`), the same for every builder:
@@ -148,6 +152,10 @@ export interface ClaimMcp {
   /** A pinned tool's effect (`mcp:<server>/<tool>`), by its annotations as the pin holds them (tool-gate.ts toolEffect):
    *  what the gate's "allow reads" and a destructive call's card read; never a later listing. Undefined for any other. */
   effectOf(name: string): ToolEffect | undefined;
+  /** A pinned tool's annotations as the run's pin holds them (`{}` for one listed with none), by its catalog name: what a
+   *  learned workflow's call node is classed read or write by (learn/replay-calls.ts toolClassOf); never a later listing.
+   *  Undefined for any other tool, and on a claim from before it (every MCP node a write there). */
+  annotationsOf?(name: string): Readonly<Record<string, unknown>> | undefined;
   /** The claim step's credentials opened again on the same pin (an expired OAuth token refreshed, a per_run one a
    *  message handed), then the claim confirmed: before a resumed loop's next model request. Answers the servers still
    *  handed no credential, as `unconnected` reads at the claim. */
@@ -198,7 +206,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       sealKey: options.sealKey,
       signal: held.signal,
       // A run whose revision has no pin (one made before the upgrade) pins it here, listing as a save does.
-      pinListing: registryListing(options.store, options.sealKey, { vault: vaultEnv, loopback: options.loopback === true, own: options.own ?? [], ...(options.network ? { network: options.network } : {}), ...(githubApp ? { githubApp } : {}), ...(options.githubMcpOrigin ? { appOrigin: options.githubMcpOrigin } : {}), ...(options.composioMcpOrigin ? { composioOrigin: options.composioMcpOrigin } : {}) }),
+      pinListing: registryListing(options.store, options.sealKey, { vault: vaultEnv, loopback: options.loopback === true, own: options.own ?? [], ...(options.network ? { network: options.network } : {}), ...(githubApp ? { githubApp } : {}), ...(options.githubMcpOrigin ? { appOrigin: options.githubMcpOrigin } : {}), ...(options.composioMcpOrigin ? { composioOrigin: options.composioMcpOrigin } : {}), ...(options.modelGateway ? { gatewayBase: options.modelGateway.base } : {}) }),
       ...(options.bounds ? { bounds: options.bounds } : {}),
       ...(options.network ? { network: options.network } : {}),
       ...(options.loopback ? { loopback: true } : {}),
@@ -208,6 +216,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       ...(options.composioMcpOrigin ? { composioMcpOrigin: options.composioMcpOrigin } : {}),
       ...(options.githubTimer ? { githubTimer: options.githubTimer } : {}),
       ...(options.hold ? { hold: options.hold } : {}),
+      ...(options.modelGateway ? { modelGateway: options.modelGateway } : {}),
       // A header saved as a 1Password reference: resolved through the claim's one lease (shared with its other uses),
       // carried into the run's redactor before it is sent, and each grant or refusal on the run's timeline.
       vault: {
@@ -254,6 +263,11 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       // A request whose rule or allowed hosts can't be read now (the stored mode, its workspace's row, the owner's private
       // hosts) is refused, that call alone: refused here, it is marked unsent, so nothing is booked for it.
       reach: async (url, signal, server) => {
+        // A gateway server's request (its entry the claim made for one: mcp-claim.ts gatewayEntry) goes to the model
+        // gateway this runner's operator named, as the run's model requests do: there with no address check of its own,
+        // loopback or not, and nowhere else. Any other server at that address is held to the rule below.
+        const gateway = options.modelGateway;
+        if (gateway && step.credentials[server]?.gateway && URL.parse(url)?.origin === new URL(gateway.base).origin) return { send: options.fetch ?? fetch };
         let strict: boolean;
         try {
           strict = strictAtClaim.has(server) || (await strictNow(url, server));
@@ -347,6 +361,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       return meterNamed(pinned.url, pinned.meter) && falBills(parsed!.tool) ? "priced by usage" : "not metered";
     },
     effectOf: (name) => pinnedEffect(pin, name),
+    annotationsOf: pinAnnotations(pin),
     fresh: async () => {
       await step.fresh();
       return unconnectedNow();
@@ -373,6 +388,7 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
       const declared = mcp.argumentsOf(catalog);
       const price = mcp.priceOf(catalog);
       const effect = mcp.effectOf(catalog);
+      const annotations = mcp.annotationsOf?.(catalog);
       return {
         name: tool.name,
         description: tool.description,
@@ -381,6 +397,7 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
         ...(declared ? { arguments: [...declared] } : {}),
         ...(price !== undefined ? { price } : {}),
         ...(effect !== undefined ? { effect } : {}),
+        ...(annotations !== undefined ? { annotations } : {}),
         call: async (args, context) => {
           try {
             const checked = check ? await check({ catalog, args: args ?? {}, ...(context.callId ? { callId: context.callId } : {}) }) : undefined;
@@ -424,6 +441,7 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
     schemaOf: (name) => byCatalog.get(name)?.inputSchema,
     priceOf: (name) => byCatalog.get(name)?.price,
     effectOf: (name) => byCatalog.get(name)?.effect,
+    annotationsOf: (name) => byCatalog.get(name)?.annotations,
     fresh: () => held.fresh(),
     // A runner from before settleOpen holds none: nothing is left open there.
     settleOpen: () => held.settleOpen?.() ?? Promise.resolve(),
