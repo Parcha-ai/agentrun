@@ -248,7 +248,8 @@ function local(path) {
 /** The adapter's options for a directory holding the pinned `codex` with the real host beside it, so the adapter's check of
  *  both pins passes when it is made (verify.ts), and its `afterCheck`: what leaves `codex-code-mode-host` the real host, or
  *  makes it a script or nothing, once the adapter is made. That is how a run meets a host that dies or goes missing: after
- *  the check passed. */
+ *  the check passed. Its host is a stand-in's, in no package's layout, where the jail's wrapper goes: run as Codex starts
+ *  it, the jail off whatever this process's setting (code-mode-host-jailed.test.mjs runs the real host jailed). */
 function binDir(name, host) {
   const dir = join(ROOT, name);
   mkdirSync(dir);
@@ -262,7 +263,7 @@ function binDir(name, host) {
     writeFileSync(hostFile, `#!/bin/sh\n${host}\n`);
     chmodSync(hostFile, 0o755);
   };
-  return { binary: { path: join(dir, 'codex') }, afterCheck };
+  return { binary: { path: join(dir, 'codex') }, codeModeHostJail: { mode: 'off' }, afterCheck };
 }
 
 /** One turn of a code-mode model whose first answer is an `exec` of `script`; then, if `waitOn` is set, a `wait` on the cell

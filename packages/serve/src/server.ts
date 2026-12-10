@@ -3149,7 +3149,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const run = await store.runs.get(runId);
     if (run === undefined) return false;
     const place = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.place, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-    return (await settingOf({ runId, epoch: 0, revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
+    return (await settingOf({ revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
   };
   const keptRecordings = keptRecordingsReader(runRecords, recordingsOnDisk, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // A run read as a whole (its own read, its archive) lists its recordings too: those in its recordings folder on this

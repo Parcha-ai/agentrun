@@ -134,6 +134,10 @@ export type Kept = {
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
   readonly incarnation?: string;
+  /** The start of the run that kept it (its row's started_at, computer-for-claim.ts ClaimIdentity): a claim takes it
+   *  back only for that run, never for a run made again under its id once that one was deleted. Absent (a row from
+   *  before runs' computers carried it): no claim takes it back; it ends at its time. */
+  readonly started?: number;
   /** The epoch of the claim taking it back (takeKept): that claim is reaching it, or could not write what came of that.
    *  No claim takes it, no park writes over it, and at its time it is ended as any row (endKept, sweepKept), so a
    *  take-back that never wrote its end (its process died, the store failed it) leaves the machine a row to end it. */
@@ -199,7 +203,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -208,7 +212,9 @@ export function keptOf(value: unknown): Kept | undefined {
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
-  const held = { ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
+  // In the order rowOf writes them: a row read back compares as the text written.
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
@@ -218,6 +224,7 @@ export function keptOf(value: unknown): Kept | undefined {
  *  is no claim's take any more. */
 const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   provider: kept.provider, kind: kept.kind, id: kept.id, name: kept.name, epoch: kept.epoch, until: kept.until,
+  ...(kept.started === undefined ? {} : { started: kept.started }),
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
@@ -275,6 +282,8 @@ export async function keepKept(settings: Pick<KeptSettings, "get" | "putIfAbsent
       continue;
     }
     const other = keptOf(was);
+    // An earlier run's live row still owns its cleanup. Leave it for its keeper or the janitor.
+    if (other && !other.ended && other.started !== kept.started) return undefined;
     if (other && !other.ended && (other.ending === true || other.taking !== undefined || (await elsewhere(other)))) {
       if (!other.ending) await settings.replaceIf(key, was, rowOf(other, "ending"), claim);
       return undefined;
@@ -328,10 +337,10 @@ async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, run
  *  or a later claim taking it back: a follow-up that queued the run again while this end waited on the store) is left
  *  as that claim wrote it, and so is its machine (`left`). A store that fails the mark is asked again (markEnding);
  *  `unmarked` past every try, and the run's end then deletes no machine the row names. */
-export async function endingKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, epoch: number): Promise<KeptEnding> {
+export async function endingKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, epoch: number, startedAt?: number): Promise<KeptEnding> {
   return markEnding(settings, runId, (kept) => {
     if (!kept || kept.ending || kept.ended) return "go";
-    return kept.epoch > epoch || (kept.taking ?? 0) > epoch ? "leave" : "mark";
+    return (startedAt !== undefined && kept.started !== startedAt) || kept.epoch > epoch || (kept.taking ?? 0) > epoch ? "leave" : "mark";
   });
 }
 
@@ -460,11 +469,11 @@ export async function finishedKept(settings: Pick<KeptSettings, "replaceIf">, ru
  *  resume of this run is left to read it and say why its computer is new; removed, a follow-up that queues the run again
  *  reads no keep and never says that lapse. A row that reads ending (a delete not done or not proven), none, and a later
  *  claim's keep are left. True when removed; false when left, or when the read or the remove failed. Never throws. */
-export async function forgetEnded(settings: Pick<KeptSettings, "get" | "removeIf">, runId: string, epoch: number): Promise<boolean> {
+export async function forgetEnded(settings: Pick<KeptSettings, "get" | "removeIf">, runId: string, epoch: number, startedAt: number): Promise<boolean> {
   try {
     const was = await settings.get(keptKeyOf(runId));
     const kept = keptOf(was);
-    if (kept?.ended !== true || kept.epoch > epoch) return false;
+    if (kept?.ended !== true || kept.epoch > epoch || kept.started !== startedAt) return false;
     return await settings.removeIf(keptKeyOf(runId), was);
   } catch {
     return false;
