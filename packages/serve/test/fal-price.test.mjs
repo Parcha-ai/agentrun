@@ -264,9 +264,10 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
   // Ideogram v3 generate-transparent: the v3 rates.
   near(ratio("fal-ai/ideogram/v3/generate-transparent", "images", { prompt: "x" }), 2, "generate-transparent BALANCED, the default");
   near(ratio("fal-ai/ideogram/v3/generate-transparent", "images", { prompt: "x", rendering_speed: "QUALITY" }), 3, "generate-transparent QUALITY");
-  // Veo 3.1 and its image-to-video, first-last-frame-to-video and reference-to-video: $0.20 a second without audio and
-  // $0.40 with (get_pricing's) at 720p, the default, or 1080p; at 4k $0.40 without and $0.60 with. Audio is on by default.
-  for (const endpoint of ["fal-ai/veo3.1", "fal-ai/veo3.1/image-to-video", "fal-ai/veo3.1/first-last-frame-to-video", "fal-ai/veo3.1/reference-to-video"]) {
+  // Veo 3.1 and its image-to-video: $0.20 a second without audio and $0.40 with (get_pricing's) at 720p, the default, or
+  // 1080p; at 4k $0.40 without and $0.60 with. Audio is on by default. (Veo 3 and 3.1's other endpoints, and Kling v3 4k
+  // and turbo, are priced from their rate tables: fal-bounded-holds.test.mjs.)
+  for (const endpoint of ["fal-ai/veo3.1", "fal-ai/veo3.1/image-to-video"]) {
     for (const resolution of [undefined, "720p", "1080p"]) {
       for (const generate_audio of [undefined, true]) near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution, generate_audio }), 1, `${endpoint} ${resolution} ${generate_audio}`);
       near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution, generate_audio: false }), 0.5, `${endpoint} ${resolution} audio off`);
@@ -274,10 +275,8 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
     near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "4k" }), 1.5, `${endpoint} 4k with audio`);
     near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "4k", generate_audio: false }), 1, `${endpoint} 4k without audio`);
   }
-  // Veo 3.1 fast and its image-to-video, first-last-frame-to-video and reference-to-video: $0.10 without audio and $0.15
-  // with (get_pricing's) at 720p or 1080p; at 4k $0.30 and $0.35. The reference-to-video page names no 4k rate though
-  // it takes 4k: held at the fast tier's 4k rates, the higher read.
-  for (const endpoint of ["fal-ai/veo3.1/fast", "fal-ai/veo3.1/fast/image-to-video", "fal-ai/veo3.1/fast/first-last-frame-to-video", "fal-ai/veo3.1/fast/reference-to-video"]) {
+  // Veo 3.1 fast: $0.10 without audio and $0.15 with (get_pricing's) at 720p or 1080p; at 4k $0.30 and $0.35.
+  for (const endpoint of ["fal-ai/veo3.1/fast"]) {
     for (const resolution of [undefined, "720p", "1080p"]) {
       near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution }), 1, `${endpoint} ${resolution}`);
       near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution, generate_audio: false }), 0.1 / 0.15, `${endpoint} ${resolution} audio off`);
@@ -285,42 +284,18 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
     near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "4k" }), 0.35 / 0.15, `${endpoint} 4k`);
     near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "4k", generate_audio: false }), 2, `${endpoint} 4k audio off`);
   }
-  // Veo 3.1 extend-video and fast/extend-video take 720p only: $0.20 and $0.40; $0.10 and $0.15.
-  near(ratio("fal-ai/veo3.1/extend-video", "seconds", { prompt: "x", video_url: "https://m.example/v.mp4" }), 1);
-  near(ratio("fal-ai/veo3.1/extend-video", "seconds", { prompt: "x", video_url: "https://m.example/v.mp4", generate_audio: false }), 0.5);
-  near(ratio("fal-ai/veo3.1/fast/extend-video", "seconds", { prompt: "x", video_url: "https://m.example/v.mp4", resolution: "720p" }), 1);
-  near(ratio("fal-ai/veo3.1/fast/extend-video", "seconds", { prompt: "x", video_url: "https://m.example/v.mp4", generate_audio: false }), 0.1 / 0.15);
-  for (const endpoint of ["fal-ai/veo3.1/extend-video", "fal-ai/veo3.1/fast/extend-video"]) {
-    assert.equal(off(endpoint, "seconds", { prompt: "x", video_url: "https://m.example/v.mp4", resolution: "1080p" }), `fal bills ${endpoint} per second at a rate its resolution sets, and fal's model page names no rate for resolution "1080p"`);
-  }
-  // Veo 3.1 lite and its image-to-video and first-last-frame-to-video: at 720p (the default) $0.03 without audio and
-  // $0.05 with (get_pricing's); at 1080p $0.05 and $0.08. No 4k.
-  for (const endpoint of ["fal-ai/veo3.1/lite", "fal-ai/veo3.1/lite/image-to-video", "fal-ai/veo3.1/lite/first-last-frame-to-video"]) {
-    near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s" }), 1, `${endpoint} 720p with audio, the defaults`);
-    near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", generate_audio: false }), 0.03 / 0.05, `${endpoint} 720p audio off`);
-    near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "1080p" }), 0.08 / 0.05, `${endpoint} 1080p`);
-    near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "1080p", generate_audio: false }), 1, `${endpoint} 1080p audio off`);
-    assert.equal(off(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "4k" }), `fal bills ${endpoint} per second at a rate its resolution sets, and fal's model page names no rate for resolution "4k"`);
-  }
-  // Veo 3 and its image-to-video: $0.20 without audio and $0.40 with (get_pricing's). Veo 3 fast and its image-to-video:
-  // $0.10 and $0.15 (get_pricing's). At 720p or 1080p, no 4k. Their readmes' older, higher rates are contradicted by
-  // both the price block and get_pricing.
-  for (const endpoint of ["fal-ai/veo3", "fal-ai/veo3/image-to-video"]) {
-    for (const resolution of [undefined, "1080p"]) {
-      near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution }), 1, `${endpoint} ${resolution}`);
-      near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution, generate_audio: false }), 0.5, `${endpoint} ${resolution} audio off`);
-    }
-  }
-  for (const endpoint of ["fal-ai/veo3/fast", "fal-ai/veo3/fast/image-to-video"]) {
+  // Veo 3 fast: $0.10 without audio and $0.15 with (get_pricing's), at 720p or 1080p, no 4k. Its readme's older, higher
+  // rates are contradicted by both the price block and get_pricing.
+  for (const endpoint of ["fal-ai/veo3/fast"]) {
     for (const resolution of [undefined, "1080p"]) {
       near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution }), 1, `${endpoint} ${resolution}`);
       near(ratio(endpoint, "seconds", { prompt: "x", duration: "8s", resolution, generate_audio: false }), 0.1 / 0.15, `${endpoint} ${resolution} audio off`);
     }
   }
-  for (const endpoint of ["fal-ai/veo3", "fal-ai/veo3/image-to-video", "fal-ai/veo3/fast", "fal-ai/veo3/fast/image-to-video"]) {
+  for (const endpoint of ["fal-ai/veo3/fast"]) {
     assert.equal(off(endpoint, "seconds", { prompt: "x", duration: "8s", resolution: "4k" }), `fal bills ${endpoint} per second at a rate its resolution sets, and fal's model page names no rate for resolution "4k"`);
   }
-  for (const endpoint of ["fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1/lite", "fal-ai/veo3"]) {
+  for (const endpoint of ["fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/veo3/fast"]) {
     assert.equal(off(endpoint, "seconds", { prompt: "x", duration: "8s", generate_audio: "false" }), `fal bills ${endpoint} per second at a rate its generate_audio sets, and fal's model page names no rate for generate_audio "false"`, endpoint);
   }
   for (const endpoint of ["fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video"]) {
@@ -352,12 +327,6 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
     near(ratio(endpoint, "seconds", { ...start, prompt: "x", generate_audio: false }), 1, `${endpoint} audio off`);
   }
   near(ratio("fal-ai/kling-video/v3/standard/image-to-video", "seconds", { ...start, elements: [{ voice_id: "v1" }] }), 0.154 / 0.14, "standard voice control");
-  // Kling v3 4k image-to-video: $0.42 with audio on or off (get_pricing's); it takes voice control, and the page names
-  // no rate for it.
-  const k4 = "fal-ai/kling-video/v3/4k/image-to-video";
-  near(ratio(k4, "seconds", start), 1, "4k, audio on");
-  near(ratio(k4, "seconds", { ...start, generate_audio: false }), 1, "4k, audio off");
-  assert.equal(off(k4, "seconds", { ...start, elements: [{ voice_id: "v1" }] }), `fal bills ${k4} per second at a rate voice control sets (an element's voice_id), and fal's model page names no rate for voice control`);
   // sync-lipsync v2: $3 a minute for lipsync-2 (the default, get_pricing's), $5 for lipsync-2-pro.
   const media = { video_url: "https://v3.fal.media/files/v.mp4", audio_url: "https://v3.fal.media/files/a.mp3" };
   for (const model of [undefined, "lipsync-2"]) near(ratio("fal-ai/sync-lipsync/v2", "minutes", { ...media, model }), 1, String(model));
@@ -414,7 +383,7 @@ test("a job is priced at the rate its settings are billed at: get_pricing's rate
 });
 
 test("every endpoint fal's catalog lists in a family billed by its settings is decided here, by its settings or at one rate; any other in those families is refused", async () => {
-  const { decidedRates, rateOf } = await load();
+  const { decidedRates, rateOf, falRateDecided } = await load();
   // fal's public model catalog (api.fal.ai/v1/models, searched 2026-11-23 12:31Z) and each endpoint's model page, read
   // 2026-11-23 between 12:25Z and 12:32Z. A variant fal adds later has to be decided here before it can run under a cap.
   // Ideogram v4, the Gemini image previews and Nano Banana 2 from the same catalog search and their pages, read
@@ -425,17 +394,12 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     "fal-ai/ideogram/character", "fal-ai/ideogram/character/edit", "fal-ai/ideogram/character/remix",
     "fal-ai/nano-banana-pro", "fal-ai/nano-banana-pro/edit", "fal-ai/gemini-3-pro-image-preview", "fal-ai/gemini-3-pro-image-preview/edit",
     "fal-ai/nano-banana-2", "fal-ai/nano-banana-2/edit", "fal-ai/gemini-3.1-flash-image-preview", "fal-ai/gemini-3.1-flash-image-preview/edit",
-    "fal-ai/veo3.1", "fal-ai/veo3.1/image-to-video", "fal-ai/veo3.1/first-last-frame-to-video", "fal-ai/veo3.1/reference-to-video", "fal-ai/veo3.1/extend-video",
-    "fal-ai/veo3.1/fast", "fal-ai/veo3.1/fast/image-to-video", "fal-ai/veo3.1/fast/first-last-frame-to-video", "fal-ai/veo3.1/fast/reference-to-video", "fal-ai/veo3.1/fast/extend-video",
-    "fal-ai/veo3.1/lite", "fal-ai/veo3.1/lite/image-to-video", "fal-ai/veo3.1/lite/first-last-frame-to-video",
-    "fal-ai/veo3", "fal-ai/veo3/image-to-video", "fal-ai/veo3/fast", "fal-ai/veo3/fast/image-to-video",
-    "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/kling-video/v3/4k/image-to-video",
+    "fal-ai/veo3.1", "fal-ai/veo3.1/image-to-video", "fal-ai/veo3.1/fast", "fal-ai/veo3/fast",
+    "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video",
     "fal-ai/sync-lipsync/v2",
     "veed/fabric-1.0", "veed/fabric-1.0/text", "veed/fabric-1.0/fast",
   ];
   const oneRate = [
-    "fal-ai/kling-video/v3/4k/text-to-video", "fal-ai/kling-video/v3/turbo/pro/image-to-video", "fal-ai/kling-video/v3/turbo/pro/text-to-video",
-    "fal-ai/kling-video/v3/turbo/standard/image-to-video", "fal-ai/kling-video/v3/turbo/standard/text-to-video",
     "fal-ai/kling-video/v3/pro/motion-control", "fal-ai/kling-video/v3/standard/motion-control",
     "fal-ai/ideogram/v3/layerize-text", "fal-ai/sync-lipsync/v2/pro",
   ];
@@ -443,6 +407,13 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
   assert.deepEqual(decided.families.toSorted(), families.toSorted(), "the families");
   assert.deepEqual(decided.tiered.toSorted(), bySettings.toSorted(), "priced by their settings");
   assert.deepEqual(decided.oneRate.toSorted(), oneRate.toSorted(), "one rate");
+  // The rest of these families' endpoints fal's catalog lists are priced from their rate tables.
+  const tabled = [
+    ...["/first-last-frame-to-video", "/reference-to-video", "/extend-video", "/fast/image-to-video", "/fast/first-last-frame-to-video", "/fast/reference-to-video", "/fast/extend-video", "/lite", "/lite/image-to-video", "/lite/first-last-frame-to-video"].map((variant) => `fal-ai/veo3.1${variant}`),
+    "fal-ai/veo3", "fal-ai/veo3/image-to-video", "fal-ai/veo3/fast/image-to-video",
+    ...["/4k/image-to-video", "/4k/text-to-video", "/turbo/pro/image-to-video", "/turbo/pro/text-to-video", "/turbo/standard/image-to-video", "/turbo/standard/text-to-video"].map((variant) => `fal-ai/kling-video/v3${variant}`),
+  ];
+  for (const endpoint of tabled) assert.ok(decided.bounded.includes(endpoint) && falRateDecided(endpoint), `${endpoint} is priced from its rate table`);
   assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception"].map((variant) => `google/nano-banana-3${variant}`)], "quoted by their token usage");
   for (const endpoint of [...bySettings, ...oneRate]) {
     assert.ok(families.some((family) => endpoint === family || endpoint.startsWith(`${family}/`)), `${endpoint} is in a family`);

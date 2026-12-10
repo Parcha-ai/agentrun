@@ -87,11 +87,11 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  assert.equal(bounded.length, 140);
-  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds"]));
+  assert.equal(bounded.length, 302);
+  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
-  assert.equal(decidedRates().bounded.length, 140);
+  assert.equal(decidedRates().bounded.length, 302);
 });
 
 // The models priced from a rate table (fal-rate-tables.ts): each setting at the value the job names, else its OpenAPI
@@ -122,9 +122,25 @@ test("every rate-table model is held at its expected price for a typical and for
   assert.deepEqual(wrong, []);
 });
 
-test("a typical job is held at no more than 1.5x fal's list price for it", async () => {
+// Held over 1.5x the page's price on purpose. Wan 2.2 A14B: its pages bill video seconds at 16 frames, and a job
+// interpolates one frame between each pair by default; the page does not say whether fal bills only the frames it
+// generates, so the interpolated ones are held too (2x at the default) as the most the job can cost.
+const NOTED = ["fal-ai/wan/v2.2-a14b/image-to-video", "fal-ai/wan/v2.2-a14b/text-to-video", "fal-ai/wan/v2.2-a14b/video-to-video", "fal-ai/wan/v2.2-a14b/image-to-video/lora", "fal-ai/wan/v2.2-a14b/text-to-video/lora"];
+
+test("a typical job is held at no more than 1.5x fal's list price for it, but for the noted rows", async () => {
   const over = expected.filter((row) => row.typical_usd !== null && row.fal_list_usd && row.typical_usd > 1.5 * row.fal_list_usd).map((row) => row.id);
-  assert.deepEqual(over, []);
+  assert.deepEqual(over.toSorted(), NOTED.toSorted());
+});
+
+test("a Wan 2.2 A14B job is held for the frames it interpolates too", async () => {
+  const { falQuote } = await load();
+  const price = { unit: "seconds", unitPrice: 0.08 };
+  const usdOf = async (input) => (await falQuote("fal-ai/wan/v2.2-a14b/text-to-video", { prompt: "a fox", ...input }, price)).usd;
+  assert.equal(usd(await usdOf({ num_interpolated_frames: 0 })), 0.405);
+  assert.equal(usd(await usdOf({})), 0.81);
+  assert.equal(usd(await usdOf({ num_frames: 161, num_interpolated_frames: 4 })), 4.025);
+  const refused = await falQuote("fal-ai/wan/v2.2-a14b/text-to-video", { prompt: "a fox", num_interpolated_frames: 5 }, price);
+  assert.equal("usd" in refused, false);
 });
 
 const unitsHeld = [

@@ -250,7 +250,6 @@ const veo = (base: number, rates: Readonly<Record<string, { off: number; on: num
 });
 const VEO31 = veo(0.4, { "720p": audio(0.2, 0.4), "1080p": audio(0.2, 0.4), "4k": audio(0.4, 0.6) });
 const VEO31_FAST = veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15), "4k": audio(0.3, 0.35) });
-const VEO31_LITE = veo(0.05, { "720p": audio(0.03, 0.05), "1080p": audio(0.05, 0.08) });
 /** Kling v3's rate: audio off, on (the default) or with voice control (any element naming a voice_id), each held at no
  *  less than `floor` (get_pricing's rate where the page disagrees with it). `voice` is undefined where the page names
  *  no rate for voice control. */
@@ -490,18 +489,14 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
 const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ...["", "/edit", "/remix", "/reframe", "/replace-background", "/generate-transparent"].map((variant) => [`fal-ai/ideogram/v3${variant}`, IDEOGRAM_V3] as const),
   ...["", "/edit", "/remix"].map((variant) => [`fal-ai/ideogram/character${variant}`, byOne("images", "rendering_speed", 0.05, new Map([["TURBO", 0.1], ["BALANCED", 0.15], ["QUALITY", 0.2]]), "BALANCED")] as const),
-  ...["", "/image-to-video", "/first-last-frame-to-video", "/reference-to-video"].map((variant) => [`fal-ai/veo3.1${variant}`, VEO31] as const),
-  ["fal-ai/veo3.1/extend-video", veo(0.4, { "720p": audio(0.2, 0.4) })],
-  ...["/fast", "/fast/image-to-video", "/fast/first-last-frame-to-video", "/fast/reference-to-video"].map((variant) => [`fal-ai/veo3.1${variant}`, VEO31_FAST] as const),
-  ["fal-ai/veo3.1/fast/extend-video", veo(0.15, { "720p": audio(0.1, 0.15) })],
-  ...["/lite", "/lite/image-to-video", "/lite/first-last-frame-to-video"].map((variant) => [`fal-ai/veo3.1${variant}`, VEO31_LITE] as const),
-  ...["", "/image-to-video"].map((variant) => [`fal-ai/veo3${variant}`, veo(0.4, { "720p": audio(0.2, 0.4), "1080p": audio(0.2, 0.4) })] as const),
-  ...["/fast", "/fast/image-to-video"].map((variant) => [`fal-ai/veo3${variant}`, veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15) })] as const),
+  // Veo 3 and 3.1's other endpoints, and Kling v3 4k and turbo, are priced from their rate tables (BOUNDED).
+  ...["", "/image-to-video"].map((variant) => [`fal-ai/veo3.1${variant}`, VEO31] as const),
+  ["fal-ai/veo3.1/fast", VEO31_FAST],
+  ["fal-ai/veo3/fast", veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.15) })],
   ["fal-ai/kling-video/v3/pro/image-to-video", KLING_PRO],
   ["fal-ai/kling-video/v3/pro/text-to-video", KLING_PRO],
   ["fal-ai/kling-video/v3/standard/image-to-video", KLING_STANDARD],
   ["fal-ai/kling-video/v3/standard/text-to-video", KLING_STANDARD],
-  ["fal-ai/kling-video/v3/4k/image-to-video", kling(0.42, { off: 0.42, on: 0.42 })],
   ["fal-ai/sync-lipsync/v2", byOne("minutes", "model", 3, new Map([["lipsync-2", 3], ["lipsync-2-pro", 5]]), "lipsync-2")],
   ["fal-ai/nano-banana-pro", NANO_BANANA_PRO],
   ["fal-ai/nano-banana-pro/edit", NANO_BANANA_PRO],
@@ -520,15 +515,10 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  (13:20:43Z), and as families they stay refused whatever unit it states, never held at one flat rate. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
- *  4k text-to-video ($0.42 with audio on or off), turbo pro ($0.14) and turbo standard ($0.112), motion-control pro
+ *  motion-control pro
  *  ($0.168) and standard ($0.126); Ideogram v3 layerize-text ($0.09 an image, the rate get_pricing states too, read
  *  13:20:43Z); sync-lipsync v2 pro ($5 a minute). */
 const ONE_RATE: ReadonlySet<string> = new Set([
-  "fal-ai/kling-video/v3/4k/text-to-video",
-  "fal-ai/kling-video/v3/turbo/pro/image-to-video",
-  "fal-ai/kling-video/v3/turbo/pro/text-to-video",
-  "fal-ai/kling-video/v3/turbo/standard/image-to-video",
-  "fal-ai/kling-video/v3/turbo/standard/text-to-video",
   "fal-ai/kling-video/v3/pro/motion-control",
   "fal-ai/kling-video/v3/standard/motion-control",
   "fal-ai/ideogram/v3/layerize-text",
@@ -542,11 +532,11 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
 }
 
 /** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for an endpoint in a family fal bills
- *  by its settings (TIERED_FAMILIES) that is neither priced by its settings here (RATE_TIERS) nor of one rate (ONE_RATE),
- *  whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
+ *  by its settings (TIERED_FAMILIES) that is neither priced from a rate table (BOUNDED), nor by its settings here
+ *  (RATE_TIERS), nor of one rate (ONE_RATE), whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
-  if (RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
+  if (BOUNDED.has(endpoint) || RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
 
