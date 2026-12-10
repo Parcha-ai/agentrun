@@ -2,7 +2,10 @@
 // WorkflowDeps.effectOf): web_fetch, web_search, pdf_pages and llm. A read a sibling's failure cuts is abandoned, never an
 // effect of unknown outcome, so the run's failure does not say its siblings' effects are uncertain. Every other tool
 // stays a write: cut in flight, it is still counted uncertain. In a learned workflow an MCP tool reads only when the run's
-// own pin lists it readOnlyHint and not destructiveHint (learn/replay-calls.ts toolClassOf); else it is a write too.
+// own pin lists it readOnlyHint and not destructiveHint (learn/replay-calls.ts toolClassOf); else it is a write too. A
+// served run declares reads only once its run journal can take one back (the recovery driver's `retracts`): until then a
+// cut read stays uncertain, as a later claim reads it. A read its deadline cut and that is retried answers from its retry:
+// the cut attempt records nothing.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -19,6 +22,9 @@ test("builtInEffect: web_fetch, web_search, pdf_pages and llm read; every other 
   // Imported here, so the end-to-end tests below run (and fail on their own) without it.
   const { READ_TOOLS, builtInEffect } = await import("../dist/read-tools.js");
   assert.deepEqual([...READ_TOOLS].sort(), ["llm", "pdf_pages", "web_fetch", "web_search"]);
+  // The list names the tools by their own constants' values (read-tools.ts imports none of them).
+  const [{ WEB_FETCH_TOOL }, { WEB_SEARCH_TOOL }, { PDF_PAGES_TOOL }, { LLM_TOOL }] = await Promise.all(["web-fetch", "web-search", "pdf-pages", "llm"].map((m) => import(`../dist/${m}.js`)));
+  assert.deepEqual(READ_TOOLS, [WEB_FETCH_TOOL, WEB_SEARCH_TOOL, PDF_PAGES_TOOL, LLM_TOOL]);
   assert.equal(REPLAY_READS, READ_TOOLS, "replay-calls re-exports the one list");
   for (const tool of Object.keys(TOOLS)) assert.equal(builtInEffect(tool), READ_TOOLS.includes(tool) ? "read" : "write", tool);
   for (const tool of ["write", "bash", "web_save", "email_send"]) assert.equal(builtInEffect(tool), "write", tool);
@@ -38,7 +44,7 @@ const cutRead = (started) => ({
   ] },
 });
 
-test("a served run whose branch fails while a sibling llm call is in flight fails without calling that read uncertain", async (t) => {
+test("a served run, whose run journal cannot take back a read yet: a sibling llm call cut in flight is still counted uncertain, as a later claim reads it", async (t) => {
   const started = join(await scratch(t), "started");
   const { api } = await serve(t);
   const workflow = cutRead(started);
@@ -51,7 +57,8 @@ test("a served run whose branch fails while a sibling llm call is in flight fail
   assert.equal(ended.status, "failed", JSON.stringify(ended));
   assert.ok(existsSync(started), "the slow read was in flight when its sibling failed");
   assert.match(JSON.stringify(ended), /the provider refused the request/, "the run says why it failed");
-  assert.doesNotMatch(JSON.stringify(ended), UNCERTAIN, JSON.stringify(ended));
+  // Never reported as nothing to reconcile while the journal keeps its admission unknown (a later claim refuses it).
+  assert.match(JSON.stringify(ended), UNCERTAIN, JSON.stringify(ended));
 });
 
 /** A learned workflow's parallel: `held` (a call that answers only once it is cut), then an `llm` call that fails once
@@ -119,4 +126,46 @@ test("the controls: an MCP call its pin lists unmarked, read-only and destructiv
     assert.equal(out.ended, "failed", `${what}: ${JSON.stringify(out)}`);
     assert.match(out.text, /1 sibling effect is uncertain/, `${what}: ${out.text}`);
   }
+});
+
+/** A learned workflow of one `llm` read, cut at its deadline and retried once on the timeout. */
+const lateFlow = { name: "late", description: "One read, retried", workflow: JSON.stringify({
+  v: 2, name: "late",
+  schemas: { In: { type: "object", additionalProperties: true }, Llm: LLM },
+  input: { schemaId: "In" },
+  output: { schemaId: "Llm", path: "said" },
+  root: { node: "call", label: "say", via: "tool", tool: "llm", args: { prompt: "Say." }, out: "Llm", as: "said", deadline_s: 0.5, retry: { attempts: 2, on: ["timeout"], backoff_s: 0 } },
+}) };
+
+test("a learned workflow's read cut at its deadline and retried answers from its retry: the cut attempt's late answer is never recorded, nor read by a rerun", async () => {
+  // The first attempt answers LATE 50 ms after its deadline cuts it, while the retry is still out; the retry answers FRESH
+  // 150 ms in, so the late answer would be stored first.
+  let calls = 0;
+  const answer = (text) => ({ text, model: "m", usage: null, cost_usd: null });
+  const complete = async (_args, signal) => {
+    calls += 1;
+    if (calls === 1) return new Promise((resolve) => signal.addEventListener("abort", () => setTimeout(() => resolve(answer("LATE")), 50), { once: true }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return answer("FRESH");
+  };
+  // The nested call's memo as a served one keeps it (runner/adapters/pi.ts): read; else run, and the first answer stored wins.
+  const memo = new Map();
+  const nested = {
+    memo: async (key, work) => { if (memo.has(key)) return memo.get(key); const value = await work(); if (!memo.has(key)) memo.set(key, value); return memo.get(key); },
+    call: async () => { throw new Error("no MCP call here"); },
+  };
+  const run = {
+    workflows: [], granted: ["llm"], env: {}, work: "/nonexistent", complete,
+    models: { getModel: () => undefined, getModels: () => [] }, modelOf: () => undefined,
+    policy: () => "allow", denyFrom: () => "default",
+  };
+  const out = await runLearned(run, lateFlow, {}, undefined, undefined, [], nested);
+  assert.equal(out.ended, "complete", JSON.stringify(out));
+  assert.match(out.text, /FRESH/, out.text);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([...memo.values()].map((box) => box?.value?.text), ["FRESH"], `only the retry's answer is recorded: ${JSON.stringify([...memo])}`);
+  // A rerun (after a park) reads the same answer at the same key and calls nothing.
+  const again = await runLearned(run, lateFlow, {}, undefined, undefined, [], nested);
+  assert.match(again.text, /FRESH/, again.text);
+  assert.equal(calls, 2, "the rerun sent nothing");
 });

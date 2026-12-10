@@ -209,8 +209,10 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         runNode: cap.node(recovered.runNode),
         runEffect: cap.effect(recovered.runEffect, driver as PollDriver),
         // A built-in that only reads (read-tools.ts) is abandoned when a stop or a sibling's failure cuts it, never left an
-        // effect of unknown outcome; every other call is a write.
-        effectOf: (node: { tool?: unknown }) => builtInEffect(node.tool),
+        // effect of unknown outcome; every other call is a write. Only on a run journal that can take back a read's
+        // admission (the driver's `retracts`): on one that cannot, the admission stays unknown and a later claim refuses
+        // it, so the run's own failure counts it uncertain too.
+        ...((driver as { retracts?: boolean }).retracts ? { effectOf: (node: { tool?: unknown }) => builtInEffect(node.tool) } : {}),
         ...(recovered.runJudge ? { runJudge: unsentAtPause(cap.judge(recovered.runJudge, driver as DecisionDriver), unsent) } : {}),
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),
