@@ -3832,7 +3832,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           code: { type: "string", minLength: 1, description: `The script, at most ${CODE_MAX} bytes: in JavaScript the body of an async function (top-level await and return work), each call \`await tools.<name>(args)\`.` },
           language: { type: "string", enum: [...CODEMODE_LANGUAGES], description: "javascript (the default) or python (Monty's subset, where this server has it)." },
           ms: { type: "integer", minimum: 1, maximum: CODEMODE_MS, description: `The script's time in all, its engine's start in it, in milliseconds (default ${SCRIPT_DEFAULT_MS}). Past it, the script ends with its end line saying so.` },
-          binding: { type: "string", pattern: "^[a-z][a-z0-9_]{0,31}$", description: "The name the script calls its API under (default tools); not console or computer." },
+          binding: { type: "string", pattern: "^[a-z][a-z0-9_]{0,31}$", description: "The name the script calls its API under (default tools); not console or computer, and not a word JavaScript or Python keeps for itself (await, const, def, lambda, ...: 422 not_allowed)." },
           calls: { type: "array", minItems: 1, maxItems: MAX_CALLS, description: "The script's API: each call it may make, by name, which a call line names.", items: {
             type: "object", additionalProperties: false, required: ["name"],
             properties: {
@@ -3869,7 +3869,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           ok: { type: "boolean", description: "true: `value` is its answer; false: it failed, in `message`." },
           value: { description: "The call's value (ok)." },
           message: { type: "string", minLength: 1, description: "Why it failed (not ok)." },
-          images: { type: "array", maxItems: MAX_ANSWER_IMAGES, items: closed({ data: { type: "string", description: "base64" }, mime_type: { type: "string", pattern: "^image/[a-z0-9.+-]{1,64}$" } }), description: "Images beside the value, which the script holds as pixels." },
+          images: { type: "array", maxItems: MAX_ANSWER_IMAGES, items: closed({ data: { type: "string", description: "base64" }, mime_type: { type: "string", pattern: "^image/[a-z0-9.+-]{1,64}$" } }), description: "Images for the value: each fills, in order, one `{\"type\": \"image\"}` entry of `value` that has no data (for one image, `value: {\"shot\": {\"type\": \"image\"}}`), and the script reads that entry with its `data` and `mimeType`. More images than such entries is 422 not_allowed, nothing answered." },
         },
       } } } },
       responses: { "204": { description: "The script has its answer." }, ...errors(400, 401, 403, 404, 409, 413, 415, 422, 500) },

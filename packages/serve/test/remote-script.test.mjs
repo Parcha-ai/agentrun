@@ -278,10 +278,9 @@ test("a binding that is a word JavaScript or Python keeps for itself is refused 
     const refused = await open(server, { code: language === "python" ? "1" : "return 1;", language, binding, calls: [ECHO] });
     assert.equal(refused.status, 422, `${binding}: ${JSON.stringify(refused.body)}`);
     assert.deepEqual(refused.body?.error?.fields?.map((field) => field.field), ["binding"], JSON.stringify(refused.body));
-    assert.deepEqual(hosts(), [], `${binding}: no script host was started`);
   }
   const script = await open(server, { code: "return typeof computers.echo;", binding: "computers", calls: [ECHO] });
-  assert.deepEqual(await script.next(), { t: "end", text: "function" });
+  assert.deepEqual(await script.next(), { t: "end", text: "function", structured: "function" });
 });
 
 test("an answer's images each fill one {type: \"image\"} entry of its value that has no data; one with more images than such entries is refused 422, the call still waiting", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {

@@ -45,6 +45,22 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const BINDING = /^[a-z][a-z0-9_]{0,31}$/;
 /** The names a script's own body takes beside its binding (meta-tools.ts scriptBody). */
 const TAKEN = new Set(["console", "computer"]);
+/** The words a binding can't be: JavaScript's (scriptBody makes the binding a strict async function's parameter) and
+ *  Python's (it imports the binding as a module), so a binding the request passes always parses. */
+const RESERVED = new Set([
+  ..."arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof undefined var void while with yield".split(" "),
+  ..."and as assert async def del elif except from global is lambda nonlocal not or pass raise".split(" "),
+]);
+
+/** How many entries of `value` an answer's images can fill: each `{type: "image"}` with no data, at any depth, as the
+ *  script's engine fills them (meta-tools.ts withImageData). */
+function imageEntries(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((sum: number, entry) => sum + imageEntries(entry), 0);
+  if (value === null || typeof value !== "object") return 0;
+  const record = value as Record<string, unknown>;
+  if (record.type === "image" && record.data === undefined) return 1;
+  return Object.values(record).reduce((sum: number, entry) => sum + imageEntries(entry), 0);
+}
 
 export const SCRIPT_JAIL_OFF = `This server runs a backend's script jailed or not at all, and its scripts are not jailed (${SCRIPT_JAIL_ENV} is not required): nothing was run. Its operator sets ${SCRIPT_JAIL_ENV}=required on a Linux server with agentrun-jail.`;
 const STOPPED = (id: string) => `The script was stopped (DELETE /v2/scripts/${id}): nothing more of it runs, and a call it made that is still out gets no use of its answer.`;
@@ -75,6 +91,7 @@ function started(body: Json): { code: string; language: (typeof CODEMODE_LANGUAG
   if (!CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) at("language", "not_an_option", `language is ${CODEMODE_LANGUAGES.join(" or ")}.`);
   if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 1 || ms > CODEMODE_MS) at("ms", "out_of_range", `ms is a whole number of milliseconds from 1 to ${CODEMODE_MS}.`);
   if (typeof binding !== "string" || !BINDING.test(binding) || TAKEN.has(binding)) at("binding", "wrong_type", `binding is the name the script calls its API under: lower case letters, digits and _, starting with a letter, at most 32, and not ${[...TAKEN].join(" or ")}.`);
+  else if (RESERVED.has(binding)) at("binding", "not_allowed", `binding ${binding} is a word JavaScript or Python keeps for itself, so the script could not be given its API under it: choose another name.`);
   const tools: HostTool[] = [];
   if (!Array.isArray(calls) || calls.length === 0 || calls.length > MAX_CALLS) at("calls", "wrong_type", `calls is the script's API: 1 to ${MAX_CALLS} calls, each {name, description, input_schema}.`);
   else {
@@ -202,6 +219,8 @@ export function answerScript(id: string, body: Json, workspace: string | undefin
   else if (!ok && (typeof message !== "string" || message === "")) at("message", "wrong_type", "A failed call's answer says why in message.");
   if (!Array.isArray(images) || images.length > MAX_ANSWER_IMAGES || !images.every((image) => isObject(image) && typeof image.data === "string" && typeof image.mime_type === "string" && /^image\/[a-z0-9.+-]{1,64}$/.test(image.mime_type))) {
     at("images", "wrong_type", `images is at most ${MAX_ANSWER_IMAGES} images, each {data, mime_type}: base64 and an image/ type.`);
+  } else if (images.length > (ok === true ? imageEntries(value) : 0)) {
+    at("images", "not_allowed", `Each image fills one {"type": "image"} entry of value that has no data, in order, and that is how the script holds it; this answer has ${images.length} images and ${ok === true ? imageEntries(value) : 0} such entries, so an image would be lost. Put an entry in value for each.`);
   }
   if (issues.length) throw invalid(issues);
   const settle = script.asked.get(n as number);
