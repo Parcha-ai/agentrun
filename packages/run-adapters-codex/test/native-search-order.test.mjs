@@ -1,0 +1,70 @@
+// A search the provider runs inside Codex's model request comes, on the live events and on the host's record, between
+// the words the model said before it and the words it said after it, as Codex sends them. A host builds its record of a
+// turn from the live events (a model message at each call), and the words after the last call are the turn's answer:
+// words written before the search they followed would read as words before a call, and a turn that answered after a
+// search as one that said nothing after it.
+//
+// Pinned Codex sends a search's item/started and item/completed in the provider's order, before the next message's
+// (test/fixtures/codex-web-search-order.json, recorded behind a loopback provider); the stand-in sends them so too.
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { codexAdapter } from '@parcha/agentrun-harness-codex';
+
+process.env.AGENTRUN_CODEX_STANDIN = '1';
+const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
+const MODELS = { beforeRequest: async () => {}, afterRequest: async () => {} };
+const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/codex-web-search-order.json', import.meta.url), 'utf8')).scenarios;
+
+/** One turn of `line` (the stand-in's script): the live events and the host's rows, in the one order they came, the
+ *  text events joined between two others. */
+async function turn(line) {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-search-order-'));
+  const file = join(dir, 'script.json');
+  writeFileSync(file, JSON.stringify([line]));
+  const adapter = codexAdapter({
+    model: 'luna-test',
+    provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+    sessionsDir: join(dir, 'sessions'),
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+  });
+  const spec = { key: 'step:search-order', label: 'search', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const seen = [];
+  const text = (delta) => (typeof seen.at(-1) === 'object' ? (seen.at(-1).text += delta) : seen.push({ text: delta }));
+  const onEvent = (e) => (e.type === 'text' ? text(e.delta) : e.type === 'tool_start' || e.type === 'tool_end' ? seen.push(`${e.type} ${e.name}`) : undefined);
+  const ownCalls = { opened: async (_id, name) => void seen.push(`row opened ${name}`), nestedIn: () => {}, ended: async () => void seen.push('row ended') };
+  const session = await adapter.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent, ownCalls });
+  await session.send('What is the capital of France?');
+  const end = await session.turnEnd();
+  await session.close();
+  return { end, seen: seen.map((x) => (typeof x === 'object' ? `text ${x.text}` : x)) };
+}
+
+test('pinned Codex sends a search between the words before it and the words after it', () => {
+  const order = (scenario) => RECORDED[scenario].filter((n) => n.method.startsWith('item/')).map((n) => `${n.method} ${n.type}${n.text ? ` ${n.text}` : ''}`);
+  assert.deepEqual(order('say-search-say'), ['item/started agentMessage', 'item/completed agentMessage Let me search.', 'item/started webSearch', 'item/completed webSearch', 'item/started agentMessage', 'item/completed agentMessage Paris is the capital of France.']);
+  assert.deepEqual(order('say-search-silent'), ['item/started agentMessage', 'item/completed agentMessage Let me search.', 'item/started webSearch', 'item/completed webSearch']);
+});
+
+test("the words a model said after a search come after the search's call, on the live events and the host's record", async () => {
+  const { end, seen } = await turn('search capital of france --before Let me search.');
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(seen, ['text Let me search.', 'tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended', 'text Searched for capital of france.'], JSON.stringify(seen));
+});
+
+test('a turn that said a line, searched, and said nothing after: no words come after its search', async () => {
+  const { end, seen } = await turn('search capital of france --before Let me search. --silent');
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(seen, ['text Let me search.', 'tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended'], JSON.stringify(seen));
+});
+
+test('a search with no words before it: its answer still comes after it', async () => {
+  const { end, seen } = await turn('search capital of france');
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(seen, ['tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended', 'text Searched for capital of france.'], JSON.stringify(seen));
+});

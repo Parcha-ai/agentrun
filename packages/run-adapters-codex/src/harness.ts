@@ -1145,6 +1145,26 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
         ending.add(done);
         void done.finally(() => ending.delete(done));
+        return done;
+      };
+      /**
+       * A search still on its way into the log (`record`), and the model's words after it: those words wait for it on
+       * the live events, so they come after the search's call there, as Codex sent them. A host builds its record of
+       * the turn from the live events (a model message at each call), and the words after a search are the turn's
+       * answer. Without the wait, the search's call, written after a flush, landed after words the model said after it.
+       * Undefined when no search is being recorded.
+       */
+      let liveAfter: Promise<void> | undefined;
+      /** `work` once every search before it is recorded and every word held behind one is out; a turn ends after it. */
+      const afterSearches = (work: () => void) => {
+        if (!liveAfter) return work();
+        const next = liveAfter.then(work, work);
+        liveAfter = next;
+        ending.add(next);
+        void next.finally(() => {
+          ending.delete(next);
+          if (liveAfter === next) liveAfter = undefined;
+        });
       };
       // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
       for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
@@ -1154,7 +1174,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
-          if (typeof p.item.id === 'string' && p.item.id) record({ id: p.item.id, input: webSearchInput(p.item) });
+          if (typeof p.item.id === 'string' && p.item.id) {
+            // Words already held behind an earlier search go out first; words from here wait for this one too.
+            const done = record({ id: p.item.id, input: webSearchInput(p.item) });
+            const gate = (liveAfter ?? Promise.resolve()).then(() => done);
+            liveAfter = gate;
+            void gate.finally(() => {
+              if (liveAfter === gate) liveAfter = undefined;
+            });
+          }
         } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
@@ -1165,7 +1193,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (t && typeof p.delta === 'string') {
             if (!itemAnswer.has(p.itemId)) itemAnswer.set(p.itemId, answers);
             t.partial.set(p.itemId, (t.partial.get(p.itemId) ?? '') + p.delta);
-            ctx.live({ type: 'text', delta: p.delta });
+            const delta = p.delta;
+            afterSearches(() => ctx.live({ type: 'text', delta }));
           }
           return;
         }
