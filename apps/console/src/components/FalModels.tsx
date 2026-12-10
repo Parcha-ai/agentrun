@@ -92,13 +92,21 @@ export function FalModels({ settings, onChange, search }: {
 
   const gateway = route === "gateway";
   const direct = route === "direct";
+  // Which models a job can be made on beyond the listed ones: none on a server's own fal key or with only_listed; on the
+  // model gateway, otherwise, any model fal's catalog has that the server can price.
+  const onlyListed = (settings.fal as { only_listed?: unknown } | undefined)?.only_listed === true;
+  const reach = direct || onlyListed
+    ? "A model not listed is refused unsent."
+    : gateway
+      ? "On the model gateway a model not listed is still made when fal's catalog has it and this server can price it, unless the agent holds fal to its listed models (only_listed)."
+      : "On a server's own fal key a model not listed is refused unsent; on the model gateway it is made when fal's catalog has it and the server can price it, unless the agent holds fal to its listed models (only_listed).";
 
   return (
     <section aria-label="fal models" className="space-y-3">
       <div>
         <p className="caps text-label font-semibold text-muted-foreground">fal · models</p>
-        <p className="text-small text-muted-foreground">
-          The models this agent's fal tool may make a job on. A model not listed is refused unsent. Each job's price is the server's, never the agent's{found?.page.pricing ? `: ${found.page.pricing}.` : "."}
+        <p className="text-small text-muted-foreground" data-fal-reach>
+          The models this agent's fal tool may make a job on. {reach} Each job's price is the server's, never the agent's{found?.page.pricing ? `: ${found.page.pricing}.` : "."}
         </p>
       </div>
       {before && (

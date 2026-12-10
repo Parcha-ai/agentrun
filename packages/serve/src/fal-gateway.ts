@@ -812,12 +812,18 @@ export function falStartWords(env: NodeJS.ProcessEnv): { line: string; level: "w
 }
 
 /** A save's warnings on an agent's fal models (`toolSettings`, its definition's tool_settings), on a server whose `env`
- *  reaches fal as falRouteOf says: prices written beside the ids (the shape before), which are not used; and, on the
- *  gateway, an operator price list (AGENT_FAL_PRICES) that does not read, which refuses every job unsent. Never a
- *  refusal: the save keeps the models as written. */
+ *  reaches fal as falRouteOf says: only_listed with no models listed, which makes no job; prices written beside the ids
+ *  (the shape before), which are not used; and, on the gateway, an operator price list (AGENT_FAL_PRICES) that does not
+ *  read, which refuses every job unsent. Never a refusal: the save keeps the models as written. */
 export function falSaveWarnings(toolSettings: unknown, env: NodeJS.ProcessEnv): InputIssue[] {
-  const given = (toolSettings as { fal?: { models?: unknown } } | undefined)?.fal?.models;
+  const fal = (toolSettings as { fal?: { models?: unknown; only_listed?: unknown } } | undefined)?.fal;
+  const given = fal?.models;
   const models = falModelsOf(given);
+  // only_listed with no models: the fal tool makes no job at all, and an export of the agent is blocked (agent-package.ts).
+  if (!models && fal?.only_listed === true) {
+    const held = `definition.tool_settings.${FAL_TOOL}.only_listed`;
+    return [{ field: held, reason: "not_an_option", message: `${held} holds the fal tool to its listed models, and it lists none (definition.tool_settings.${FAL_TOOL}.models): every fal job is refused unsent, and the agent's package can't be exported. List the models, or leave only_listed out.` }];
+  }
   if (!models) return [];
   const field = `definition.tool_settings.${FAL_TOOL}.models`;
   const warnings: InputIssue[] = [];

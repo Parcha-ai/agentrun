@@ -104,6 +104,16 @@ test("a save warns of prices written beside an agent's fal models, which are not
   assert.deepEqual(falSaveWarnings({}, gateway), []);
 });
 
+test("a save warns of a fal tool held to its listed models (only_listed) that lists none: it makes no job, and the export is blocked; never a refusal", () => {
+  for (const env of [{ AGENT_MODEL_BASE_URL: "https://gw.example" }, { FAL_KEY: "fal-server-key-1" }, {}]) {
+    const none = falSaveWarnings({ fal: { only_listed: true } }, env);
+    assert.deepEqual(none.map((w) => [w.field, w.reason]), [["definition.tool_settings.fal.only_listed", "not_an_option"]]);
+    assert.match(none[0].message, /lists none \(definition\.tool_settings\.fal\.models\): every fal job is refused unsent, and the agent's package can't be exported\./);
+  }
+  assert.deepEqual(falSaveWarnings({ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "models listed: nothing to say");
+  assert.deepEqual(falSaveWarnings({ fal: { permission: "ask" } }, { AGENT_MODEL_BASE_URL: "https://gw.example" }), [], "neither: nothing to say");
+});
+
 test("bound on every harness from the claim's tool environment: its description names the agent's models at the operator's prices where set, else fal's, never the agent's", async () => {
   const work = mkdtempSync(join(tmpdir(), "fal-bind-"));
   const env = { AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: JSON.stringify({ "fal-ai/flux/schnell": 0.003 }) };
