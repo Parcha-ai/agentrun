@@ -65,6 +65,27 @@ test("a Codex pane on a pi agent whose revision names a model keeps that model",
   assert.equal(await pane("pi-named", "codex"), "agent-model/kimi-k3");
 });
 
+test("under a cap, a Codex pane on a pi agent is checked on Codex's default: refused when AGENT_MODEL_CODEX has no price though pi's has one, started when only Codex's is priced", { timeout: 120_000 }, async (t) => {
+  const priced = (codexPrice, piPrice) => hosted({ AGENT_MODEL_CODEX: "house-codex-1", AGENT_MODEL_PI: "house-pi-1", AGENT_MODEL_CODEX_PRICE: codexPrice, AGENT_MODEL_PI_PRICE: piPrice });
+  {
+    const { server } = await paneServer(t, priced(undefined, "1,2"));
+    for (const id of ["pi-codex", "pi-pi"]) assert.equal((await server.api("POST", "/agents", boxed(id))).status, 201);
+    const refused = await server.api("POST", "/agents/pi-codex/runs", { input: { content: "" }, pane: "codex", max_cost_usd: 1 });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.match(JSON.stringify(refused.body), /house-codex-1 has no price here/, "refused on the model the pane would pin, in the unpriced words");
+    const pi = await server.api("POST", "/agents/pi-pi/runs", { input: { content: "" }, pane: "pi", max_cost_usd: 1 });
+    assert.equal(pi.status, 202, `a pi pane keeps pi's priced default: ${JSON.stringify(pi.body)}`);
+  }
+  {
+    const { server } = await paneServer(t, priced("1,2", undefined));
+    assert.equal((await server.api("POST", "/agents", boxed("pi-codex"))).status, 201);
+    const started = await server.api("POST", "/agents/pi-codex/runs", { input: { content: "" }, pane: "codex", max_cost_usd: 1 });
+    assert.equal(started.status, 202, `pi's unpriced default is not the pane's model: ${JSON.stringify(started.body)}`);
+    const model = readLaunchBody((await server.store.runs.launch(started.body.run_id)).body)?.model;
+    assert.equal(`${model.provider}/${model.modelId}`, "agent-model/house-codex-1");
+  }
+});
+
 test("paneModelRevision moves only a Codex pane's revision that names no model, on an agent of another harness, onto Codex", () => {
   const rev = (body) => ({ id: "r", agent: "a", parent: null, createdAt: "t", kind: "agentic", body: { instructions: "", skills: {}, tools: [], ...body } });
   assert.equal(paneModelRevision(rev({}), "codex").body.harness, "codex", "a pi agent (no harness named) in a Codex pane");

@@ -4465,7 +4465,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const owed = options.runKeys ? keysOwed(revision, env, carried) : [];
     if (owed.length) throw keysOwedRefusal(owed);
     // Claude Code's login on this machine is a runner place's alone: a sandbox run is checked for a key, as it runs.
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
+    // A Codex pane's model is Codex's own default where its agent's revision names none (attach-clis.ts
+    // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
+    const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
+    const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
