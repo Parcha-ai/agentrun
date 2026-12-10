@@ -64,13 +64,15 @@ function walkOrder<T>(before: (a: T, b: T) => boolean): { push: (item: T) => voi
 }
 
 /** How many folder listings the walk (listFiles) has asked of its Workspace at once: on a remote box each is a round
- *  trip, so a tree of many folders is listed several at a time, not one after another. */
+ *  trip, so a tree of many folders is listed several at a time, not one after another. One is the folder the walk is
+ *  at, asked the moment it gets there; the rest are asked ahead of it. */
 export const LIST_AHEAD = 8;
 /** How many folders' listings the walk holds, asked or answered, before it has reached them: past it, it asks for no
  *  more until it reads one, so a walk the cap stops has asked for few it never reads. */
 const HELD_AHEAD = 2 * LIST_AHEAD;
-/** How many listings every walk in this process has asked ahead at once, together: past it, a walk asks for the folder
- *  it is at alone, one at a time, so many lists at once make no more calls on a box than LIST_AHEAD lists would. */
+/** How many listings every walk in this process has asked ahead at once, together, each held from when it is asked to
+ *  when it answers: past it, a walk asks for the folder it is at alone, one at a time, so many lists at once make no
+ *  more calls ahead on a box than this. */
 export const SHARED_AHEAD = 4 * LIST_AHEAD;
 let sharedAhead = 0;
 
@@ -100,18 +102,15 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
   const held = new Map<string, Promise<Entry[]>>();
   const next = walkOrder<Found>((a, b) => before(a.place, b.place));
   let reached: number[] | undefined;
-  let running = 0;
+  // This walk's listings asked ahead and not yet answered: LIST_AHEAD less the one the walk asks itself.
+  let ahead = 0;
   let done = false;
-  // This walk's listings asked ahead and not yet answered, in SHARED_AHEAD: given back as each answers, and all at
-  // once when the walk ends, so one that never answers holds no share past its list's answer.
-  let sharing = 0;
-  let waiting: (Found & { started: () => void }) | undefined;
-  /** Asks for folder `dir`'s listing: `ahead` when the walk has not reached it, counted in SHARED_AHEAD. */
-  const ask = (dir: string, level: number, place: number[], ahead: boolean): void => {
-    running += 1;
-    if (ahead) {
+  /** Asks for folder `dir`'s listing: `early` when the walk has not reached it, counted in `ahead` and SHARED_AHEAD
+   *  until it answers, whenever that is. */
+  const ask = (dir: string, level: number, place: number[], early: boolean): void => {
+    if (early) {
+      ahead += 1;
       sharedAhead += 1;
-      sharing += 1;
     }
     const listing = (async () => workspace.list(dir))();
     held.set(dir, listing);
@@ -124,36 +123,24 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
         if (path !== undefined) next.push({ dir: path, level: level + 1, place: [...place, i] });
       });
     }).catch(() => undefined).finally(() => {
-      running -= 1;
-      if (ahead && !done) {
+      if (early) {
+        ahead -= 1;
         sharedAhead -= 1;
-        sharing -= 1;
       }
       pump();
     });
   };
   const pump = (): void => {
-    while (!done && running < LIST_AHEAD) {
-      if (waiting) {
-        const { dir, level, place, started } = waiting;
-        waiting = undefined;
-        ask(dir, level, place, false);
-        started();
-        continue;
-      }
-      if (held.size >= HELD_AHEAD || sharedAhead >= SHARED_AHEAD) return;
+    while (!done && ahead < LIST_AHEAD - 1 && held.size < HELD_AHEAD && sharedAhead < SHARED_AHEAD) {
       const found = next.pop();
       if (!found) return;
       if (reached === undefined || before(reached, found.place)) ask(found.dir, found.level, found.place, true);
     }
   };
-  /** Folder `dir`'s listing, asked now if it was not: before any asked ahead, once one of LIST_AHEAD is free. */
-  const listingOf = async (dir: string, level: number, place: number[]): Promise<Entry[]> => {
+  /** Folder `dir`'s listing: the one asked ahead, or asked now, never waiting for a slot. */
+  const listingOf = (dir: string, level: number, place: number[]): Promise<Entry[]> => {
     reached = place;
-    if (!held.has(dir)) {
-      if (running < LIST_AHEAD) ask(dir, level, place, false);
-      else await new Promise<void>((started) => { waiting = { dir, level, place, started }; });
-    }
+    if (!held.has(dir)) ask(dir, level, place, false);
     const listing = held.get(dir)!;
     held.delete(dir);
     pump();
@@ -186,10 +173,9 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
   try {
     await into("", 0, []);
   } finally {
-    // The list answers now: a listing asked ahead and not read is left to settle on its own, and its share given back.
+    // The list answers now: a listing asked ahead and not read is left to settle on its own, and holds its share of
+    // SHARED_AHEAD until it does.
     done = true;
-    sharedAhead -= sharing;
-    sharing = 0;
   }
   return { files, deep, owned };
 }

@@ -210,10 +210,16 @@ test("an owned callback that throws fails the list, as the walk's own call did, 
   assert.deepEqual(unhandled.map(String), []);
 });
 
-/** A Workspace of `tree` whose listing of any folder `hangs` names never answers, as a box that stopped answering. */
+/** A Workspace of `tree` whose listing of any folder `hangs` names does not answer until `release()`, as a box that
+ *  stopped answering for a while: `hung` holds those not yet answered. */
 function hangingWorkspace(tree, hangs) {
   const answer = fakeWorkspace(tree);
-  return { list: (dir) => (hangs(dir) ? new Promise(() => undefined) : answer.list(dir)) };
+  const hung = [];
+  return {
+    hung,
+    release: () => { for (const answerOne of hung.splice(0)) answerOne(); },
+    list: (dir) => (hangs(dir) ? new Promise((resolve, reject) => hung.push(() => answer.list(dir).then(resolve, reject))) : answer.list(dir)),
+  };
 }
 
 /** A tree whose first folder holds three files and whose 12 others each hold one folder, and the folders a walk capped
@@ -233,11 +239,21 @@ test("a capped list answers without waiting on a listing it asked ahead and neve
   assert.deepEqual(answered, ["a/1.txt", "a/2.txt", "a/3.txt"]);
 });
 
-test("a list that answered gives back its share of SHARED_AHEAD, listings it asked ahead that never answer included", { timeout: 10_000 }, async () => {
+test("listings asked ahead hold their share of SHARED_AHEAD until they answer: meanwhile a list asks only for the folder it is at, never waiting for a share, and answers", { timeout: 10_000 }, async () => {
   const { tree, unread } = cappedTree();
-  for (let i = 0; i < 2 * SHARED_AHEAD / LIST_AHEAD; i += 1) await listFiles(hangingWorkspace(tree, unread), 2);
-  const after = await inRounds(wideTree(200, 3), (workspace) => listFiles(workspace, 2000));
-  assert.ok(after.seen.rounds <= Math.ceil(201 / LIST_AHEAD) + 4, `${after.seen.rounds} rounds: the lists before still hold the shared bound`);
+  const workspace = hangingWorkspace(tree, unread);
+  try {
+    for (let i = 0; i < 6; i += 1) assert.deepEqual((await listFiles(workspace, 2)).files.map((file) => file.path), ["a/1.txt", "a/2.txt", "a/3.txt"]);
+    assert.ok(workspace.hung.length <= SHARED_AHEAD, `${workspace.hung.length} listings asked ahead and still running`);
+    const meanwhile = await inRounds(wideTree(200, 3), (fresh) => listFiles(fresh, 2000));
+    assert.equal(meanwhile.seen.most, 1, "no share left to ask ahead with: one folder at a time");
+    assert.deepEqual(await outcome(async () => meanwhile.walked), await outcome(() => walkedOneAtATime(fakeWorkspace(wideTree(200, 3)), 2000)));
+  } finally {
+    workspace.release();
+    await sleep(20);
+  }
+  const after = await inRounds(wideTree(200, 3), (fresh) => listFiles(fresh, 2000));
+  assert.ok(after.seen.rounds <= Math.ceil(201 / LIST_AHEAD) + 4, `${after.seen.rounds} rounds once they answered`);
 });
 
 test("lists at once ask ahead within SHARED_AHEAD together: past it each lists only the folder it is at, and each answers the walk's answer", async () => {
