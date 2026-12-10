@@ -44,12 +44,21 @@ test("the operator's token is answered the job's price by serve's pricer: the co
   assert.equal((await quote(server, KLING)).body.usd, 1.68);
 });
 
-test("a job serve can't price is answered 200 with why, never a price", { timeout: 120_000 }, async (t) => {
+test("a job serve can't price is answered 200 with an estimate, or with why where the operator turned estimates off", { timeout: 120_000 }, async (t) => {
+  const was = process.env.AGENT_FAL_ESTIMATE;
+  t.after(() => (was === undefined ? delete process.env.AGENT_FAL_ESTIMATE : (process.env.AGENT_FAL_ESTIMATE = was)));
   const server = await hosted(t);
-  const answer = await quote(server, { ...KLING, input: { ...KLING.input, multi_prompt: [{ prompt: "a", duration: "5" }] } });
-  assert.equal(answer.status, 200, answer.text);
-  assert.deepEqual(Object.keys(answer.body), ["unpriceable"]);
-  assert.match(answer.body.unpriceable, /multi_prompt/);
+  const shots = { ...KLING, input: { ...KLING.input, multi_prompt: [{ prompt: "a", duration: "5" }] } };
+  delete process.env.AGENT_FAL_ESTIMATE;
+  const estimated = await quote(server, shots);
+  assert.equal(estimated.status, 200, estimated.text);
+  assert.equal(estimated.body.units, 10, estimated.text);
+  assert.match(estimated.body.words, /^estimated: .*multi_prompt/);
+  process.env.AGENT_FAL_ESTIMATE = "off";
+  const refused = await quote(server, shots);
+  assert.equal(refused.status, 200, refused.text);
+  assert.deepEqual(Object.keys(refused.body), ["unpriceable"]);
+  assert.match(refused.body.unpriceable, /multi_prompt/);
 });
 
 test("a workspace's request is refused (403 not_scoped), and so is the operator's token sent for a person", { timeout: 120_000 }, async (t) => {

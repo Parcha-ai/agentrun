@@ -1321,13 +1321,46 @@ type JobReads = {
   playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
   lengthRule: (endpoint: string) => Promise<FalDerived>;
   onlyFalMedia: boolean;
+  /** A job whose units can't be worked out from its input is held at an estimate (estimatedJob), not refused. */
+  estimate?: boolean;
 };
+
+/** The operator's switch for estimates (estimatedJob): on unless it is `off`. */
+export const FAL_ESTIMATE_ENV = "AGENT_FAL_ESTIMATE";
+/** Whether a server whose settings are `env` holds a fal job it can't price from its input at an estimate. */
+export const falEstimating = (env: NodeJS.ProcessEnv): boolean => env[FAL_ESTIMATE_ENV]?.trim().toLowerCase() !== "off";
+/** The units an estimate holds of a unit of time, in seconds; one of any other unit. */
+const ESTIMATE_SECONDS = 10;
+/** fal's units of time, by the seconds in one. */
+const SECONDS_IN: ReadonlyMap<string, number> = new Map([
+  ["second", 1], ["seconds", 1], ["compute second", 1], ["compute seconds", 1],
+  ["minute", 60], ["minutes", 60], ["hour", 3600], ["hours", 3600],
+]);
+
+/** A job exactJob can't price from its input (`unpriced`), held at an estimate: fal's own unit price for it times
+ *  ESTIMATE_SECONDS of a unit of time, or one of any other unit. Booked at that hold whatever its output states
+ *  (`bounded`), and its words say it is an estimate. A model fal bills by its tokens (TOKEN_UNIT) stays unpriceable: one
+ *  token is no estimate of a job. */
+function estimatedJob(unpriced: Unpriced, endpoint: string, price: { unitPrice: number; unit: string; at: number }): Priced | Unpriced {
+  if (price.unit === TOKEN_UNIT || !(price.unitPrice > 0)) return unpriced;
+  const seconds = SECONDS_IN.get(price.unit.toLowerCase());
+  const units = seconds === undefined ? 1 : ESTIMATE_SECONDS / seconds;
+  const why = unpriced.why.length > 300 ? `${unpriced.why.slice(0, 300)}...` : unpriced.why;
+  const words = `estimated: fal's price for ${endpoint} is $${price.unitPrice} per ${oneOf(price.unit)}, and its units can't be worked out from its input (${why}), so it is held and booked at ${shown(units)} ${seconds === undefined ? oneOf(price.unit) : price.unit}`;
+  return { job: unpriced.job, holdUsd: micro(price.unitPrice * units), unitPrice: price.unitPrice, units, unit: price.unit, at: price.at, words, bounded: true };
+}
 
 /** One job of `endpoint` priced at fal's unit price for it (`price`, read at `at`): the one pricer every route holds a fal
  *  job by (falMeter for the MCP route and a server's own fal key, falQuote for a caller that read the price itself). Its
  *  rate by its settings (rateOf), its units from its input (unitsBefore) and, where fal bills its media's length, from that
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
+  const exact = await exactJob(job, endpoint, price, reads);
+  return "why" in exact && reads.estimate ? estimatedJob(exact, endpoint, price) : exact;
+}
+
+/** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
+async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   const bound = BOUNDED.get(endpoint);
   if (bound) return boundedJob(job, endpoint, bound, price);
   // The rate its settings are billed at, before any media is read for a job that can't be priced.
@@ -1395,7 +1428,7 @@ export type FalQuote = { usd: number; unit: string; units: number; words: string
  *  server on its own fal key would put on the same job at that price. Media its length is billed by is read through
  *  `media`, on fal's own media alone (onlyFalMedia, as a server's own fal key reads it): nothing is copied, and a file
  *  elsewhere leaves the job unpriceable. A price of $0 is no price, as a read of one is (falMeter). Holds no fal key. */
-export async function falQuote(endpoint: string, input: unknown, price: { unit: string; unitPrice: number }, { media, signal, now = Date.now, lengths = FAL_LENGTH_RULES }: { media?: MediaReader; signal?: AbortSignal; now?: () => number; lengths?: FalLengthRules } = {}): Promise<FalQuote> {
+export async function falQuote(endpoint: string, input: unknown, price: { unit: string; unitPrice: number }, { media, signal, now = Date.now, lengths = FAL_LENGTH_RULES, estimate = false }: { media?: MediaReader; signal?: AbortSignal; now?: () => number; lengths?: FalLengthRules; estimate?: boolean } = {}): Promise<FalQuote> {
   price = { ...price, unit: unitOf(price.unit) };
   if (price.unitPrice === 0) return { unpriceable: `fal's price for ${endpoint} is $0 per ${oneOf(price.unit)}, which is no price` };
   const live = signal ?? new AbortController().signal;
@@ -1405,6 +1438,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
     playedOnFal: (url) => playedOnFal(media, url, live),
     lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
     onlyFalMedia: true,
+    estimate,
   };
   const quoted = await pricedJob({ endpoint, input }, endpoint, { ...price, at: now() }, reads);
   return "why" in quoted ? { unpriceable: quoted.why } : { usd: quoted.holdUsd, unit: quoted.unit, units: quoted.units, words: quoted.words };
@@ -1422,7 +1456,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
  *  unpriceable. `onlyFalMedia`: such a job is priced only when every such file is on fal's own media, and nothing is
  *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
  *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
-export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules } = {}): McpMeter {
+export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
@@ -1483,6 +1517,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
       onlyFalMedia,
+      estimate,
     });
   };
   return {

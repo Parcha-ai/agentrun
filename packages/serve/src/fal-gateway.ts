@@ -49,7 +49,7 @@ import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { FAL_LENGTH_RULES, type FalLengthRules } from "./fal-length-rule.js";
-import { falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
+import { falEstimating, falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -149,6 +149,9 @@ export type FalJobDeps = {
   /** On the gateway: whether fal's catalog has a model the agent does not list, as one this server can price (falFind).
    *  None: only the agent's models make jobs. */
   find?: (model: string, signal?: AbortSignal) => Promise<{ found: true } | { why: string }>;
+  /** A job whose units can't be worked out from its input is held at an estimate (fal-price.ts estimatedJob), not
+   *  refused: the server's AGENT_FAL_ESTIMATE (falEstimating). */
+  estimate?: boolean;
 };
 
 /** The model gateway's base at AGENT_MODEL_BASE_URL by the one rule a run's model key goes by (provider.ts gatewayBase:
@@ -475,7 +478,7 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
   // fal, a header state less than it plays. With no guard, none is read and such a job is refused as unpriceable.
   const guard = deps.guard;
   const media = guard ? publicMedia(async () => guard, deps.slots) : undefined;
-  const quote = await falMeter({ ...(media ? { media } : {}), onlyFalMedia: true }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
+  const quote = await falMeter({ ...(media ? { media } : {}), onlyFalMedia: true, estimate: deps.estimate === true }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
   const whose = gateway ? "This run's model key pays for it through the model gateway" : "This server pays fal for it on its own key";
   if (quote.unpriceable !== undefined) return { refused: scrub(`refused: fal's price for this ${model} job could not be worked out: ${quote.unpriceable}. ${whose}, so it sends no job unpriced. Nothing was sent.`, key) };
   return { holdUsd: quote.holdUsd, basis: gateway ? `${quote.basis} (fal's pricing API, read through the model gateway), on the run's own model key` : `${quote.basis} (fal's pricing API), on this server's own fal key` };
@@ -859,14 +862,16 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown
     const { falModelOptions } = await import("./fal-catalog.js");
     return falModelOptions(params, host.env, signal ? { signal } : {});
   };
-  const find = route === "gateway" && !onlyListed ? falFind : undefined;
-  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed);
+  // A job serve can't price from its input is held at an estimate unless the operator turned estimates off.
+  const estimate = falEstimating(host.env);
+  const find = route === "gateway" && !onlyListed ? (model: string, signal?: AbortSignal) => falFind(model, signal, estimate) : undefined;
+  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), estimate, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed);
 }
 
 /** Whether fal's catalog has `model` as one this server can price (fal-catalog.ts falCatalogModel and offerOf, read with
  *  no key and kept as a catalog page is), or why not, in words that complete "<model> is not one of this agent's fal
- *  models, and ...". */
-export async function falFind(model: string, signal?: AbortSignal): Promise<{ found: true } | { why: string }> {
+ *  models, and ...". With `estimate`, any model fal's catalog has: a job its input can't price is held at an estimate. */
+export async function falFind(model: string, signal?: AbortSignal, estimate = false): Promise<{ found: true } | { why: string }> {
   const { falCatalogModel, offerOf } = await import("./fal-catalog.js");
   let entry: Awaited<ReturnType<typeof falCatalogModel>>;
   try {
@@ -875,6 +880,6 @@ export async function falFind(model: string, signal?: AbortSignal): Promise<{ fo
     return { why: `fal's catalog could not be read to look it up (${clip(String((error as Error)?.message ?? error), 200)})` };
   }
   if (!entry) return { why: "fal's catalog has no such model" };
-  if (!offerOf(entry)) return { why: "fal's catalog has it, but this server can't price its jobs (a video model whose length no input is known to set, or one whose rate is not decided)" };
+  if (!estimate && !offerOf(entry)) return { why: "fal's catalog has it, but this server can't price its jobs (a video model whose length no input is known to set, or one whose rate is not decided)" };
   return { found: true };
 }
