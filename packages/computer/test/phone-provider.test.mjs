@@ -482,6 +482,79 @@ test("a pending claim of the request's spec that no create here made, and no pho
 	assert.deepEqual((await ledger.list()).map((e) => [e.id, e.labels]), [[created.value.id, { run: "a" }]]);
 });
 
+test("phone creation and release keep ledger row bytes and the vendor write trace", async () => {
+	const clock = fakeClock(Date.parse("2026-01-01T00:00:00Z"));
+	const base = memoryLedger();
+	const changes = [];
+	const ledger = {
+		...base,
+		claim: (row) => (changes.push(["claim", JSON.stringify(row)]), base.claim(row)),
+		put: (row) => (changes.push(["put", JSON.stringify(row)]), base.put(row)),
+		remove: (id) => (changes.push(["remove", id]), base.remove(id)),
+	};
+	const { provider, fake } = await setup({ clock, endLag: 3 }, { ledger });
+	const requestId = "phone-ledger-write-trace";
+	const request = createHash("sha256").update(requestId).digest("hex");
+	const name = computerNameFor(requestId);
+	const labels = { run: "r1", role: "first" };
+	const deadline = "2026-01-01T00:10:00.000Z";
+	const id = "sess_0001";
+	const pending = { id: `pending-${request}`, name, labels, image: "android", deadline, request };
+	const active = { id, name, labels, image: "android", deadline };
+	const released = { ...active, released: "2026-01-01T00:00:00.000Z" };
+
+	const created = await provider.create({ ...SPEC, labels }, { requestId });
+	assert.deepEqual(created, { ok: true, value: { id, name } });
+	assert.deepEqual(await provider.release(created.value, "delete"), { ok: true, value: undefined });
+	assert.deepEqual(changes, [
+		["claim", JSON.stringify(pending)],
+		["put", JSON.stringify(active)],
+		["remove", pending.id],
+		["put", JSON.stringify(active)],
+		["put", JSON.stringify(released)],
+	]);
+	const writes = fake.requests().filter(({ method }) => method === "POST" || method === "DELETE");
+	assert.equal(
+		JSON.stringify(writes),
+		JSON.stringify([
+			{
+				method: "POST",
+				path: "/sessions",
+				headers: { authorization: `Bearer ${KEY}`, accept: "application/json", "idempotency-key": request, "content-type": "application/json" },
+				body: { platform: "android", kind: "emulator", timeout_seconds: 600 },
+			},
+			{ method: "DELETE", path: "/sessions/sess_0001", headers: { authorization: `Bearer ${KEY}`, accept: "application/json" } },
+		]),
+	);
+});
+
+test("a paired pending row leaves the recorded phone or its release intact after restart", async () => {
+	for (const released of [false, true]) {
+		const clock = fakeClock(Date.parse("2026-01-01T00:00:00Z"));
+		const { fake, ledger, provider } = await setup({ clock });
+		const requestId = "phone-paired-rows";
+		const request = createHash("sha256").update(requestId).digest("hex");
+		const name = computerNameFor(requestId);
+		const id = "sess_0001";
+		const labels = { run: "r1" };
+		const deadline = "2026-01-01T00:10:00.000Z";
+		const pending = { id: `pending-${request}`, name, labels, image: "android", deadline, request };
+		const assigned = { id, name, labels, image: "android", deadline, ...(released ? { released: "2026-01-01T00:00:00.000Z" } : {}) };
+		await ledger.put(pending);
+		await ledger.put(assigned);
+		fake.sessions.set(id, { id, state: released ? "closing" : "ready", platform: "android", kind: "emulator", request_key: request, expires_at: Date.parse(deadline) / 1000 });
+
+		const replay = await provider.create({ ...SPEC, labels }, { requestId });
+		if (released) assert.equal(replay.error?.code, "exists");
+		else assert.deepEqual(replay, { ok: true, value: { id, name } });
+		const listed = await provider.list(labels);
+		assert.equal(listed.ok, true, JSON.stringify(listed));
+		assert.deepEqual(listed.value.map((one) => one.ref.id), released ? [] : [id]);
+		assert.equal(JSON.stringify(await ledger.list()), JSON.stringify([assigned]));
+		assert.deepEqual(fake.requests().filter(({ method }) => method === "POST" || method === "DELETE"), []);
+	}
+});
+
 test("list names a phone once while create swaps its pending key for the session's entry", async () => {
 	// The list runs inside create's put of the session's entry: the ledger holds the entry and the pending key at once.
 	const base = memoryLedger();

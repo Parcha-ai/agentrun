@@ -556,8 +556,9 @@ interface Held {
 /** A claim that only ends its run, with no loop (endRetried), or one a batch claimed and its loop has not taken up yet
  *  (claimMore's `waiting`): renewed with the held claims until its end lands, or until it is taken up. A renew's answer
  *  is kept for the one taken up: `renewedAt`, when that renew was asked, and `claim`, the renewed lease; `fenced`, the
- *  claim was lost meanwhile. */
-type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean };
+ *  claim was lost meanwhile. `answered`: settles once a renew of it still out has answered, which a batch's hand-off
+ *  waits for, so the hold takes that renew's claim, never the one before it. */
+type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean; answered?: Promise<void> };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -819,7 +820,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  read could. A store fault its calls throw, a commit's or a read's, is noted in `faults` as it passes, never changed
    *  (FaultSeen): pi fails its Session on a commit's and says so in words of its own, so only here is the store's own
    *  error seen. */
-  const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, faults: FaultSeen): Journal => {
+  const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, lost: () => void, faults: FaultSeen): Journal => {
     // A commit's fault: the first stands (pi's Session failed on it), over any read's before it. Each is marked with its
     // kind as it passes (markStoreFault), so a run's process, past which its class and cause do not cross, judges it so too.
     const noted = (error: unknown) => {
@@ -912,7 +913,13 @@ export function startRunner(options: RunnerOptions): Runner {
               // Refused by the fence (nothing written) with a late deadline's renew sent after this commit was: the process
               // was held while it was on its way, and it reached the store after the lease ran out. The renew's answer
               // decides: written once more under the claim it keeps, or refused with the claim lost.
-              if (!isFenced(error) || fence.revives === revives) throw error;
+              if (!isFenced(error)) throw error;
+              // No revival began after this commit was sent: the refusal itself proves this claim is gone. Record that
+              // in memory now, before the loop can turn the storage refusal into a failed run under a later renewal.
+              if (fence.revives === revives) {
+                lost();
+                throw error;
+              }
               while (fence.reviving) await fence.reviving;
               if (fence.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
               return (await value.apply(target, sent)) as { stored?: number };
@@ -1059,6 +1066,9 @@ export function startRunner(options: RunnerOptions): Runner {
     const ends = [...endOnly].filter((only) => !only.renewing && !only.landed);
     if (due.length === 0 && ends.length === 0) return;
     for (const one of [...due, ...ends]) one.renewing = true;
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    for (const only of ends) only.answered = answered;
     const sentAt = clock.now();
     try {
       const results = await store.renewMany([...due, ...ends].map((one) => one.claim), { leaseMs });
@@ -1093,6 +1103,7 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const one of [...due, ...ends]) emit({ type: "error", runId: one.claim.runId, step: "renew", message: message(error) });
     } finally {
       for (const one of [...due, ...ends]) one.renewing = false;
+      answer();
     }
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
@@ -1696,7 +1707,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
       modelAsked: () => void (asked = true),
-      journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending(), faults),
+      journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending(), () => heldNow && loseClaim(heldNow, "fenced"), faults),
       // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
       flush: () => store.flush(claim),
       signal: abort.signal,
@@ -2003,6 +2014,8 @@ export function startRunner(options: RunnerOptions): Runner {
         if (only) {
           endOnly.delete(only);
           waiting.delete(claimed);
+          // A renew of it still out answers first: its claim and its time are the ones the hold takes (or it was fenced).
+          if (only.renewing) await only.answered;
         }
         const claim = only?.claim ?? claimed;
         const leaseFrom = only?.renewedAt ?? sentAt;

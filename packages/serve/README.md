@@ -2847,7 +2847,9 @@ is used in its place.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
   what this server's pricer makes of one job at a fal unit price its caller read: `{usd, unit, units, words}`, or
   `{unpriceable}` with why. It is the hold a server on its own `FAL_KEY` puts on that job at that price. Only the server's
-  own token reaches it, sent for no person and in no workspace; it holds no fal key and stores nothing.
+  own token reaches it, sent for no person and in no workspace; it holds no fal key and stores nothing. An API-only
+  server serves it, and the list of models it can price (`GET /v2/settings/fal/models`, below), to that token too, so
+  a backend's catalog offers only the models a job of can be priced.
 - **The shape before.** A definition or a package that still writes `{"<id>": <USD>}` reads for one more release, as its
   ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
   stored is migrated. A save also warns of an operator price list that does not read.

@@ -49,7 +49,9 @@ function ledger() {
 const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-any-")));
 function job(base, gw, { models = [], find, route, input = SIZED } = {}) {
   const book = ledger();
-  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models, ...(find ? { find } : {}), ...(route ? { route } : {}) };
+  // fal's OpenAPI read offline with no default size, so an unsized job is refused rather than quoted again over the network.
+  const lengths = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
+  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models, lengths, ...(find ? { find } : {}), ...(route ? { route } : {}) };
   return { book, answer: bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input }, deps)) };
 }
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
@@ -62,8 +64,8 @@ test("gateway: a model the agent does not list makes a job where fal's catalog h
   const done = await answer;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.deepEqual(asked, [MODEL], "looked up once, by its id");
-  // square_hd is 2 megapixels at $0.003: the price any unlisted model is held at on the gateway.
-  assert.ok(near(book.admits[0]?.holdUsd, 0.006), `held at fal's price for its input: ${book.admits[0]?.holdUsd}`);
+  // square_hd is 1024x1024, one fal megapixel, at $0.003: the price any unlisted model is held at on the gateway.
+  assert.ok(near(book.admits[0]?.holdUsd, 0.003), `held at fal's price for its input: ${book.admits[0]?.holdUsd}`);
   assert.ok(gw.calls.includes(`POST ${base}/fal-submit/${MODEL}`));
 });
 
