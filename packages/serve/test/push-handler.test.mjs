@@ -154,7 +154,7 @@ test("a hook path that does not decode is the one 401, said as a malformed path,
   assert.ok(!said.some((line) => line.includes("reason=no_webhook_trigger")), `not as no webhook trigger: ${JSON.stringify(said)}`);
 });
 
-test("an unknown trigger, or one that is off, on a trigger's own hook path is the one 401, the same as a bad signature: no trigger id is found by asking; only a server-wide source says, after its check, that no trigger takes an event", { timeout: 120_000 }, async (t) => {
+test("an unknown trigger, or one that is off signed by any secret but its own, on a trigger's own hook path is the one 401, the same as a bad signature: no trigger id is found by asking; signed by its own, one that is off says so (409 trigger_off); only a server-wide source says, after its check, that no trigger takes an event", { timeout: 120_000 }, async (t) => {
   const { server, api, secret: pingSecret, lines } = await pingServer(t);
   assert.equal((await api("POST", "/agents", agent("hooked"))).status, 201);
   const made = await api("POST", "/triggers", { name: "on push", source: { kind: "webhook" }, target: { kind: "start_run", agent_id: "hooked", input: { content: "Hi." }, max_cost_usd: 0.5 } });
@@ -162,11 +162,13 @@ test("an unknown trigger, or one that is off, on a trigger's own hook path is th
   const bad = await post(server.baseUrl, `/hooks/${made.body.id}`, "{}", { secret: `whsec_${randomBytes(32).toString("base64")}` });
   const unknown = await post(server.baseUrl, "/hooks/trg_000000000000000000000000", "{}", { secret: made.body.signing_secret });
   assert.equal((await api("PATCH", `/triggers/${made.body.id}`, { enabled: false })).status, 200);
+  const offForged = await post(server.baseUrl, `/hooks/${made.body.id}`, "{}", { secret: `whsec_${randomBytes(32).toString("base64")}` });
   const off = await post(server.baseUrl, `/hooks/${made.body.id}`, "{}", { secret: made.body.signing_secret });
   // All of the answer but what differs by request: its time and its request id.
   const strip = (answer) => ({ status: answer.status, headers: { ...answer.headers, date: undefined, "x-request-id": undefined }, error: { ...answer.body.error, request_id: undefined } });
-  assert.deepEqual([strip(unknown), strip(off)], [strip(bad), strip(bad)], "the same 401, body and all");
+  assert.deepEqual([strip(unknown), strip(offForged)], [strip(bad), strip(bad)], "the same 401, body and all");
   assert.equal(bad.status, 401);
+  assert.deepEqual([off.status, off.body.error?.code], [409, "trigger_off"], "only its own secret's sender learns it is off");
   const nobody = await post(server.baseUrl, "/hooks/ping", JSON.stringify({ events: [{ id: "evt-3", channel: "nobody-listens", text: "hi" }] }), { secret: pingSecret });
   assert.equal(nobody.status, 200, "a server-wide source, checked: it says no trigger takes it");
   assert.ok(lines.some((line) => line.includes("condition=hook_no_trigger")));
