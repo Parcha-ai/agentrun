@@ -91,11 +91,11 @@ test("a job that names no duration is refused, never priced at the schema's defa
   assert.match(refused.unpriceable ?? "", /names no length \(its duration; the model's default is not priced\)/);
 });
 
+// Kling v4 text-to-video, Kling 2.6 pro and Mirelo SFX 2.0 are priced from rate tables (fal-rate-tables.ts), which
+// win over a derived rule, so their schemas are read here by falLengthRuleOf alone.
 test("a schema with multi_prompt is refused whatever the job sends: its shots may set the length billed", async () => {
-  for (const input of [{ prompt: "a fox", duration: 5 }, { duration: 5, multi_prompt: [{ prompt: "a", duration: 3 }, { prompt: "b", duration: 9 }] }]) {
-    const refused = await quote(V4, input);
-    assert.match(refused.unpriceable ?? "", /fal's OpenAPI for it gives its input multi_prompt, which can split or extend the output past its duration/, refused.unpriceable);
-  }
+  const { falLengthRuleOf } = await load();
+  assert.match(falLengthRuleOf(DOCS[V4], V4).why ?? "", /^gives its input multi_prompt, which can split or extend the output past its duration/);
 });
 
 test("a video-to-video schema with a video_url is refused: fal could bill the input's length", async () => {
@@ -104,10 +104,9 @@ test("a video-to-video schema with a video_url is refused: fal could bill the in
 });
 
 test("a schema with a setting that moves the rate, or a count of outputs, is refused", async () => {
-  const audio = await quote(KLING26, { prompt: "a fox", duration: "5" });
-  assert.match(audio.unpriceable ?? "", /gives its input generate_audio, a setting fal bills per-second models at their own rates by/, audio.unpriceable);
-  const samples = await quote(MIRELO, { prompt: "rain", duration: 10 });
-  assert.match(samples.unpriceable ?? "", /gives its input num_samples, which can ask for more than one output/, samples.unpriceable);
+  const { falLengthRuleOf } = await load();
+  assert.match(falLengthRuleOf(DOCS[KLING26], KLING26).why ?? "", /gives its input generate_audio, a setting fal bills per-second models at their own rates by/);
+  assert.match(falLengthRuleOf(DOCS[MIRELO], MIRELO).why ?? "", /gives its input num_samples, which can ask for more than one output/);
 });
 
 test("an OpenAPI read that fails is refused with words, and is not kept: the next job reads again", async () => {
@@ -155,15 +154,15 @@ test("a reading is kept an hour, a rule or why there is none, for at most so man
   const rules = falLengthRules({ read: reader.read, now: () => clock, max: 2 });
   await quote(FLASH, { duration: 5 }, { rules });
   await quote(FLASH, { duration: 6 }, { rules });
-  await quote(V4, { duration: 5 }, { rules });
-  await quote(V4, { duration: 5 }, { rules });
-  assert.deepEqual(reader.reads, [FLASH, V4], "each read once: the rule and the refusal are both kept");
+  await quote(MMAUDIO, { duration: 5 }, { rules });
+  await quote(MMAUDIO, { duration: 5 }, { rules });
+  assert.deepEqual(reader.reads, [FLASH, MMAUDIO], "each read once: the rule and the refusal are both kept");
   clock = FAL_SCHEMA_TTL_MS;
   await quote(FLASH, { duration: 5 }, { rules });
-  assert.deepEqual(reader.reads, [FLASH, V4, FLASH], "read again after an hour");
+  assert.deepEqual(reader.reads, [FLASH, MMAUDIO, FLASH], "read again after an hour");
   await quote(MASTER, { duration: "5" }, { rules });
-  await quote(V4, { duration: 5 }, { rules });
-  assert.deepEqual(reader.reads.slice(3), [MASTER, V4], "past two endpoints the oldest kept goes");
+  await quote(MMAUDIO, { duration: 5 }, { rules });
+  assert.deepEqual(reader.reads.slice(3), [MASTER, MMAUDIO], "past two endpoints the oldest kept goes");
 });
 
 test("fal's OpenAPI is read on fal's host alone: https, no redirect followed, no key, under a byte cap", async () => {

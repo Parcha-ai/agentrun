@@ -42,6 +42,181 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.28/second."
  },
  {
+  "id": "alibaba/happy-horse/reference-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.28/second."
+ },
+ {
+  "id": "alibaba/happy-horse/text-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.28/second."
+ },
+ {
+  "id": "alibaba/happy-horse/v1.1/image-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.18
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.18/second."
+ },
+ {
+  "id": "alibaba/happy-horse/v1.1/reference-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.18
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.18/second."
+ },
+ {
+  "id": "alibaba/happy-horse/v1.1/text-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.18
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.18/second."
+ },
+ {
   "id": "alibaba/happy-wan/image-to-video",
   "unit": "seconds",
   "base": 0.05,
@@ -533,6 +708,892 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Your request will cost $0.04 per generated image at 1K resolution, and $0.075 per generated image at 2K resolution."
  },
  {
+  "id": "alibaba/wan-3.0-prime/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Billing is calculated per second of video generated: $0.068 at 480p, $0.14 at 720p, or $0.28 at 1080p. For example, a 5-second video at 720p costs $0.70. Pricing is subject to change."
+ },
+ {
+  "id": "alibaba/wan-3.0-prime/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   },
+   {
+    "field": "reference_video_urls",
+    "present": true,
+    "why": "fal bills each reference video's seconds too, and their length is not read here"
+   }
+  ],
+  "quote": "Billing is calculated per second of video generated: $0.068 at 480p, $0.14 at 720p, or $0.28 at 1080p. For example, a 5-second video at 720p costs $0.70. Pricing is subject to change. [Input reference video is billed too, per its OpenAPI, and is refused.]"
+ },
+ {
+  "id": "alibaba/wan-3.0-prime/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Billing is calculated per second of video generated: $0.068 at 480p, $0.14 at 720p, or $0.28 at 1080p. For example, a 5-second video at 720p costs $0.70. Pricing is subject to change."
+ },
+ {
+  "id": "alibaba/wan-3.0/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.05 480p, $0.10 720p, or $0.20 1080p. For example, a 5s video at 720p will cost $0.50. Pricing is subject to change."
+ },
+ {
+  "id": "alibaba/wan-3.0/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   },
+   {
+    "field": "reference_video_urls",
+    "present": true,
+    "why": "fal bills each reference video's seconds too, and their length is not read here"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.05 480p, $0.10 720p, or $0.20 1080p. For example, a 5s video at 720p will cost $0.50. Pricing is subject to change."
+ },
+ {
+  "id": "alibaba/wan-3.0/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.05 480p, $0.10 720p, or $0.20 1080p. For example, a 5s video at 720p will cost $0.50. Pricing is subject to change."
+ },
+ {
+  "id": "blackforestlabs/flux-3-max/image-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29,
+   "\"2K\"": 0.4,
+   "\"4K\"": 0.8
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.17 per second at 720p, $0.29 per second at 1080p, $0.40 per second at 2K and $0.80 per second at 4K. A 10-second video at 720p costs $1.70."
+ },
+ {
+  "id": "blackforestlabs/flux-3-max/keyframes-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29,
+   "\"2K\"": 0.4,
+   "\"4K\"": 0.8
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.17 per second at 720p, $0.29 per second at 1080p, $0.40 per second at 2K and $0.80 per second at 4K. A 10-second video at 720p costs $1.70."
+ },
+ {
+  "id": "blackforestlabs/flux-3-max/text-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29,
+   "\"2K\"": 0.4,
+   "\"4K\"": 0.8
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.17 per second at 720p, $0.29 per second at 1080p, $0.40 per second at 2K and $0.80 per second at 4K. A 10-second video at 720p costs $1.70."
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/image-to-video",
+  "unit": "seconds",
+  "base": 0.12,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.12,
+   "\"1080p\"": 0.22,
+   "\"1440p\"": 0.28,
+   "\"2160p\"": 0.41
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will cost $0.12 per second at 720p, $0.22 at 1080p, $0.28 at 1440p, and $0.41 at 4K. A 5-second video at 720p costs $0.60. The price depends only on the selected `resolution` and the video length; aspect ratio does not change it."
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/reference-to-video",
+  "unit": "seconds",
+  "base": 0.13,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.13,
+   "\"1080p\"": 0.23,
+   "\"1440p\"": 0.3,
+   "\"2160p\"": 0.44
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will cost $0.13 per second at 720p, $0.23 at 1080p, $0.30 at 1440p, and $0.44 at 4K. A 5-second video at 720p costs $0.65. The price depends only on the selected `resolution` and the video length; reference images, videos and audio are not billed."
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/text-to-video",
+  "unit": "seconds",
+  "base": 0.12,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.12,
+   "\"1080p\"": 0.22,
+   "\"1440p\"": 0.28,
+   "\"2160p\"": 0.41
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will cost $0.12 per second at 720p, $0.22 at 1080p, $0.28 at 1440p, and $0.41 at 4K. A 5-second video at 720p costs $0.60. The price depends only on the selected `resolution` and the video length; aspect ratio does not change it."
+ },
+ {
+  "id": "blackforestlabs/flux-3/extend-video",
+  "unit": "seconds",
+  "base": 0.205,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.41,
+   "\"1080p\"": 0.53
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will be charged at $0.41 per second of generated video at 720p, and $0.53 per second at 1080p."
+ },
+ {
+  "id": "blackforestlabs/flux-3/extend-video/draft",
+  "unit": "seconds",
+  "base": 0.06,
+  "settings": [],
+  "rates": {
+   "": 0.12
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will be charged at $0.12 per second of generated draft video (720p)."
+ },
+ {
+  "id": "blackforestlabs/flux-3/first-last-frame-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will be charged at $0.17 per second of generated video at 720p, and $0.29 per second at 1080p."
+ },
+ {
+  "id": "blackforestlabs/flux-3/first-last-frame-to-video/draft",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [],
+  "rates": {
+   "": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will be charged at $0.06 per second of generated draft video (720p)."
+ },
+ {
+  "id": "blackforestlabs/flux-3/image-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29,
+   "\"1440p\"": 0.32,
+   "\"2160p\"": 0.47
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will be charged at $0.17 per second of generated video at 720p, $0.29 per second at 1080p, $0.32 per second at 2K (1440p), and $0.47 per second at 4K (2160p)."
+ },
+ {
+  "id": "blackforestlabs/flux-3/image-to-video/draft",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [],
+  "rates": {
+   "": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will be charged at $0.06 per second of generated draft video (720p)."
+ },
+ {
+  "id": "blackforestlabs/flux-3/keyframes-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will be charged at $0.17 per second of generated video at 720p, and $0.29 per second at 1080p."
+ },
+ {
+  "id": "blackforestlabs/flux-3/keyframes-to-video/draft",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [],
+  "rates": {
+   "": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will be charged at $0.06 per second of generated draft video (720p)."
+ },
+ {
+  "id": "blackforestlabs/flux-3/text-to-video",
+  "unit": "seconds",
+  "base": 0.085,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.17,
+   "\"1080p\"": 0.29,
+   "\"1440p\"": 0.32,
+   "\"2160p\"": 0.47
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will be charged at $0.17 per second of generated video at 720p, $0.29 per second at 1080p, $0.32 per second at 2K (1440p), and $0.47 per second at 4K (2160p)."
+ },
+ {
+  "id": "blackforestlabs/flux-3/text-to-video/draft",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [],
+  "rates": {
+   "": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 5,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "it leaves the length to the model, so the seconds fal bills are known only after the job"
+   }
+  ],
+  "quote": "Your request will be charged at $0.06 per second of generated draft video (720p)."
+ },
+ {
   "id": "bytedance/seedream/v5.5/edit",
   "unit": "units",
   "base": 1,
@@ -914,6 +1975,92 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Pricing is $0.0675 per output image for an area up to and including 1536 \u00d7 1536 pixels, or $0.135 per output image for an area above 1536 \u00d7 1536 and up to 2048 \u00d7 2048 pixels. For example, 2 images at 1536 \u00d7 1536 would cost $0.135."
  },
  {
+  "id": "cassetteai/music-generator",
+  "unit": "minutes",
+  "base": 0.02,
+  "settings": [],
+  "rates": {
+   "": 0.0003333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 10,
+   "max": 180,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0.0196666667,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.02 per output minute. [Held at the output rounded up to whole minutes: per second, plus 59 seconds' worth once.]"
+ },
+ {
+  "id": "elevenlabs/sound-effects/v3",
+  "unit": "seconds",
+  "base": 0.002,
+  "settings": [],
+  "rates": {
+   "": 0.002
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration_seconds",
+   "default": null,
+   "min": 0.5,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration_seconds",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, the model chooses the length from the prompt"
+   }
+  ],
+  "quote": "Your request will cost $0.002 per second."
+ },
+ {
+  "id": "fal-ai/elevenlabs/sound-effects/v2",
+  "unit": "seconds",
+  "base": 0.002,
+  "settings": [],
+  "rates": {
+   "": 0.002
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration_seconds",
+   "default": null,
+   "min": 0.5,
+   "max": 22,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration_seconds",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, the model chooses the length from the prompt"
+   }
+  ],
+  "quote": "Your request will cost $0.002 per second."
+ },
+ {
   "id": "fal-ai/kandinsky6-pro/image-to-video",
   "unit": "units",
   "base": 1,
@@ -1014,6 +2161,744 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "A 5-second 480p video costs $1.35 at the default 50 steps. 20 steps cost $0.56, 8 steps cost $0.24, and each step adds about $0.027. Upscaling (16:9) adds $0.14 for 2\u00d7, $0.18 for 1080p and $0.56 for 4\u00d7, so at 50 steps these cost $1.49, $1.53 and $1.91. For example, 8 steps with 4\u00d7 upscaling costs about $0.79."
  },
  {
+  "id": "fal-ai/kling-video/o1/reference-to-video",
+  "unit": "seconds",
+  "base": 0.112,
+  "settings": [],
+  "rates": {
+   "": 0.112
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.112 per second."
+ },
+ {
+  "id": "fal-ai/kling-video/o1/standard/reference-to-video",
+  "unit": "seconds",
+  "base": 0.084,
+  "settings": [],
+  "rates": {
+   "": 0.084
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.084 per second."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/4k/image-to-video",
+  "unit": "seconds",
+  "base": 0.42,
+  "settings": [],
+  "rates": {
+   "": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.42 regardless of whether audio is on or off. For example, a 5s video will cost $2.10."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/4k/reference-to-video",
+  "unit": "seconds",
+  "base": 0.42,
+  "settings": [],
+  "rates": {
+   "": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.42 regardless of whether audio is on or off. For example, a 5s video will cost $2.10."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/4k/text-to-video",
+  "unit": "seconds",
+  "base": 0.42,
+  "settings": [],
+  "rates": {
+   "": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.42 regardless of whether audio is on or off. For example, a 5s video will cost $2.10."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/4k/video-to-video/reference",
+  "unit": "seconds",
+  "base": 0.42,
+  "settings": [],
+  "rates": {
+   "": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, the output follows the reference video's length, which is not read here"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.42 regardless of whether audio is on or off. For example, a 5s video will cost $2.10."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/pro/image-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.112,
+   "true": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.112 (audio off) or $0.14 (audio on). For example, a 5s video with audio on will cost $0.70"
+ },
+ {
+  "id": "fal-ai/kling-video/o3/pro/reference-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.112,
+   "true": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.112 (audio off) or $0.14 (audio on). For example, a 5s video with audio on will cost $0.70"
+ },
+ {
+  "id": "fal-ai/kling-video/o3/pro/text-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.112,
+   "true": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.112 (audio off) or $0.14 (audio on). For example, a 5s video with audio on will cost $0.70"
+ },
+ {
+  "id": "fal-ai/kling-video/o3/pro/video-to-video/reference",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [],
+  "rates": {
+   "": 0.168
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, the output follows the reference video's length, which is not read here"
+   }
+  ],
+  "quote": "For every second of video you generated you will be charged $0.168 For example, a 5s video will cost $0.84."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/standard/image-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.084,
+   "true": 0.112
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.084 (audio off) or $0.112 (audio on). For example, a 5s video with audio on will cost $0.56."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/standard/reference-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.084,
+   "true": 0.112
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.084 (audio off) or $0.112 (audio on). For example, a 5s video with audio on will cost $0.56."
+ },
+ {
+  "id": "fal-ai/kling-video/o3/standard/text-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.084,
+   "true": 0.112
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.084 (audio off) or $0.112 (audio on). For example, a 5s video with audio on will cost $0.56"
+ },
+ {
+  "id": "fal-ai/kling-video/o3/standard/video-to-video/reference",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [],
+  "rates": {
+   "": 0.126
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, the output follows the reference video's length, which is not read here"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.126. For example, a 5s video will cost $0.63."
+ },
+ {
+  "id": "fal-ai/kling-video/v2.6/pro/image-to-video",
+  "unit": "seconds",
+  "base": 0.07,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "voice_ids",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false,
+    "present": true
+   }
+  ],
+  "rates": {
+   "false|false": 0.07,
+   "true|false": 0.14,
+   "true|true": 0.168
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Videos generated without audio cost $0.07 per second. Videos with native audio cost $0.14 per second, and videos with native audio and voice control cost $0.168 per second. For example, a 5-second video with audio costs $0.70, while a 10-second video with audio and voice control costs $1.68"
+ },
+ {
+  "id": "fal-ai/kling-video/v2.6/pro/text-to-video",
+  "unit": "seconds",
+  "base": 0.07,
+  "settings": [
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.07,
+   "true": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.07 (audio off) or $0.14 (audio on). For example, a 5s video with audio on will cost $0.70"
+ },
+ {
+  "id": "fal-ai/kling-video/v3/4k/image-to-video",
+  "unit": "seconds",
+  "base": 0.42,
+  "settings": [],
+  "rates": {
+   "": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.42 regardless of whether audio is on or off. For example, a 5s video will cost $2.10."
+ },
+ {
+  "id": "fal-ai/kling-video/v3/4k/text-to-video",
+  "unit": "seconds",
+  "base": 0.42,
+  "settings": [],
+  "rates": {
+   "": 0.42
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generated, you will be charged $0.42 regardless of whether audio is on or off. For example, a 5s video will cost $2.10."
+ },
+ {
+  "id": "fal-ai/kling-video/v3/turbo/pro/image-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [],
+  "rates": {
+   "": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.14. For example, a 5s video will cost $0.70."
+ },
+ {
+  "id": "fal-ai/kling-video/v3/turbo/pro/text-to-video",
+  "unit": "seconds",
+  "base": 0.14,
+  "settings": [],
+  "rates": {
+   "": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.14 . For example, a 5s video will cost $0.70."
+ },
+ {
+  "id": "fal-ai/kling-video/v3/turbo/standard/image-to-video",
+  "unit": "seconds",
+  "base": 0.112,
+  "settings": [],
+  "rates": {
+   "": 0.112
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.112. For example, a 5s video will cost $0.56"
+ },
+ {
+  "id": "fal-ai/kling-video/v3/turbo/standard/text-to-video",
+  "unit": "seconds",
+  "base": 0.112,
+  "settings": [],
+  "rates": {
+   "": 0.112
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 3,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "For every second of video you generate, you will be charged $0.112 . For example, a 5s video will cost $0.56."
+ },
+ {
   "id": "fal-ai/kling-video/video-to-audio",
   "unit": "videos",
   "base": 0.035,
@@ -1029,6 +2914,346 @@ export const RATE_TABLES: readonly RateTable[] = [
   "fixed_usd": 0,
   "refuse_when": [],
   "quote": "Your video request will cost $0.035 per video."
+ },
+ {
+  "id": "fal-ai/longcat-video/distilled/image-to-video/480p",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [],
+  "rates": {
+   "": 0.0003333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.005 per generated second of video. Generated seconds are calculated at 15 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/distilled/image-to-video/720p",
+  "unit": "seconds",
+  "base": 0.01,
+  "settings": [],
+  "rates": {
+   "": 0.0003333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.01 per generated second of video. Generated seconds are calculated at 30 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/distilled/text-to-video/480p",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [],
+  "rates": {
+   "": 0.0003333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.005 per generated second of video. Generated seconds are calculated at 15 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/distilled/text-to-video/720p",
+  "unit": "seconds",
+  "base": 0.01,
+  "settings": [],
+  "rates": {
+   "": 0.0003333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.01 per generated second of video. Generated seconds are calculated at 30 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/image-to-video/480p",
+  "unit": "seconds",
+  "base": 0.025,
+  "settings": [],
+  "rates": {
+   "": 0.0016666667
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.025 per generated second of video. Generated seconds are calculated at 15 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/image-to-video/720p",
+  "unit": "seconds",
+  "base": 0.04,
+  "settings": [],
+  "rates": {
+   "": 0.0013333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.04 per generated second of video. Generated seconds are calculated at 30 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/text-to-video/480p",
+  "unit": "seconds",
+  "base": 0.025,
+  "settings": [],
+  "rates": {
+   "": 0.0016666667
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.025 per generated second of video. Generated seconds are calculated at 15 frames per second."
+ },
+ {
+  "id": "fal-ai/longcat-video/text-to-video/720p",
+  "unit": "seconds",
+  "base": 0.04,
+  "settings": [],
+  "rates": {
+   "": 0.0013333333
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 162,
+   "min": 17,
+   "max": 961,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.04 per generated second of video. Generated seconds are calculated at 30 frames per second."
+ },
+ {
+  "id": "fal-ai/ltx-2.3/image-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"1080p\"": 0.08,
+   "\"1440p\"": 0.16,
+   "\"2160p\"": 0.32
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 6,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.08 per second for 1080p, $0.16 per second for 1440p or $0.32 per second for 2160p."
+ },
+ {
+  "id": "fal-ai/ltx-2.3/image-to-video/fast",
+  "unit": "seconds",
+  "base": 0.06,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"1080p\"": 0.06,
+   "\"1440p\"": 0.12,
+   "\"2160p\"": 0.24
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 6,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.06 per second for 1080p, $0.12 per second for 1440p or $0.24 per second for 2160p."
+ },
+ {
+  "id": "fal-ai/ltx-2.3/text-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"1080p\"": 0.08,
+   "\"1440p\"": 0.16,
+   "\"2160p\"": 0.32
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 6,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.08 per second for 1080p, $0.16 per second for 1440p or $0.32 per second for 2160p."
+ },
+ {
+  "id": "fal-ai/ltx-2.3/text-to-video/fast",
+  "unit": "seconds",
+  "base": 0.06,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "1080p",
+     "1440p",
+     "2160p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"1080p\"": 0.06,
+   "\"1440p\"": 0.12,
+   "\"2160p\"": 0.24
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 6,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.06 per second for 1080p, $0.12 per second for 1440p or $0.24 per second for 2160p."
  },
  {
   "id": "fal-ai/ltx-video",
@@ -1063,6 +3288,227 @@ export const RATE_TABLES: readonly RateTable[] = [
   "fixed_usd": 0,
   "refuse_when": [],
   "quote": "(no pricing sentence on the page) endpointBilling price 0.02 per videos"
+ },
+ {
+  "id": "fal-ai/ltxv-13b-098-distilled",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "enable_detail_pass",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.0008333333,
+   "true": 0.0016666667
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 121,
+   "min": 9,
+   "max": 1441,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.02 per second, billed at 24 frames per second. For $1 you can generate 50 seconds of video. Enabling `detail_pass` will double the billed seconds."
+ },
+ {
+  "id": "fal-ai/ltxv-13b-098-distilled/extend",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "enable_detail_pass",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.0008333333,
+   "true": 0.0016666667
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 121,
+   "min": 9,
+   "max": 1441,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.02 per second, billed at 24 frames per second. For $1 you can generate 50 seconds of video. Enabling `detail_pass` will double the billed seconds."
+ },
+ {
+  "id": "fal-ai/ltxv-13b-098-distilled/image-to-video",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "enable_detail_pass",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.0008333333,
+   "true": 0.0016666667
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 121,
+   "min": 9,
+   "max": 1441,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.02 per second, billed at 24 frames per second. For $1 you can generate 50 seconds of video. Enabling `detail_pass` will double the billed seconds."
+ },
+ {
+  "id": "fal-ai/ltxv-13b-098-distilled/multiconditioning",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "enable_detail_pass",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.0008333333,
+   "true": 0.0016666667
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 121,
+   "min": 9,
+   "max": 1441,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.02 per second, billed at 24 frames per second. For $1 you can generate 50 seconds of video. Enabling `detail_pass` will double the billed seconds."
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-02/pro/image-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [],
+  "rates": {
+   "": 0.08
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 6,
+   "max": 6,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For each second of video generated, it will cost $0.08/sec. A single 6 second video will cost $0.48/video."
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-02/pro/text-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [],
+  "rates": {
+   "": 0.08
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 6,
+   "max": 6,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For each second of video generated, it will cost $0.08/sec. A single 6 second video will cost $0.48/video."
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-02/standard/image-to-video",
+  "unit": "seconds",
+  "base": 0.045,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768P",
+    "values": [
+     "768P"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"768P\"": 0.045
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "6",
+   "min": 6,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For each second of video generated at 768P, it will cost $0.045/sec. For each second of video generated at 512P, it will cost roughly $0.017/sec. A single 6 second 768p video will cost $0.27/video. [512P is priced only \"roughly\" on the page and is refused.]"
  },
  {
   "id": "fal-ai/minimax/hailuo-2.3-fast/pro/image-to-video",
@@ -1473,6 +3919,214 @@ export const RATE_TABLES: readonly RateTable[] = [
   "fixed_usd": 0,
   "refuse_when": [],
   "quote": "Your request will cost $0.09 per 1K image and $0.18 per 4K image. Each 1K image costs 1 unit, and each 4K image charges 2 units, with each unit costing $0.09."
+ },
+ {
+  "id": "fal-ai/pixverse/c1/image-to-video",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.03,
+   "\"360p\"|true": 0.04,
+   "\"540p\"|false": 0.04,
+   "\"540p\"|true": 0.05,
+   "\"720p\"|false": 0.05,
+   "\"720p\"|true": 0.065,
+   "\"1080p\"|false": 0.095,
+   "\"1080p\"|true": 0.12
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.030 / $0.040; 540p: $0.040 / $0.050; 720p: $0.050 / $0.065; 1080p: $0.095 / $0.120. For example, a 5-second video at 720p costs $0.250 without audio or $0.325 with audio."
+ },
+ {
+  "id": "fal-ai/pixverse/c1/reference-to-video",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.03,
+   "\"360p\"|true": 0.04,
+   "\"540p\"|false": 0.04,
+   "\"540p\"|true": 0.05,
+   "\"720p\"|false": 0.05,
+   "\"720p\"|true": 0.065,
+   "\"1080p\"|false": 0.095,
+   "\"1080p\"|true": 0.12
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.030 / $0.040; 540p: $0.040 / $0.050; 720p: $0.050 / $0.065; 1080p: $0.095 / $0.120. For example, a 5-second video at 720p costs $0.250 without audio or $0.325 with audio."
+ },
+ {
+  "id": "fal-ai/pixverse/c1/text-to-video",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.03,
+   "\"360p\"|true": 0.04,
+   "\"540p\"|false": 0.04,
+   "\"540p\"|true": 0.05,
+   "\"720p\"|false": 0.05,
+   "\"720p\"|true": 0.065,
+   "\"1080p\"|false": 0.095,
+   "\"1080p\"|true": 0.12
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.030 / $0.040; 540p: $0.040 / $0.050; 720p: $0.050 / $0.065; 1080p: $0.095 / $0.120. For example, a 5-second video at 720p costs $0.250 without audio or $0.325 with audio."
+ },
+ {
+  "id": "fal-ai/pixverse/c1/transition",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.03,
+   "\"360p\"|true": 0.04,
+   "\"540p\"|false": 0.04,
+   "\"540p\"|true": 0.05,
+   "\"720p\"|false": 0.05,
+   "\"720p\"|true": 0.065,
+   "\"1080p\"|false": 0.095,
+   "\"1080p\"|true": 0.12
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.030 / $0.040; 540p: $0.040 / $0.050; 720p: $0.050 / $0.065; 1080p: $0.095 / $0.120. For example, a 5-second video at 720p costs $0.250 without audio or $0.325 with audio."
  },
  {
   "id": "fal-ai/pixverse/v3.5/effects",
@@ -2679,6 +5333,214 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "For 5s video your request will cost $0.15 for 360p and 540p, $0.20 for 720p and $0.40 for 1080p. For $1 you can generate 6 clips at 360p/540p, 5 at 720p or 2 at 1080p."
  },
  {
+  "id": "fal-ai/pixverse/v6/extend",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.025,
+   "\"360p\"|true": 0.035,
+   "\"540p\"|false": 0.035,
+   "\"540p\"|true": 0.045,
+   "\"720p\"|false": 0.045,
+   "\"720p\"|true": 0.06,
+   "\"1080p\"|false": 0.09,
+   "\"1080p\"|true": 0.115
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.025 / $0.035; 540p: $0.035 / $0.045; 720p: $0.045 / $0.060; 1080p: $0.090 / $0.115. For example, a 5-second video at 720p costs $0.225 without audio or $0.300 with audio."
+ },
+ {
+  "id": "fal-ai/pixverse/v6/image-to-video",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.025,
+   "\"360p\"|true": 0.035,
+   "\"540p\"|false": 0.035,
+   "\"540p\"|true": 0.045,
+   "\"720p\"|false": 0.045,
+   "\"720p\"|true": 0.06,
+   "\"1080p\"|false": 0.09,
+   "\"1080p\"|true": 0.115
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.025 / $0.035; 540p: $0.035 / $0.045; 720p: $0.045 / $0.060; 1080p: $0.090 / $0.115. For example, a 5-second video at 720p costs $0.225 without audio or $0.300 with audio."
+ },
+ {
+  "id": "fal-ai/pixverse/v6/text-to-video",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.025,
+   "\"360p\"|true": 0.035,
+   "\"540p\"|false": 0.035,
+   "\"540p\"|true": 0.045,
+   "\"720p\"|false": 0.045,
+   "\"720p\"|true": 0.06,
+   "\"1080p\"|false": 0.09,
+   "\"1080p\"|true": 0.115
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.025 / $0.035; 540p: $0.035 / $0.045; 720p: $0.045 / $0.060; 1080p: $0.090 / $0.115. For example, a 5-second video at 720p costs $0.225 without audio or $0.300 with audio."
+ },
+ {
+  "id": "fal-ai/pixverse/v6/transition",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.025,
+   "\"360p\"|true": 0.035,
+   "\"540p\"|false": 0.035,
+   "\"540p\"|true": 0.045,
+   "\"720p\"|false": 0.045,
+   "\"720p\"|true": 0.06,
+   "\"1080p\"|false": 0.09,
+   "\"1080p\"|true": 0.115
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. Rates without audio / with audio are 360p: $0.025 / $0.035; 540p: $0.035 / $0.045; 720p: $0.045 / $0.060; 1080p: $0.090 / $0.115. For example, a 5-second video at 720p costs $0.225 without audio or $0.300 with audio."
+ },
+ {
   "id": "fal-ai/sam-3-1/image",
   "unit": "units",
   "base": 1,
@@ -2745,6 +5607,642 @@ export const RATE_TABLES: readonly RateTable[] = [
   "fixed_usd": 0,
   "refuse_when": [],
   "quote": "(no pricing sentence) endpointBilling price 0.005 per unit; page description: \"Both endpoints cost $0.005 per request.\""
+ },
+ {
+  "id": "fal-ai/veo3",
+  "unit": "seconds",
+  "base": 0.4,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.8,
+   "\"720p\"|false|\"6s\"": 1.2,
+   "\"720p\"|false|\"8s\"": 1.6,
+   "\"720p\"|true|\"4s\"": 1.6,
+   "\"720p\"|true|\"6s\"": 2.4,
+   "\"720p\"|true|\"8s\"": 3.2,
+   "\"1080p\"|false|\"4s\"": 0.8,
+   "\"1080p\"|false|\"6s\"": 1.2,
+   "\"1080p\"|false|\"8s\"": 1.6,
+   "\"1080p\"|true|\"4s\"": 1.6,
+   "\"1080p\"|true|\"6s\"": 2.4,
+   "\"1080p\"|true|\"8s\"": 3.2
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.20 (audio off) or $0.40 (audio on). For example, a 5s video with audio on will cost $2."
+ },
+ {
+  "id": "fal-ai/veo3.1/extend-video",
+  "unit": "seconds",
+  "base": 0.4,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"7s\"": 1.4,
+   "\"720p\"|true|\"7s\"": 2.8
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "7s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.20 (audio off) or $0.40 (audio on). For example, a 5s video with audio on will cost $2."
+ },
+ {
+  "id": "fal-ai/veo3.1/fast/extend-video",
+  "unit": "seconds",
+  "base": 0.15,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"7s\"": 0.7,
+   "\"720p\"|true|\"7s\"": 1.05
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "7s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.10 (audio off) or $0.15 (audio on). For example, a 5s video with audio on will cost $0.75."
+ },
+ {
+  "id": "fal-ai/veo3.1/fast/first-last-frame-to-video",
+  "unit": "seconds",
+  "base": 0.15,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.4,
+   "\"720p\"|false|\"6s\"": 0.6,
+   "\"720p\"|false|\"8s\"": 0.8,
+   "\"720p\"|true|\"4s\"": 0.6,
+   "\"720p\"|true|\"6s\"": 0.9,
+   "\"720p\"|true|\"8s\"": 1.2,
+   "\"1080p\"|false|\"4s\"": 0.4,
+   "\"1080p\"|false|\"6s\"": 0.6,
+   "\"1080p\"|false|\"8s\"": 0.8,
+   "\"1080p\"|true|\"4s\"": 0.6,
+   "\"1080p\"|true|\"6s\"": 0.9,
+   "\"1080p\"|true|\"8s\"": 1.2,
+   "\"4k\"|false|\"4s\"": 1.2,
+   "\"4k\"|false|\"6s\"": 1.8,
+   "\"4k\"|false|\"8s\"": 2.4,
+   "\"4k\"|true|\"4s\"": 1.4,
+   "\"4k\"|true|\"6s\"": 2.1,
+   "\"4k\"|true|\"8s\"": 2.8
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.10 without audio or $0.15 with audio for 720p or 1080p. At 4k, you will be charged $0.30 per second without audio, or $0.35 with. For example, a 5 second video at 1080p with audio on will cost $0.75."
+ },
+ {
+  "id": "fal-ai/veo3.1/fast/image-to-video",
+  "unit": "seconds",
+  "base": 0.15,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.4,
+   "\"720p\"|false|\"6s\"": 0.6,
+   "\"720p\"|false|\"8s\"": 0.8,
+   "\"720p\"|true|\"4s\"": 0.6,
+   "\"720p\"|true|\"6s\"": 0.9,
+   "\"720p\"|true|\"8s\"": 1.2,
+   "\"1080p\"|false|\"4s\"": 0.4,
+   "\"1080p\"|false|\"6s\"": 0.6,
+   "\"1080p\"|false|\"8s\"": 0.8,
+   "\"1080p\"|true|\"4s\"": 0.6,
+   "\"1080p\"|true|\"6s\"": 0.9,
+   "\"1080p\"|true|\"8s\"": 1.2,
+   "\"4k\"|false|\"4s\"": 1.2,
+   "\"4k\"|false|\"6s\"": 1.8,
+   "\"4k\"|false|\"8s\"": 2.4,
+   "\"4k\"|true|\"4s\"": 1.4,
+   "\"4k\"|true|\"6s\"": 2.1,
+   "\"4k\"|true|\"8s\"": 2.8
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.10 without audio or $0.15 with audio for 720p or 1080p. At 4k, you will be charged $0.30 per second without audio, or $0.35 with. For example, a 5 second video at 1080p with audio on will cost $0.75."
+ },
+ {
+  "id": "fal-ai/veo3.1/fast/reference-to-video",
+  "unit": "seconds",
+  "base": 0.15,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"8s\"": 0.8,
+   "\"720p\"|true|\"8s\"": 1.2,
+   "\"1080p\"|false|\"8s\"": 0.8,
+   "\"1080p\"|true|\"8s\"": 1.2
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.10 (audio off) or $0.15 (audio on). For example, a 5s video with audio on will cost $0.75. [The page states no 4k rate for this endpoint; 4k is refused.]"
+ },
+ {
+  "id": "fal-ai/veo3.1/first-last-frame-to-video",
+  "unit": "seconds",
+  "base": 0.4,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.8,
+   "\"720p\"|false|\"6s\"": 1.2,
+   "\"720p\"|false|\"8s\"": 1.6,
+   "\"720p\"|true|\"4s\"": 1.6,
+   "\"720p\"|true|\"6s\"": 2.4,
+   "\"720p\"|true|\"8s\"": 3.2,
+   "\"1080p\"|false|\"4s\"": 0.8,
+   "\"1080p\"|false|\"6s\"": 1.2,
+   "\"1080p\"|false|\"8s\"": 1.6,
+   "\"1080p\"|true|\"4s\"": 1.6,
+   "\"1080p\"|true|\"6s\"": 2.4,
+   "\"1080p\"|true|\"8s\"": 3.2,
+   "\"4k\"|false|\"4s\"": 1.6,
+   "\"4k\"|false|\"6s\"": 2.4,
+   "\"4k\"|false|\"8s\"": 3.2,
+   "\"4k\"|true|\"4s\"": 2.4,
+   "\"4k\"|true|\"6s\"": 3.6,
+   "\"4k\"|true|\"8s\"": 4.8
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.20 without audio or $0.40 with audio for 720p or 1080p. At 4k, you will be charged $0.40 per second without audio, or $0.60 with. For example, a 5 second video at 1080p with audio on will cost $2.00."
+ },
+ {
+  "id": "fal-ai/veo3.1/lite",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.12,
+   "\"720p\"|false|\"6s\"": 0.18,
+   "\"720p\"|false|\"8s\"": 0.24,
+   "\"720p\"|true|\"4s\"": 0.2,
+   "\"720p\"|true|\"6s\"": 0.3,
+   "\"720p\"|true|\"8s\"": 0.4,
+   "\"1080p\"|false|\"4s\"": 0.2,
+   "\"1080p\"|false|\"6s\"": 0.3,
+   "\"1080p\"|false|\"8s\"": 0.4,
+   "\"1080p\"|true|\"4s\"": 0.32,
+   "\"1080p\"|true|\"6s\"": 0.48,
+   "\"1080p\"|true|\"8s\"": 0.64
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.05 for 720p with audio, $0.03 for 720p without audio, $0.08 for 1080p with audio or $0.05 for 1080p without audio. For example, a 4 second video at 720p with audio will cost $0.20."
+ },
+ {
+  "id": "fal-ai/veo3.1/lite/first-last-frame-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.12,
+   "\"720p\"|false|\"6s\"": 0.18,
+   "\"720p\"|false|\"8s\"": 0.24,
+   "\"720p\"|true|\"4s\"": 0.2,
+   "\"720p\"|true|\"6s\"": 0.3,
+   "\"720p\"|true|\"8s\"": 0.4,
+   "\"1080p\"|false|\"4s\"": 0.2,
+   "\"1080p\"|false|\"6s\"": 0.3,
+   "\"1080p\"|false|\"8s\"": 0.4,
+   "\"1080p\"|true|\"4s\"": 0.32,
+   "\"1080p\"|true|\"6s\"": 0.48,
+   "\"1080p\"|true|\"8s\"": 0.64
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.05 for 720p with audio, $0.03 for 720p without audio, $0.08 for 1080p with audio or $0.05 for 1080p without audio. For example, a 4 second video at 720p with audio will cost $0.20."
+ },
+ {
+  "id": "fal-ai/veo3.1/lite/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.12,
+   "\"720p\"|false|\"6s\"": 0.18,
+   "\"720p\"|false|\"8s\"": 0.24,
+   "\"720p\"|true|\"4s\"": 0.2,
+   "\"720p\"|true|\"6s\"": 0.3,
+   "\"720p\"|true|\"8s\"": 0.4,
+   "\"1080p\"|false|\"4s\"": 0.2,
+   "\"1080p\"|false|\"6s\"": 0.3,
+   "\"1080p\"|false|\"8s\"": 0.4,
+   "\"1080p\"|true|\"4s\"": 0.32,
+   "\"1080p\"|true|\"6s\"": 0.48,
+   "\"1080p\"|true|\"8s\"": 0.64
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.05 for 720p with audio, $0.03 for 720p without audio, $0.08 for 1080p with audio or $0.05 for 1080p without audio. For example, a 4 second video at 720p with audio will cost $0.20."
+ },
+ {
+  "id": "fal-ai/veo3.1/reference-to-video",
+  "unit": "seconds",
+  "base": 0.4,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"8s\"": 1.6,
+   "\"720p\"|true|\"8s\"": 3.2,
+   "\"1080p\"|false|\"8s\"": 1.6,
+   "\"1080p\"|true|\"8s\"": 3.2,
+   "\"4k\"|false|\"8s\"": 3.2,
+   "\"4k\"|true|\"8s\"": 4.8
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generate you will be charged $0.20 without audio or $0.40 with audio for 720p or 1080p. At 4k, you will be charged $0.40 per second without audio, or $0.60 with audio. For example, 8 second video at 1080p with audio on will cost $3.20"
+ },
+ {
+  "id": "fal-ai/veo3/fast/image-to-video",
+  "unit": "seconds",
+  "base": 0.15,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.4,
+   "\"720p\"|false|\"6s\"": 0.6,
+   "\"720p\"|false|\"8s\"": 0.8,
+   "\"720p\"|true|\"4s\"": 0.6,
+   "\"720p\"|true|\"6s\"": 0.9,
+   "\"720p\"|true|\"8s\"": 1.2,
+   "\"1080p\"|false|\"4s\"": 0.4,
+   "\"1080p\"|false|\"6s\"": 0.6,
+   "\"1080p\"|false|\"8s\"": 0.8,
+   "\"1080p\"|true|\"4s\"": 0.6,
+   "\"1080p\"|true|\"6s\"": 0.9,
+   "\"1080p\"|true|\"8s\"": 1.2
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.10 (audio off) or $0.15 (audio on). For example, a 5s video with audio on will cost $0.75."
+ },
+ {
+  "id": "fal-ai/veo3/image-to-video",
+  "unit": "seconds",
+  "base": 0.4,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false|\"4s\"": 0.8,
+   "\"720p\"|false|\"6s\"": 1.2,
+   "\"720p\"|false|\"8s\"": 1.6,
+   "\"720p\"|true|\"4s\"": 1.6,
+   "\"720p\"|true|\"6s\"": 2.4,
+   "\"720p\"|true|\"8s\"": 3.2,
+   "\"1080p\"|false|\"4s\"": 0.8,
+   "\"1080p\"|false|\"6s\"": 1.2,
+   "\"1080p\"|false|\"8s\"": 1.6,
+   "\"1080p\"|true|\"4s\"": 1.6,
+   "\"1080p\"|true|\"6s\"": 2.4,
+   "\"1080p\"|true|\"8s\"": 3.2
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "8s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For every second of video you generated, you will be charged $0.20 (audio off) or $0.40 (audio on). For example, a 5s video with audio on will cost $2."
  },
  {
   "id": "fal-ai/vidu/q1/image-to-video",
@@ -3362,6 +6860,1408 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Your request will cost $0.05 per video. With Pass2 enabled it will cost $0.1 per video. Sam3 quad mask generation will cost an additional $0.05."
  },
  {
+  "id": "fal-ai/wan-22-vace-fun-a14b/depth",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.003125,
+   "\"580p\"": 0.0046875,
+   "\"720p\"": 0.00625
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.10 per video second for 720p, $0.075 per video second for 580p, $0.05 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-22-vace-fun-a14b/inpainting",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.003125,
+   "\"580p\"": 0.0046875,
+   "\"720p\"": 0.00625
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.10 per video second for 720p, $0.075 per video second for 580p, $0.05 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-22-vace-fun-a14b/outpainting",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.003125,
+   "\"580p\"": 0.0046875,
+   "\"720p\"": 0.00625
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.10 per video second for 720p, $0.075 per video second for 580p, $0.05 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-22-vace-fun-a14b/reframe",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.003125,
+   "\"580p\"": 0.0046875,
+   "\"720p\"": 0.00625
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here",
+    "or_absent": true
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.10 per video second for 720p, $0.075 per video second for 580p, $0.05 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-25-preview/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.05 per second for 480p, $0.10 per second for 720p, $0.15 per second for 1080p."
+ },
+ {
+  "id": "fal-ai/wan-25-preview/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.05 per second for 480p, $0.10 per second for 720p, $0.15 per second for 1080p."
+ },
+ {
+  "id": "fal-ai/wan-vace-14b",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.0025,
+   "\"580p\"": 0.00375,
+   "\"720p\"": 0.005
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-vace-14b/depth",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.0025,
+   "\"580p\"": 0.00375,
+   "\"720p\"": 0.005
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-vace-14b/inpainting",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.0025,
+   "\"580p\"": 0.00375,
+   "\"720p\"": 0.005
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-vace-14b/outpainting",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.0025,
+   "\"580p\"": 0.00375,
+   "\"720p\"": 0.005
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-vace-14b/pose",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.0025,
+   "\"580p\"": 0.00375,
+   "\"720p\"": 0.005
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here"
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan-vace-14b/reframe",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "auto",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.0025,
+   "\"580p\"": 0.00375,
+   "\"720p\"": 0.005
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 241,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "resolution",
+    "values": [
+     "auto"
+    ],
+    "or_absent": true,
+    "why": "\"auto\", its default, takes the resolution from the input video, which is not read here"
+   },
+   {
+    "field": "match_input_num_frames",
+    "values": [
+     true
+    ],
+    "why": "it takes the length from the input video, which is not read here",
+    "or_absent": true
+   },
+   {
+    "field": "num_interpolated_frames",
+    "values": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "why": "interpolated frames lengthen the video past num_frames, and fal's page does not say how they are billed"
+   }
+  ],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan/v2.2-14b/speech-to-video",
+  "unit": "seconds",
+  "base": 0.2,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "480p",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.00625,
+   "\"580p\"": 0.009375,
+   "\"720p\"": 0.0125
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 80,
+   "min": 40,
+   "max": 120,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.20 per video second for 720p, $0.15 per video second for 580p, $0.10 per video second for 480p. Video seconds are calculated at 16 frames per second."
+ },
+ {
+  "id": "fal-ai/wan/v2.2-a14b/image-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "num_interpolated_frames",
+    "default": 1,
+    "values": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"|0": 0.0025,
+   "\"480p\"|1": 0.005,
+   "\"480p\"|2": 0.0075,
+   "\"480p\"|3": 0.01,
+   "\"480p\"|4": 0.0125,
+   "\"580p\"|0": 0.00375,
+   "\"580p\"|1": 0.0075,
+   "\"580p\"|2": 0.01125,
+   "\"580p\"|3": 0.015,
+   "\"580p\"|4": 0.01875,
+   "\"720p\"|0": 0.005,
+   "\"720p\"|1": 0.01,
+   "\"720p\"|2": 0.015,
+   "\"720p\"|3": 0.02,
+   "\"720p\"|4": 0.025
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 161,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second. [Interpolated frames (num_interpolated_frames, default 1) are held as billed frames: the page does not say whether fal bills only the frames it generates, and a hold is the most a job can cost.]"
+ },
+ {
+  "id": "fal-ai/wan/v2.2-a14b/image-to-video/lora",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "num_interpolated_frames",
+    "default": 1,
+    "values": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "0": 0.00625,
+   "1": 0.0125,
+   "2": 0.01875,
+   "3": 0.025,
+   "4": 0.03125
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 161,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.1 per second. [Billed in video seconds of 16 frames, as the family's other pages state.] [Interpolated frames (num_interpolated_frames, default 1) are held as billed frames: the page does not say whether fal bills only the frames it generates, and a hold is the most a job can cost.]"
+ },
+ {
+  "id": "fal-ai/wan/v2.2-a14b/text-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "num_interpolated_frames",
+    "default": 1,
+    "values": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"|0": 0.0025,
+   "\"480p\"|1": 0.005,
+   "\"480p\"|2": 0.0075,
+   "\"480p\"|3": 0.01,
+   "\"480p\"|4": 0.0125,
+   "\"580p\"|0": 0.00375,
+   "\"580p\"|1": 0.0075,
+   "\"580p\"|2": 0.01125,
+   "\"580p\"|3": 0.015,
+   "\"580p\"|4": 0.01875,
+   "\"720p\"|0": 0.005,
+   "\"720p\"|1": 0.01,
+   "\"720p\"|2": 0.015,
+   "\"720p\"|3": 0.02,
+   "\"720p\"|4": 0.025
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 161,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second. [Interpolated frames (num_interpolated_frames, default 1) are held as billed frames: the page does not say whether fal bills only the frames it generates, and a hold is the most a job can cost.]"
+ },
+ {
+  "id": "fal-ai/wan/v2.2-a14b/text-to-video/lora",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "num_interpolated_frames",
+    "default": 1,
+    "values": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "0": 0.00625,
+   "1": 0.0125,
+   "2": 0.01875,
+   "3": 0.025,
+   "4": 0.03125
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 161,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.1 per second. [Billed in video seconds of 16 frames, as the family's other pages state.] [Interpolated frames (num_interpolated_frames, default 1) are held as billed frames: the page does not say whether fal bills only the frames it generates, and a hold is the most a job can cost.]"
+ },
+ {
+  "id": "fal-ai/wan/v2.2-a14b/video-to-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "580p",
+     "720p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "num_interpolated_frames",
+    "default": 1,
+    "values": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"|0": 0.0025,
+   "\"480p\"|1": 0.005,
+   "\"480p\"|2": 0.0075,
+   "\"480p\"|3": 0.01,
+   "\"480p\"|4": 0.0125,
+   "\"580p\"|0": 0.00375,
+   "\"580p\"|1": 0.0075,
+   "\"580p\"|2": 0.01125,
+   "\"580p\"|3": 0.015,
+   "\"580p\"|4": 0.01875,
+   "\"720p\"|0": 0.005,
+   "\"720p\"|1": 0.01,
+   "\"720p\"|2": 0.015,
+   "\"720p\"|3": 0.02,
+   "\"720p\"|4": 0.025
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 81,
+   "min": 17,
+   "max": 161,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.08 per video second for 720p, $0.06 per video second for 580p, $0.04 per video second for 480p. Video seconds are calculated at 16 frames per second. [Interpolated frames (num_interpolated_frames, default 1) are held as billed frames: the page does not say whether fal bills only the frames it generates, and a hold is the most a job can cost.]"
+ },
+ {
+  "id": "fal-ai/wan/v2.7/edit-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 2,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [
+     0
+    ],
+    "or_absent": true,
+    "why": "0, its default, matches the input video's length, which is not read here"
+   }
+  ],
+  "quote": "Your request will cost $0.1 for 720p and $0.15 for 1080p per second of output video."
+ },
+ {
+  "id": "fal-ai/wan/v2.7/image-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "video_url",
+    "present": true,
+    "why": "a video to continue from may be billed by its length, which is not read here"
+   }
+  ],
+  "quote": "Your request will cost $0.10 per second for 720p resolution. For 1080p your request will cost $0.15 per second."
+ },
+ {
+  "id": "fal-ai/wan/v2.7/reference-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [],
+  "rates": {
+   "": 0.1
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "reference_video_urls",
+    "present": true,
+    "why": "fal bills each reference video's seconds too, and their length is not read here"
+   }
+  ],
+  "quote": "Your request will cost $0.10 per second. When video inputs are provided, billing duration is calculated as input video duration + output video duration. For example, an 8s input video with a 3s output will be billed for 11 seconds ($1.10)."
+ },
+ {
+  "id": "fal-ai/wan/v2.7/text-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.10 per second for 720p resolution. For 1080p your request will cost $0.15 per second."
+ },
+ {
+  "id": "google/gemini-omni-flash/v1.1/image-to-video",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"": 0.03,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15,
+   "\"4k\"": 0.3
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 3,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of output video, by resolution. For 360p, your request will cost $0.03 per second; for 720p, $0.10 per second; for 1080p, $0.15 per second; and for 4K, $0.30 per second. A 10-second 1080p clip costs $1.50, while the same clip at 360p costs $0.30."
+ },
+ {
+  "id": "google/gemini-omni-flash/v1.1/reference-to-video",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"": 0.03,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15,
+   "\"4k\"": 0.3
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 3,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of output video, by resolution. For 360p, your request will cost $0.03 per second; for 720p, $0.10 per second; for 1080p, $0.15 per second; and for 4K, $0.30 per second. A 10-second 1080p clip costs $1.50, while the same clip at 360p costs $0.30."
+ },
+ {
+  "id": "google/gemini-omni-flash/v1.1/text-to-video",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"": 0.03,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15,
+   "\"4k\"": 0.3
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 3,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of output video, by resolution. For 360p, your request will cost $0.03 per second; for 720p, $0.10 per second; for 1080p, $0.15 per second; and for 4K, $0.30 per second. A 10-second 1080p clip costs $1.50, while the same clip at 360p costs $0.30."
+ },
+ {
+  "id": "heygen/heygen-video/image-to-video",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768p",
+    "values": [
+     "480p",
+     "768p",
+     "1080p",
+     "2k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.02,
+   "\"768p\"": 0.035,
+   "\"1080p\"": 0.075,
+   "\"2k\"": 0.075
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.02 per second at 480p, $0.035 per second at 768p, and $0.075 per second at 1080p and 2K."
+ },
+ {
+  "id": "heygen/heygen-video/reference-to-video",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768p",
+    "values": [
+     "480p",
+     "768p",
+     "1080p",
+     "2k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.025,
+   "\"768p\"": 0.05,
+   "\"1080p\"": 0.08,
+   "\"2k\"": 0.095
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.025 per second at 480p, $0.05 at 768p, $0.08 at 1080p and $0.095 at 2K."
+ },
+ {
+  "id": "heygen/heygen-video/text-to-video",
+  "unit": "seconds",
+  "base": 0.02,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768p",
+    "values": [
+     "480p",
+     "768p",
+     "1080p",
+     "2k"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.02,
+   "\"768p\"": 0.035,
+   "\"1080p\"": 0.075,
+   "\"2k\"": 0.075
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.02 per second at 480p, $0.035 per second at 768p, and $0.075 per second at 1080p and 2K."
+ },
+ {
   "id": "hitem3d/hi3d/image-to-relief",
   "unit": "credits",
   "base": 0.02,
@@ -3444,6 +8344,41 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Billing is per generated SVG: $0.13 for low, $0.16 for medium, and $0.20 for high quality. With reference images, high quality costs $0.32 per SVG; low and medium prices are unchanged. For example, 2 medium-quality SVGs cost $0.32."
  },
  {
+  "id": "kling/v4/flash/reference-to-video",
+  "unit": "seconds",
+  "base": 0.094,
+  "settings": [],
+  "rates": {
+   "": 0.094
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 20,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "video_urls",
+    "present": true,
+    "why": "with video references fal bills the input video's seconds too, and their length is not read here"
+   },
+   {
+    "field": "elements",
+    "present": true,
+    "why": "an element may be a video, which fal bills at another rate on the input video's seconds, not read here"
+   }
+  ],
+  "quote": "Video costs $0.094 per second at 720p. With video references, it costs $0.063 per second, billed on the output duration plus the greater of the input video duration and the output duration. [Jobs with video references or elements are refused.]"
+ },
+ {
   "id": "kling/v4/image-to-image",
   "unit": "units",
   "base": 1,
@@ -3498,6 +8433,60 @@ export const RATE_TABLES: readonly RateTable[] = [
    }
   ],
   "quote": "Your request will cost $0.063 per image at 2K, $0.094 at 4K and $0.157 at 8K, plus $0.003 per reference image or element. You pay for each image returned, so a request for 4 images at 2K with 1 reference image costs $0.255. Failed requests are not charged."
+ },
+ {
+  "id": "kling/v4/image-to-video",
+  "unit": "seconds",
+  "base": 0.157,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false": 0.157,
+   "\"1080p\"|false": 0.235,
+   "\"1080p\"|true": 0.282,
+   "\"4k\"|false": 0.549,
+   "\"4k\"|true": 0.627
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "Each second of output costs $0.157 at 720p, $0.235 at 1080p, or $0.549 at 4K. HDR adds $0.047 per output second at 1080p or $0.078 per output second at 4K. For example, a 5-second 4K video costs $2.745 in SDR or $3.135 in HDR."
  },
  {
   "id": "kling/v4/long-image",
@@ -3571,6 +8560,70 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Your request will cost, per long image: - Webpage: $0.549 at 1K, $0.596 at 2K - Ecommerce, short: $0.235 at 1K, $0.282 at 2K - Ecommerce, medium: $0.470 at 1K, $0.549 at 2K - Ecommerce, long: $0.784 at 1K, $0.862 at 2K Each reference image adds $0.003: style or subject images on webpage, product images on ecommerce. Length applies to ecommerce only. Failed requests are not charged."
  },
  {
+  "id": "kling/v4/reference-to-video",
+  "unit": "seconds",
+  "base": 0.157,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false": 0.157,
+   "\"1080p\"|false": 0.235,
+   "\"1080p\"|true": 0.282,
+   "\"4k\"|false": 0.549,
+   "\"4k\"|true": 0.627
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "video_urls",
+    "present": true,
+    "why": "with video references fal bills the input video's seconds too, and their length is not read here"
+   },
+   {
+    "field": "elements",
+    "present": true,
+    "why": "an element may be a video, which fal bills at another rate on the input video's seconds, not read here"
+   },
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "Without video input, each second of output costs $0.157 at 720p, $0.235 at 1080p, or $0.549 at 4K. With video references or video elements, the rate is $0.094 per billable second at 720p, $0.141 at 1080p, or $0.329 at 4K. Billable seconds equal the input plus output duration, with a minimum of twice the output duration. HDR adds $0.047 per output second at 1080p or $0.078 per output second at 4K. [Jobs with video references or elements are refused.]"
+ },
+ {
   "id": "kling/v4/text-to-image",
   "unit": "units",
   "base": 1,
@@ -3613,6 +8666,60 @@ export const RATE_TABLES: readonly RateTable[] = [
    }
   ],
   "quote": "Your request will cost $0.063 per image at 2K, $0.094 at 4K and $0.157 at 8K. You pay for each image returned, so a request for 4 images at 2K costs $0.252. Failed requests are not charged."
+ },
+ {
+  "id": "kling/v4/text-to-video",
+  "unit": "seconds",
+  "base": 0.157,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|false": 0.157,
+   "\"1080p\"|false": 0.235,
+   "\"1080p\"|true": 0.282,
+   "\"4k\"|false": 0.549,
+   "\"4k\"|true": 0.627
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "multi_prompt",
+    "present": true,
+    "why": "its shots each name a length, and fal's page does not say whether the job is billed at its duration or at its shots' sum"
+   }
+  ],
+  "quote": "Each second of output costs $0.157 at 720p, $0.235 at 1080p, or $0.549 at 4K. HDR adds $0.047 per output second at 1080p or $0.078 per output second at 4K. For example, a 5-second 4K video costs $2.745 in SDR or $3.135 in HDR."
  },
  {
   "id": "krea/v2/large/text-to-image",
@@ -3886,6 +8993,785 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Your request will cost $0.12 per second for 720p or $0.17 per second for 1080p."
  },
  {
+  "id": "luma/agent/ray/v3.2/image-to-video",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "540p",
+    "values": [
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "exr_export",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"540p\"|false|false|\"5s\"": 0.15,
+   "\"720p\"|false|false|\"5s\"": 0.3,
+   "\"720p\"|true|false|\"5s\"": 0.6,
+   "\"720p\"|true|true|\"5s\"": 0.9,
+   "\"1080p\"|false|false|\"5s\"": 1.2,
+   "\"1080p\"|true|false|\"5s\"": 2.4,
+   "\"1080p\"|true|true|\"5s\"": 3.6
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "5s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For 5s video your request will cost $0.15 for 540p, $0.30 for 720p and $1.20 for 1080p. 10s is not available for image-to-video (start-frame requirement). HDR (5s) costs $0.60 at 720p and $2.40 at 1080p; HDR + EXR (5s) costs $0.90 at 720p and $3.60 at 1080p (540p not available in HDR). For $1 you can run this model approximately 6 times (540p/5s). [The page states no 10s price for this endpoint; 10s is refused.]"
+ },
+ {
+  "id": "luma/agent/ray/v3.2/text-to-video",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "540p",
+    "values": [
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "exr_export",
+    "default": false,
+    "values": [
+     false
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"540p\"|false|false|\"5s\"": 0.5,
+   "\"540p\"|false|false|\"10s\"": 1.0,
+   "\"720p\"|false|false|\"5s\"": 1.0,
+   "\"720p\"|false|false|\"10s\"": 2.0,
+   "\"1080p\"|false|false|\"5s\"": 2.0,
+   "\"1080p\"|false|false|\"10s\"": 4.0
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "5s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated by video duration and resolution. A 5-second video costs $0.50 at 540p, $1.00 at 720p, or $2.00 at 1080p; a 10-second video costs $1.00, $2.00, or $4.00, respectively. [The page states no HDR price for this endpoint; HDR is refused.]"
+ },
+ {
+  "id": "luma/agent/ray/v3.2/video-to-video",
+  "unit": "seconds",
+  "base": 0.03,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "540p",
+    "values": [
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "hdr",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "exr_export",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"540p\"|false|false|\"5s\"": 0.72,
+   "\"540p\"|false|false|\"10s\"": 1.44,
+   "\"720p\"|false|false|\"5s\"": 1.08,
+   "\"720p\"|false|false|\"10s\"": 2.16,
+   "\"720p\"|true|false|\"5s\"": 2.16,
+   "\"720p\"|true|false|\"10s\"": 4.32,
+   "\"720p\"|true|true|\"5s\"": 3.24,
+   "\"720p\"|true|true|\"10s\"": 6.48,
+   "\"1080p\"|false|false|\"5s\"": 2.16,
+   "\"1080p\"|false|false|\"10s\"": 4.32,
+   "\"1080p\"|true|false|\"5s\"": 4.32,
+   "\"1080p\"|true|false|\"10s\"": 8.64,
+   "\"1080p\"|true|true|\"5s\"": 6.48,
+   "\"1080p\"|true|true|\"10s\"": 12.96
+  },
+  "per": "job",
+  "count": null,
+  "seconds": null,
+  "per_length": {
+   "field": "duration",
+   "default": "5s"
+  },
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For 5s video your request will cost $0.72 for 540p, $1.08 for 720p and $2.16 for 1080p. For 10s, $1.44 at 540p, $2.16 at 720p and $4.32 at 1080p. HDR (720p/1080p only) costs $2.16/$4.32 at 5s and $4.32/$8.64 at 10s; HDR + EXR costs $3.24/$6.48 at 5s and $6.48/$12.96 at 10s (540p not available in HDR). For $1 you can run this model approximately 1 time (540p/5s)."
+ },
+ {
+  "id": "minimax/h3-max-turbo/extend-video",
+  "unit": "seconds",
+  "base": 0.025,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768P",
+    "values": [
+     "480P",
+     "768P",
+     "1080P",
+     "2K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.025,
+   "\"768P\"": 0.04,
+   "\"1080P\"": 0.08,
+   "\"2K\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 0.71,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of newly generated video. Your request will cost $0.025 per second at 480p, $0.04 per second at 768p, $0.08 per second at 1080p, and $0.16 per second at 2K. Billing applies to the requested continuation duration, not the original video."
+ },
+ {
+  "id": "minimax/h3-max-turbo/image-to-video",
+  "unit": "seconds",
+  "base": 0.025,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768P",
+    "values": [
+     "480P",
+     "768P",
+     "1080P"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.025,
+   "\"768P\"": 0.04,
+   "\"1080P\"": 0.08
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 0.92,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.025 per second at 480p, $0.04 per second at 768p and $0.08 per second at 1080p. A 5-second video at 768p costs $0.20."
+ },
+ {
+  "id": "minimax/h3-max-turbo/text-to-video",
+  "unit": "seconds",
+  "base": 0.025,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768P",
+    "values": [
+     "480P",
+     "768P",
+     "1080P"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.025,
+   "\"768P\"": 0.04,
+   "\"1080P\"": 0.08
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 0.92,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.025 per second at 480p, $0.04 per second at 768p and $0.08 per second at 1080p. A 5-second video at 768p costs $0.20."
+ },
+ {
+  "id": "minimax/h3-max/camera-controls",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "480P",
+    "values": [
+     "480P",
+     "768P",
+     "1080P"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.05,
+   "\"768P\"": 0.08,
+   "\"1080P\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 0.92,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.05 per second at 480p, $0.08 per second at 768p and $0.16 per second at 1080p. A 5-second video at 768p costs $0.40."
+ },
+ {
+  "id": "minimax/h3-max/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768P",
+    "values": [
+     "480P",
+     "768P",
+     "1080P"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.05,
+   "\"768P\"": 0.08,
+   "\"1080P\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 0.92,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.05 per second at 480p, $0.08 per second at 768p and $0.16 per second at 1080p. A 5-second video at 768p costs $0.40."
+ },
+ {
+  "id": "minimax/h3-max/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "768P",
+    "values": [
+     "480P",
+     "768P",
+     "1080P"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.05,
+   "\"768P\"": 0.08,
+   "\"1080P\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 0.92,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of generated video. Video costs $0.05 per second at 480p, $0.08 per second at 768p and $0.16 per second at 1080p. A 5-second video at 768p costs $0.40."
+ },
+ {
+  "id": "minimax/h3/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "2K",
+    "values": [
+     "480P",
+     "768P",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.05,
+   "\"768P\"": 0.06,
+   "\"2K\"": 0.13,
+   "\"4K\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.05 per second at 480p, $0.06 per second at 768p, $0.13 per second at 2K and $0.16 per second at 4K."
+ },
+ {
+  "id": "minimax/h3/image-to-video/lora",
+  "unit": "seconds",
+  "base": 0.0625,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "2K",
+    "values": [
+     "480P",
+     "768P",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.0625,
+   "\"768P\"": 0.075,
+   "\"2K\"": 0.1625,
+   "\"4K\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.0625 per second at 480p, $0.075 per second at 768p, $0.1625 per second at 2K and $0.20 per second at 4K."
+ },
+ {
+  "id": "minimax/h3/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "2K",
+    "values": [
+     "480P",
+     "768P",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.05,
+   "\"768P\"": 0.06,
+   "\"2K\"": 0.13,
+   "\"4K\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [
+   {
+    "what": "reference image",
+    "lists": [
+     "reference_image_urls"
+    ],
+    "singles": [],
+    "usd": 0.08,
+    "per_output": false,
+    "skip_first": true
+   }
+  ],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.05 per second at 480p, $0.06 per second at 768p, $0.13 per second at 2K and $0.16 per second at 4K; the first 5 reference images are free and each additional image costs $0.08. [Reference images are held at $0.08 each after the first, the most the first five free ones can save being $0.32.]"
+ },
+ {
+  "id": "minimax/h3/reference-to-video/lora",
+  "unit": "seconds",
+  "base": 0.0625,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "2K",
+    "values": [
+     "480P",
+     "768P",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.0625,
+   "\"768P\"": 0.075,
+   "\"2K\"": 0.1625,
+   "\"4K\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.0625 per second at 480p, $0.075 per second at 768p, $0.1625 per second at 2K and $0.20 per second at 4K."
+ },
+ {
+  "id": "minimax/h3/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "2K",
+    "values": [
+     "480P",
+     "768P",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.05,
+   "\"768P\"": 0.06,
+   "\"2K\"": 0.13,
+   "\"4K\"": 0.16
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.05 per second at 480p, $0.06 per second at 768p, $0.13 per second at 2K and $0.16 per second at 4K."
+ },
+ {
+  "id": "minimax/h3/text-to-video/lora",
+  "unit": "seconds",
+  "base": 0.0625,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "2K",
+    "values": [
+     "480P",
+     "768P",
+     "2K",
+     "4K"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480P\"": 0.0625,
+   "\"768P\"": 0.075,
+   "\"2K\"": 0.1625,
+   "\"4K\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Video costs $0.0625 per second at 480p, $0.075 per second at 768p, $0.1625 per second at 2K and $0.20 per second at 4K."
+ },
+ {
+  "id": "minimax/music-3",
+  "unit": "seconds",
+  "base": 0.002,
+  "settings": [],
+  "rates": {
+   "": 0.002
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 60,
+   "min": 1,
+   "max": 300,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.002 per second. [duration is the most audio the model makes.]"
+ },
+ {
+  "id": "mirelo-ai/sfx2.0/text-to-audio",
+  "unit": "seconds",
+  "base": 0.015,
+  "settings": [
+   {
+    "field": "num_samples",
+    "default": 2,
+    "values": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "1": 0.015,
+   "2": 0.03,
+   "3": 0.045,
+   "4": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 30,
+   "min": 0.1,
+   "max": 600,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "$0.010 per second through December 13, 2026 (33% off the standard $0.015 per second), then $0.015 per second. Billed per second of generated audio, per sample. [Introductory pricing is not applied: the standard $0.015 per second per sample is.]"
+ },
+ {
+  "id": "mirelo-ai/sfx2.0/video-to-audio",
+  "unit": "seconds",
+  "base": 0.015,
+  "settings": [
+   {
+    "field": "num_samples",
+    "default": 2,
+    "values": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "1": 0.015,
+   "2": 0.03,
+   "3": 0.045,
+   "4": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 10,
+   "min": 1,
+   "max": 600,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "$0.010 per second through December 13, 2026 (33% off the standard $0.015 per second), then $0.015 per second. Billed per second of generated audio, per sample. [Introductory pricing is not applied: the standard $0.015 per second per sample is.]"
+ },
+ {
+  "id": "mirelo-ai/sfx2.0/video-to-video",
+  "unit": "seconds",
+  "base": 0.015,
+  "settings": [
+   {
+    "field": "num_samples",
+    "default": 2,
+    "values": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "1": 0.015,
+   "2": 0.03,
+   "3": 0.045,
+   "4": 0.06
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 10,
+   "min": 1,
+   "max": 600,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "$0.010 per second through December 13, 2026 (33% off the standard $0.015 per second), then $0.015 per second. Billed per second of generated audio, per sample. [Introductory pricing is not applied: the standard $0.015 per second per sample is.]"
+ },
+ {
   "id": "mureka/api/generate/lyrics-video",
   "unit": "videos",
   "base": 0.1,
@@ -4105,6 +9991,344 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Billing is calculated per generated song. When you provide lyrics, your request will cost $0.045 per song; when you provide only a prompt without lyrics, it will cost $0.30 per song. Each request returns one song. For $1 you can generate about 22 songs from your own lyrics or 3 songs from a prompt alone."
  },
  {
+  "id": "pixelcut/looping-video",
+  "unit": "seconds",
+  "base": 0.08,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "768p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.08,
+   "\"768p\"": 0.16,
+   "\"1080p\"": 0.32
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "$0.08 per second at 480p, $0.16 per second at 768p, and $0.32 per second at 1080p"
+ },
+ {
+  "id": "pixverse/v6/max/image-to-video",
+  "unit": "seconds",
+  "base": 0.009,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.054,
+   "\"360p\"|true": 0.081,
+   "\"540p\"|false": 0.081,
+   "\"540p\"|true": 0.099,
+   "\"720p\"|false": 0.099,
+   "\"720p\"|true": 0.135,
+   "\"1080p\"|false": 0.198,
+   "\"1080p\"|true": 0.252
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. For 360p, your request will cost $0.054 per second without audio and $0.081 with audio; for 540p, $0.081 without audio and $0.099 with audio; for 720p, $0.099 without audio and $0.135 with audio; and for 1080p, $0.198 without audio and $0.252 with audio. Multi-clip generation has no additional surcharge. An 8-second 1080p video with audio costs $2.016."
+ },
+ {
+  "id": "pixverse/v6/max/text-to-video",
+  "unit": "seconds",
+  "base": 0.009,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "360p",
+     "540p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio_switch",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"360p\"|false": 0.054,
+   "\"360p\"|true": 0.081,
+   "\"540p\"|false": 0.081,
+   "\"540p\"|true": 0.099,
+   "\"720p\"|false": 0.099,
+   "\"720p\"|true": 0.135,
+   "\"1080p\"|false": 0.198,
+   "\"1080p\"|true": 0.252
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. For 360p, your request will cost $0.054 per second without audio and $0.081 with audio; for 540p, $0.081 without audio and $0.099 with audio; for 720p, $0.099 without audio and $0.135 with audio; and for 1080p, $0.198 without audio and $0.252 with audio. Multi-clip generation has no additional surcharge. An 8-second 1080p video with audio costs $2.016."
+ },
+ {
+  "id": "sand-ai/magi-2/image-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [],
+  "rates": {
+   "": 0.1
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 4,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. 1080p video costs $0.10 per second. A 5-second video costs $0.50."
+ },
+ {
+  "id": "sand-ai/magi-2/reference-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [],
+  "rates": {
+   "": 0.1
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 4,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. 1080p video costs $0.10 per second. A 5-second video costs $0.50."
+ },
+ {
+  "id": "sand-ai/magi-2/text-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [],
+  "rates": {
+   "": 0.1
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 4,
+   "max": 30,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. 1080p video costs $0.10 per second. A 5-second video costs $0.50."
+ },
+ {
+  "id": "sonilo/v1.1/text-to-music",
+  "unit": "seconds",
+  "base": 0.0025,
+  "settings": [
+   {
+    "field": "num_samples",
+    "default": 1,
+    "values": [
+     1,
+     2,
+     3
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "1": 0.0025,
+   "2": 0.005,
+   "3": 0.0075
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 90,
+   "min": 1,
+   "max": 600,
+   "least": 10,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.0025 per second of output and per sample."
+ },
+ {
+  "id": "sonilo/v1.1/video-to-music",
+  "unit": "seconds",
+  "base": 0.009,
+  "settings": [
+   {
+    "field": "num_samples",
+    "default": 1,
+    "values": [
+     1,
+     2,
+     3
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "1": 0.009,
+   "2": 0.018,
+   "3": 0.027
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 1,
+   "max": 600,
+   "least": 10,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, it scores the rest of the input video, whose length is not read here"
+   }
+  ],
+  "quote": "Your request will cost $0.009 per second of output and per sample. [Held at a 10-second minimum per sample, as the text-to-music endpoint bills.]"
+ },
+ {
+  "id": "sonilo/v1.1/video-to-video-music",
+  "unit": "seconds",
+  "base": 0.009,
+  "settings": [
+   {
+    "field": "num_samples",
+    "default": 1,
+    "values": [
+     1,
+     2,
+     3
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "1": 0.009,
+   "2": 0.018,
+   "3": 0.027
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": null,
+   "min": 1,
+   "max": 600,
+   "least": 10,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "values": [],
+    "or_absent": true,
+    "why": "left out, it scores the rest of the input video, whose length is not read here"
+   }
+  ],
+  "quote": "Your request will cost $0.009 per second of output and per sample. [Held at a 10-second minimum per sample, as the text-to-music endpoint bills.]"
+ },
+ {
   "id": "speridlabs/iris-z",
   "unit": "units",
   "base": 1,
@@ -4149,6 +10373,119 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Billing is calculated per ensemble member. Each member costs $0.01, so a default single-member request costs $0.01 and a 10-member ensemble costs $0.10. For $1 you can run approximately 100 single-member depth estimates."
  },
  {
+  "id": "tbc/mischief-1/image-to-video",
+  "unit": "seconds",
+  "base": 0.005,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.005,
+   "\"720p\"": 0.01
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 3,
+   "max": 5,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Billing is calculated per second of video generated. For 480p, the cost is $0.005 per second; for 720p, $0.01 per second. A 5-second video costs $0.025 at 480p or $0.05 at 720p."
+ },
+ {
+  "id": "wan/v2.6/image-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.10 per second for 720p, $0.15 per second for 1080p."
+ },
+ {
+  "id": "wan/v2.6/image-to-video/flash",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   },
+   {
+    "field": "generate_audio",
+    "default": true,
+    "values": [
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"|true": 0.05,
+   "\"1080p\"|true": 0.075
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 15,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.05 per second for 720p, $0.075 per second for 1080p. [The page states rates with audio only; generate_audio false is refused.]"
+ },
+ {
   "id": "wan/v2.6/reference-to-video/flash",
   "unit": "units",
   "base": 1,
@@ -4174,6 +10511,41 @@ export const RATE_TABLES: readonly RateTable[] = [
    "default": 5,
    "min": 5,
    "max": 10,
+   "least": null,
+   "string": true
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.10 per second for 720p, $0.15 per second for 1080p."
+ },
+ {
+  "id": "wan/v2.6/text-to-video",
+  "unit": "seconds",
+  "base": 0.1,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.15
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": "5",
+   "min": 5,
+   "max": 15,
    "least": null,
    "string": true
   },
@@ -4360,6 +10732,184 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "Your request will cost $0.04 (low) or $0.06 (medium) per image for 1K, and $0.06 (low) or $0.08 (medium) per image for 2K."
  },
  {
+  "id": "xai/grok-imagine-video/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.07
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [
+   {
+    "what": "input image",
+    "lists": [],
+    "singles": [
+     "image_url"
+    ],
+    "usd": 0.002,
+    "per_output": false,
+    "skip_first": false
+   }
+  ],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "A 6s 480p video will cost $0.302 ($0.05 per second of 480p video + $0.002 for image input). At an output resolution of 480p, every second costs $0.05, and at 720p, every second costs $0.07."
+ },
+ {
+  "id": "xai/grok-imagine-video/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "480p",
+    "values": [
+     "480p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.07
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 1,
+   "max": 10,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [
+   {
+    "what": "input image",
+    "lists": [
+     "reference_image_urls"
+    ],
+    "singles": [],
+    "usd": 0.002,
+    "per_output": false,
+    "skip_first": false
+   }
+  ],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "A 6s 480p video will cost $0.302 ($0.05 per second of 480p video + $0.002 for image input). At an output resolution of 480p, every second costs $0.05, and at 720p, every second costs $0.07. [Held at $0.002 for each reference image.]"
+ },
+ {
+  "id": "xai/grok-imagine-video/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.07
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "For 6s 480p video your request will cost $0.3. At an output resolution of 480p, every second costs $0.05, and at 720p, every second costs $0.07."
+ },
+ {
+  "id": "xai/grok-imagine-video/v1.5/image-to-video",
+  "unit": "seconds",
+  "base": 0.01,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.08,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.25
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [
+   {
+    "what": "input image",
+    "lists": [
+     "keyframes"
+    ],
+    "singles": [
+     "image_url",
+     "end_image_url"
+    ],
+    "usd": 0.01,
+    "per_output": false,
+    "skip_first": false
+   }
+  ],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Priced per second of output video, by resolution: 480p at $0.08/sec, 720p at $0.14/sec, 1080p at $0.25/sec. A 5-second clip costs $0.40 at 480p, $0.70 at 720p, and $1.25 at 1080p. Cost scales linearly with duration. Each reference image adds $0.01 (1\u20137 supported). A reference audio clip, if provided, is included at no extra cost."
+ },
+ {
   "id": "xai/grok-imagine-video/v1.5/lite/image-to-video",
   "unit": "units",
   "base": 1,
@@ -4446,5 +10996,88 @@ export const RATE_TABLES: readonly RateTable[] = [
   "fixed_usd": 0,
   "refuse_when": [],
   "quote": "Priced per second of output video, by resolution: 480p at $0.02/sec, 720p at $0.03/sec, 1080p at $0.14/sec. A 5-second 480p clip costs $0.10; 720p costs $0.15; 1080p costs $0.70."
+ },
+ {
+  "id": "xai/grok-imagine-video/v1.5/reference-to-video",
+  "unit": "seconds",
+  "base": 0.01,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "480p",
+    "values": [
+     "480p",
+     "720p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.08,
+   "\"720p\"": 0.14
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 8,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [
+   {
+    "what": "reference image",
+    "lists": [
+     "reference_image_urls"
+    ],
+    "singles": [],
+    "usd": 0.01,
+    "per_output": false,
+    "skip_first": false
+   }
+  ],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Priced per second of output video, by resolution: 480p at $0.08/sec, 720p at $0.14/sec. A 5-second 480p clip costs $0.40; 720p costs $0.70. Cost scales linearly with duration. Each reference image adds $0.01 (1\u20137 supported). A reference audio clip, if provided, is included"
+ },
+ {
+  "id": "xai/grok-imagine-video/v1.5/text-to-video",
+  "unit": "seconds",
+  "base": 0.01,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "720p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.08,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.25
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 6,
+   "min": 1,
+   "max": 15,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Priced per second of output video, by resolution: 480p at $0.08/sec, 720p at $0.14/sec, 1080p at $0.25/sec. A 5-second 480p clip costs $0.40; 720p costs $0.70. Cost scales linearly with duration. No input images or references, so no per-image charges apply."
  }
 ];
