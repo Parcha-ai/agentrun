@@ -293,15 +293,14 @@ const HIDDEN: ReadonlyMap<string, string> = new Map([
 /** Why `endpoint` is a session, not a job (HIDDEN), in words that complete "<endpoint> is ...", or undefined. */
 export const falHidden = (endpoint: string): string | undefined => HIDDEN.get(endpoint);
 
-/** The endpoints whose job a field left out bills to the end of its input media, which serve does not read: with
- *  estimates on (worstJob's switch), a job that leaves `field` out is priced as if it named `most`, the most its OpenAPI
- *  lets it name, and booked at that hold. Never the job's input: it is sent as it was made.
+/** The endpoints a job of which is priced only where it names `field`: left out, the length fal bills follows its input
+ *  media, which nothing fal states caps and serve does not read, so such a job is refused by name, estimates on or off
+ *  (never held at a worst case), with `why`, words that complete "this job leaves out <field>, and ...".
  *  - Sonilo v1.1 video-to-music and video-to-video-music (fal's model pages and OpenAPI, read 2026-12-10): "$0.009 per
- *    second of output and per sample"; duration, left out, scores "the rest of the video". Its OpenAPI takes a duration
- *    and a start_offset of at most 600 s each; Sonilo states 360 s as the longest video either takes (its MCP server's
- *    README, read 2026-12-10). Held at 600 s, the higher. */
-const HELD_AT_LONGEST: ReadonlyMap<string, { field: string; most: number; from: string }> = new Map(
-  ["sonilo/v1.1/video-to-music", "sonilo/v1.1/video-to-video-music"].map((endpoint) => [endpoint, { field: "duration", most: 600, from: "the most its OpenAPI's duration takes (Sonilo states 360 s as its longest video)" }] as const),
+ *    second of output and per sample"; duration, left out, scores "the rest of the video". Its OpenAPI caps duration
+ *    and start_offset at 600 s each, and states no longest video. */
+const NAME_TO_PRICE: ReadonlyMap<string, { field: string; why: string }> = new Map(
+  ["sonilo/v1.1/video-to-music", "sonilo/v1.1/video-to-video-music"].map((endpoint) => [endpoint, { field: "duration", why: "left out, it scores the rest of the input video, and nothing fal states caps that video's length: name duration (1 to 600 s; start_offset moves where that segment starts) and the job is priced exactly" }] as const),
 );
 
 /** `input`'s `field`, or `fallback` (its default) when the job leaves it out, if it is one of the values `named`
@@ -2508,22 +2507,14 @@ async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: numb
   // A session (HIDDEN) is no job: refused by name, never priced.
   const hidden = HIDDEN.get(endpoint);
   if (hidden) return { job, why: `${endpoint} is ${hidden}` };
+  // A job that leaves out the field its price needs (NAME_TO_PRICE) is refused by name, never held at a worst case.
+  const needs = NAME_TO_PRICE.get(endpoint);
+  if (needs && isObject(job.input) && (job.input[needs.field] === undefined || job.input[needs.field] === null)) {
+    return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)}, and this job leaves out ${needs.field}, and ${needs.why}` };
+  }
   const exact = await exactJob(job, endpoint, price, reads);
-  if (!("why" in exact) || !reads.estimate) return exact;
-  const longest = HELD_AT_LONGEST.get(endpoint);
-  if (longest) return heldAtLongest(exact, endpoint, longest, price, reads);
   // An endpoint whose cost nothing bounds (NO_BOUND) is never held at a worst case: one could miss it by a whole job.
-  return NO_BOUND.has(endpoint) ? exact : worstJob(exact, endpoint, price, reads);
-}
-
-/** A job exactJob refused (`unpriced`) that leaves out the field `longest` names (HELD_AT_LONGEST), priced as if it
- *  named its most and booked at that hold (exactJob's bound), its words starting "estimated:"; else the refusal. */
-async function heldAtLongest(unpriced: Unpriced, endpoint: string, longest: { field: string; most: number; from: string }, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
-  const { job } = unpriced;
-  if (!isObject(job.input) || (job.input[longest.field] !== undefined && job.input[longest.field] !== null)) return unpriced;
-  const held = await exactJob({ ...job, input: { ...job.input, [longest.field]: longest.most } }, endpoint, price, reads);
-  if ("why" in held) return { job, why: held.why };
-  return { ...held, job, bounded: true, words: `estimated: ${unpriced.why}, so it is held and booked at ${longest.field} ${longest.most} s, ${longest.from}: ${held.words}` };
+  return "why" in exact && reads.estimate && !NO_BOUND.has(endpoint) ? worstJob(exact, endpoint, price, reads) : exact;
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */

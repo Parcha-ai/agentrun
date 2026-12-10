@@ -3,8 +3,9 @@
 // - realtime, websocket and agent session endpoints are hidden: never listed, never found by the gateway tool (estimates
 //   on or off), and a job naming one is refused by name, nothing sent or booked;
 // - the two OpenRouter video routers are refused by name: their price is the routed model's;
-// - Sonilo's video-to-music and video-to-video-music, whose duration left out scores the rest of the input video, are held
-//   and booked at 600 s, the most their duration takes, where estimates are on.
+// - Sonilo's video-to-music and video-to-video-music score the rest of the input video when duration is left out, and
+//   nothing fal states caps that video: such a job is refused by name, estimates on or off, with words that ask for a
+//   duration (up to 600 s); a job that names one is priced exactly.
 // get_pricing and fal's catalog are faked; no live fal call.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
@@ -150,37 +151,30 @@ test("the OpenRouter video routers are refused by name: their price is the route
 });
 
 for (const id of SONILO) {
-  test(`${id}: a job that leaves out duration is held and booked at 600 s, the most its duration takes, with estimates on`, async () => {
+  test(`${id}: a job that leaves out duration is refused by name, estimates on or off, and one that names it is priced exactly`, async () => {
     assert.deepEqual(falPricedBy(id), { length: BOUNDED_BY });
-    // $0.009 per second of output and per sample (its model page), 600 s.
-    for (const [input, usd] of [
-      [{ video_url: VIDEO }, 5.4],
-      [{ video_url: VIDEO, num_samples: 3 }, 16.2],
-      [{ video_url: VIDEO, start_offset: 30 }, 5.4],
-      [{ video_url: VIDEO, duration: null, num_samples: 2 }, 10.8],
-    ]) {
-      const quote = await falQuote(id, input, { unit: "seconds", unitPrice: 0.009 }, { estimate: true });
-      assert.ok("usd" in quote, `${JSON.stringify(input)}: ${quote.unpriceable}`);
-      assert.equal(quote.usd, usd, JSON.stringify(input));
-      // 600 s for each sample: fal's unit is a second of output per sample.
-      assert.equal(quote.units, 600 * (input.num_samples ?? 1));
-      assert.match(quote.words, /^estimated: /);
-      assert.match(quote.words, /600 s/);
+    for (const input of [{ video_url: VIDEO }, { video_url: VIDEO, num_samples: 3 }, { video_url: VIDEO, start_offset: 30 }, { video_url: VIDEO, duration: null, num_samples: 2 }]) {
+      for (const estimate of [false, true]) {
+        const quote = await falQuote(id, input, { unit: "seconds", unitPrice: 0.009 }, { estimate });
+        assert.ok("unpriceable" in quote, `${JSON.stringify(input)} estimate ${estimate}: ${JSON.stringify(quote)}`);
+        assert.match(quote.unpriceable, new RegExp(`^fal bills ${id} per second, and this job leaves out duration`));
+        assert.match(quote.unpriceable, /scores the rest of the input video, and nothing fal states caps that video's length/);
+        assert.match(quote.unpriceable, /name duration \(1 to 600 s[;)]/);
+        assert.doesNotMatch(quote.unpriceable, /estimated/);
+      }
+      const metered = await falMeter({ estimate: true }).quote("run_model", { endpoint_id: id, input }, pricing(0.009, "seconds"), signal);
+      assert.match(metered.unpriceable ?? "", /name duration \(1 to 600 s[;)]/, JSON.stringify(metered));
     }
-    // Estimates off: refused as before.
-    const off = await falQuote(id, { video_url: VIDEO }, { unit: "seconds", unitPrice: 0.009 });
-    assert.ok("unpriceable" in off);
-    assert.match(off.unpriceable, /rest of the input video/);
-    // A duration named is priced exactly, never at 600 s.
-    const named = await falQuote(id, { video_url: VIDEO, duration: 30 }, { unit: "seconds", unitPrice: 0.009 }, { estimate: true });
-    assert.equal(named.usd, 0.27);
-    assert.doesNotMatch(named.words, /estimated/);
-    // A raised unit price raises the hold.
-    assert.equal((await falQuote(id, { video_url: VIDEO }, { unit: "seconds", unitPrice: 0.018 }, { estimate: true })).usd, 10.8);
-    // Booked at the hold, whatever length its output states.
-    const metered = await falMeter({ estimate: true }).quote("run_model", { endpoint_id: id, input: { video_url: VIDEO } }, pricing(0.009, "seconds"), signal);
-    assert.equal(metered.holdUsd, 5.4);
-    const done = text({ request_id: "00000000-0000-4000-8000-0000000000d2", status: "completed", result: { audio: { url: VIDEO, duration: 12 } } });
-    assert.equal(metered.chargeOf(done), 5.4);
+    // A duration named is priced exactly: $0.009 per second of output and per sample (its model page).
+    for (const [input, usd] of [
+      [{ video_url: VIDEO, duration: 30 }, 0.27],
+      [{ video_url: VIDEO, duration: 600, num_samples: 3 }, 16.2],
+    ]) {
+      for (const estimate of [false, true]) {
+        const named = await falQuote(id, input, { unit: "seconds", unitPrice: 0.009 }, { estimate });
+        assert.equal(named.usd, usd, JSON.stringify(input));
+        assert.doesNotMatch(named.words, /estimated/);
+      }
+    }
   });
 }
