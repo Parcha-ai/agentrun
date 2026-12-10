@@ -1450,6 +1450,9 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
+    // The claimed run's own denies (RunCreate tool_settings): its replays run other runs' inputs on its settings, and
+    // never a tool its start denied.
+    ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}),
   };
   return { revision: deps.revisionId, body: launchBody(base), ...((deps.sealKey || held()) && deps.runId ? { handed_from: deps.runId } : {}), ...(keyed ? { keyed: true as const } : {}) };
 }

@@ -274,6 +274,9 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
       ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
+      // The served run's own denies (RunCreate tool_settings): its shadow runs the same input, and never a tool its start
+      // denied.
+      ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}),
       // The served run's caller (run-caller.ts): its input is that caller's, so a check that reads the shadow as an
       // input (runner/promotion.ts checkInputs) reads it as that caller's run.
       ...(launch.caller !== undefined ? { caller: launch.caller } : {}),

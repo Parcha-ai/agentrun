@@ -54,7 +54,7 @@ function memorySettings() {
  *  `replaying`: a promotion record already replaying with its runs (rows given). For the challenger and deadline checks.
  *  `path`: the path each graded run took (`agent`, or `workflow`: one a learned workflow answered alone). Its runs list
  *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`. */
-async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding } = {}) {
+async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding, claimed = {} } = {}) {
   const learning = learningRowsOf();
   const rows = new Map(given.map((row) => [row.id, row]));
   const launches = new Map(given.filter((row) => row.launch).map((row) => [row.id, row.launch]));
@@ -96,7 +96,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
   const logs = [];
-  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
+  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING, ...claimed }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
   return { learning, created, commands, logs, gateOf, rows, launches };
 }
 
@@ -114,6 +114,21 @@ test("two revisions claimed at once: one challenger reserved, one set of replay 
   assert.equal(replaying.length, 1, `one challenger: ${JSON.stringify(await promotionsOf(learning, "a"))}\n${logs.join("\n")}`);
   assert.equal(created.length, 6, "only the reserved challenger's replay runs start");
   assert.deepEqual([...created].sort(), [...replaying[0].runs].sort(), "the runs started are the ones its record reserved");
+});
+
+// Review on run tool denies: a check's replays run on the claimed run's launch (replayLaunchOf), other runs' inputs among
+// them, so they carry its own denies (RunCreate tool_settings): none of them runs a tool its start denied.
+test("a check's replay runs carry the claimed run's own denies; a claimed run with none gives them none", async () => {
+  const flow = flowOf();
+  const denies = { "mcp:fake/*": { permission: "deny" } };
+  for (const [claimed, want] of [[{ toolSettings: denies }, denies], [{}, undefined]]) {
+    const { created, launches, gateOf, learning } = await replayStoreOf({ newest: workflowDigest({ workflow: flow }), claimed });
+    assert.equal(await gateOf()({ name: "answer", workflow: flow }, workflowDigest({ workflow: flow })), undefined, "it replays");
+    assert.equal(created.length, 6, "its replay runs start");
+    for (const id of created) assert.deepEqual(launches.get(id).toolSettings, want, `replay ${id}`);
+    const [record] = (await promotionsOf(learning, "a")).filter((one) => one.decided === "replaying");
+    assert.deepEqual(readLaunchBody(record.launch.body).toolSettings, want, "the record's chosen launch, which a relaunch reads, keeps them too");
+  }
 });
 
 // Chain13 (11-15): each draft that came while the previous one's replay ran cancelled it, so no draft after the second got

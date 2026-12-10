@@ -1029,6 +1029,24 @@ test("(r4) a drawn run whose learning bound leaves under a run's smallest cap st
   assert.equal((await readAudits(learned, "agent-1")).filter((row) => row.run === "room-short").length, 1);
 });
 
+// Review on run tool denies: a shadow runs the served run's input again, so it carries the served run's own denies
+// (RunCreate tool_settings), or it would run a tool the served run's start denied on that caller's input.
+test("a shadow's launch carries the served run's own denies; a served run with none gives its shadow none", async () => {
+  const { startAudit } = await import("../dist/runner/audit.js");
+  const learning = { audit_every: 1 };
+  const serve = { name: "answer", digest: DIGEST };
+  const denies = { "mcp:fake/*": { permission: "deny" }, browser: { permission: "deny" } };
+  const endOf = async (runId, extra) => {
+    const { store, made, launches } = servedStore(3, learning, DIGEST);
+    const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)), ...extra };
+    await startAudit({ store, agentId: "agent-1", revisionId: "rev-1", context: {}, shown: async () => ({ text: (text) => text }), log: () => {}, runId, launch }, serve);
+    assert.deepEqual(made, [`audit.${runId}`]);
+    return readLaunchBody(launches.get(`audit.${runId}`));
+  };
+  assert.deepEqual((await endOf("denied", { toolSettings: denies })).toolSettings, denies, "the shadow denies what its served run's start denied");
+  assert.equal((await endOf("open", {})).toolSettings, undefined, "none");
+});
+
 // Review on #3746 (PRRT_kwDOUmdVMs68K74_): a started line whose digest a purge took since the draw is refused in the append's
 // own transaction (appendLines' held). With no line, settleAudits would never settle a shadow, so none is made. A started
 // line already there (a crash between the line and its shadow) still makes the shadow.
