@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, test } from "node:test";
+import ts from "typescript";
 import { RECORDING_LIMITS, recorderMissing, startRecording } from "../dist/computer-record.js";
 import { commandOnPath } from "../dist/host-command.js";
 import { helperEnv } from "../dist/helper-env.js";
@@ -82,6 +83,24 @@ function recording({ ffmpeg, kind = "desktop", limits, folder, keep } = {}) {
   recorders.push(recorder);
   return { tv, lines, logged, folder: at, recorder };
 }
+
+test("the recorder classifies its end cause separately from the stop flag", () => {
+  const source = readFileSync(new URL("../src/computer-record.ts", import.meta.url), "utf8");
+  const ast = ts.createSourceFile("computer-record.ts", source, ts.ScriptTarget.Latest, true);
+  const recorder = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "startRecording");
+  assert.ok(recorder?.body, "the recorder owns its stop flag");
+  const locals = recorder.body.statements.filter(ts.isVariableStatement).flatMap((node) => [...node.declarationList.declarations]);
+  const finish = locals.find((node) => node.name.getText(ast) === "finish")?.initializer;
+  assert.ok(finish && ts.isArrowFunction(finish), "the recorder owns its finish function");
+  const reason = finish.parameters[0]?.type;
+  assert.ok(reason && ts.isTypeReferenceNode(reason), "finish takes a typed end cause");
+  const definition = ast.statements.find((node) => ts.isTypeAliasDeclaration(node) && node.name.text === reason.typeName.getText(ast));
+  assert.ok(definition && ts.isUnionTypeNode(definition.type), "the end cause is a union");
+  assert.ok(definition.type.types.every((member) => ts.isTypeLiteralNode(member)
+    && member.members.some((field) => field.name?.getText(ast) === "kind")), "each cause has a kind");
+  const stopped = locals.find((node) => node.name.getText(ast) === "stopped");
+  assert.equal(stopped?.initializer?.kind, ts.SyntaxKind.FalseKeyword, "the stop flag starts as a boolean");
+});
 
 test("the bounds: at most 10 frames a second, 1280 pixels on the long side, 500 MB or 2 h across a recording's files", () => {
   assert.equal(RECORDING_LIMITS.fps, 10);
