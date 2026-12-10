@@ -1839,6 +1839,156 @@ function downstreamOf(res: ServerResponse, stallMs: number, onStall: (reason: Er
   };
 }
 
+type MeasureLog = NonNullable<ModelProxyOptions["log"]>;
+
+/** Read the body's limits before counting or taking a note. Undefined input means the cap has no worst-case bound. */
+function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost, say }: {
+  policy: ProviderPolicy;
+  body: Record<string, unknown>;
+  sent: string;
+  measuring: boolean;
+  ownModel: boolean;
+  reasoningMost: () => number | undefined;
+  say: MeasureLog;
+}) {
+  let inputTokensMax = measuring ? inputTokensMaxOf(policy, body, sent, say) : undefined;
+  /** Its byte bound, kept: a note adds to the bound what it adds to this. */
+  const byteBound = inputTokensMax;
+  // What the body asks for at most, and the least it may be limited to, as the policy reads them. One the policy cannot
+  // read leaves the request's worst case unknown: its input is unmeasured.
+  const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+  let outputTokensAsked: number | undefined;
+  let outputTokensLeast: number | undefined;
+  /** The effort the body names (the policy's `effortOf`): words only, never a figure, so one it cannot read is none. */
+  let effort: string | undefined;
+  try {
+    const named = policy.effortOf?.(body);
+    effort = typeof named === "string" && named.length > 0 && named.length <= 32 ? named : undefined;
+  } catch {
+    effort = undefined;
+  }
+  /** The reasoning a stop of this request leaves unseen (the policy's `reasoningHidden`), in tokens. */
+  let hiddenTokens = 0;
+  /** The content and the reasoning the client was sent, by the policy's reading of each event (content: text,
+   *  reasoning and tool arguments; reasoning: what of its reasoning streamed). */
+  const sentOf = eventCounter({ content: policy.contentBytesOf?.bind(policy), reasoning: policy.reasoningBytesOf?.bind(policy) });
+  try {
+    outputTokensAsked = figure(policy.outputAsked?.(body));
+    outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most: reasoningMost() }) : policy.outputLeast?.(body));
+    hiddenTokens = figure(policy.reasoningHidden?.(body)) ?? 0;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the policy could not read the body's output; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    inputTokensMax = undefined;
+  }
+  // What it may charge beside its tokens (a hosted tool's per-use fees), held with them. One the policy cannot bound
+  // leaves its worst case unknown, as an unmeasured input does.
+  let feeUsd = 0;
+  try {
+    const fee = policy.feeMaxUsd ? policy.feeMaxUsd(body) : 0;
+    if (figure(fee) === undefined) throw new Error(`no bound on its fees (${String(fee)})`);
+    feeUsd = fee;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the request's fees have no bound; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    inputTokensMax = undefined;
+  }
+  return { inputTokensMax, byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd };
+}
+
+/** Read the earlier measured request for this conversation and any tighter input bound it gives. */
+function earlierMeasurement({ policy, route, body, host, asked, measuring, counted, inputTokensMax, billed, say }: {
+  policy: ProviderPolicy;
+  route: ProxyRoute;
+  body: Record<string, unknown>;
+  host: string | undefined;
+  asked: string;
+  measuring: boolean;
+  counted: number | undefined;
+  inputTokensMax: number | undefined;
+  billed: ReadonlyMap<string, BilledRequest>;
+  say: MeasureLog;
+}) {
+  // A request its provider did not count that carries an earlier one the provider billed (a session's next step, on a
+  // model no local count reads: Claude through a gateway): its input bound is that bill and the bytes it adds
+  // (policy.inputAfter), when that is below its bound so far.
+  // The session's last billed request on this model, of this request's conversation where the policy names one.
+  let billedKey = asked;
+  // Read only for a measured request: an unmeasured one neither reads nor keeps a billed body.
+  if (measuring) try {
+    const conversation = host === undefined ? policy.conversationOf?.(body) : undefined;
+    if (typeof conversation === "string") billedKey = `${asked}\u0000${conversation}`;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the request's conversation could not be read; the model's last bill is read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+  }
+  const earlier = billed.get(billedKey);
+  let lowerBound: number | undefined;
+  /** What the policy reports of a bound read from an earlier bill (policy.inputAfterParts), for its log line. */
+  let afterParts: Readonly<Record<string, number>> | undefined;
+  if (counted === undefined && !route.free && inputTokensMax !== undefined && earlier && policy.inputAfter) {
+    try {
+      const after = policy.inputAfter(earlier, body);
+      if (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) throw new Error(`not a token count: ${String(after).slice(0, 40)}`);
+      if (after !== undefined && after < inputTokensMax) {
+        lowerBound = after;
+        try {
+          afterParts = policy.inputAfterParts?.(earlier, body);
+        } catch {
+          /* only a log line's numbers: the bound stands */
+        }
+      }
+    } catch (error) {
+      say(`model proxy (${policy.id}): the bound from the earlier billed request failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+  return { billedKey, earlier, lowerBound, afterParts };
+}
+
+/** Read what retrying may add and how much of the existing bound may be read from cache. */
+function retryAndCacheMeasurement({ policy, route, body, host, answering, earlier, inputTokensMax, clock, say }: {
+  policy: ProviderPolicy;
+  route: ProxyRoute;
+  body: Record<string, unknown>;
+  host: string | undefined;
+  answering: boolean;
+  earlier: BilledRequest | undefined;
+  inputTokensMax: number | undefined;
+  clock: () => number;
+  say: MeasureLog;
+}) {
+  // What the client's next request adds to this one's input when the cap refuses it for room and the client asks again
+  // (policy.againOf), read from the body its client sent: the turn's own request's alone.
+  let inputTokensAgain: number | undefined;
+  if (!route.free && host === undefined && answering && policy.againOf) {
+    try {
+      const grows = policy.againOf(body);
+      if (grows !== undefined && (!Number.isSafeInteger(grows) || grows < 0)) throw new Error(`not a token count: ${String(grows).slice(0, 40)}`);
+      inputTokensAgain = grows;
+    } catch (error) {
+      say(`model proxy (${policy.id}): what asking again adds could not be read; a refusal names the cap that sends this request`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+  // Of its input bound, what its provider is expected to read from its cache (policy.cachedAfter): the earlier billed
+  // request it carries whole left that much in the cache, within CACHE_WARM_MS of its answer. Handed to the host, whose
+  // cap prices it at the cache-read rate where it prices "expected" (kernel/cap price.ts); never a bound, so the input
+  // bound above stays as it is. Only the harness's own request on its model: a host's (`host`) is never in `billed`.
+  let inputTokensCached: number | undefined;
+  let inputTokensCachedUntil: number | undefined;
+  const age = earlier?.at === undefined ? undefined : clock() - earlier.at;
+  if (!route.free && host === undefined && inputTokensMax !== undefined && earlier && policy.cachedAfter && age !== undefined && age >= 0 && age < CACHE_WARM_MS) {
+    try {
+      const cached = policy.cachedAfter(earlier, body);
+      if (cached !== undefined && (!Number.isSafeInteger(cached) || cached < 0)) throw new Error(`not a token count: ${String(cached).slice(0, 40)}`);
+      if (cached !== undefined && cached > 0) {
+        inputTokensCached = Math.min(cached, inputTokensMax);
+        // The host may admit it later (a wait for room under the run's cap): from then it prices the request uncached.
+        inputTokensCachedUntil = Date.now() + (CACHE_WARM_MS - age);
+      }
+    } catch (error) {
+      say(`model proxy (${policy.id}): the cache expected from the earlier billed request failed; the request is priced uncached`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+  return { inputTokensAgain, inputTokensCached, inputTokensCachedUntil };
+}
+
 export async function startModelProxy(options: ModelProxyOptions, key: string): Promise<ModelProxy> {
   const { policy, hooks, model } = options;
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
@@ -2108,53 +2258,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** Whether the host has a cap to judge this request against (`ModelProxyHooks.measures`). Without one nothing below
      *  measures the body: no input bound, no count, no comparison with the session's last billed request. */
     const measuring = hooks.measures?.() ?? true;
-    let inputTokensMax = measuring ? inputTokensMaxOf(policy, body, sent, say) : undefined;
-    /** Its byte bound, kept: a note adds to the bound what it adds to this. */
-    const byteBound = inputTokensMax;
+    /** Only the session's own model request reads and contributes its reasoning maximum. */
+    const ownModel = asked === model && host === undefined;
+    const initial = initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost: () => reasoningMost, say });
+    const { byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd } = initial;
+    let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
     let boundBy: "bytes" | "count" | "local" | "earlier" = "bytes";
-    /** What the policy reports of a bound read from an earlier bill (policy.inputAfterParts), for its log line. */
-    let afterParts: Readonly<Record<string, number>> | undefined;
-    // What the body asks for at most, and the least it may be limited to, as the policy reads them. One the policy cannot
-    // read leaves the request's worst case unknown: its input is unmeasured.
-    const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
-    let outputTokensAsked: number | undefined;
-    let outputTokensLeast: number | undefined;
-    /** The effort the body names (the policy's `effortOf`): words only, never a figure, so one it cannot read is none. */
-    let effort: string | undefined;
-    try {
-      const named = policy.effortOf?.(body);
-      effort = typeof named === "string" && named.length > 0 && named.length <= 32 ? named : undefined;
-    } catch {
-      effort = undefined;
-    }
-    /** The reasoning a stop of this request leaves unseen (the policy's `reasoningHidden`), in tokens. */
-    let hiddenTokens = 0;
-    /** The content and the reasoning the client was sent, by the policy's reading of each event (content: text,
-     *  reasoning and tool arguments; reasoning: what of its reasoning streamed). */
-    const sentOf = eventCounter({ content: policy.contentBytesOf?.bind(policy), reasoning: policy.reasoningBytesOf?.bind(policy) });
-    /** Whether this request is on the session's model, its own (not the host's): what the run has seen its model reason
-     *  is read for it (ReasoningSeen), and its answer's reasoning counts toward it. */
-    const ownModel = asked === model && host === undefined;
-    try {
-      outputTokensAsked = figure(policy.outputAsked?.(body));
-      outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most: reasoningMost }) : policy.outputLeast?.(body));
-      hiddenTokens = figure(policy.reasoningHidden?.(body)) ?? 0;
-    } catch (error) {
-      say(`model proxy (${policy.id}): the policy could not read the body's output; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      inputTokensMax = undefined;
-    }
-    // What it may charge beside its tokens (a hosted tool's per-use fees), held with them. One the policy cannot bound
-    // leaves its worst case unknown, as an unmeasured input does.
-    let feeUsd = 0;
-    try {
-      const fee = policy.feeMaxUsd ? policy.feeMaxUsd(body) : 0;
-      if (figure(fee) === undefined) throw new Error(`no bound on its fees (${String(fee)})`);
-      feeUsd = fee;
-    } catch (error) {
-      say(`model proxy (${policy.id}): the request's fees have no bound; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      inputTokensMax = undefined;
-    }
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2231,70 +2341,18 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         boundBy = "local";
       }
     }
-    // A request its provider did not count that carries an earlier one the provider billed (a session's next step, on a
-    // model no local count reads: Claude through a gateway): its input bound is that bill and the bytes it adds
-    // (policy.inputAfter), when that is below its bound so far.
-    // The session's last billed request on this model, of this request's conversation where the policy names one.
-    let billedKey = asked;
-    // Read only for a measured request: an unmeasured one neither reads nor keeps a billed body.
-    if (measuring) try {
-      const conversation = host === undefined ? policy.conversationOf?.(body) : undefined;
-      if (typeof conversation === "string") billedKey = `${asked}\u0000${conversation}`;
-    } catch (error) {
-      say(`model proxy (${policy.id}): the request's conversation could not be read; the model's last bill is read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-    }
-    const earlier = billed.get(billedKey);
-    if (counted === undefined && !route.free && inputTokensMax !== undefined && earlier && policy.inputAfter) {
-      try {
-        const after = policy.inputAfter(earlier, body);
-        if (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) throw new Error(`not a token count: ${String(after).slice(0, 40)}`);
-        if (after !== undefined && after < inputTokensMax) {
-          inputTokensMax = after;
-          boundBy = "earlier";
-          try {
-            afterParts = policy.inputAfterParts?.(earlier, body);
-          } catch {
-            /* only a log line's numbers: the bound stands */
-          }
-        }
-      } catch (error) {
-        say(`model proxy (${policy.id}): the bound from the earlier billed request failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      }
+    const { billedKey, earlier, lowerBound, afterParts } = earlierMeasurement({
+      policy, route, body, host, asked, measuring, counted, inputTokensMax, billed, say,
+    });
+    if (lowerBound !== undefined) {
+      inputTokensMax = lowerBound;
+      boundBy = "earlier";
     }
     /** Its place among the session's requests on its own model, for the input bound's log line (below). */
     const ownIndex = ownModel ? ++ownRequests : undefined;
-    // What the client's next request adds to this one's input when the cap refuses it for room and the client asks again
-    // (policy.againOf), read from the body its client sent: the turn's own request's alone.
-    let inputTokensAgain: number | undefined;
-    if (!route.free && host === undefined && answering && policy.againOf) {
-      try {
-        const grows = policy.againOf(body);
-        if (grows !== undefined && (!Number.isSafeInteger(grows) || grows < 0)) throw new Error(`not a token count: ${String(grows).slice(0, 40)}`);
-        inputTokensAgain = grows;
-      } catch (error) {
-        say(`model proxy (${policy.id}): what asking again adds could not be read; a refusal names the cap that sends this request`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      }
-    }
-    // Of its input bound, what its provider is expected to read from its cache (policy.cachedAfter): the earlier billed
-    // request it carries whole left that much in the cache, within CACHE_WARM_MS of its answer. Handed to the host, whose
-    // cap prices it at the cache-read rate where it prices "expected" (kernel/cap price.ts); never a bound, so the input
-    // bound above stays as it is. Only the harness's own request on its model: a host's (`host`) is never in `billed`.
-    let inputTokensCached: number | undefined;
-    let inputTokensCachedUntil: number | undefined;
-    const age = earlier?.at === undefined ? undefined : clock() - earlier.at;
-    if (!route.free && host === undefined && inputTokensMax !== undefined && earlier && policy.cachedAfter && age !== undefined && age >= 0 && age < CACHE_WARM_MS) {
-      try {
-        const cached = policy.cachedAfter(earlier, body);
-        if (cached !== undefined && (!Number.isSafeInteger(cached) || cached < 0)) throw new Error(`not a token count: ${String(cached).slice(0, 40)}`);
-        if (cached !== undefined && cached > 0) {
-          inputTokensCached = Math.min(cached, inputTokensMax);
-          // The host may admit it later (a wait for room under the run's cap): from then it prices the request uncached.
-          inputTokensCachedUntil = Date.now() + (CACHE_WARM_MS - age);
-        }
-      } catch (error) {
-        say(`model proxy (${policy.id}): the cache expected from the earlier billed request failed; the request is priced uncached`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      }
-    }
+    const { inputTokensAgain, inputTokensCached, inputTokensCachedUntil } = retryAndCacheMeasurement({
+      policy, route, body, host, answering, earlier, inputTokensMax, clock, say,
+    });
     // A note the host has for the session's next main-model request (the spend cap's wrap-up): a paid request on the
     // session's model whose policy can place it takes it, once, now that it is measured as its admission reads it
     // (NoteRequest: the input bound above, a count where there is one, the cache it is expected to read, and the output it
