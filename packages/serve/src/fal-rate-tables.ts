@@ -42,6 +42,408 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "For every second of 720p video you generated, you will be charged $0.14/second. For 1080p video you will be charged $0.28/second."
  },
  {
+  "id": "alibaba/happy-wan/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Billing includes generated video, charged at the output resolution: $0.05/sec at 480p, $0.10/sec at 720p, and $0.20/sec at 1080p. Reference images and audio incur no additional charge. [The family's model pages state these per-second rates for every Happy Wan endpoint; a limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/prime/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. A 5-second video costs $0.34, $0.70, or $1.40, respectively. [A limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/prime/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   },
+   {
+    "field": "reference_video_urls",
+    "present": true,
+    "why": "fal bills each reference video's seconds too, at the output resolution, and their length is not read here"
+   }
+  ],
+  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. Input video is billed at the output resolution at $0.0408/sec for 480p, $0.084/sec for 720p, and $0.168/sec for 1080p. A 5-second output with 5 seconds of reference video costs $1.12 at 720p. [A limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/prime/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. A 5-second video costs $0.34, $0.70, or $1.40, respectively. [A limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   },
+   {
+    "field": "reference_video_urls",
+    "present": true,
+    "why": "fal bills each reference video's seconds too, at the output resolution, and their length is not read here"
+   }
+  ],
+  "quote": "Billing includes generated video and input reference-video duration, both, charged at the output resolution: $0.05/sec at 480p, $0.10/sec at 720p, and $0.20/sec at 1080p. Reference images and audio incur no additional charge. A 5-second output with 5 seconds of reference video costs $1.00 at 720p. [The family's model pages state these per-second rates for every Happy Wan endpoint; a limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.05,
+   "\"720p\"": 0.1,
+   "\"1080p\"": 0.2
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Billing includes generated video, charged at the output resolution: $0.05/sec at 480p, $0.10/sec at 720p, and $0.20/sec at 1080p. Reference images and audio incur no additional charge. [The family's model pages state these per-second rates for every Happy Wan endpoint; a limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/us/prime/image-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. A 5-second video costs $0.34, $0.70, or $1.40, respectively. [A limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/us/prime/reference-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   },
+   {
+    "field": "reference_video_urls",
+    "present": true,
+    "why": "fal bills each reference video's seconds too, at the output resolution, and their length is not read here"
+   }
+  ],
+  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. Input video is billed at the output resolution at $0.0408/sec for 480p, $0.084/sec for 720p, and $0.168/sec for 1080p. A 5-second output with 5 seconds of reference video costs $1.12 at 720p. [A limited-time 50% offer is not applied.]"
+ },
+ {
+  "id": "alibaba/happy-wan/us/prime/text-to-video",
+  "unit": "seconds",
+  "base": 0.05,
+  "settings": [
+   {
+    "field": "resolution",
+    "default": "1080p",
+    "values": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "\"480p\"": 0.068,
+   "\"720p\"": 0.14,
+   "\"1080p\"": 0.28
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "duration",
+   "default": 5,
+   "min": 2,
+   "max": 45,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [
+   {
+    "field": "duration",
+    "null": true,
+    "why": "null lets the model choose the length from the prompt and any reference media"
+   }
+  ],
+  "quote": "Generated video costs $0.068/sec at 480p, $0.14/sec at 720p, and $0.28/sec at 1080p. A 5-second video costs $0.34, $0.70, or $1.40, respectively. [A limited-time 50% offer is not applied.]"
+ },
+ {
   "id": "alibaba/qwen-image-3/edit",
   "unit": "units",
   "base": 1,
@@ -535,7 +937,7 @@ export const RATE_TABLES: readonly RateTable[] = [
      4,
      null
     ],
-    "default_unknown": true
+    "default_unknown": false
    }
   ],
   "rates": {
@@ -585,7 +987,7 @@ export const RATE_TABLES: readonly RateTable[] = [
      4,
      null
     ],
-    "default_unknown": true
+    "default_unknown": false
    }
   ],
   "rates": {

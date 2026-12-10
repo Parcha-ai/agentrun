@@ -821,7 +821,7 @@ function areaKey(setting: RateSetting, value: unknown): { key: string; words: st
  *  a second), keyed by each setting's value as JSON writes it, joined with "|" in `settings` order, and the length last
  *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names; `extras`, what it adds for each
  *  input it bills (`per_output`: for each output too; `skip_first`: the first is free); `fixed_usd`, what it adds once;
- *  `refuse_when`, the inputs that leave its price to what the job makes, each refused. `base` is fal's price of one
+ *  `refuse_when`, the inputs that leave its price to what the job makes, each refused (`null`: given as null). `base` is fal's price of one
  *  `unit`, as its pricing API states it. */
 export type RateTable = {
   id: string;
@@ -835,7 +835,7 @@ export type RateTable = {
   per_length: { field: string; default: unknown } | null;
   extras: readonly { what: string; lists: readonly string[]; singles: readonly string[]; usd: number; per_output: boolean; skip_first: boolean }[];
   fixed_usd: number;
-  refuse_when: readonly { field: string; values?: readonly unknown[]; or_absent?: boolean; present?: boolean; why: string }[];
+  refuse_when: readonly { field: string; values?: readonly unknown[]; or_absent?: boolean; present?: boolean; null?: boolean; why: string }[];
   quote: string;
 };
 const jsonOf = (value: unknown): string => JSON.stringify(value);
@@ -847,7 +847,8 @@ const named = (value: unknown): boolean => value !== undefined && value !== null
 function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   for (const rule of table.refuse_when) {
     const value = input[rule.field];
-    const hit = rule.present ? named(value) : value === undefined || value === null ? rule.or_absent === true : (rule.values ?? []).some((one) => jsonOf(one) === jsonOf(value));
+    // `null`: a field given as null (not left out), which hands the setting to the model.
+    const hit = rule.present ? named(value) : rule.null && value === null && rule.field in input ? true : value === undefined || value === null ? rule.or_absent === true : (rule.values ?? []).some((one) => jsonOf(one) === jsonOf(value));
     if (hit) return { why: `${value === undefined || value === null ? `leaves out ${rule.field}` : `names ${rule.field} ${jsonOf(value)}`}, and ${rule.why}` };
   }
   const words: string[] = [];

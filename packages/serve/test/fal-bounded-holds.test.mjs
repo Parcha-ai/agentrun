@@ -87,11 +87,11 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  assert.equal(bounded.length, 131);
-  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits"]));
+  assert.equal(bounded.length, 140);
+  assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
-  assert.equal(decidedRates().bounded.length, 131);
+  assert.equal(decidedRates().bounded.length, 140);
 });
 
 // The models priced from a rate table (fal-rate-tables.ts): each setting at the value the job names, else its OpenAPI
@@ -156,6 +156,31 @@ for (const [endpoint, input, want] of unitsHeld) {
     assert.equal(metered.chargeOf(text({ request_id: "00000000-0000-4000-8000-0000000000b3", status: "completed", result: { video: { url: A } } })), quote.usd, "booked at its hold");
   });
 }
+
+// HappyWan Prime: fal bills it per second at a rate for each resolution, while get_pricing states one ($0.05). A job is
+// held at its resolution (1080p, its default) for its duration (5 s, its default); one that hands its length to the
+// model (duration null) or sends reference videos, whose seconds fal also bills, is refused.
+test("a HappyWan Prime job is held per second at the resolution it names, and refused when its length is the model's", async () => {
+  const { falQuote, falPricedBy } = await load();
+  const id = "alibaba/happy-wan/us/prime/reference-to-video";
+  const seconds = { unit: "seconds", unitPrice: 0.05 };
+  const at = async (input) => falQuote(id, { prompt: "a fox", ...input }, seconds);
+  assert.equal((await at({ duration: 5 })).usd, 1.4);
+  assert.equal((await at({ duration: 5, resolution: "720p", reference_image_urls: [A] })).usd, 0.7);
+  assert.equal((await at({})).usd, 1.4);
+  assert.equal((await at({ duration: 45, resolution: "480p" })).usd, 3.06);
+  assert.match((await at({ duration: null })).unpriceable ?? "", /null lets the model choose/);
+  assert.match((await at({ duration: 5, reference_video_urls: ["https://v3.fal.media/files/v.mp4"] })).unpriceable ?? "", /reference video's seconds/);
+  assert.match((await at({ duration: 46 })).unpriceable ?? "", /from 2 to 45/);
+  assert.equal((await falQuote("alibaba/happy-wan/text-to-video", { prompt: "a fox", duration: 10, resolution: "720p" }, seconds)).usd, 1);
+  assert.deepEqual(falPricedBy(id), { length: "the most its input lets it cost" });
+});
+
+test("Kandinsky 6 Pro with no upscale_factor is held without an upscale, as its schema leaves it", async () => {
+  const { falQuote } = await load();
+  assert.equal((await falQuote("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox" }, UNITS)).usd, 1.35);
+  assert.equal((await falQuote("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox", upscale_factor: 4 }, UNITS)).usd, 1.91);
+});
 
 test("a job is held at the resolution it names, not the dearest one", async () => {
   const { falQuote } = await load();
