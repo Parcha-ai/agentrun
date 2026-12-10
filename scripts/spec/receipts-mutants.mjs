@@ -26,14 +26,14 @@ const out = process.env.TLC_OUT;
 
 const MUTANTS = [
   { name: "DispatchUnknownOnResume", code: "a resumed driver dispatches only an effect its own admit answered new; RecoveryJournal.admit returns an earlier admission as it stands",
-    caughtBy: "I3_OneDispatchPerKey",
+    caughtBy: ["I3_OneDispatchPerAdmission", "I3_OneDispatchPerWrite"],
     edits: [["  /\\ Working /\\ fresh = at /\\ at <= N /\\ memo[at] = \"unknown\"", "  /\\ Working /\\ fresh \\in {0, at} /\\ at <= N /\\ memo[at] = \"unknown\""]] },
   { name: "DispatchBeforeAdmit", code: "an effect is dispatched only after RecoveryJournal.admit resolved, so the admission is durable first",
     caughtBy: "I1_AdmitBeforeDispatch",
     edits: [["  /\\ Working /\\ fresh = at /\\ at <= N /\\ memo[at] = \"unknown\"", "  /\\ Working /\\ flight = 0 /\\ at <= N /\\ memo[at] \\in {\"none\", \"unknown\"}"]] },
   { name: "ResendCompletedOnResume", code: "a resumed driver answers a completed effect from its receipt (recovery.call returns the recorded result) and never sends it again",
-    caughtBy: "I3_OneDispatchPerKey",
-    edits: [["  /\\ at' = at + 1\n  /\\ UNCHANGED <<memo, sent, fresh, flight, run, afterFault, up, crashes>>", "  /\\ at' = at + 1 /\\ sent' = [sent EXCEPT ![at] = @ + 1]\n  /\\ UNCHANGED <<memo, fresh, flight, run, afterFault, up, crashes>>"]] },
+    caughtBy: ["I3_OneDispatchPerAdmission", "I3_OneDispatchPerWrite"],
+    edits: [["  /\\ at' = at + 1\n  /\\ UNCHANGED <<memo, sent, cur, taken, late, fresh, flight, run, afterFault, up, crashes>>", "  /\\ at' = at + 1 /\\ sent' = [sent EXCEPT ![at] = @ + 1] /\\ cur' = [cur EXCEPT ![at] = @ + 1]\n  /\\ UNCHANGED <<memo, taken, late, fresh, flight, run, afterFault, up, crashes>>"]] },
   { name: "AnswerUnknownReceipt", code:"a resumed driver answers only a completed effect from the journal and refuses an unknown one",
     caughtBy: "I3_CallRefused",
     edits: [["  /\\ Working /\\ flight = 0 /\\ fresh = 0 /\\ at <= N /\\ memo[at] = \"completed\"", "  /\\ Working /\\ flight = 0 /\\ fresh = 0 /\\ at <= N /\\ memo[at] \\in {\"completed\", \"unknown\"}"]] },
@@ -44,7 +44,7 @@ const MUTANTS = [
     // Admitting after the guard is dropped violates both "no admission after a fault" and, when the run is also
     // stopped, "no admission after a stop"; TLC reports whichever it reaches first, so accept either.
     caughtBy: ["I6_NoAdmissionAfterFault", "I9_NoAdmissionAfterStop"],
-    edits: [["  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ run = \"running\"\n", "  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n"]] },
+    edits: [["  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ run = \"running\"\n  /\\ \\/ /\\ memo' = [memo EXCEPT ![at] = \"unknown\"]", "  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ \\/ /\\ memo' = [memo EXCEPT ![at] = \"unknown\"]"]] },
   { name: "DispatchAfterStop", code: "the driver's guard throws a stop before an admitted effect is dispatched, not only before admission",
     // Dispatch drops the run = running guard (Working -> up), so an admitted effect goes out in a process that has
     // applied a stop. Dispatch still records that it ran after a stop, so "no admission after a stop" catches it.
@@ -52,12 +52,12 @@ const MUTANTS = [
     edits: [["  /\\ Working /\\ fresh = at /\\ at <= N /\\ memo[at] = \"unknown\"\n  /\\ afterStop'",
              "  /\\ up /\\ fresh = at /\\ at <= N /\\ memo[at] = \"unknown\"\n  /\\ afterStop'"]] },
   { name: "RetryUnderRecovery", code: "packages/dsl/src/workflow.ts runs no call retry under recovery, so an admitted effect goes out once",
-    caughtBy: "I3_OneDispatchPerKey",
-    edits: [["  /\\ sent' = [sent EXCEPT ![at] = @ + 1] /\\ flight' = at /\\ fresh' = 0", "  /\\ sent' = [sent EXCEPT ![at] = @ + 1] /\\ flight' = at /\\ fresh' = fresh"]] },
+    caughtBy: ["I3_OneDispatchPerAdmission", "I3_OneDispatchPerWrite"],
+    edits: [["/\\ flight' = at /\\ fresh' = 0\n", "/\\ flight' = at /\\ fresh' = fresh\n"]] },
   { name: "CrashErasesReceipt", code: "RecoveryJournal.complete commits the effect's result with the state, and a completed effect is never rewritten",
     // The erased state already shows a dispatch with no admission, so TLC's first report may be I1.
     caughtBy: ["I7_ReceiptsNeverErased", "I1_AdmitBeforeDispatch"],
-    edits: [["  /\\ UNCHANGED <<memo, sent, at, run, afterFault>>", "  /\\ memo' = [i \\in Steps |-> IF memo[i] = \"completed\" THEN \"none\" ELSE memo[i]]\n  /\\ UNCHANGED <<sent, at, run, afterFault>>"]] },
+    edits: [["  /\\ UNCHANGED <<memo, sent, cur, taken, at, run, afterFault>>", "  /\\ memo' = [i \\in Steps |-> IF memo[i] = \"completed\" THEN \"none\" ELSE memo[i]]\n  /\\ UNCHANGED <<sent, cur, taken, at, run, afterFault>>"]] },
   { name: "FinishBeforeEveryStep", code: "the interpreter ends a run only after its last step committed",
     caughtBy: "I7_DoneSettledEveryCall",
     edits: [["  /\\ Working /\\ at = N + 1 /\\ run' = \"done\"", "  /\\ Working /\\ at >= 1 /\\ run' = \"done\""]] },
@@ -69,10 +69,34 @@ const MUTANTS = [
     edits: [["  /\\ up /\\ stop \\in {\"landed\", \"refused\"} /\\ ~closed", "  /\\ up /\\ stop # \"none\" /\\ ~closed"]] },
   { name: "AdmitAfterStop", code: "a stop blocks every admission: the driver's guard throws the stop",
     caughtBy: "I9_NoAdmissionAfterStop",
-    edits: [["  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ run = \"running\"\n", "  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ run \\in {\"running\", \"stopped\"}\n"]] },
+    edits: [["  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ run = \"running\"\n  /\\ \\/ /\\ memo' = [memo EXCEPT ![at] = \"unknown\"]", "  /\\ afterFault' = (afterFault \\/ run = \"faulted\")\n  /\\ run \\in {\"running\", \"stopped\"}\n  /\\ \\/ /\\ memo' = [memo EXCEPT ![at] = \"unknown\"]"]] },
   { name: "RestartResumesCancelled", code: "an open refuses a run whose journal holds its cancel, so a cancelled run never resumes",
     caughtBy: "I10_CancelledNeverResumes",
-    edits: [["  /\\ run' = IF run = \"stopped\" /\\ ~stopped THEN \"running\" ELSE run", "  /\\ run' = IF run = \"stopped\" THEN \"running\" ELSE run"]] },
+    edits: [["  /\\ run' = IF ~stopped /\\ run \\in {\"stopped\", \"abandoned\"} THEN \"running\" ELSE run", "  /\\ run' = IF run \\in {\"stopped\", \"abandoned\"} THEN \"running\" ELSE run"]] },
+  { name: "TakeBackWrite", code: "the driver takes back only a call the host declared a read (params.readOnly), on a journal that can; a resume refuses a write it meets unknown",
+    // A write taken back goes out again, so TLC may first report the write's second dispatch.
+    caughtBy: ["I11_OnlyReadsTakenBack", "I3_OneDispatchPerWrite"],
+    edits: [["  /\\ Working /\\ flight = 0 /\\ fresh = 0 /\\ at <= N /\\ at \\in Reads /\\ memo[at] = \"unknown\"", "  /\\ Working /\\ flight = 0 /\\ fresh = 0 /\\ at <= N /\\ memo[at] = \"unknown\""]] },
+  { name: "AbandonWrite", code: "a cut or thrown write stays unknown for the host to reconcile; only a read's admission is taken back",
+    caughtBy: ["I11_OnlyReadsTakenBack", "I3_OneDispatchPerWrite"],
+    edits: [["  /\\ up /\\ at <= N /\\ at \\in Reads /\\ memo[at] = \"unknown\"", "  /\\ up /\\ at <= N /\\ memo[at] = \"unknown\""]] },
+  { name: "ResendUnknownRead", code: "a resumed driver runs a read again only after RecoveryJournal.retract took its earlier admission back",
+    // The resume hands the earlier process's admission to its own dispatch instead of taking it back first.
+    caughtBy: ["I3_OneDispatchPerAdmission", "I12_ResentOnlyAfterTakenBack"],
+    edits: [["  /\\ \\/ /\\ memo' = [memo EXCEPT ![at] = \"none\"] /\\ cur' = [cur EXCEPT ![at] = 0] /\\ taken' = [taken EXCEPT ![at] = @ + 1]\n        /\\ UNCHANGED run\n", "  /\\ \\/ /\\ fresh' = at /\\ UNCHANGED <<memo, cur, taken, run>>\n"],
+            ["<<memo, cur, taken>>\n  /\\ UNCHANGED <<sent, late, at, fresh, flight,", "<<memo, cur, taken, fresh>>\n  /\\ UNCHANGED <<sent, late, at, flight,"]] },
+  { name: "LateAnswerCompletes", code: "a read whose retraction started is never completed, whatever its adapter answers after: the driver throws the abort before RecoveryJournal.complete",
+    caughtBy: "I7_CompletedDispatchedOnce",
+    edits: [["  /\\ up /\\ late # 0 /\\ late' = 0\n  /\\ UNCHANGED <<memo, sent,", "  /\\ up /\\ late # 0 /\\ late' = 0 /\\ memo' = [memo EXCEPT ![late] = \"completed\"]\n  /\\ UNCHANGED <<sent,"]] },
+  { name: "TakeBackCompleted", code: "a retraction decides at its turn on the commit chain and leaves a completed effect as it is: a receipt is never discarded",
+    caughtBy: "I7_ReceiptsNeverErased",
+    edits: [["  /\\ Working /\\ flight = 0 /\\ fresh = 0 /\\ at <= N /\\ at \\in Reads /\\ memo[at] = \"unknown\"", "  /\\ Working /\\ flight = 0 /\\ fresh = 0 /\\ at <= N /\\ at \\in Reads /\\ memo[at] \\in {\"unknown\", \"completed\"}"]] },
+  { name: "TakeBackAfterStop", code: "a cut read is not taken back once the driver has stopped (fatal): nothing commits after a stop, and the next process takes it back on resume",
+    caughtBy: ["I9_NoAdmissionAfterStop", "I10_CancelledNeverResumes"],
+    edits: [["  /\\ run = \"running\"\n  /\\ fresh' = 0 /\\ flight' = 0", "  /\\ run \\in {\"running\", \"stopped\"}\n  /\\ fresh' = 0 /\\ flight' = 0"]] },
+  { name: "TakeBackAfterFault", code: "a cut read is not taken back once a commit failed (fatal): every later commit through that open is refused",
+    caughtBy: "I6_NoAdmissionAfterFault",
+    edits: [["  /\\ run = \"running\"\n  /\\ fresh' = 0 /\\ flight' = 0", "  /\\ run \\in {\"running\", \"faulted\"}\n  /\\ fresh' = 0 /\\ flight' = 0"]] },
 ];
 
 let failed = 0;

@@ -21,7 +21,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
+import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
@@ -60,6 +60,8 @@ const READ_STALL_MS = 30_000;
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {
+  /** The host signal can fence a managed close while its last history snapshot is in flight. */
+  ownerSignal?: AbortSignal;
   /** The kernel's tools: exactly the host's (and `read_skill_file` with skills). */
   tools: HostTool[];
   /** The provider's model id. */
@@ -286,7 +288,30 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let driveDir: string | undefined;
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
+    const ownerSignal = options.ownerSignal ?? ctx.signal;
+    const childStop = new AbortController();
+    const childSignal = AbortSignal.any([ownerSignal, childStop.signal]);
     let server: OpenCodeServer | undefined;
+    let sessionReady = false;
+    type CloseCheckpoint = { signal: AbortSignal; deadline: number };
+    let closeCheckpoint: CloseCheckpoint | undefined;
+    const stopChildAtDeadline = () => childStop.abort(closeCheckpoint?.signal.reason);
+    const stopChild = () => {
+      const reason = signal.reason;
+      if (sessionReady && !ownerSignal.aborted && server?.alive() && reason instanceof SessionHalt && reason.kind === "closed") {
+        const now = Date.now();
+        const deadline = Math.min(now + INTERRUPT_MS, ctx.deadline ?? Infinity);
+        if (deadline > now) {
+          closeCheckpoint = { signal: AbortSignal.any([ownerSignal, AbortSignal.timeout(deadline - now)]), deadline };
+          closeCheckpoint.signal.addEventListener("abort", stopChildAtDeadline, { once: true });
+          journal.checkpointOnClose(closeCheckpoint);
+          return;
+        }
+      }
+      childStop.abort(reason);
+    };
+    if (signal.aborted) stopChild();
+    else signal.addEventListener("abort", stopChild, { once: true });
 
     // The mirror: OpenCode's events for the session since the last mirror, into the log. One at a time.
     let mirroring: Promise<void> = Promise.resolve();
@@ -312,8 +337,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       await mirror(readSignal);
       await journal.flush();
     };
-    const checkpoint = async (window: AbortSignal): Promise<boolean> => {
-      const cleanup = AbortSignal.any([signal, window]);
+    const checkpoint = async (window: AbortSignal, driveSignal = signal): Promise<boolean> => {
+      const cleanup = AbortSignal.any([driveSignal, window]);
       if (cleanup.aborted || !server?.alive() || !sessionID) return false;
       let stop!: () => void;
       const expired = new Promise<false>((resolve) => { stop = () => resolve(false); });
@@ -399,7 +424,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let retiring = false;
     let closingChild: Promise<unknown> | undefined;
     const closeChild = (child: OpenCodeServer) => closingChild ??= (async () => {
-      if (!signal.aborted) child.kill();
+      if (!childSignal.aborted) child.kill();
       await Promise.race([child.exited, sleep(5_000)]);
     })();
     const abort = (current: RoutingTurn, outcome: Outcome, ms = INTERRUPT_MS): Promise<void> => {
@@ -535,7 +560,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         args: options.command.args,
         cwd: driveDir,
         password,
-        signal,
+        signal: childSignal,
         log,
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
@@ -719,6 +744,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         sessionID = id;
         await mirror();
       }
+      sessionReady = true;
 
       const runTurn = async (text: string, submission: string, covers: readonly string[] = []): Promise<Outcome> => {
         const id = messageId(submission);
@@ -810,7 +836,12 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
     } finally {
       control?.(undefined);
+      if (closeCheckpoint) {
+        await checkpoint(closeCheckpoint.signal, ownerSignal);
+        closeCheckpoint.signal.removeEventListener("abort", stopChildAtDeadline);
+      }
       stopped.abort(new Error("the drive ended"));
+      signal.removeEventListener("abort", stopChild);
       if (server) await closeChild(server);
       // The host's tool calls still running settle before the drive ends, as codex's do: the next drive reads their real
       // outcome, and no retry runs beside them. Not on a stop, which aborts them (close() waits for those briefly).

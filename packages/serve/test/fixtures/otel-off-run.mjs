@@ -29,6 +29,7 @@ const oneRequest = {
         turn = (async () => {
           const ticket = await io.models.beforeRequest({ model: "m" });
           await io.models.afterRequest({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 0 }, ticket || undefined, { end: "answered", usd: 0 });
+          io.onEvent({ type: "text", delta: "Done." });
           io.onEvent({ type: "turn_end", status: "completed" });
           return { status: "completed" };
         })();
