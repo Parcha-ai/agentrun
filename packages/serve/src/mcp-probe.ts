@@ -209,6 +209,66 @@ export function toolPrefixOf(value: unknown, type: unknown, issues: InputIssue[]
   return value;
 }
 
+/** The fields a declared tool takes: a listed tool's (McpTool), but its `resource`, which only the probe makes. */
+const DECLARED_TOOL_FIELDS = ["name", "title", "description", "input_schema", "output_schema", "annotations"];
+
+/** A save body's `tools`: the tools a gateway server declares it has, by their own names (without its tool_prefix), in a
+ *  listing's shape, so a save with no credential to list it with keeps them as if listed. 1 to MCP_MAX_TOOLS of them,
+ *  within MCP_MAX_SNAPSHOT_BYTES, each name one a listing takes (not a resource operation's) and named once. Only a
+ *  gateway server takes them. No message quotes what was sent: an issue names its place in the list. */
+export function declaredToolsOf(value: unknown, type: unknown, issues: InputIssue[]): McpTool[] | undefined {
+  if (value === undefined) return undefined;
+  if (type !== "gateway") return void issues.push({ field: "tools", reason: "not_allowed", message: "tools is only for auth.type gateway: the tools the server declares it has, kept when the save lists nothing." });
+  const shape = `tools is a list of 1 to ${MAX_TOOLS} tools, each {name, input_schema, title?, description?, output_schema?, annotations?}.`;
+  if (!Array.isArray(value)) return void issues.push({ field: "tools", reason: "wrong_type", message: shape });
+  if (value.length === 0 || value.length > MAX_TOOLS) return void issues.push({ field: "tools", reason: "invalid", message: shape });
+  const before = issues.length;
+  const named = new Map<string, number>();
+  const tools: McpTool[] = [];
+  value.forEach((tool: unknown, i) => {
+    const at = `tools[${i}]`;
+    if (!isObject(tool)) return void issues.push({ field: at, reason: "wrong_type", message: `${at} is an object: {name, input_schema, title?, description?, output_schema?, annotations?}.` });
+    issues.push(...unknownFields(tool, DECLARED_TOOL_FIELDS).map((issue) => ({ ...issue, field: `${at}.${issue.field}` })));
+    const { name, title, description, input_schema, output_schema, annotations } = tool;
+    if (typeof name !== "string" || name === "") issues.push({ field: `${at}.name`, reason: "wrong_type", message: `${at}.name is the tool's own name, as text, not empty.` });
+    else if (reservedResourceName(name)) issues.push({ field: `${at}.name`, reason: "reserved", message: `${at}.name is reserved for AgentRun's resource operations.` });
+    else if (named.has(name)) issues.push({ field: `${at}.name`, reason: "duplicate", message: `${at}.name names the same tool as tools[${named.get(name)}].name.` });
+    else named.set(name, i);
+    for (const [field, text] of [["title", title], ["description", description]] as const)
+      if (text !== undefined && typeof text !== "string") issues.push({ field: `${at}.${field}`, reason: "wrong_type", message: `${at}.${field} is text.` });
+    if (input_schema === undefined) issues.push({ field: `${at}.input_schema`, reason: "missing", message: `${at}.input_schema is the JSON Schema of the tool's arguments, an object.` });
+    else if (!isObject(input_schema)) issues.push({ field: `${at}.input_schema`, reason: "wrong_type", message: `${at}.input_schema is the JSON Schema of the tool's arguments, an object.` });
+    else if (input_schema.type !== undefined && input_schema.type !== "object") issues.push({ field: `${at}.input_schema`, reason: "invalid", message: `${at}.input_schema is the schema of an object of arguments: its type, when given, is "object".` });
+    for (const [field, object] of [["output_schema", output_schema], ["annotations", annotations]] as const)
+      if (object !== undefined && !isObject(object)) issues.push({ field: `${at}.${field}`, reason: "wrong_type", message: `${at}.${field} is an object.` });
+    // Kept as a listing keeps a tool (listServer).
+    tools.push({
+      name: name as string,
+      ...(title ? { title: title as string } : {}),
+      ...(description !== undefined ? { description: description as string } : {}),
+      input_schema,
+      ...(output_schema ? { output_schema } : {}),
+      ...(annotations ? { annotations } : {}),
+    });
+  });
+  if (issues.length > before) return undefined;
+  const bytes = tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
+  if (bytes > MAX_SNAPSHOT_BYTES) return void issues.push({ field: "tools", reason: "too_large", message: `tools come to more than ${MAX_SNAPSHOT_BYTES / 2 ** 20} MiB of names, descriptions and schemas: a server is kept with at most ${MAX_SNAPSHOT_BYTES / 2 ** 20} MiB.` });
+  return tools;
+}
+
+/** `listed`, a gateway server's listing (unprefixed), held to the tools its save declared (declaredToolsOf): the listing
+ *  is what is kept, but a tool it lists that was not declared refuses the save, named as the listing gives it (every
+ *  value of the headers it was listed with already cut: listServer). A declared tool it lacks is simply not kept. The
+ *  resource operations the probe makes are AgentRun's, never the server's own, and are kept. */
+export function withinDeclared<T extends { tools: McpTool[] }>(listed: T, declared: readonly McpTool[], server: string): T {
+  const names = new Set(declared.map((tool) => tool.name));
+  const extra = listed.tools.filter((tool) => tool.resource === undefined && !names.has(tool.name)).map((tool) => tool.name);
+  if (!extra.length) return listed;
+  const shown = extra.slice(0, 20).join(", ") + (extra.length > 20 ? ` and ${extra.length - 20} more` : "");
+  throw invalid([{ field: "tools", reason: "not_an_option", message: `The server ${server} lists ${extra.length === 1 ? "a tool" : "tools"} this save does not declare: ${shown}. Declare ${extra.length === 1 ? "it" : "them"} in tools, or save with no tools; nothing was saved.` }]);
+}
+
 /** A gateway's listing with its `prefix` taken off each tool name that starts with it (and is longer), so the tools are
  *  recorded, granted, priced and metered by their own names. A name without it is kept as listed. Where the gateway lists
  *  a tool both ways, the one it prefixed is kept: each recorded name is called with the prefix (prefixedName). */

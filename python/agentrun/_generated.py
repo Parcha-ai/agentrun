@@ -1366,6 +1366,7 @@ __all__ = [
     "SaveHarnessKeyBody",
     "SaveMcpServerBody",
     "SaveMcpServerBodyAuth",
+    "SaveMcpServerBodyToolsItem",
     "SaveMcpServerResponse",
     "SaveMcpServerResponseAuth",
     "SaveMcpServerResponseComposio",
@@ -8306,6 +8307,7 @@ class _SaveComposioServerResponseServerRequired(TypedDict):
 
 class SaveComposioServerResponseServer(_SaveComposioServerResponseServerRequired, total=False):
     tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: SaveComposioServerResponseServerOauth
     instructions: str
     prices: dict[str, float]
@@ -8899,6 +8901,7 @@ class _GetMcpServerResponseRequired(TypedDict):
 
 class GetMcpServerResponse(_GetMcpServerResponseRequired, total=False):
     tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: GetMcpServerResponseOauth
     instructions: str
     prices: dict[str, float]
@@ -8977,6 +8980,7 @@ class _ListMcpServersResponseServersItemRequired(TypedDict):
 
 class ListMcpServersResponseServersItem(_ListMcpServersResponseServersItemRequired, total=False):
     tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: ListMcpServersResponseServersItemOauth
     instructions: str
     prices: dict[str, float]
@@ -9123,6 +9127,7 @@ class _RefreshMcpServerResponseServerRequired(TypedDict):
 
 class RefreshMcpServerResponseServer(_RefreshMcpServerResponseServerRequired, total=False):
     tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: RefreshMcpServerResponseServerOauth
     instructions: str
     prices: dict[str, float]
@@ -9190,6 +9195,7 @@ class SaveMcpServerBody(_SaveMcpServerBodyRequired, total=False):
     prices: dict[str, float]
     toolkit: str | None
     tool_prefix: str | None
+    tools: list[SaveMcpServerBodyToolsItem]
 
 
 class _SaveMcpServerBodyAuthRequired(TypedDict):
@@ -9199,6 +9205,18 @@ class _SaveMcpServerBodyAuthRequired(TypedDict):
 class SaveMcpServerBodyAuth(_SaveMcpServerBodyAuthRequired, total=False):
     token: str
     headers: dict[str, str]
+
+
+class _SaveMcpServerBodyToolsItemRequired(TypedDict):
+    name: str
+    input_schema: dict[str, Any]
+
+
+class SaveMcpServerBodyToolsItem(_SaveMcpServerBodyToolsItemRequired, total=False):
+    title: str
+    description: str
+    output_schema: dict[str, Any]
+    annotations: dict[str, Any]
 
 
 class _SaveMcpServerResponseRequired(TypedDict):
@@ -9217,6 +9235,7 @@ class _SaveMcpServerResponseRequired(TypedDict):
 
 class SaveMcpServerResponse(_SaveMcpServerResponseRequired, total=False):
     tool_prefix: str
+    tools_from: Literal["declared", "listed"]
     oauth: SaveMcpServerResponseOauth
     instructions: str
     prices: dict[str, float]

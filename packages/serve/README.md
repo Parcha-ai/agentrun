@@ -5160,8 +5160,12 @@ serves these routes alone:
   `PUT /settings/mcp-servers/{name}` saves `"auth": {"type": "gateway"}` with its path on the gateway as `url`
   (`/mcp/<server>`), and the preview lists the same body, whatever `AGENTRUN_API_ONLY_MCP_ORIGINS` lists. Its url can
   only be a path on the operator's own gateway, which already carries every model request, and it keeps no
-  credential: `auth.headers` only list its tools at the save, and each run calls it with its own model key. A server
-  with no gateway refuses such a save, `422` under `url`;
+  credential: `auth.headers` only list its tools at the save, and each run calls it with its own model key. A save may
+  declare the server's tools instead (`tools`, each `{name, input_schema, ...}` by its own name): with no
+  `auth.headers` nothing is sent to the gateway and the declared tools are kept as a listing's, except over a server
+  at the same `url` a listing filled, whose listed tools it declares are kept as listed; with headers the listing is
+  kept and a tool it lists that is not declared refuses the save. A server with no gateway refuses such a save, `422`
+  under `url`;
 - a workspace's `per_run` MCP server at any public https origin: `AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1`
   (off by default; `1` or `true` on, `0`, `false` or unset off, any other value stops the start). With it, a
   workspace's token (the `AgentRun-Workspace` header) saves and previews `"auth": {"type": "per_run"}` at an https

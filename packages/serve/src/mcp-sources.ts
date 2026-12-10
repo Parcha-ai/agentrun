@@ -21,8 +21,9 @@ import { isObject } from "./validate.js";
 export const MCP_SOURCES = ["composio", "github", "url"] as const;
 export type McpSource = (typeof MCP_SOURCES)[number];
 /** A saved server's source and toolkit (none: a url server its owner has said nothing of), and for a gateway server the
- *  prefix its gateway adds to each tool name it lists (`tool_prefix`, mcp-probe.ts toolPrefixOf), when it has one. */
-export type SourceRecord = { source: McpSource; toolkit: string | null; tool_prefix?: string };
+ *  prefix its gateway adds to each tool name it lists (`tool_prefix`, mcp-probe.ts toolPrefixOf), when it has one, and
+ *  `tools_declared` when its tools are the ones its save declared (mcp-probe.ts declaredToolsOf), never a listing's. */
+export type SourceRecord = { source: McpSource; toolkit: string | null; tool_prefix?: string; tools_declared?: true };
 
 /** What a save body's `source` says a fake MCP server stands in for, with the body's `toolkit` (an eval's own server
  *  alone takes it: ServeOptions.mcpStandIns), or an issue. Undefined: the body names none. */
@@ -68,7 +69,7 @@ function recordOf(value: unknown, createdAt: number | undefined): SourceRecord |
   const toolkit = value.toolkit === null ? null : typeof value.toolkit === "string" && MCP_SERVER_NAME.test(value.toolkit) ? value.toolkit : undefined;
   if (toolkit === undefined) return undefined;
   const prefix = typeof value.tool_prefix === "string" && value.tool_prefix !== "" ? value.tool_prefix : undefined;
-  return { source: value.source, toolkit, ...(prefix ? { tool_prefix: prefix } : {}) };
+  return { source: value.source, toolkit, ...(prefix ? { tool_prefix: prefix } : {}), ...(value.tools_declared === true ? { tools_declared: true as const } : {}) };
 }
 
 /** What the saved server `row` is: github/github on the GitHub App's tokens, else its record (the one written for this

@@ -5376,6 +5376,7 @@ export type SaveComposioServerResponse = {
     source: "composio" | "github" | "url";
     toolkit: string | null;
     tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
       type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
@@ -5810,6 +5811,7 @@ export type GetMcpServerResponse = {
   source: "composio" | "github" | "url";
   toolkit: string | null;
   tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
     type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
@@ -5863,6 +5865,7 @@ export type ListMcpServersResponse = {
     source: "composio" | "github" | "url";
     toolkit: string | null;
     tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
       type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
@@ -5965,6 +5968,7 @@ export type RefreshMcpServerResponse = {
     source: "composio" | "github" | "url";
     toolkit: string | null;
     tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
       type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
@@ -6022,6 +6026,14 @@ export type SaveMcpServerBody = {
   prices?: Record<string, number>;
   toolkit?: string | null;
   tool_prefix?: string | null;
+  tools?: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    output_schema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>;
 };
 export type SaveMcpServerResponse = {
   name: string;
@@ -6029,6 +6041,7 @@ export type SaveMcpServerResponse = {
   source: "composio" | "github" | "url";
   toolkit: string | null;
   tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
     type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;

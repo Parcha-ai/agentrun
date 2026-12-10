@@ -3814,6 +3814,7 @@ export interface operations {
       source: "composio" | "github" | "url";
       toolkit: string | null;
       tool_prefix?: string;
+      tools_from?: "declared" | "listed";
       auth: {
         type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         headers?: string[];
@@ -6401,6 +6402,7 @@ export interface operations {
         source: "composio" | "github" | "url";
         toolkit: string | null;
         tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
@@ -7700,6 +7702,7 @@ export interface operations {
         source: "composio" | "github" | "url";
         toolkit: string | null;
         tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
@@ -8112,6 +8115,7 @@ export interface operations {
         source: "composio" | "github" | "url";
         toolkit: string | null;
         tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
           type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
@@ -8257,6 +8261,14 @@ export interface operations {
       prices?: Record<string, number>;
       toolkit?: string | null;
       tool_prefix?: string | null;
+      tools?: {
+        name: string;
+        title?: string;
+        description?: string;
+        input_schema: Record<string, unknown>;
+        output_schema?: Record<string, unknown>;
+        annotations?: Record<string, unknown>;
+      }[];
     };
     answer: {
       name: string;
@@ -8264,6 +8276,7 @@ export interface operations {
       source: "composio" | "github" | "url";
       toolkit: string | null;
       tool_prefix?: string;
+      tools_from?: "declared" | "listed";
       auth: {
         type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         headers?: string[];
