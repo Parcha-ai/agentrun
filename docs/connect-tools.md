@@ -116,10 +116,6 @@ grants you saved.
    and say in its instructions which accounts or topics it follows and what it returns.
 4. Start one run by hand and read its result before you put the agent on a schedule.
 
-In a guided creation conversation, the GTM module of the
-[creation skill](creation-skills.md) asks for the networks, accounts or topics, cadence and output, and reads the same
-catalog with `category=social`.
-
 ## Never do this
 
 - Put a long-lived token (a personal access token, an API key) in the box: in a file, a command or the agent's
