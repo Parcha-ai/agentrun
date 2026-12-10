@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, UNCOUNTED_SHOWN, UNCOUNTED_UNITS, uncountedOffers, withLengths } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, noPriceOffers, UNCOUNTED_SHOWN, UNCOUNTED_UNITS, uncountedOffers, UNRECOGNISED_UNIT, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -148,7 +148,7 @@ test('price shape: no price, another unit, or another base rate than the table d
   ]);
   assert.deepEqual(priceShape(TABLE, prices), [
     { endpoint: 'fal-ai/veo3.1/fast', changes: ['$0.2 a unit, its tiers decided against $0.15'] },
-    { endpoint: 'fal-ai/ace-step', changes: ['priced per compute seconds, decided per seconds or minutes'] },
+    { endpoint: 'fal-ai/ace-step', changes: ['priced per `compute seconds`, decided per seconds or minutes'] },
     { endpoint: 'fal-ai/old-music', missing: true },
   ]);
   const offer = diffTable(TABLE, MODELS, NOW).offer;
@@ -176,9 +176,9 @@ test('the report: what is listed keeps the issue open, a check not configured is
   assert.match(current.text, /Each of the table's 4 endpoints is priced in the unit, and at the base rate, the table decided\./);
   assert.match(current.text, /fal prices 0 of them/);
 
-  const shaped = report({ table: TABLE, diff: quiet, readAt: 'x', shape: [{ endpoint: 'fal-ai/ace-step', changes: ['priced per compute seconds, decided per seconds or minutes'] }] });
+  const shaped = report({ table: TABLE, diff: quiet, readAt: 'x', shape: [{ endpoint: 'fal-ai/ace-step', changes: ['priced per `compute seconds`, decided per seconds or minutes'] }] });
   assert.equal(shaped.behind, true);
-  assert.match(shaped.text, /- `fal-ai\/ace-step`: priced per compute seconds, decided per seconds or minutes\./);
+  assert.match(shaped.text, /- `fal-ai\/ace-step`: priced per `compute seconds`, decided per seconds or minutes\./);
 
   const broken = report({ table: TABLE, catalogFailed: 'the step that reads it wrote nothing', shape: { failed: 'fal\'s pricing API answered 401' } });
   assert.deepEqual([broken.behind, broken.failed, broken.offerable], [false, true, undefined]);
@@ -336,11 +336,11 @@ test('the report lists uncounted offers by unit, each capped, and counts offers 
   const table = { endpoints: [], families: [], countedBefore: ['images'] };
   const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
   const many = Array.from({ length: UNCOUNTED_SHOWN + 2 }, (_, i) => `fal-ai/u${String(i).padStart(2, '0')}`);
-  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted: [{ unit: 'units', ids: many }, { unit: 'minutes', ids: ['fal-ai/m1'] }], noPriceOffers: 3 });
+  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted: [{ unit: 'units', ids: many }, { unit: 'minutes', ids: ['fal-ai/m1'] }], noPrice: 3 });
   assert.match(text, new RegExp(`fal prices ${many.length + 1} of them in a unit serve can't count before a job runs: a job on one is refused under a cap, and booked at an unknown cost without one`));
-  assert.match(text, /- "units": 10: `fal-ai\/u00`, .*`fal-ai\/u07`, and 2 more\./);
+  assert.match(text, /- `units`: 10: `fal-ai\/u00`, .*`fal-ai\/u07`, and 2 more\./);
   assert.doesNotMatch(text, /fal-ai\/u08|<details>/);
-  assert.match(text, /- "minutes": 1: `fal-ai\/m1`\./);
+  assert.match(text, /- `minutes`: 1: `fal-ai\/m1`\./);
   assert.match(text, /3 of them have no price serve can hold a job at/);
   assert.doesNotMatch(report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [] }).text, /can't count before a job runs|no price serve can hold/);
 });
@@ -349,10 +349,43 @@ test('however many uncounted offers fal adds, the report stays far inside an iss
   const table = { endpoints: [], families: [], countedBefore: ['images'] };
   const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
   const uncounted = Array.from({ length: UNCOUNTED_UNITS + 30 }, (_, u) => ({
-    unit: `unit ${u} ${'x'.repeat(200)}`,
+    unit: `unit ${u} ${'x'.repeat(30)}`,
     ids: Array.from({ length: 2000 }, (_, i) => `fal-ai/some-long-vendor-name/model-${u}-${i}/text-to-video`),
   }));
   const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted });
   assert.ok(text.length < 20_000, `${text.length} characters`);
   assert.match(text, /- 30 more units, 60000 models\./);
+});
+
+test('a unit fal states outside letters, digits and spaces is never printed: it is grouped as unrecognised, in the issue and in price shape', () => {
+  const evil = ['units\n- @someone <img src=x>', 'units`](https://example.com)', 'x'.repeat(41), ''];
+  const offer = [...evil.map((_, i) => ({ id: `fal-ai/e${i}` })), { id: 'fal-ai/u1' }];
+  const prices = new Map([...evil.map((unit, i) => [`fal-ai/e${i}`, { unit, unitPrice: 1 }]), ['fal-ai/u1', { unit: 'units', unitPrice: 1 }]]);
+  const uncounted = uncountedOffers(offer, prices, ['images']);
+  assert.deepEqual(uncounted, [{ unit: UNRECOGNISED_UNIT, ids: ['fal-ai/e0', 'fal-ai/e1', 'fal-ai/e2', 'fal-ai/e3'] }, { unit: 'units', ids: ['fal-ai/u1'] }]);
+  const table = { endpoints: [{ endpoint: 'fal-ai/t', units: ['images'] }], families: [], countedBefore: ['images'] };
+  const shape = priceShape(table, new Map([['fal-ai/t', { unit: evil[0], unitPrice: 1 }]]));
+  assert.deepEqual(shape, [{ endpoint: 'fal-ai/t', changes: ['priced per an unrecognised unit, decided per images'] }]);
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
+  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape, uncounted });
+  assert.match(text, /- Units fal states in text the report does not print: 4: /);
+  assert.match(text, /- `units`: 1: `fal-ai\/u1`\./);
+  for (const unit of evil.filter(Boolean)) assert.ok(!text.includes(unit), unit);
+  assert.doesNotMatch(text, /@someone|<img|\]\(https/);
+});
+
+test('every offer is counted once: priced, per second, uncounted, unpriced or with no price serve can hold', () => {
+  const offer = ['img', 'sec', 'units', 'odd', 'gone', 'eur'].map((id) => ({ id: `fal-ai/${id}` }));
+  const prices = new Map([
+    ['fal-ai/img', { unit: 'images', unitPrice: 0.01 }], ['fal-ai/sec', { unit: 'seconds', unitPrice: 0.1 }],
+    ['fal-ai/units', { unit: 'units', unitPrice: 1 }], ['fal-ai/odd', { unit: 'units <b>', unitPrice: 1 }],
+  ]);
+  const unpriced = new Set(['fal-ai/gone']);
+  const countedBefore = ['images', 'megapixels'];
+  const priced = pricedOffers(offer, prices, countedBefore);
+  const perSecond = offer.filter((model) => prices.get(model.id)?.unit === 'seconds').length;
+  const uncounted = uncountedOffers(offer, prices, countedBefore).reduce((sum, one) => sum + one.ids.length, 0);
+  const noPrice = noPriceOffers(offer, prices, unpriced);
+  assert.deepEqual({ priced, perSecond, uncounted, unpriced: unpriced.size, noPrice }, { priced: 1, perSecond: 1, uncounted: 2, unpriced: 1, noPrice: 1 });
+  assert.equal(priced + perSecond + uncounted + unpriced.size + noPrice, offer.length);
 });

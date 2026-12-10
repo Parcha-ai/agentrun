@@ -51,6 +51,13 @@ export const LENGTH_DEADLINE_MS = 5 * 60_000;
 const SHOWN = 40;
 /** A fal endpoint id, as serve checks one (fal-gateway-models.ts falModelIdIssue): <owner>/<app>[/<path>]. */
 const ENDPOINT = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)+$/;
+/** A unit fal's pricing API states, as the report may print it: letters, digits and spaces, 1 to 40. fal's text goes into a
+ *  public issue, so any other unit is never printed, only named an unrecognised one. */
+const UNIT = /^[A-Za-z0-9 ]{1,40}$/;
+/** The bucket every unit outside UNIT shares in uncountedOffers (it can't match UNIT, so no real unit takes it). */
+export const UNRECOGNISED_UNIT = '?';
+/** A unit fal states, for the report: in backticks where it passes UNIT, else "an unrecognised unit". */
+export const unitWords = (unit) => (typeof unit === 'string' && UNIT.test(unit) ? `\`${unit}\`` : 'an unrecognised unit');
 const DATE = /^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/;
 
 const listed = (ids) => (ids.length <= SHOWN ? ids.map((id) => `\`${id}\``).join(', ') : `${ids.slice(0, SHOWN).map((id) => `\`${id}\``).join(', ')} and ${ids.length - SHOWN} more`);
@@ -219,7 +226,7 @@ export function priceShape(table, prices, unpriced = new Set()) {
     if (unpriced.has(entry.endpoint)) return [{ endpoint: entry.endpoint, unpriced: true }];
     if (!price) return [{ endpoint: entry.endpoint, missing: true }];
     const changes = [];
-    if (entry.units && !entry.units.includes(price.unit)) changes.push(`priced per ${price.unit}, decided per ${entry.units.join(' or ')}`);
+    if (entry.units && !entry.units.includes(price.unit)) changes.push(`priced per ${unitWords(price.unit)}, decided per ${entry.units.join(' or ')}`);
     if (entry.base !== undefined && price.unitPrice !== entry.base) changes.push(`$${price.unitPrice} a unit, its tiers decided against $${entry.base}`);
     return changes.length ? [{ endpoint: entry.endpoint, changes }] : [];
   });
@@ -259,19 +266,27 @@ export const pricedOffers = (offer, prices, countedBefore) => offer.filter((mode
 
 /** Of `offer`, the models fal prices in a unit serve counts neither from a job's input (`countedBefore`) nor by a length
  *  (`seconds`, counted under lengthRules): a listing offers them, and a job on one is refused under a cap and booked at an
- *  unknown cost without one. Grouped by unit, most models first, each with its ids sorted. */
+ *  unknown cost without one. Grouped by unit, most models first, each with its ids sorted; every unit outside UNIT shares
+ *  one group, UNRECOGNISED_UNIT. */
 export function uncountedOffers(offer, prices, countedBefore) {
   const byUnit = new Map();
   for (const model of offer) {
     const unit = prices.get(model.id)?.unit;
     if (unit === undefined || unit === 'seconds' || countedBefore.includes(unit)) continue;
-    byUnit.set(unit, [...(byUnit.get(unit) ?? []), model.id]);
+    const key = UNIT.test(unit) ? unit : UNRECOGNISED_UNIT;
+    byUnit.set(key, [...(byUnit.get(key) ?? []), model.id]);
   }
   return [...byUnit].map(([unit, ids]) => ({ unit, ids: ids.sort() })).sort((a, b) => b.ids.length - a.ids.length || (a.unit < b.unit ? -1 : 1));
 }
 
+/** How many of `offer` fal knows (no 404 for it alone, `unpriced`) but answers no price serve can hold a job at (`prices`
+ *  holds none for it: none in USD, no unit, or $0). With pricedOffers, the per-second ones, uncountedOffers and the
+ *  unpriced ones, every offer is counted once. */
+export const noPriceOffers = (offer, prices, unpriced) => offer.filter((model) => !prices.has(model.id) && !unpriced.has(model.id)).length;
+
 /** How many ids of a unit the report shows, and how many units: the rest are counted, never listed, so the issue body
- *  stays far inside GitHub's 65,536 characters however many models fal adds. A unit is cut to 40 characters too. */
+ *  stays far inside GitHub's 65,536 characters however many models and units fal adds (for ids of the length fal's
+ *  endpoints have, well under 100 characters; a unit is at most 40, UNIT). */
 export const UNCOUNTED_SHOWN = 8;
 export const UNCOUNTED_UNITS = 12;
 
@@ -309,7 +324,7 @@ export function withLengths(diff, perSecond, readings) {
 
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
-export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPriceOffers = 0, tokens = [] }) {
+export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPrice = 0, tokens = [] }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## fal\'s catalog');
@@ -361,7 +376,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
   const offerable = catalogFailed ? undefined : diff.offer.length;
   if (offerable !== undefined) {
     lines.push('', '## Could offer');
-    lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}${unpricedOffers ? ` ${unpricedOffers} of them are unpriced: fal's pricing API does not know them (404 for each alone).` : ''}${noPriceOffers ? ` ${noPriceOffers} of them have no price serve can hold a job at (none in USD, or $0).` : ''}`);
+    lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}${unpricedOffers ? ` ${unpricedOffers} of them are unpriced: fal's pricing API does not know them (404 for each alone).` : ''}${noPrice ? ` ${noPrice} of them have no price serve can hold a job at (none in USD, no unit, or $0).` : ''}`);
     if (lengths?.perSecond) lines.push(`fal prices ${lengths.perSecond} of them per second: ${lengths.derived} have a length rule from fal's OpenAPI, so a job is priced at the duration it names; ${lengths.refused} have none and are refused under a cap${lengths.unread ? `; ${lengths.unread} could not be read` : ''}.`);
     if (uncounted.length) {
       const total = uncounted.reduce((sum, one) => sum + one.ids.length, 0);
@@ -369,7 +384,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
       for (const { unit, ids } of uncounted.slice(0, UNCOUNTED_UNITS)) {
         const shown = ids.slice(0, UNCOUNTED_SHOWN).map((id) => `\`${id}\``).join(', ');
         const rest = ids.length - UNCOUNTED_SHOWN;
-        lines.push(`- "${unit.slice(0, 40)}": ${ids.length}: ${shown}${rest > 0 ? `, and ${rest} more` : ''}.`);
+        lines.push(`- ${unit === UNRECOGNISED_UNIT ? 'Units fal states in text the report does not print' : unitWords(unit)}: ${ids.length}: ${shown}${rest > 0 ? `, and ${rest} more` : ''}.`);
       }
       const others = uncounted.slice(UNCOUNTED_UNITS);
       if (others.length) lines.push(`- ${others.length} more units, ${others.reduce((sum, one) => sum + one.ids.length, 0)} models.`);
@@ -417,7 +432,7 @@ if (isMain(import.meta)) {
     catalogFailed = error.code === 'ENOENT' ? 'the step that reads it wrote nothing' : error.message;
   }
   let diff = catalog && diffTable(table, catalog.models, Date.now());
-  let shape, priced, unpricedOffers, noPriceOffers, lengths, uncounted;
+  let shape, priced, unpricedOffers, noPrice, lengths, uncounted;
   if (falKey) {
     try {
       const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id), ...(diff?.fresh ?? [])])];
@@ -428,8 +443,7 @@ if (isMain(import.meta)) {
         priced = pricedOffers(diff.offer, prices, table.countedBefore);
         unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
         uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
-        // priceIn answers no price for these (none in USD, an empty unit, or $0) though fal knows them: counted apart.
-        noPriceOffers = diff.offer.filter((model) => !prices.has(model.id) && !unpriced.has(model.id)).length;
+        noPrice = noPriceOffers(diff.offer, prices, unpriced);
         // The models fal prices per second whose length serve reads from fal's OpenAPI (derivesLength), each read once.
         const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
         const perSecond = perSecondOf(diff.offer.map((model) => model.id));
@@ -440,7 +454,7 @@ if (isMain(import.meta)) {
   }
   let tokens;
   try { tokens = await tokenRatesShape(table, readModelPage()); } catch (error) { tokens = { failed: error.message }; }
-  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers, lengths, uncounted, noPriceOffers, tokens });
+  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers, lengths, uncounted, noPrice, tokens });
   console.log(text);
   if (args.includes('--issue')) {
     const runUrl = argOf(args, '--run-url') ?? '';
