@@ -399,7 +399,7 @@ test("confirmed deletion cuts both calls and replaces the sandbox once under eit
     assert.deepEqual(record.released, [], "the next tool call owns the replacement");
     record.attachOf = undefined;
     assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
-    assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"]);
+    assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`]);
     assert.deepEqual(record.released, [["c1", "delete"]]);
     assert.deepEqual(await intervalsOf(store), [["c1", true], ["c2", false]]);
     await answer.release();
@@ -421,7 +421,7 @@ test("a lost transport probes the provider and ordinary not_found never marks a 
     assert.deepEqual(await inCall(...STAT), failure);
     assert.deepEqual(await inCall(...STAT), failure, "neither reply authorizes a replacement");
     assert.deepEqual(probes, code === "gone" ? ["c1", "c1"] : []);
-    assert.deepEqual(record.requests, ["run-1#3"]);
+    assert.deepEqual(record.requests, [CLAIM]);
     assert.deepEqual(record.released, []);
     assert.deepEqual(await intervalsOf(store), [["c1", false]]);
     await answer.release();
@@ -610,7 +610,7 @@ test("the first call inside a tool call makes it once, as a start at the claim d
     return both;
   });
   assert.deepEqual(answers.map((one) => one.ok), [true, true], JSON.stringify(answers));
-  assert.deepEqual(record.requests, ["run-1#3"], "one create, the claim's own request");
+  assert.deepEqual(record.requests, [CLAIM], "one create, the claim's own request");
   assert.deepEqual(record.said, [["tool_use"], ["starting", "sandbox"], ["ready", "sandbox"], ["tool_result"]], "the Timeline's lines between the call's tool_use and its tool_result");
   assert.equal(record.minted, 1, "the run's mount minted for it");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
@@ -642,7 +642,7 @@ test("a sandbox made at its first call and then lost is started again as any is:
   record.lose = (id, method) => id === "c1" && method === "files.stat";
   assert.deepEqual(await inCall(...STAT), LOST("c1"));
   assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"]);
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`]);
   assert.deepEqual(record.created[1].labels, record.created[0].labels);
   assert.notEqual(record.created[1].mount, undefined, "the run's folder mounted in the new one");
   assert.deepEqual([record.minted, record.revoked], [2, 1], "the lost one's credential removed, a new one minted");
@@ -660,7 +660,7 @@ test("a first start that fails ends the run in the start's words, at the call th
   assert.match(refused.error.message, /Modal couldn't be reached/, refused.error.message);
   assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.error.message, true]], "the run stopped for good in them");
   assert.deepEqual(await inCall(...STAT), refused, "a later call answers the same");
-  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1", "run-1#3#retry-2"], "a provider not reached (a 503) is tried twice more, each a new request");
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#retry-1`, `${CLAIM}#retry-2`], "a provider not reached (a 503) is tried twice more, each a new request");
   assert.deepEqual(await intervalsOf(store), []);
   assert.equal(record.revoked, 1, "the mount credential minted for it removed");
   await answer.release();
@@ -762,7 +762,7 @@ test("a first synced sandbox that stops answering while the folder is pushed int
   for (const error of [NO_ANSWER, { code: "timeout", message: "tar.push.write did not answer within 60 s" }]) {
     const { record, answer, stat, paused, store } = await firstPush(error, { runs: { get: async () => ({ epoch: 3 }) } });
     assert.equal(stat.ok, true, JSON.stringify(stat));
-    assert.deepEqual(record.requests, ["run-1#3", "run-1#3#push-2"], error.code);
+    assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#push-2`], error.code);
     assert.deepEqual(record.released, [["c1", "delete"]]);
     assert.deepEqual(paused, []);
     assert.deepEqual((await intervalsOf(store)).map(([id, ended]) => [id, ended]).sort(), [["c1", true], ["c2", false]]);
@@ -784,7 +784,7 @@ test("no second sandbox is made for a first one not proven let go, a claim that 
   ]) {
     const { record, answer, stat, paused } = await firstPush(error, options);
     assert.equal(stat.ok, false, what);
-    assert.deepEqual(record.requests, ["run-1#3"], what);
+    assert.deepEqual(record.requests, [CLAIM], what);
     assert.equal(record.released[0]?.[0], "c1", what);
     assert.equal(paused.length, 1, `${what}: the run stopped`);
     await answer.release().catch(() => {});

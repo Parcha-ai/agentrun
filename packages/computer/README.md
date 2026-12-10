@@ -1312,8 +1312,8 @@ the runner that made it, in decimal. A new claim is epoch + 1, and its first ste
 a lower epoch. The labels sit outside each provider's own `agentrun.computer` namespace, so every provider takes them
 as a caller's labels, with no code of its own: Docker writes them with `--label` and lists them with `--filter`.
 
-- `runLabels(run, epoch, server?, start?)` gives the two labels for `ComputerSpec.labels`, a third, `agentrun.server`
-  (`SERVER_LABEL`), with a server: the id of the server whose run it is, and a fourth, `agentrun.run.start`
+- `runLabels(run, epoch, server?, start?)` gives the two labels for `ComputerSpec.labels`, a third, `agentrun.run.server`
+  (`RUN_SERVER_LABEL`), with a server: the id of the server whose run it is, and a fourth, `agentrun.run.start`
   (`RUN_START_LABEL`), with a start too: when the server made the run, in whole milliseconds. A run id is a caller's,
   one run's within one server's store, and a store may remove a run and make another under its id, so serve gives
   every computer of its runs its server's id and the run's start, lists and releases them by the run, the server and
@@ -1334,7 +1334,7 @@ as a caller's labels, with no code of its own: Docker writes them with `--label`
 - `epochOf(labels)` reads a computer's epoch: decimal digits with no sign, leading zero or space, up to 2^53 - 1. A
   missing label is `not_found`; anything else is `invalid`, in words naming what the label reads.
 - `releaseOlder(provider, run, epoch, { signal?, labels? })` (in `src/janitor.ts`) lists the run's computers by
-  `agentrun.run` (and by each of `labels`, such as `{ "agentrun.server": id, "agentrun.run.start": start }`) and
+  `agentrun.run` (and by each of `labels`, such as `{ "agentrun.run.server": id, "agentrun.run.start": start }`) and
   deletes each with a lower epoch, and each whose epoch label is missing or unreadable, since it cannot prove it is
   current (named in `unproven`, with why). It keeps the run's computers of this epoch. It holds each listed computer to
   the run's label and to every one of `labels` again, so a computer of another run, of another server's run of the
@@ -1361,12 +1361,12 @@ as a caller's labels, with no code of its own: Docker writes them with `--label`
   the computer through the provider's own exec, and a deleted computer holds no mount.
 
 ```ts
-import { releaseOlder, RUN_START_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
+import { releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
 
 const docker = new DockerProvider({ daemonPath: "dist/computerd-linux-amd64", env: process.env });
 // A claim at epoch 3 takes the run over: the computers of epochs 1 and 2 go first.
-const older = await releaseOlder(docker, "r1", 3, { labels: { [SERVER_LABEL]: "0123456789ab", [RUN_START_LABEL]: "1764547200000" } });
+const older = await releaseOlder(docker, "r1", 3, { labels: { [RUN_SERVER_LABEL]: "0123456789ab", [RUN_START_LABEL]: "1764547200000" } });
 if (!older.ok) throw new Error(older.error.message); // fenced, or a computer that could not be released
 await docker.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none", labels: runLabels("r1", 3, "0123456789ab", 1764547200000) }, { requestId: "0123456789ab:1764547200000:r1#3" });
 ```

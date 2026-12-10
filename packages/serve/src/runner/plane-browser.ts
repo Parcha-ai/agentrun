@@ -12,7 +12,8 @@ import { FAUX_ENV } from "../model.js";
 import { BROWSER_FIELDS, needsOf, unlockedFields } from "../run-secrets.js";
 import { getSealedKey } from "../server-keys.js";
 import { type Vendors, vendorsOver } from "../sign-ins.js";
-import type { SealedKeys } from "../store/store.js";
+import type { SealedKeys, Store } from "../store/store.js";
+import { serverIdOf } from "../workspace/agent-computer.js";
 import { BROWSER_KEYS } from "../tool-plane.js";
 import { FAUX_VENDOR_API_ENV } from "../tools.js";
 import { providerError } from "../workspace/provider-error-words.js";
@@ -27,6 +28,8 @@ export const PLANE_BROWSER_KEYS: readonly string[] = [...new Set([...Object.valu
 
 /** The plane's browser for one claim, as the run's browser tool reaches it. */
 export type PlaneBrowsers = {
+  /** The run identity assigned by the runner, also used by the faux browser provider. */
+  readonly claim?: BrowserRun;
   /** Which vendors' keys the runner holds for the claim, by vendor id (tool-plane.ts recheckPlane reads it in place of
    *  the claim's environment). Names alone, never a value. */
   readonly held: Readonly<Record<string, boolean>>;
@@ -239,6 +242,7 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
   const vendorFetch = async () => (env[FAUX_ENV] ? fauxFetch(env, FAUX_VENDOR_API_ENV) : fetch);
   const sessions: ClaimSessions = { known: new Set(), open: new Map() };
   return {
+    ...(claim ? { claim } : {}),
     held: Object.fromEntries(Object.entries(BROWSER_KEYS).map(([vendor, names]) => [vendor, names.every((name) => Boolean(keys[name]))])),
     async open(vendor) {
       const { BrowserFailureError, browserFailure } = await import("@parcha/pi-browser");
@@ -265,8 +269,14 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
  *  here from the keys it reads (planeBrowserKeys) over `claimed`, the claim's environment (claim-secrets.ts claimSecrets,
  *  which holds none of them); in a run's own process, asked of its runner (held.ts planeBrowsers), which holds the keys and
  *  opens the vendor's browser for it. */
-export async function claimPlaneBrowsers(deps: PlaneKeysDeps, revision: Revision, claim: BrowserRun, claimed: NodeJS.ProcessEnv): Promise<PlaneBrowsers> {
+export async function claimPlaneBrowsers(
+  deps: PlaneKeysDeps & { readonly store: { readonly settings: Pick<Store["settings"], "putIfAbsent"> } },
+  revision: Revision,
+  claim: Omit<BrowserRun, "server">,
+  claimed: NodeJS.ProcessEnv,
+): Promise<PlaneBrowsers> {
   const seam = deps.sealKey ? undefined : held();
   if (seam) return seam.planeBrowsers();
-  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, { ...(deps.redact ? { redact: deps.redact } : {}) });
+  const identity = { ...claim, server: await serverIdOf(deps.store) };
+  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, identity, { ...(deps.redact ? { redact: deps.redact } : {}) });
 }

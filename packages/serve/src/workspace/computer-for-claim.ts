@@ -414,7 +414,7 @@ const noop = async (): Promise<void> => {};
 
 /** A claim's create request: <server>:<run's start>:<run>#<epoch>, so a retry of the claim's create finds the computer
  *  it made. Each claim takes the run's next epoch, so two claims of one run never share a request, and so never a
- *  computer's name: a dial machine's token and hub socket go by that name (the computer package's hosted/provider.ts).
+ *  computer's name: a dial machine's token and hub socket go by that name.
  *  A provider finds a create's computer by that name across its whole vendor account, so the server's id and the run's
  *  start are in it too: another server's run of the same id, or a run made again under a freed id, never has this
  *  request, and so is never handed this claim's computer. An identity without both is a caller's mistake: it throws. */

@@ -114,7 +114,8 @@ for (const route of ["runner channel", "claim-local plane"]) {
     seed("own", claim.runId, claim.epoch, scope);
     seed("earlier", claim.runId, claim.epoch, { ...scope, startedAt: scope.startedAt - 1 });
     const revision = { kind: "agentic", body: { tools: ["browser"] } };
-    const plane = route === "runner channel" ? await held.planeBrowsers() : await claimPlaneBrowsers({ store, sealKey: SEAL_KEY }, revision, { ...claim, ...scope }, {});
+    const plane = route === "runner channel" ? await held.planeBrowsers() : await claimPlaneBrowsers({ store, sealKey: SEAL_KEY }, revision, { runId: claim.runId, epoch: claim.epoch, startedAt: scope.startedAt }, {});
+    assert.deepEqual(plane.claim, { runId: claim.runId, epoch: claim.epoch, ...scope });
     const browser = await plane.open("browserbase");
     const mine = await browser.open("tag-1", 60);
     assert.equal(sessions.get(mine).userMetadata.agentrun_run_server, scope.server);

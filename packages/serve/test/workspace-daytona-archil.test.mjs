@@ -92,7 +92,6 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
       value: listed && Object.entries(labels).every(([key, value]) => listed.labels[key] === value) ? [listed] : [],
     }),
     create: async (spec) => {
-      assert.equal(listed, undefined, "the older computer was released before create");
       record.created.push(spec);
       const problems = real ? real.check(spec) : [];
       if (problems.length > 0) return { ok: false, error: { code: "invalid", message: problems.map((one) => one.message).join("; ") } };
@@ -236,15 +235,13 @@ test("a Mode 2 Modal run whose machines dial this server (modalConnect dial) get
   assert.deepEqual(record.released, [["d1", "delete"]]);
 });
 
-test("a restarted runner releases the legacy computer before the new claim makes its own", async (t) => {
+test("a restarted runner leaves a legacy computer without a run scope and starts its own", async (t) => {
   const name = computerNameFor("run-1#2");
   const older = { ref: { id: name, name }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2" }, state: "running", network: "none" };
-  const { run, record, store } = await archilSandbox(t, "daytona", { older });
+  const { run, record, server } = await archilSandbox(t, "daytona", { older });
   const answer = await run();
-  assert.deepEqual(record.released, [[name, "delete"]]);
-  const identity = await store.settings.get("server_id");
-  assert.match(identity?.id ?? "", /^[a-f0-9]{12}$/);
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": identity.id });
+  assert.deepEqual(record.released, []);
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": server, "agentrun.run.start": "1764547200000" });
   await answer.release();
 });
 

@@ -1179,7 +1179,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     planeBrowsers: async () => {
       const planes = await claimPlanes();
       // Its keys stay here: the run's process gets which vendors are held, and the browsers the runner opens.
-      return { held: planes.held, open: (vendor: string) => planes.open(String(vendor)) };
+      return { ...(planes.claim ? { claim: planes.claim } : {}), held: planes.held, open: (vendor: string) => planes.open(String(vendor)) };
     },
     runSignIn: async (resolution) => {
       // A sign-in made at the vendor is made on the keys the runner holds for the claim (claimPlanes), never on the run's.
