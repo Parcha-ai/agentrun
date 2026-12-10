@@ -351,7 +351,9 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
+  // runOver: the store's own read, no caller's scope (the sweep's): over once its status is terminal.
+  const runOver = async (runId) => (runs.has(runId) ? ["completed", "failed", "cancelled"].includes(readOf(runId, runs.get(runId), false).status) : undefined);
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }

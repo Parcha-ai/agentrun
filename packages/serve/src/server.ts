@@ -8672,7 +8672,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
-    runOwner: (runId) => store.runs.workspace(runId) };
+    runOwner: (runId) => store.runs.workspace(runId),
+    // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
+    runOver: async (runId) => {
+      const row = await store.runs.get(runId);
+      return row === undefined ? undefined : row.state === "ended" || row.state === "failed";
+    } };
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
