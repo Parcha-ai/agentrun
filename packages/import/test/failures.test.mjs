@@ -236,7 +236,8 @@ test("a synchronous reader failure drops its partial keys and any saved cursor",
     let invoked = 0;
     const failing = { ...real, read(locator, cursor, options) {
       if (locator.file !== first) return real.read(locator, cursor, options);
-      assert.equal(cursor !== undefined, resumed && invoked++ === 0);
+      assert.equal(cursor !== undefined, resumed && invoked === 0);
+      invoked += 1;
       options.seen.add("u:u1");
       options.seen.add("u:a1");
       options.seen.add("u:partial");
@@ -246,7 +247,8 @@ test("a synchronous reader failure drops its partial keys and any saved cursor",
 
     const failures = [];
     const rows = await parseHome(dir, { ...options, state, failures, readers: { "claude-code": failing } });
-    assert.deepEqual(failures.map(({ file, error }) => [file, error]), [[first, error]]);
+    assert.deepEqual(failures.map(({ file }) => file), [first]);
+    assert.equal(failures[0].error, error);
     assert.deepEqual(rows.map(({ id, calls, tokens }) => [id, calls, tokens.input, tokens.output]), [[OTHER, 1, 10, 20]]);
     assert.deepEqual([...state.sources["claude-code"].cursors.keys()], [copy]);
     assert.deepEqual(await parseHome(dir, { ...options, state }), await parseHome(dir, options));

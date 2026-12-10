@@ -9,13 +9,13 @@ import { stat } from "node:fs/promises";
 import { relative, sep } from "node:path";
 import { type CalculateCost, type Catalog, builtinCatalog, loadCalculateCost, type Priced, priceRequest, priceRequests, roundUsd } from "./price.js";
 import { childrenOf, inOrder, type Readers, readerOf, sessionLocators } from "./read.js";
-import { type Env, type Locator, locatorKey, type SessionRead } from "./reader.js";
+import { type Env, type Locator, locatorKey, type ReadResult, type SessionRead } from "./reader.js";
 import { READERS, SOURCES, type Source } from "./readers/index.js";
 import { LINE_READERS } from "./readers/line-readers.js";
 import { addRequest, atOf, type Counts, counts, HAS_LONG, HAS_REASONING, HAS_USAGE, STRIDE, trimmed, USAGE_FIELDS } from "./counts.js";
 import { DROPS_CURSOR, type InternalReadOptions } from "./internal.js";
 import { defaultThreads, MIN_OLD_MB, OLD_MB, type PoolRead, ReadPool, readAheadBytes } from "./pool.js";
-import { addDisjoint, addNew, addRecord, anyIn, dropOwner, locatorNumber, markOf, ownAll, ownerOf, type RecordIndex, recordIndex, undoTo } from "./record-index.js";
+import { addDisjoint, addNew, addRecord, anyIn, dropOwner, locatorNumber, type Mark, markOf, ownAll, ownerOf, type RecordIndex, recordIndex, undoTo } from "./record-index.js";
 import { packed, packInto } from "./record-key.js";
 import { mirroredIn, sessionKey } from "./mirror.js";
 import type { Mirror, Usage } from "./types.js";
@@ -361,7 +361,7 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
     } catch (error) {
       if (!(error instanceof Inexact)) throw error;
       // Tokens that cannot be summed as read: the source again, each request's tokens kept to the totals.
-      if (state) (state.sources ??= {})[source] = undefined;
+      resetSource(state, source);
       // The pool's reads of this source left untaken would hold the read-ahead for nothing.
       pool?.drop(ahead.get(source)?.ids ?? []);
       read = await readSource(home, source, readers, env, state, lookups, pricer, true);
@@ -388,7 +388,7 @@ export async function parseHome(home: string, { sources = SOURCES, readers = REA
     } catch (error) {
       if (!(error instanceof Inexact)) throw error;
       // As a source read above: again, each request's tokens kept to the totals.
-      if (state) (state.sources ??= {})[source] = undefined;
+      resetSource(state, source);
       read = await readSource(home, source, readers, env, state, lookups, pricer, true);
       own(true);
     }
@@ -416,6 +416,126 @@ async function listSource(home: string, source: string, readers: Readers, env: E
   return { listed, childList };
 }
 
+type LocatorAttempt = {
+  key: string;
+  cursor: unknown;
+  owner: number;
+  mark: Mark;
+  found: Set<string>;
+  seen: Set<string>;
+};
+
+type LocatorMove =
+  | { kind: "worker"; attempt: LocatorAttempt; result: PoolRead }
+  | { kind: "commit"; attempt: LocatorAttempt; result: Pick<ReadResult, "cursor" | "read" | "resumed"> }
+  | { kind: "fail"; attempt: LocatorAttempt };
+
+function resetSource(state: HomeState | undefined, source: string): void {
+  if (state) (state.sources ??= {})[source] = undefined;
+}
+
+/** One locator at a time writes the packed index. Its mark lets a failed read undo its keys in place. */
+export function locatorWriter(state: HomeState | undefined, source: string) {
+  const kept: SourceState | undefined = state ? ((state.sources ??= {})[source] ??= { cursors: new Map(), owners: recordIndex(), copied: new Map() }) : undefined;
+  const { owners, copied } = kept ?? { owners: recordIndex(), copied: new Map<string, Set<string>>() };
+  let active: LocatorAttempt | "reset" | undefined;
+  let needsReplay = false;
+
+  const requireActive = (attempt: LocatorAttempt) => {
+    if (active !== attempt) throw new Error("locator read is no longer active");
+  };
+  const begin = (key: string): LocatorAttempt => {
+    if (active !== undefined) throw new Error("cannot begin a locator read in this state");
+    const owner = locatorNumber(owners, key);
+    const found = new Set<string>();
+    // Keep the last key packed. A miss can add without looking up the key again if the tables have no new records.
+    const at = packed();
+    let asked: string | undefined;
+    let missedU: RecordIndex["uuids"] | undefined;
+    let missedO: RecordIndex["others"] | undefined;
+    let missedCount = -1;
+    const pack = (record: string) => {
+      if (record !== asked) {
+        packInto(record, at);
+        asked = record;
+        missedCount = -1;
+      }
+    };
+    const unchanged = () => missedCount !== -1 && missedU === owners.uuids && missedO === owners.others && missedCount === owners.uuids.count + owners.others.count;
+    const seen = {
+      has(record: string) {
+        requireActive(attempt);
+        pack(record);
+        const held = ownerOf(owners, at);
+        if (held === -1) {
+          missedU = owners.uuids;
+          missedO = owners.others;
+          missedCount = owners.uuids.count + owners.others.count;
+          return false;
+        }
+        missedCount = -1;
+        if (held !== owner) found.add(owners.locators[held]!);
+        return true;
+      },
+      add(record: string) {
+        requireActive(attempt);
+        pack(record);
+        if (unchanged()) addNew(owners, at, owner);
+        else addRecord(owners, at, owner);
+        missedCount = -1;
+        return this;
+      },
+    } as Set<string>;
+    const attempt = { key, cursor: kept?.cursors.get(key), owner, mark: markOf(owners), found, seen };
+    active = attempt;
+    return attempt;
+  };
+
+  const moveLocator = (move: LocatorMove): boolean => {
+    const { attempt } = move;
+    requireActive(attempt);
+    const { key, cursor, owner, mark, found } = attempt;
+    switch (move.kind) {
+      case "worker": {
+        const read = move.result;
+        // A rejected worker result leaves the attempt open for a serial read.
+        if (kept || !read.ok || anyIn(owners, read.mine) || anyIn(owners, read.missed)) return false;
+        ownAll(read.mine, owner);
+        addDisjoint(owners, read.mine);
+        break;
+      }
+      case "commit":
+        if (found.size) for (const from of found) (copied.get(key) ?? copied.set(key, new Set()).get(key)!).add(from);
+        if (cursor !== undefined && !move.result.resumed) needsReplay = true;
+        if (state) state.read! += move.result.read;
+        kept?.cursors.set(key, move.result.cursor);
+        break;
+      case "fail":
+        undoTo(owners, mark);
+        if (kept && cursor !== undefined) {
+          // A failed resume gives up its old records too. A remaining copy may need a fresh pass to count them.
+          kept.cursors.delete(key);
+          dropOwner(owners, owner);
+          copied.delete(key);
+          if ([...copied.values()].some((from) => from.has(key))) needsReplay = true;
+        }
+        break;
+    }
+    active = undefined;
+    return true;
+  };
+
+  return {
+    kept, begin, moveLocator,
+    get needsReplay() { return needsReplay; },
+    reset() {
+      if (active !== undefined) throw new Error("cannot reset a source with a locator read open or already reset");
+      resetSource(state, source);
+      active = "reset";
+    },
+  };
+}
+
 /** `source`'s locators read in the import's order, sessions first, then the subagents beside them, through one `seen`.
  *  A pass handed a state goes on from its cursors, and comes out as a fresh pass would: a record copied into many files
  *  counts in the first of them in the order as it is now. The whole source is read again when a locator it read before is
@@ -433,99 +553,36 @@ export async function readSource(home: string, source: string, readers: Readers,
   // Whether a locator holds a copy of a record that now counts after it: the fresh pass would count it in that locator.
   const outOfOrder = (kept: SourceState) => [...kept.copied].some(([key, owners]) => [...owners].some((owner) => place.get(owner)! > place.get(key)!));
   for (let pass = 0; ; pass += 1) {
-    let kept = state ? (state.sources ??= {})[source] : undefined;
-    // A source's state whose files changed so (a locator gone, a copy now before its record's) is set aside: the source is
-    // read from its start and its state rebuilt.
-    if (kept && ([...kept.cursors.keys()].some((key) => !place.has(key)) || outOfOrder(kept))) kept = undefined;
+    const saved = state?.sources?.[source];
+    // Rebuild the whole source when a saved locator disappeared or a copy now sorts before its owner.
+    if (saved && ([...saved.cursors.keys()].some((key) => !place.has(key)) || outOfOrder(saved))) resetSource(state, source);
+    const writer = locatorWriter(state, source);
+    const { kept } = writer;
     // A pass from nothing is the last: only its sessions may load the prices (one resumed may be read again).
     const fresh = !kept || kept.cursors.size === 0;
-    if (state && !kept) kept = state.sources![source] = { cursors: new Map(), owners: recordIndex(), copied: new Map() };
-    const { owners, copied } = kept ?? { owners: recordIndex(), copied: new Map<string, Set<string>>() };
-    let restarted = false;
     const unread: { locator: Locator; error: unknown }[] = [];
     const read = async (locator: Locator, pooled?: () => Promise<PoolRead>): Promise<SessionRead[]> => {
-      const key = locatorKey(locator);
-      const cursor = kept?.cursors.get(key);
-      // The records read so far, as the reader asks for them, each new one this locator's, each found one noted. A new
-      // record goes into the source's index at once (locators are read one at a time, so no other read adds to it before
-      // this one ends); a read that fails partway takes its records out again (undoTo the mark), so none is left owned
-      // that no cursor holds, which a retry would take for a copy. Staging them in an index of their own, then copying
-      // it in, held a big file's records twice.
-      // Records are held by their packed keys (packInto), each packed as it is asked for.
-      const me = locatorNumber(owners, key);
-      const mark = markOf(owners);
-      const found = new Set<string>();
-      // A reader asks for a record and then adds it: the last record packed is kept packed, and when the last question
-      // of it found none and the index has taken nothing since (its tables and their counts as they were), it is added
-      // without another lookup.
-      const at = packed();
-      let asked: string | undefined;
-      let missedU: RecordIndex["uuids"] | undefined;
-      let missedO: RecordIndex["others"] | undefined;
-      let missedCount = -1;
-      const pack = (record: string) => {
-        if (record !== asked) {
-          packInto(record, at);
-          asked = record;
-          missedCount = -1;
-        }
-      };
-      const unchanged = () => missedCount !== -1 && missedU === owners.uuids && missedO === owners.others && missedCount === owners.uuids.count + owners.others.count;
-      const seen = {
-        has: (record: string) => {
-          pack(record);
-          const owner = ownerOf(owners, at);
-          if (owner === -1) {
-            missedU = owners.uuids;
-            missedO = owners.others;
-            missedCount = owners.uuids.count + owners.others.count;
-            return false;
-          }
-          missedCount = -1;
-          if (owner !== me) found.add(owners.locators[owner]!);
-          return true;
-        },
-        add(record: string) {
-          pack(record);
-          if (unchanged()) addNew(owners, at, me);
-          else addRecord(owners, at, me);
-          missedCount = -1;
-          return this;
-        },
-      } as Set<string>;
+      const attempt = writer.begin(locatorKey(locator));
+      const { cursor, seen } = attempt;
       if (pooled) {
-        // The pool's read is this one when none of the records it added, or asked for and did not hold, is one read before it.
         const made = await pooled();
-        if (made.ok && !anyIn(owners, made.mine) && !anyIn(owners, made.missed)) {
-          // None of its records is held: the larger index keeps its arrays, the other's records go in.
-          ownAll(made.mine, me);
-          addDisjoint(owners, made.mine);
-          return made.sessions;
-        }
+        if (writer.moveLocator({ kind: "worker", attempt, result: made }) && made.ok) return made.sessions;
       }
       // With no state the cursor is dropped: the read makes no copy for it. A pass that reads chains (`each`) reads each
       // file with its turns and its chain; with no state it keeps no cursor, so a last line with no newline yet is in
       // `seen` like any other, and its copy in a later file counts once.
       const options: InternalReadOptions = each ? { seen, chain: true, lookups, keepsCursor: kept !== undefined } : { turns: false, totals: true, seen, lookups, [DROPS_CURSOR]: !kept };
-      const result = await reader.read(locator, cursor, options).catch((error: unknown) => void unread.push({ locator, error }));
+      let result: ReadResult | undefined;
+      try {
+        result = await reader.read(locator, cursor, options);
+      } catch (error) {
+        unread.push({ locator, error });
+      }
       if (!result) {
-        // A locator read before that cannot be read now gives up its cursor and the records it held, as a fresh pass
-        // would hold none of them: the next pass reads it from its start. A locator that found them already read (a
-        // copy) skipped them, though the fresh pass counts them there: the source is read again.
-        // This read's records go, and with them, for a locator read before, those of its earlier reads.
-        undoTo(owners, mark);
-        if (kept && cursor !== undefined) {
-          kept.cursors.delete(key);
-          dropOwner(owners, me);
-          copied.delete(key);
-          if ([...copied.values()].some((owners) => owners.has(key))) restarted = true;
-        }
+        writer.moveLocator({ kind: "fail", attempt });
         return [];
       }
-      if (found.size) for (const owner of found) (copied.get(key) ?? copied.set(key, new Set()).get(key)!).add(owner);
-      if (cursor !== undefined && !result.resumed) restarted = true;
-      if (state) state.read! += result.read;
-      kept?.cursors.set(key, result.cursor);
+      writer.moveLocator({ kind: "commit", attempt, result });
       return each ? Promise.all(result.sessions.map(each)) : result.sessions;
     };
     const tops: Part[] = [];
@@ -551,8 +608,8 @@ export async function readSource(home: string, source: string, readers: Readers,
     for (const [i, { locator, of }] of childList.entries()) for (const session of await read(locator, pass === 0 ? ahead?.[listed.length + i] : undefined)) children.push({ locator: session.locator, read: await pack(session, false), of });
     // A locator its reader could not go on in, or a copy this pass found whose record counts after it: read the source
     // again, from nothing.
-    if (pass > 0 || !kept || !(restarted || outOfOrder(kept))) return { tops, children, unread };
-    state!.sources![source] = undefined;
+    if (pass > 0 || !kept || !(writer.needsReplay || outOfOrder(kept))) return { tops, children, unread };
+    writer.reset();
   }
 }
 
