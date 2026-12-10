@@ -38,10 +38,11 @@ function gateway(base, unit) {
   };
   return { calls, fetch, submits: () => calls.filter((call) => call.key.startsWith("POST ")) };
 }
-/** Readings of fal's OpenAPI: `size` the default it states (or why none), each sizeFor call counted. */
-function lengths(size) {
+/** Readings of fal's OpenAPI: `size` the default it states (or why none), each sizeFor call counted; `worst` the most a
+ *  job can make (falWorstOf's reading, or why none). */
+function lengths(size, worst = { why: "is not read in this test" }) {
   const asked = [];
-  return { asked, rules: { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async (endpoint) => (asked.push(endpoint), size) } };
+  return { asked, rules: { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async (endpoint) => (asked.push(endpoint), size), worstFor: async () => worst } };
 }
 function ledger() {
   const admits = [];
@@ -103,15 +104,28 @@ test("with estimates on, a job its default size prices is priced at that size, n
   assert.doesNotMatch(book.admits[0].basis, /estimated/);
 });
 
-test("with estimates on, a job no default size prices is held at an estimate and sent as given", async () => {
+test("with estimates on, a job no default size prices is held at its worst case and sent as given", async () => {
   const base = baseOf();
   const gw = gateway(base, "megapixels");
-  const { book, answer: pending } = run(base, gw, lengths({ why: "states no default for its input's image_size" }).rules, { prompt: "a cat" }, { estimate: true });
+  const worst = { seconds: { why: "gives its input no duration field to bound the length by" }, outputs: { n: 4, from: "num_images up to 4" }, megapixels: { megapixels: 4, from: "image_size up to 2048x2048" } };
+  const { book, answer: pending } = run(base, gw, lengths({ why: "states no default for its input's image_size" }, worst).rules, { prompt: "a cat" }, { estimate: true });
   const answer = await pending;
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(gw.submits()[0].body, { prompt: "a cat" });
-  assert.ok(near(book.admits[0].holdUsd, 0.009), `one megapixel at $0.009: ${book.admits[0].holdUsd}`);
-  assert.match(book.admits[0].basis, /^estimated: /);
+  assert.ok(near(book.admits[0].holdUsd, 0.144), `4 images of 4 megapixels at $0.009, never one megapixel: ${book.admits[0].holdUsd}`);
+  assert.match(book.admits[0].basis, /^estimated: .*16 megapixels \(image_size up to 2048x2048, 4 megapixels an image, × num_images up to 4\)/);
+});
+
+test("with estimates on, a job neither its default size nor its schema bounds is refused, nothing sent", async () => {
+  const base = baseOf();
+  const gw = gateway(base, "megapixels");
+  const worst = { seconds: { why: "gives its input no duration field to bound the length by" }, outputs: { n: 1, from: "one output" }, megapixels: { why: "lets image_size be any string" } };
+  const { book, answer: pending } = run(base, gw, lengths({ why: "states no default for its input's image_size" }, worst).rules, { prompt: "a cat" }, { estimate: true });
+  const answer = await pending;
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.match(answer.refused, /names no image_size.*nor can a job of it be held at its worst case: fal's OpenAPI for it lets image_size be any string/);
+  assert.equal(gw.submits().length, 0);
+  assert.equal(book.admits.length, 0);
 });
 
 test("a job that names its size, or one priced without one, never reads a default", async () => {

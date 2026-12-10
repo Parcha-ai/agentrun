@@ -2848,9 +2848,17 @@ is used in its place.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
   run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read is refused unsent. A job whose units can't be worked out from its input is held and booked at an estimate: fal's
-  unit price for the model times ten seconds of a unit of time, or one of any other unit, its words starting
-  `estimated:`; with `AGENT_FAL_ESTIMATE=off` such a job is refused unsent instead. A model fal bills by its token usage (its pricing API
+  read is refused unsent. A job whose units can't be worked out from its input is held and booked at its worst case:
+  fal's unit price for the model times the most its own input schema (fal's OpenAPI for it) lets one job make. Billed by
+  a length of output (seconds, minutes, hours, "5 seconds"), the longest its `duration` takes (its enum's largest, or its
+  maximum; with shots, as Kling v3's `multi_prompt`, their sum where it is longer), in whole units; per image, video,
+  audio, generation or request, the most outputs its count fields allow (`num_images`, `num_samples`, `max_images`, ...,
+  multiplied; 1 where it has none); per megapixel, that many images at the largest `image_size` it takes. Each times
+  the most outputs. Its words start `estimated:` and name that worst case. Never one unit or a fixed length: a job is
+  still refused unsent where fal bills it in a unit no schema bounds ("units", tokens, compute or input seconds,
+  characters), where its schema states no most for what it is billed by (a lip-sync's length is its input video's),
+  where a setting such as audio or resolution may change its rate and no rate here names it, and with
+  `AGENT_FAL_ESTIMATE=off`. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
   for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on

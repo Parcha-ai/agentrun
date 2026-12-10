@@ -24,7 +24,7 @@ import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
-import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules } from "./fal-length-rule.js";
+import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
 import { voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
@@ -75,7 +75,7 @@ export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undef
 /** fal's image_size presets, in pixels. */
 const SIZES: Record<string, readonly [number, number]> = { square_hd: [1024, 1024], square: [512, 512], portrait_4_3: [768, 1024], portrait_16_9: [576, 1024], landscape_4_3: [1024, 768], landscape_16_9: [1024, 576] };
 /** A unit as one of it reads: "per image". */
-const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", seconds: "second", minutes: "minute", audios: "audio", "compute seconds": "compute second", requests: "request", generations: "generation" };
+const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", seconds: "second", minutes: "minute", hours: "hour", audios: "audio", videos: "video", outputs: "output", samples: "sample", "compute seconds": "compute second", requests: "request", generations: "generation" };
 const oneOf = (unit: string): string => ONE[unit] ?? unit;
 /** Units fal counts only once the job has run. */
 const AFTER_ONLY = new Set(["compute seconds", "1m tokens"]);
@@ -1321,37 +1321,122 @@ type JobReads = {
   playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
   lengthRule: (endpoint: string) => Promise<FalDerived>;
   onlyFalMedia: boolean;
-  /** A job whose units can't be worked out from its input is held at an estimate (estimatedJob), not refused. */
+  /** The most a job of an endpoint can make, read from fal's OpenAPI (falWorstOf). */
+  worst: (endpoint: string) => Promise<FalWorst>;
+  /** A job whose units can't be worked out from its input is held at its worst case (worstJob), not refused. */
   estimate?: boolean;
 };
 
-/** The operator's switch for estimates (estimatedJob): on unless it is `off`. */
+/** The most a job of `endpoint` can make by `lengths` (worstFor), or why a meter whose rules read none can't say. */
+const worstOf = (lengths: FalLengthRules, endpoint: string, signal: AbortSignal): Promise<FalWorst> =>
+  lengths.worstFor ? lengths.worstFor(endpoint, signal) : Promise.resolve({ why: "is not read for a worst case by this server's length rules" });
+
+/** The operator's switch for estimates (worstJob): on unless it is `off`. */
 export const FAL_ESTIMATE_ENV = "AGENT_FAL_ESTIMATE";
-/** Whether a server whose settings are `env` holds a fal job it can't price from its input at an estimate. */
+/** Whether a server whose settings are `env` holds a fal job it can't price from its input at its worst case. */
 export const falEstimating = (env: NodeJS.ProcessEnv): boolean => env[FAL_ESTIMATE_ENV]?.trim().toLowerCase() !== "off";
-/** The units an estimate holds of a unit of time, in seconds; one of any other unit. */
-const ESTIMATE_SECONDS = 10;
-/** fal's units of time as its pricing API states them ("seconds", "compute seconds", "input seconds", "5 seconds",
- *  "minutes", "hours"): their count and their word. */
-const TIME_UNIT = /^(?:(\d+) )?(?:compute |input )?(second|minute|hour)s?$/;
+/** fal's units of a length of output, as its pricing API states them ("seconds", "5 seconds", "minutes", "hours"): their
+ *  count and their word. Not compute or input seconds: no field of a model's OpenAPI bounds how long fal computes a job,
+ *  nor how long the media it is given plays. */
+const OUTPUT_TIME = /^(?:(\d+) )?(second|minute|hour)s?$/;
 const SECONDS_OF: Readonly<Record<string, number>> = { second: 1, minute: 60, hour: 3600 };
-/** The seconds in one of fal's `unit`, or undefined for a unit that is not one of time. */
+/** The seconds in one of fal's `unit` where it is a length of output, else undefined. */
 const secondsIn = (unit: string): number | undefined => {
-  const match = TIME_UNIT.exec(unit.trim().toLowerCase());
+  const match = OUTPUT_TIME.exec(unit.trim().toLowerCase());
   return match ? Number(match[1] ?? 1) * SECONDS_OF[match[2]!]! : undefined;
 };
+/** fal's units that count a job's outputs, one an output unless a count field asks for more. */
+const OUTPUT_COUNTS: ReadonlySet<string> = new Set(["images", "videos", "audios", "generations", "requests", "outputs", "samples"]);
 
-/** A job exactJob can't price from its input (`unpriced`), held at an estimate: fal's own unit price for it times
- *  ESTIMATE_SECONDS of a unit of time, or one of any other unit. Booked at that hold whatever its output states
- *  (`bounded`), and its words say it is an estimate. A model fal bills by its tokens (TOKEN_UNIT) stays unpriceable: one
- *  token is no estimate of a job. */
-function estimatedJob(unpriced: Unpriced, endpoint: string, price: { unitPrice: number; unit: string; at: number }): Priced | Unpriced {
-  if (price.unit === TOKEN_UNIT || !(price.unitPrice > 0)) return unpriced;
-  const seconds = secondsIn(price.unit);
-  const units = seconds === undefined ? 1 : ESTIMATE_SECONDS / seconds;
+/** A job exactJob can't price from its input (`unpriced`), held at the most the model's own OpenAPI lets a job of it make
+ *  (fal-length-rule.ts falWorstOf), at its rate (as exactJob's: get_pricing's, or its settings' where RATE_TIERS names
+ *  them): in a unit of output time, its longest output (its duration field's most, or its parts' sum where they are longer:
+ *  Kling v3's shots), in whole units; per image, video, audio, generation or request, its most outputs (each count field's
+ *  most, 1 where it has none); per megapixel, its most outputs at its largest image. Each in whole units of fal's own, and
+ *  times its most outputs. Booked at that hold whatever its output states (`bounded`), its words starting "estimated:".
+ *  A job's own length or count is never read here: where it names one fal bills exactly, exactJob priced it.
+ *  Still refused, never held at one unit or at a guess: a unit no field bounds (fal's generic "units", tokens, compute or
+ *  input seconds, characters, frames); a model whose rate its settings may change and RATE_TIERS does not name
+ *  (falWorstOf's `rated`), or one per output whose length is a setting (its price per output may depend on it); a
+ *  bounded (BOUNDED) or token-billed (TOKEN_BILLED) model, which has a bound of its own; one whose rate is not decided;
+ *  and one whose OpenAPI states no most for what it is billed by. */
+async function worstJob(unpriced: Unpriced, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
+  const { job } = unpriced;
+  if (BOUNDED.has(endpoint) || TOKEN_BILLED.has(endpoint) || !(price.unitPrice > 0) || !isObject(job.input)) return unpriced;
   const why = unpriced.why.length > 300 ? `${unpriced.why.slice(0, 300)}...` : unpriced.why;
-  const words = `estimated: fal's price for ${endpoint} is $${price.unitPrice} per ${oneOf(price.unit)}, and its units can't be worked out from its input (${why}), so it is held and booked at ${shown(units)} ${seconds === undefined ? oneOf(price.unit) : price.unit}`;
-  return { job: unpriced.job, holdUsd: micro(price.unitPrice * units), unitPrice: price.unitPrice, units, unit: price.unit, at: price.at, words, bounded: true };
+  const refused = (because: string): Unpriced => ({ job, why: `${unpriced.why}; nor can a job of it be held at its worst case: ${because}` });
+  const per = secondsIn(price.unit);
+  if (per === undefined && price.unit !== "megapixels" && !OUTPUT_COUNTS.has(price.unit)) {
+    const generic = price.unit === TOKEN_UNIT ? " (fal's generic unit, which means another thing on each model)" : "";
+    return refused(`fal bills it per ${oneOf(price.unit)}${generic}, which no field of its OpenAPI bounds`);
+  }
+  // The rate as exactJob reads it: a rate not decided here is no rate to hold a worst case at.
+  const rate = rateOf(endpoint, price.unit, job.input);
+  if ("unknown" in rate) return unpriced;
+  if ((price.unit === "images" || price.unit === "megapixels") && job.input.limit_generations !== undefined && job.input.limit_generations !== true) {
+    return refused(`its limit_generations ${JSON.stringify(job.input.limit_generations)} lets its prompt ask for more images than any count field bounds`);
+  }
+  const worst = await reads.worst(endpoint);
+  const openapi = (words: string) => refused(`fal's OpenAPI for it ${words}`);
+  if ("why" in worst) return openapi(worst.why);
+  if (worst.rated && !RATE_TIERS.has(endpoint)) return openapi(`${worst.rated}, and get_pricing states one rate`);
+  if ("why" in worst.outputs) return openapi(worst.outputs.why);
+  const outputs = worst.outputs;
+  let units: number;
+  let from: string;
+  if (per !== undefined) {
+    if ("why" in worst.seconds) return openapi(worst.seconds.why);
+    let seconds = worst.seconds.seconds;
+    from = worst.seconds.from;
+    const parts = worst.seconds.parts;
+    if (parts) {
+      const given = job.input[parts.field];
+      if (given !== undefined && given !== null && !Array.isArray(given)) return refused(`its ${parts.field} is not a list of parts`);
+      const each = (Array.isArray(given) ? given : []).map((part) => {
+        const named = isObject(part) ? part[parts.length] : undefined;
+        const value = typeof named === "string" && /^\d+(\.\d+)?s?$/.test(named.trim()) ? Number.parseFloat(named) : named;
+        const valid = positive(value) && value <= parts.most && (!parts.values || parts.values.includes(named as string | number));
+        return valid ? value : parts.most;
+      });
+      const sum = each.reduce((total, one) => total + one, 0);
+      if (sum > seconds) {
+        seconds = sum;
+        from = `its ${each.length} ${parts.field} parts, ${sum} s in all (each its ${parts.length} as named, else up to ${parts.most} s), longer than ${from}`;
+      } else if (each.length) from = `${from}; its ${each.length} ${parts.field} parts sum to ${sum} s`;
+    }
+    const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(endpoint) : undefined;
+    if (step) seconds = Math.ceil(seconds / step) * step;
+    // Each output in whole units of fal's, so a unit of 5 seconds or a minute is never held at a part of one.
+    units = Math.ceil(Math.round((seconds / per) * 1e6) / 1e6) * outputs.n;
+    if (outputs.n > 1) from = `${from}, × ${outputs.from}`;
+  } else {
+    if (worst.lengthSetting) return openapi(`${worst.lengthSetting}, and fal states one price per ${oneOf(price.unit)}`);
+    units = outputs.n;
+    from = outputs.from;
+    if (price.unit === "megapixels") {
+      if ("why" in worst.megapixels) return openapi(worst.megapixels.why);
+      units = outputs.n * worst.megapixels.megapixels;
+      from = `${worst.megapixels.from}, ${worst.megapixels.megapixels} megapixels an image, × ${outputs.from}`;
+    }
+  }
+  const { rated, drift } = ratedOf(endpoint, price, rate);
+  const words = [`estimated: fal's price for ${endpoint} is $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `and its units can't be worked out from its input (${why}), so it is held and booked at the most its OpenAPI lets one job make: ${shown(units)} ${units === 1 ? oneOf(price.unit) : price.unit} (${from})`].join(" ");
+  return { job, holdUsd: Math.ceil(Math.round(rated * units * 1e9) / 1e3) / 1e6, unitPrice: rated, units, unit: price.unit, at: price.at, words, bounded: true };
+}
+
+/** The rate one unit of a job of `endpoint` is held at: get_pricing's (`price`) times its settings' ratio (rateOf), or
+ *  where get_pricing states another rate than its tiers were decided against and the model page's is higher, the model
+ *  page's (`drift` says so); plus any charge its settings add per unit. */
+function ratedOf(endpoint: string, price: { unitPrice: number; unit: string }, rate: { ratio: number; perUnitUsd: number }): { rated: number; drift: string[] } {
+  // The ratios were decided against get_pricing's rate as it stood (page.base). When fal states another, the scaled
+  // rate can fall under what its model page bills this tier, and the hold and the booking (the same unitPrice) with it:
+  // the job is held at the higher of the two.
+  const scaled = price.unitPrice * rate.ratio;
+  const base = RATE_TIERS.get(endpoint)?.base;
+  // The tier's rate on the model page: the ratio was decided as that rate over base (rateOf).
+  const page = base === undefined ? undefined : micro(base * rate.ratio);
+  const moved = base !== undefined && page !== undefined && price.unitPrice !== base && page > scaled;
+  return { rated: (moved ? page : scaled) + rate.perUnitUsd, drift: moved ? [`(get_pricing states $${price.unitPrice}, not the $${base} its rates were decided at: held at the model page's $${page} per ${oneOf(price.unit)})`] : [] };
 }
 
 /** One job of `endpoint` priced at fal's unit price for it (`price`, read at `at`): the one pricer every route holds a fal
@@ -1360,7 +1445,7 @@ function estimatedJob(unpriced: Unpriced, endpoint: string, price: { unitPrice: 
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   const exact = await exactJob(job, endpoint, price, reads);
-  return "why" in exact && reads.estimate ? estimatedJob(exact, endpoint, price) : exact;
+  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
@@ -1394,16 +1479,7 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   if ("unknown" in units) return { job, why: units.unknown };
   const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(endpoint) : undefined;
   if (step) units = { units: roundedUp(units.units, price.unit, step), from: `${units.from}, in whole ${step === 60 ? "minutes" : "seconds"}` };
-  // The ratios were decided against get_pricing's rate as it stood (page.base). When fal states another, the scaled
-  // rate can fall under what its model page bills this tier, and the hold and the booking (the same unitPrice) with it:
-  // the job is held at the higher of the two.
-  const scaled = price.unitPrice * rate.ratio;
-  const base = RATE_TIERS.get(endpoint)?.base;
-  // The tier's rate on the model page: the ratio was decided as that rate over base (rateOf).
-  const page = base === undefined ? undefined : micro(base * rate.ratio);
-  const moved = base !== undefined && page !== undefined && price.unitPrice !== base && page > scaled;
-  const rated = (moved ? page : scaled) + rate.perUnitUsd;
-  const drift = moved ? [`(get_pricing states $${price.unitPrice}, not the $${base} its rates were decided at: held at the model page's $${page} per ${oneOf(price.unit)})`] : [];
+  const { rated, drift } = ratedOf(endpoint, price, rate);
   const words = [`fal's price for ${endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
   return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
 }
@@ -1441,6 +1517,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
     played: (urls) => played(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
     playedOnFal: (url) => playedOnFal(media, url, live),
     lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
+    worst: (endpoint) => worstOf(lengths, endpoint, live),
     onlyFalMedia: true,
     estimate,
   };
@@ -1520,6 +1597,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       played: (urls) => played(urls, { media, upload, copied, ask }, signal),
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
+      worst: (endpoint) => worstOf(lengths, endpoint, signal),
       onlyFalMedia,
       estimate,
     });
