@@ -329,6 +329,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let sessionReady = false;
     type CloseCheckpoint = { signal: AbortSignal; deadline: number };
     let closeCheckpoint: CloseCheckpoint | undefined;
+    const stopChildAtDeadline = () => childStop.abort(closeCheckpoint?.signal.reason);
     const stopChild = () => {
       const reason = signal.reason;
       if (sessionReady && !ownerSignal.aborted && server?.alive() && reason instanceof SessionHalt && reason.kind === "closed") {
@@ -336,6 +337,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const deadline = Math.min(now + INTERRUPT_MS, ctx.deadline ?? Infinity);
         if (deadline > now) {
           closeCheckpoint = { signal: AbortSignal.any([ownerSignal, AbortSignal.timeout(deadline - now)]), deadline };
+          closeCheckpoint.signal.addEventListener("abort", stopChildAtDeadline, { once: true });
           journal.checkpointOnClose(closeCheckpoint);
           return;
         }
@@ -915,7 +917,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
     } finally {
       control?.(undefined);
-      if (closeCheckpoint) await checkpoint(closeCheckpoint.signal, ownerSignal);
+      if (closeCheckpoint) {
+        await checkpoint(closeCheckpoint.signal, ownerSignal);
+        closeCheckpoint.signal.removeEventListener("abort", stopChildAtDeadline);
+      }
       stopped.abort(new Error("the drive ended"));
       signal.removeEventListener("abort", stopChild);
       if (server) await closeChild(server);
