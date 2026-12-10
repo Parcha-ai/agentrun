@@ -32,8 +32,8 @@ for (const harness of ["claude-agent", "codex", "pi"]) {
     const ends = journalOf(data, run_id).filter((entry) => entry.kind === "agentrun.turn.end").map((entry) => entry.data);
     assert.equal(ends.length, 1, JSON.stringify(ends));
     const [{ status, error, stop }] = ends;
-    assert.deepEqual([status, error, stop?.kind], ["failed", undefined, "spend_cap_reached"], JSON.stringify(ends));
-    assert.deepEqual(Object.entries(stop).filter(([key, value]) => key !== "kind" && typeof value !== "number"), [], `figures only: ${JSON.stringify(stop)}`);
+    assert.deepEqual([status, error, stop?.kind, stop?.limit], ["failed", undefined, "spend_cap_reached", "usd"], JSON.stringify(ends));
+    assert.deepEqual(Object.entries(stop).filter(([key, value]) => !["kind", "limit"].includes(key) && typeof value !== "number"), [], `kind, limit and figures only: ${JSON.stringify(stop)}`);
     assert.deepEqual([stop.spentUsd, stop.needsUsd], [view.pending.spent_usd, view.pending.needs_usd], JSON.stringify({ stop, pending: view.pending }));
     assert.equal(typeof stop.leastCapUsd, "number", JSON.stringify(stop));
   });

@@ -48,7 +48,7 @@ test("a free model's requests stop at the run's limit, across its sessions, in t
   const refused = await ask(child, FREE.id);
   assert.ok(refused instanceof Error, "the fourth is refused");
   assert.equal(refused.message, LIMIT_WORDS(3));
-  assert.deepEqual([refused.reason, refused.code], ["refused", "spend_cap_reached"]);
+  assert.deepEqual([refused.reason, refused.code, refused.limit], ["refused", "spend_cap_reached", "requests"]);
   assert.deepEqual([...(await requestsOf(store, MAIN)), ...(await requestsOf(store, CHILD))].map((r) => r.freeRequest), [true, true, true], "each sent one is marked on its record; the refused one never left");
 });
 
