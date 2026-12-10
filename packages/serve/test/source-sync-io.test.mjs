@@ -1,6 +1,7 @@
 // Two independent stores exercise the insertion/read ordering used by writers and deletion. No elapsed lease
 // authorizes deletion: a failed remote write remains unresolved until its owner confirms settlement.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { agentWithRevision, storeOn } from './store-helpers.mjs';
 import { purgingKey } from '../dist/agent-delete.js';
@@ -19,6 +20,7 @@ test('a source I/O receipt is reserved only for its exact process repository; an
   assert.deepEqual(await owner.state('agent-1', operation), { kind: 'settled' });
   const receipt = await owner.reserve('agent-1', 'placement', operation);
   assert.deepEqual(await owner.state('agent-1', operation), { kind: 'reserved' });
+  await assert.rejects(owner.requireIdle('agent-1'), /source.*write|source.*operation/i);
   assert.deepEqual(await observer.state('agent-1', operation), { kind: 'unresolved' },
     'an owner unknown to this process may still be running in another live replica');
   await assert.rejects(observer.requireIdle('agent-1'), /source.*write|source.*operation/i);
@@ -26,6 +28,58 @@ test('a source I/O receipt is reserved only for its exact process repository; an
   await receipt.settled();
   assert.deepEqual(await owner.state('agent-1', operation), { kind: 'settled' });
   assert.deepEqual(await observer.state('agent-1', operation), { kind: 'settled' });
+});
+
+test('a thrown source write becomes unresolved for its owner and retains the exact row', async t => {
+  const { store } = await pair(t), { sourceIOPrefix, sourceIORepository } = await api();
+  const owner = sourceIORepository(store, { instanceId: 'fixture-owner' });
+  const failure = new Error('fixture unknown remote write outcome');
+
+  await assert.rejects(owner.with('agent-1', 'snapshot', async () => { throw failure; }), actual => actual === failure);
+  const rows = await store.settings.all({ prefix: sourceIOPrefix('agent-1') });
+  assert.equal(rows.length, 1, 'an uncertain result retains its durable fence');
+  assert.deepEqual(await owner.stateByKey(rows[0].key), { kind: 'unresolved' });
+  await assert.rejects(owner.requireIdle('agent-1'), /source.*write|source.*operation/i);
+  assert.deepEqual(await store.settings.all({ prefix: sourceIOPrefix('agent-1') }), rows);
+});
+
+test('a legacy v1 source I/O receipt has an unresolved owner even when its instance text matches this process', async t => {
+  const { store } = await pair(t), { sourceIOPrefix, sourceIORepository } = await api();
+  const instanceId = 'fixture-current-instance', operation = 'auxiliary:legacy-run';
+  const key = sourceIOPrefix('agent-1') + createHash('sha256').update(operation).digest('hex');
+  const row = { version: 1, token: 'fixture-legacy-token', instance: instanceId, kind: 'placement', startedAt: 1 };
+  await store.settings.put(key, row);
+
+  const repository = sourceIORepository(store, { instanceId });
+  assert.deepEqual(await repository.state('agent-1', operation), { kind: 'unresolved' });
+  await assert.rejects(repository.requireIdle('agent-1'), /source.*write|source.*operation/i);
+  assert.deepEqual(await store.settings.get(key), row);
+});
+
+const deleteHost = store => ({
+  store,
+  refuse: agentId => store.agents.archive(agentId, true),
+  waitMs: 10,
+  pollMs: 1,
+});
+
+test('external delete and purge both refuse reserved and unresolved source writes', async t => {
+  const { store } = await pair(t), { sourceIORepository } = await api();
+  const { deleteExternalAgent, purgeAgent } = await import('../dist/agent-delete.js');
+  const repository = sourceIORepository(store, { instanceId: 'fixture-owner' });
+  await agentWithRevision(store, 'agent-reserved', 'rev-reserved');
+  await agentWithRevision(store, 'agent-unresolved', 'rev-unresolved');
+
+  const reserved = await repository.reserve('agent-reserved', 'snapshot');
+  const uncertain = new Error('fixture uncertain write');
+  await assert.rejects(repository.with('agent-unresolved', 'snapshot', async () => { throw uncertain; }), actual => actual === uncertain);
+
+  for (const agentId of ['agent-reserved', 'agent-unresolved']) {
+    const host = deleteHost(store);
+    await assert.rejects(deleteExternalAgent(host, agentId), error => error.code === 'agent_not_runnable' && /source operation/.test(error.message));
+    await assert.rejects(purgeAgent(host, agentId), error => error.code === 'agent_not_runnable' && /source operation/.test(error.message));
+  }
+  await reserved.settled();
 });
 
 test('a reserved auxiliary operation has one durable writer across handles, with no timed takeover', async t => {
