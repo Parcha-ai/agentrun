@@ -253,6 +253,16 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   assert.deepEqual(waits, [700]);
 });
 
+test("a clock tick during a slot check does not delay a read when there is room", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now++);
+  const pace = monidPace({ windowMs: 60_000, limit: 55 });
+  const waits = [];
+  const sleep = async (ms) => void waits.push(ms);
+  for (let read = 0; read < 50; read++) assert.equal(await pace.slot(1_045_000, sleep), true);
+  assert.deepEqual(waits, []);
+});
+
 test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async () => {
   for (const headers of [{ status: 429, headers: { "retry-after": "30" } }, { status: 200, headers: { "ratelimit-remaining": "0", "ratelimit-reset": "30" } }]) {
     const shared = monidReads();

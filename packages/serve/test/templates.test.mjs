@@ -1194,6 +1194,21 @@ test("a package names its fal models in tool_policy.fal: apply writes them as fa
   assert.deepEqual(compiled(before, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition.tool_settings.fal, { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] });
 });
 
+test("a package holds its fal tool to its own models with tool_policy.fal.only_listed: apply writes it beside the models", async (t) => {
+  const p = readPackage(falPackage(join(await scratch(t), "fal-images"), { policy: '{ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }' }));
+  assert.deepEqual(p.toolPolicy, { fal: { models: ["fal-ai/flux/schnell"], only_listed: true } });
+  assert.deepEqual(compiled(p, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition.tool_settings.fal, { models: ["fal-ai/flux/schnell"], only_listed: true });
+  const refused = async (policy) => {
+    try {
+      readPackage(falPackage(join(await scratch(t), "fal-images"), { policy }));
+    } catch (error) {
+      return error.problems.join("\n");
+    }
+    return "";
+  };
+  assert.match(await refused('{ fal: { models: ["fal-ai/flux/schnell"], only_listed: false } }'), /tool_policy\.fal\.only_listed is true/);
+});
+
 test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a listing that is not one, or another key", async (t) => {
   const problems = async (options) => {
     try {
