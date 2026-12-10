@@ -42,6 +42,33 @@ test("the translated route names the model's window: gpt-6.1 and gpt-6.2 under t
   }
 });
 
+// A model whose price rises past an input size (pi-ai's `cost.tiers`) is never given a window past it, on any route pi
+// takes: every input past the tier is billed at the higher rate, so a conversation that grows to the 200k stand-in pays
+// it for every request between. The gateway's rule for gpt-6.1 and gpt-6.2 (their 272k tier), applied everywhere: pi
+// compacts at the tier instead. Nothing goes up. A route billed to a plan carries no price, and takes no tier.
+test("a model priced higher past an input size gets its window under that size on every route: Haiku 5.5 at 100k, qwen3-coder-flash at 32k", async () => {
+  const gateway = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL_API_KEY: KEY };
+  for (const [label, model, env, window] of [
+    ["OpenRouter Haiku 5.5", "openrouter/anthropic/claude-haiku-5.5", ENV, 100_000],
+    ["OpenRouter qwen3-coder-flash", "openrouter/qwen/qwen3-coder-flash", ENV, 32_000],
+    ["OpenRouter Seed 2.0 Lite", "openrouter/bytedance-seed/seed-2.0-lite", ENV, 128_000],
+    ["Anthropic's own Haiku 5.5", "anthropic/claude-haiku-5-5", { ANTHROPIC_API_KEY: KEY }, 100_000],
+    ["the gateway's Haiku 5.5", undefined, { ...gateway, AGENT_MODEL: "anthropic/claude-haiku-5.5" }, 100_000],
+  ]) {
+    const route = await routeOf(model, env, "default", PI_WIRES);
+    assert.equal(route.like?.contextWindow, window, `${label}: the window pi's session reads`);
+    assert.equal(route.contextWindow, window, `${label}: the window each tool result is held to its share of`);
+  }
+});
+
+test("a model with no price tier under its window keeps the window it had: Anthropic's own Opus 5.5 names none, so pi takes its 200k stand-in", async () => {
+  const route = await routeOf("anthropic/claude-opus-5-5", { ANTHROPIC_API_KEY: KEY }, "default", PI_WIRES);
+  assert.equal(route.like?.contextWindow, undefined);
+  assert.equal(route.contextWindow, 1_000_000);
+  const sol = await routeOf("openrouter/openai/gpt-6.1-sol", ENV, "default", PI_WIRES);
+  assert.equal(sol.like?.contextWindow, 272_000, "gpt-6.1-sol stays at its 272k tier");
+});
+
 test("a model that does not reason keeps what it takes as input beside its window: a text-only model is still sent the image placeholder", async () => {
   const route = await routeOf("openrouter/meta-llama/llama-3.3-70b-instruct", ENV, "default", PI_WIRES);
   assert.equal(route.like?.reasoning, undefined, "it does not reason: no thinking is asked of it");
@@ -76,4 +103,11 @@ test("pi on OpenRouter's DeepSeek V3.2 never sends an input its own 163,840-toke
   assert.equal(posts.length, 0, `sent ${posts.length}`);
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.match(entries, /Not sent: the input fills deepseek\/deepseek-v3\.2's context window of 163,840 tokens/);
+});
+
+test("pi on OpenRouter's Haiku 5.5 never sends an input past its 100k price tier: it fails in the window's words, unsent", { timeout: 90_000 }, async (t) => {
+  const { row, posts, entries } = await runOn(t, "openrouter/anthropic/claude-haiku-5.5", tokens(110_000));
+  assert.equal(posts.length, 0, `sent ${posts.length}`);
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.match(entries, /Not sent: the input fills anthropic\/claude-haiku-5\.5's context window of 100,000 tokens/);
 });
