@@ -38,4 +38,5 @@ test("every tool capabilities lists as available on a harness saves on that harn
   }
   assert.ok(checked.includes("codex:codemode"), `codemode on codex is checked: ${checked.join(" ")}`);
   assert.ok(checked.includes("codex:read"), `read on codex is checked: ${checked.join(" ")}`);
+  assert.ok(checked.includes("pi:pdf_pages"), `a call_only tool (pdf_pages on pi) is checked: ${checked.join(" ")}`);
 });

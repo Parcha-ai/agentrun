@@ -277,7 +277,7 @@ const whileRunning = (server, check) => async () => {
 const mouseOf = (page) => page.calls.filter((call) => call.method === "Input.dispatchMouseEvent").map((call) => call.params.type);
 const CLICK = ["mouseMoved", "mousePressed", "mouseReleased"];
 
-test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent, pdf_pages and llm are still pi's, refused in words on each", { timeout: 30_000 }, async () => {
+test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent is still pi's and pdf_pages and llm are call-only, each refused in words on each", { timeout: 30_000 }, async () => {
   const { harnessTable } = await import("../dist/harness-table.js");
   const { adapterBinds } = await import("../dist/tool-list.js");
   const adapters = Object.entries(harnessTable({})).filter(([, entry]) => entry.facts).map(([id]) => id);
