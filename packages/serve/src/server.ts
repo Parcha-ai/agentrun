@@ -1,7 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
-import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues } from "./attach-clis.js";
+import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -2923,8 +2923,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // no box relay here — a runner (its own process, sharing only this store) claims and runs every run. The leaves a start
   // needs that live in this request layer are gathered once as StartDeps; the run's model is resolved once, now (the runner
   // reads launch.model alone).
-  const launchModelOf = (revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
-  const modelOf = (_entry: AgentEntry, revision: Revision) => launchModelOf(revision);
+  // A pane's is resolved on its CLI's revision (attach-clis.ts paneModelRevision: a Codex pane takes Codex's own default).
+  const launchModelOf = (revision: Revision, pane?: string) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, paneModelRevision(revision, pane));
+  const modelOf = (_entry: AgentEntry, revision: Revision, pane?: string) => launchModelOf(revision, pane);
   // Why no runner here can take a run, while every runner there refused to claim (runner/presence.ts): read from the
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
@@ -3057,11 +3058,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, offKeyProviders(env))) : capUsd;
       // On a run with rates, its budget and the request's price are both the host's dollars.
       // A pane's driver runs its launch's model (runner/pane-drivers.ts), resolved as the launch resolves it (modelOf): a pi
-      // agent's in an agy pane is its own harness's default, not agy's. One that cannot be resolved is refused by the
-      // run's other checks, in their words.
+      // agent's in an agy pane is its own harness's default, not agy's (a Codex pane's is Codex's: paneModelRevision). One
+      // that cannot be resolved is refused by the run's other checks, in their words.
       let launched: Awaited<ReturnType<typeof launchModelOf>>;
       try {
-        launched = pane === undefined ? undefined : await launchModelOf(revision);
+        launched = pane === undefined ? undefined : await launchModelOf(revision, pane);
       } catch {
         return undefined;
       }
@@ -4464,7 +4465,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const owed = options.runKeys ? keysOwed(revision, env, carried) : [];
     if (owed.length) throw keysOwedRefusal(owed);
     // Claude Code's login on this machine is a runner place's alone: a sandbox run is checked for a key, as it runs.
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
+    // A Codex pane's model is Codex's own default where its agent's revision names none (attach-clis.ts
+    // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
+    const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
+    const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
