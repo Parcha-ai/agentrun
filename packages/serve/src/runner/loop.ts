@@ -17,7 +17,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { KINDS } from "./journal-kinds.js";
+import { KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
 import type { Staged } from "../store/store.js";
@@ -318,13 +318,17 @@ export function lastAnswerText(entries: readonly EntryRecord[]): string {
  *  (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model message with text at all. A CLI's record is read
  *  by the whole turn, never by the order of its entries: a call the harness ran inside a model request (a provider's own
  *  search) can be written after the text that followed it. A turn that ended any other way (an error, a stop, a cut at
- *  the output limit) is not one: its own end says what happened. */
+ *  the output limit, which a CLI turn's end keeps even when the turn said nothing) is not one: its own end says what
+ *  happened. */
 export function saidNothing(entries: readonly EntryRecord[], cli: boolean): boolean {
   if (cli) {
     const opened = entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
     // A turn whose end is not on the record never ran to its end here (a message written and never sent, which the next
     // claim sends): it said nothing yet, and is not one that ended with nothing.
-    if (opened >= 0 && !entries.slice(opened + 1).some((entry) => entry.kind === KINDS.turnEnd)) return false;
+    const ended = entries.slice(opened + 1).find((entry) => entry.kind === KINDS.turnEnd);
+    if (opened >= 0 && ended === undefined) return false;
+    // A turn its model's output limit cut (its end keeps the cut) did not end of the model's own accord.
+    if ((ended?.data as TurnRecordData | undefined)?.cut === "length") return false;
     return !entries.slice(opened + 1).some((entry) => {
       if (entry.kind !== KINDS.message) return false;
       const said = entry.data as { role?: unknown; text?: unknown; stopReason?: unknown } | undefined;

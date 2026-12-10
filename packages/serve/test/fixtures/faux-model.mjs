@@ -353,7 +353,7 @@ function replyTo(context, faux) {
   // its last fenced json block. "Write a note, then ...": a write first, its result in the turn before the empty answer.
   const silentFirst = /^(Write a note, then a|A)nswer with nothing, then (?:go on when told\.|with this json: (.+))$/.exec(first);
   if (silentFirst) {
-    if (silentFirst[1] && results === 0) return faux.message(faux.toolCall("write", { path: "note.md", content: "noted" }), { stopReason: "toolUse" });
+    if (silentFirst[1] === "Write a note, then a" && results === 0) return faux.message(faux.toolCall("write", { path: "note.md", content: "noted" }), { stopReason: "toolUse" });
     if (users.length === 1) return faux.message([faux.thinking("Thinking it over."), faux.text("")]);
     return faux.message(silentFirst[2] === undefined ? `Went on: ${last}` : `Here is the answer.\n\n\`\`\`json\n${silentFirst[2]}\n\`\`\``);
   }

@@ -953,6 +953,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   /** A message boundary (text_end, a call) came in the end-of-run turn: its next text starts the answer anew. A partial
    *  stream the CLI asked again for whole is never read with the whole answer after it. */
   let answerCut = false;
+  /** Whether the turn in flight was cut at its model's output limit (its turn_end's stop reason "length"): kept on the
+   *  turn's end (TurnRecordData.cut), where a turn that said nothing has no model message to carry it. */
+  let turnCut = false;
   // One write at a time, in the order they were asked for, a failed one never stopping the next.
   let chain: Promise<void> = Promise.resolve();
   const inTurn = (work: () => Promise<void>): Promise<void> => (chain = chain.then(work, work));
@@ -987,7 +990,10 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
         if (answer !== undefined) answerCut = true;
         void flushText().catch(() => undefined);
       }
-      else if (event.type === "turn_end") void flushText(event).catch(() => undefined);
+      else if (event.type === "turn_end") {
+        turnCut = event.stopReason === "length";
+        void flushText(event).catch(() => undefined);
+      }
       else if (event.type === "notice") {
         // The adapter's own words (the ACP mirror past its budget): a phase row after what the model said before it.
         void flushText().catch(() => undefined);
@@ -1049,10 +1055,12 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
       // Taken now, as the turn ends: a request admitted after this is the next turn's.
       const stop = stopped;
       stopped = undefined;
+      const cut = turnCut;
+      turnCut = false;
       return inTurn(async () => {
         if (turnsOpen === 0) return;
         const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why } as unknown as JsonValue }), context);
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length" } : {}) } as unknown as JsonValue }), context);
         turnsOpen -= 1;
       });
     },
