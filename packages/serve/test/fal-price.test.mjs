@@ -136,7 +136,7 @@ test("a length the input names is never read on an endpoint fal bills by its med
   }
   // Billed by an output no input sets (a talking head not on the list, a lip-sync, a merge, an endpoint not known):
   // unknown, whatever length the input names.
-  for (const endpoint of ["fal-ai/infinitalk", "fal-ai/latentsync", "fal-ai/ffmpeg-api/merge-audio-video", "veed/fabric-1.0/fast", "fal-ai/bytedance/omnihuman", "fal-ai/some/new-video-model"]) {
+  for (const endpoint of ["fal-ai/infinitalk", "fal-ai/latentsync", "fal-ai/ffmpeg-api/merge-audio-video", "veed/fabric-1.0/fast", "fal-ai/kling-video/v1/pro/ai-avatar", "fal-ai/some/new-video-model"]) {
     for (const named of tiny) {
       const units = unitsBefore(endpoint, "seconds", { image_url: "https://v3.fal.media/files/i.png", video_url: v, audio_url: a, resolution: "480p", ...named });
       assert.equal(units.unknown, `fal bills ${endpoint} per second, and no input of this endpoint is known to set the length fal bills, so a length it names is not read`, `${endpoint} ${JSON.stringify(named)}`);
