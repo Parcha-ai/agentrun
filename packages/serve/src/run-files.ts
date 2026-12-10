@@ -68,14 +68,18 @@ function walkOrder<T>(before: (a: T, b: T) => boolean): { push: (item: T) => voi
 export const LIST_AHEAD = 8;
 /** How many folders' listings the walk holds, asked or answered, before it has reached them: past it, it asks for no
  *  more until it reads one, so a walk the cap stops has asked for few it never reads. */
-const HELD_AHEAD = 8 * LIST_AHEAD;
+const HELD_AHEAD = 2 * LIST_AHEAD;
+/** How many listings every walk in this process has asked ahead at once, together: past it, a walk asks for the folder
+ *  it is at alone, one at a time, so many lists at once make no more calls on a box than LIST_AHEAD lists would. */
+export const SHARED_AHEAD = 4 * LIST_AHEAD;
+let sharedAhead = 0;
 
 /** The files of `workspace`, walked from its root: each file's own size and time, a dot-name and all below it left
  *  out. It stops past `cap` files. `deep` when a folder more than WALK_DEPTH deep was there and not entered. A name at
  *  the root that `owned` says is the host's (an agent home's learning/) is named in `owned`, and nothing below it read.
  *  The answer is one folder at a time, in each listing's order; the listings are asked ahead of it, up to LIST_AHEAD at
- *  once, each folder once. A folder's listing that failed counts only when the walk reaches it: one past where the cap
- *  stopped it fails nothing. */
+ *  once, each folder once, and none is left running once it answers. A folder's listing that failed counts only when
+ *  the walk reaches it: one past where the cap stopped it fails nothing. */
 export async function listFiles(workspace: Workspace, cap: number, { owned: isOwned }: { owned?: (name: string) => boolean } = {}): Promise<{ files: FileView[]; deep: boolean; owned: string[] }> {
   const files: FileView[] = [];
   const owned: string[] = [];
@@ -96,43 +100,51 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
   });
   let running = 0;
   let done = false;
+  // Each listing asked, until all it set off has run: the list is answered only once none is left running.
+  const inFlight = new Set<Promise<void>>();
   let waiting: (Found & { started: () => void }) | undefined;
-  const ask = (dir: string, level: number, place: number[]): void => {
+  /** Asks for folder `dir`'s listing: `ahead` when the walk has not reached it, counted in SHARED_AHEAD. */
+  const ask = (dir: string, level: number, place: number[], ahead: boolean): void => {
     asked.add(dir);
     running += 1;
+    if (ahead) sharedAhead += 1;
     const listing = (async () => workspace.list(dir))();
     held.set(dir, listing);
-    // Its folders are found here, and its failure is the walk's alone, when it reads this listing.
-    void listing.then((entries) => {
+    // Its folders are found here. Its failure, and any here, is the walk's alone, when it reads this listing: nothing
+    // of this chain is left to reject.
+    const settled = listing.then((entries) => {
       if (done) return;
       entries.forEach((entry, i) => {
         const path = entered(dir, level, entry);
         if (path !== undefined) next.push({ dir: path, level: level + 1, place: [...place, i] });
       });
-    }, () => undefined).finally(() => {
+    }).catch(() => undefined).finally(() => {
       running -= 1;
+      if (ahead) sharedAhead -= 1;
+      inFlight.delete(settled);
       pump();
     });
+    inFlight.add(settled);
   };
   const pump = (): void => {
     while (!done && running < LIST_AHEAD) {
       if (waiting) {
         const { dir, level, place, started } = waiting;
         waiting = undefined;
-        ask(dir, level, place);
+        ask(dir, level, place, false);
         started();
         continue;
       }
-      if (held.size >= HELD_AHEAD) return;
+      if (held.size >= HELD_AHEAD || sharedAhead >= SHARED_AHEAD) return;
       const found = next.pop();
       if (!found) return;
-      if (!asked.has(found.dir)) ask(found.dir, found.level, found.place);
+      if (!asked.has(found.dir)) ask(found.dir, found.level, found.place, true);
     }
   };
   /** Folder `dir`'s listing, asked now if it was not: before any asked ahead, once one of LIST_AHEAD is free. */
   const listingOf = async (dir: string, level: number, place: number[]): Promise<Entry[]> => {
     if (!asked.has(dir)) {
-      if (running < LIST_AHEAD) ask(dir, level, place);
+      if (running < LIST_AHEAD) ask(dir, level, place, false);
       else await new Promise<void>((started) => { waiting = { dir, level, place, started }; });
     }
     const listing = held.get(dir)!;
@@ -168,6 +180,7 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
     await into("", 0, []);
   } finally {
     done = true;
+    while (inFlight.size > 0) await Promise.all(inFlight);
   }
   return { files, deep, owned };
 }

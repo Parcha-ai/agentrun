@@ -4,7 +4,7 @@
 // answer fails the list only when the walk reaches it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LIST_AHEAD, listFiles, WALK_DEPTH } from "../dist/run-files.js";
+import { LIST_AHEAD, listFiles, SHARED_AHEAD, WALK_DEPTH } from "../dist/run-files.js";
 import { WorkspaceError, isWorkspaceError } from "../dist/workspace/workspace.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -94,16 +94,35 @@ function wideTree(dirs, filesEach) {
   return tree;
 }
 
-test("200 folders at 50 ms a listing are listed in under 2 s, never more than LIST_AHEAD at once, the walk's answer to the file", async () => {
+/** A Workspace of `tree` whose listings are answered in rounds, every one asked so far at once, as a box answers round
+ *  trips: `walk(workspace)` runs, and the rounds it took and the most listings in one round are counted. */
+async function inRounds(tree, walk) {
+  const pending = [];
+  const seen = { rounds: 0, most: 0, calls: [] };
+  const answer = fakeWorkspace(tree);
+  const workspace = { list: (dir) => { seen.calls.push(dir); return new Promise((resolve, reject) => pending.push(() => answer.list(dir).then(resolve, reject))); } };
+  let done = false;
+  const walked = walk(workspace).finally(() => { done = true; });
+  while (!done) {
+    await new Promise((resolve) => setImmediate(resolve));
+    if (pending.length === 0) continue;
+    seen.rounds += 1;
+    seen.most = Math.max(seen.most, pending.length);
+    for (const answerOne of pending.splice(0)) answerOne();
+  }
+  return { walked: await walked, seen };
+}
+
+test("200 folders are listed in a few rounds, never more than LIST_AHEAD at once, each once, the walk's answer to the file", async () => {
   const tree = wideTree(200, 3);
-  const workspace = fakeWorkspace(tree, { delayMs: 50 });
-  const started = performance.now();
-  const listed = await listFiles(workspace, 2000);
-  const took = performance.now() - started;
-  assert.ok(took < 2000, `took ${Math.round(took)} ms over ${workspace.seen.calls.length} listings`);
-  assert.ok(workspace.seen.most <= LIST_AHEAD, `${workspace.seen.most} listings at once`);
-  assert.equal(new Set(workspace.seen.calls).size, workspace.seen.calls.length, "each folder is listed once");
-  assert.deepEqual(await outcome(async () => listed), await outcome(() => walkedOneAtATime(fakeWorkspace(tree), 2000)));
+  const before = await inRounds(tree, (workspace) => walkedOneAtATime(workspace, 2000));
+  const after = await inRounds(tree, (workspace) => listFiles(workspace, 2000));
+  assert.equal(before.seen.rounds, 201, "one folder a round, one after another");
+  // 201 folders, LIST_AHEAD a round, and the root and the first level before there are LIST_AHEAD to ask.
+  assert.ok(after.seen.rounds <= Math.ceil(201 / LIST_AHEAD) + 4, `${after.seen.rounds} rounds`);
+  assert.ok(after.seen.most <= LIST_AHEAD, `${after.seen.most} listings at once`);
+  assert.equal(new Set(after.seen.calls).size, after.seen.calls.length, "each folder is listed once");
+  assert.deepEqual(await outcome(async () => after.walked), await outcome(async () => before.walked));
 });
 
 /** A small seeded random number source, so a failing tree can be made again from its seed. */
@@ -175,4 +194,36 @@ test("a dot-name, a name the host owns and a folder past WALK_DEPTH are never li
     assert.ok(!dir.startsWith("learning"), `listed ${dir}`);
     assert.ok(dir === "" || dir.split("/").length <= WALK_DEPTH, `listed ${dir}`);
   }
+});
+
+test("an owned callback that throws fails the list, as the walk's own call did, and leaves no rejection unhandled", async () => {
+  const unhandled = [];
+  const seeUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", seeUnhandled);
+  try {
+    const tree = { a: { "1.txt": 1 }, b: { "2.txt": 2 } };
+    await assert.rejects(listFiles(fakeWorkspace(tree, { delayMs: 2 }), 2000, { owned: () => { throw new Error("owned threw"); } }), /owned threw/);
+    await sleep(50);
+  } finally {
+    process.off("unhandledRejection", seeUnhandled);
+  }
+  assert.deepEqual(unhandled.map(String), []);
+});
+
+test("no listing is still running once the list is answered, a capped one included", async () => {
+  const tree = wideTree(200, 3);
+  const workspace = fakeWorkspace(tree, { delayMs: 10 });
+  await listFiles(workspace, 5);
+  assert.equal(workspace.seen.inFlight, 0);
+});
+
+test("lists at once ask ahead within SHARED_AHEAD together: past it each lists only the folder it is at, and each answers the walk's answer", async () => {
+  const tree = wideTree(200, 3);
+  const workspace = fakeWorkspace(tree, { delayMs: 5 });
+  const lists = 12;
+  const answers = await Promise.all(Array.from({ length: lists }, () => outcome(() => listFiles(workspace, 2000))));
+  assert.ok(workspace.seen.most <= SHARED_AHEAD + lists, `${workspace.seen.most} listings at once`);
+  assert.ok(workspace.seen.most < lists * LIST_AHEAD, `${workspace.seen.most} listings at once: the shared bound held them`);
+  const want = await outcome(() => walkedOneAtATime(fakeWorkspace(tree), 2000));
+  for (const answer of answers) assert.deepEqual(answer, want);
 });
