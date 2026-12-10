@@ -3,6 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { randomUUID } from 'node:crypto';
 import { BLOB_PIECE_CHARS, BLOB_RECORD, blobStreamName, type DriveContext, Fatal, readBlobs, Restart, sha256Hex, writeBlob } from '../kernel/index.js';
+import { journalCheckpoint, type JournalCheckpoint } from '../kernel/drive.js';
 import {
   JOURNAL,
   type JournalBatch,
@@ -53,6 +54,7 @@ interface Queued {
   seq: number;
   id?: string;
   data: unknown;
+  checkpoint?: JournalCheckpoint;
 }
 
 const encoder = new TextEncoder();
@@ -141,7 +143,7 @@ export class NativeJournal {
    * not queued: a record with the same `id` is already in the log or queued
    * (dedupe), or the journal is poisoned.
    */
-  append(stream: string, data: unknown, options: { id?: string } = {}): boolean {
+  append(stream: string, data: unknown, options: { id?: string; checkpoint?: JournalCheckpoint } = {}): boolean {
     if (this.failure) return false;
     if (options.id !== undefined) {
       if (this.ids.has(options.id)) return false;
@@ -149,7 +151,7 @@ export class NativeJournal {
     }
     const seq = this.next.get(stream) ?? 0;
     this.next.set(stream, seq + 1);
-    this.queue.push({ stream, seq, data, ...(options.id !== undefined ? { id: options.id } : {}) });
+    this.queue.push({ stream, seq, data, ...(options.id !== undefined ? { id: options.id } : {}), ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}) });
     this.appended++;
     this.pump();
     return true;
@@ -183,10 +185,11 @@ export class NativeJournal {
       // Let a synchronous burst of appends ride in one batch.
       await Promise.resolve();
       while (this.queue.length > 0 && !this.failure) {
-        const batch = this.queue;
-        this.queue = [];
+        const checkpoint = this.queue[0]!.checkpoint;
+        const split = this.queue.findIndex((record) => record.checkpoint !== checkpoint);
+        const batch = this.queue.splice(0, split < 0 ? this.queue.length : split);
         try {
-          await this.write(batch);
+          await this.write(batch, checkpoint);
         } catch (err) {
           this.poison(err);
           return;
@@ -217,23 +220,26 @@ export class NativeJournal {
     this.onPoison(err);
   }
 
-  private async write(queued: Queued[]): Promise<void> {
+  private async write(queued: Queued[], checkpoint?: JournalCheckpoint): Promise<void> {
+    const guarded = checkpoint && journalCheckpoint(this.ctx, checkpoint);
     const streams: JournalBatch['streams'] = {};
     for (const q of queued) {
       const part = (streams[q.stream] ??= { from: q.seq, entries: [] });
-      part.entries.push(await this.store(q));
+      part.entries.push(await this.store(q, guarded));
     }
     const n = this.n;
     const batch: JournalBatch = { v: 1, n, streams };
     const writer = this.writer;
-    const out = await this.ctx.effect(journalKey(n), { name: JOURNAL, replay: 'safe', input: batch }, async () => ({ n, records: queued.length, writer }));
+    const out = guarded
+      ? await guarded.batch(batch, queued.length, writer)
+      : await this.ctx.effect(journalKey(n), { name: JOURNAL, replay: 'safe', input: batch }, async () => ({ n, records: queued.length, writer }));
     if ((out as { writer?: unknown } | undefined)?.writer !== writer) throw new Restart(`agentrun-kernel: journal batch ${n} was written by another drive`);
     this.n = n + 1;
   }
 
   /** A record as the batch stores it, cut first (`cut`): inline, or offloaded to the blob stream (written before the
    *  batch) under the hash of its cut text. */
-  private async store(q: Queued): Promise<StoredEntry> {
+  private async store(q: Queued, guarded?: ReturnType<typeof journalCheckpoint>): Promise<StoredEntry> {
     const id = q.id !== undefined ? { id: q.id } : {};
     const data = this.cut ? this.cut(q.data) : q.data;
     // The transcript is what UIs read from the fold: it always stays inline.
@@ -244,7 +250,8 @@ export class NativeJournal {
     if (bytes <= this.inlineMax) return { ...id, data };
     const hash = await sha256Hex(text);
     if (!this.blobs.has(hash)) {
-      await writeBlob(this.ctx.world, this.ctx.runId, text, { hash, pieceChars: this.pieceChars });
+      if (guarded) await guarded.blob(text, hash, this.pieceChars);
+      else await writeBlob(this.ctx.world, this.ctx.runId, text, { hash, pieceChars: this.pieceChars });
       this.blobs.add(hash);
     }
     return { ...id, blob: hash, bytes };

@@ -11,7 +11,8 @@
 import { Buffer } from "node:buffer";
 import { SessionFenced } from "../errors.js";
 import type { SessionRecord, SessionWriter } from "../types.js";
-import { BLOB_RECORD } from "./blobs.js";
+import { JOURNAL, journalKey, type JournalBatch } from "../process/records.js";
+import { BLOB_RECORD, writeBlob } from "./blobs.js";
 import { EffectFailure, EffectInterrupted, Fatal, Restart } from "./errors.js";
 import type { DriveContext, EffectIO, EffectOptions, EffectRecord, HostToolIO, SessionState, Submission } from "./types.js";
 
@@ -143,6 +144,20 @@ export interface Drive extends DriveContext {
   submit(submission: Omit<Submission, "receivedAt"> & { receivedAt?: Date }): Promise<void>;
 }
 
+export type JournalCheckpoint = { readonly signal: AbortSignal; readonly deadline: number };
+type CheckpointWriter = {
+  blob(text: string, hash: string, pieceChars: number): Promise<string>;
+  batch(input: JournalBatch, records: number, writer: string): Promise<{ writer: string }>;
+};
+const checkpointWriters = new WeakMap<DriveContext, (window: JournalCheckpoint) => CheckpointWriter>();
+
+/** A native journal may checkpoint during local close while the same writer owns the session. */
+export function journalCheckpoint(ctx: DriveContext, window: JournalCheckpoint): CheckpointWriter {
+  const writer = checkpointWriters.get(ctx);
+  if (!writer) throw new Fatal("agentrun-kernel: this drive cannot checkpoint its journal");
+  return writer(window);
+}
+
 /** The most records, and the most bytes of their JSON, that the appends queued behind one commit put in the next: a burst
  *  of large outputs stays within what one store transaction takes. An append larger than either goes as a commit of its
  *  own, as every append did before appends were grouped. */
@@ -217,7 +232,7 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   // once or twice share a commit (SHARED_KINDS), and an append of any other record goes as a commit of its own. A fence
   // refuses every append in the commit, and a drive halted or aborted writes nothing again.
   const controller = new AbortController();
-  type Part = { readonly records: SessionRecord[]; bytes?: number; readonly resolve: () => void; readonly reject: (error: unknown) => void };
+  type Part = { readonly records: SessionRecord[]; readonly checkpoint?: JournalCheckpoint; bytes?: number; readonly resolve: () => void; readonly reject: (error: unknown) => void };
   type Group = { readonly parts: Part[]; readonly shared: boolean };
   let queue: Promise<unknown> = Promise.resolve();
   let open: Group | undefined;
@@ -225,6 +240,12 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   type Written = { readonly ok: true } | { readonly ok: false; readonly error: unknown };
   const write = async (parts: readonly Part[]): Promise<Written> => {
     try {
+      const checkpoint = parts[0]?.checkpoint;
+      if (checkpoint) {
+        options.signal.throwIfAborted();
+        checkpoint.signal.throwIfAborted();
+        if (Date.now() >= checkpoint.deadline) throw new Error("agentrun-kernel: journal checkpoint expired");
+      }
       await appendNow(parts.flatMap((part) => part.records));
       return { ok: true };
     } catch (error) {
@@ -265,15 +286,15 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
     }
   };
   const joins = (group: Group, part: Part): boolean => {
-    if (!group.shared || !shareable(part.records)) return false;
+    if (!group.shared || part.checkpoint || !shareable(part.records)) return false;
     if (group.parts.reduce((n, p) => n + p.records.length, 0) + part.records.length > GROUP_RECORDS) return false;
     return group.parts.reduce((n, p) => n + bytesOf(p), 0) + bytesOf(part) <= GROUP_BYTES;
   };
-  const append = (written: SessionRecord[]): Promise<void> =>
+  const append = (written: SessionRecord[], checkpoint?: JournalCheckpoint): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      const part: Part = { records: [...written], resolve, reject };
+      const part: Part = { records: [...written], resolve, reject, ...(checkpoint ? { checkpoint } : {}) };
       if (open && joins(open, part)) return void open.parts.push(part);
-      const group: Group = (open = { parts: [part], shared: shareable(part.records) });
+      const group: Group = (open = { parts: [part], shared: !checkpoint && shareable(part.records) });
       queue = queue.then(() => commit(group)).catch((error: unknown) => {
         // commit settles every part itself; this is only for a throw it did not expect, so no caller waits forever and
         // the queue still serves the appends after it.
@@ -330,47 +351,58 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
       await append([{ kind: KERNEL_RECORDS.submission, data: { ...rest, receivedAt: (receivedAt ?? new Date()).toISOString() } as never }]);
       for (const listener of [...hints]) listener({ eventType: "hook_received" });
     },
-    async effect<T>(k: string, effectOptions: EffectOptions, fn: (io: EffectIO) => Promise<T>): Promise<T> {
-      const known = state.effects.get(k);
-      if (known?.status === "completed") return known.output as T;
-      if (known?.status === "failed") throw new EffectFailure(known.error ?? { message: "failed" });
-      if (known?.status === "running" || inflight.has(k)) throw new Fatal(`agentrun-kernel: effect ${k} is already running in this drive`);
-      // A writer with no sync cannot make the start of an effect that may not run twice durable: refused before its
-      // start is written, so no intent is left without an outcome.
-      if (effectOptions.replay !== "safe" && typeof writer.sync !== "function") throw new Fatal(`agentrun-kernel: effect ${k} may not run twice, and the session's writer has no sync to make its start durable`);
-      if (signal.aborted) throw signal.reason;
-      const placing = effectOptions.placed ?? [];
-      // A withdraw already in the log beat this placement: refuse before writing anything, so no intent is left for
-      // recovery to report. One appended but not folded yet is caught after the intent, below.
-      if (placing.some((id) => state.withdrawn.has(id))) throw new Restart(`agentrun-kernel: effect ${k} would place a withdrawn submission; the drive must be rebuilt`);
-      inflight.add(k);
-      try {
-        const attempt = known ? known.attempt + 1 : 0;
-        const stepId = `${k}#${attempt}`;
-        await append([{ kind: KERNEL_RECORDS.start, data: { key: k, stepId, name: effectOptions.name, replay: effectOptions.replay, input: effectOptions.input as never, placed: placing, attempt, startedAt: new Date().toISOString() } }]);
-        // A withdraw appended while this intent was being written beat the placement: what the caller would send next
-        // is not what the log placed, so it must rebuild instead of running.
-        if (placing.length && state.effects.get(k)?.placed.length !== placing.length) throw new Restart(`agentrun-kernel: effect ${k} placed a withdrawn submission; the drive must be rebuilt`);
-        // An effect that may not run twice runs only once its start is durable: after a lost box the next drive finds
-        // the start with no end and reports it interrupted, rather than finding nothing and running it again.
-        if (effectOptions.replay !== "safe") await writer.sync();
-        const partial: unknown[] = [];
-        let output: T;
-        try {
-          output = await fn({ signal, stepId, progress: (chunk) => { partial.push(chunk); } });
-        } catch (error) {
-          // The drive is stopping, or must be rebuilt: no outcome is written; the next drive resolves the intent.
-          if (signal.aborted || error instanceof Restart || error instanceof Fatal) throw error;
-          const failed = { message: String((error as Error)?.message ?? error), ...(error instanceof EffectInterrupted ? { interrupted: true } : {}), ...(partial.length ? { partial } : {}) };
-          await append([{ kind: KERNEL_RECORDS.end, data: { stepId, status: "failed", error: failed as never } }]);
-          throw new EffectFailure(failed);
-        }
-        await append([{ kind: KERNEL_RECORDS.end, data: { stepId, status: "completed", output: (output === undefined ? null : output) as never } }]);
-        return output;
-      } finally {
-        inflight.delete(k);
-      }
-    },
+    effect: (k, effectOptions, fn) => runEffect(k, effectOptions, fn),
   };
+  checkpointWriters.set(drive, (window) => {
+    const world = { store: { ...drive.world.store, append: (rows: readonly SessionRecord[]) => append([...rows], window) } };
+    return {
+      blob: (text, hash, pieceChars) => writeBlob(world, key, text, { hash, pieceChars }),
+      batch: (input, records, writer) => runEffect(journalKey(input.n), { name: JOURNAL, replay: "safe", input },
+        async () => ({ n: input.n, records, writer }), window),
+    };
+  });
   return drive;
+
+  async function runEffect<T>(k: string, effectOptions: EffectOptions, fn: (io: EffectIO) => Promise<T>, checkpoint?: JournalCheckpoint): Promise<T> {
+    const effectSignal = checkpoint ? AbortSignal.any([options.signal, checkpoint.signal]) : signal;
+    const known = state.effects.get(k);
+    if (known?.status === "completed") return known.output as T;
+    if (known?.status === "failed") throw new EffectFailure(known.error ?? { message: "failed" });
+    if (known?.status === "running" || inflight.has(k)) throw new Fatal(`agentrun-kernel: effect ${k} is already running in this drive`);
+    // A writer with no sync cannot make the start of an effect that may not run twice durable: refused before its
+    // start is written, so no intent is left without an outcome.
+    if (effectOptions.replay !== "safe" && typeof writer.sync !== "function") throw new Fatal(`agentrun-kernel: effect ${k} may not run twice, and the session's writer has no sync to make its start durable`);
+    effectSignal.throwIfAborted();
+    const placing = effectOptions.placed ?? [];
+    // A withdraw already in the log beat this placement: refuse before writing anything, so no intent is left for
+    // recovery to report. One appended but not folded yet is caught after the intent, below.
+    if (placing.some((id) => state.withdrawn.has(id))) throw new Restart(`agentrun-kernel: effect ${k} would place a withdrawn submission; the drive must be rebuilt`);
+    inflight.add(k);
+    try {
+      const attempt = known ? known.attempt + 1 : 0;
+      const stepId = `${k}#${attempt}`;
+      await append([{ kind: KERNEL_RECORDS.start, data: { key: k, stepId, name: effectOptions.name, replay: effectOptions.replay, input: effectOptions.input as never, placed: placing, attempt, startedAt: new Date().toISOString() } }], checkpoint);
+      // A withdraw appended while this intent was being written beat the placement: what the caller would send next
+      // is not what the log placed, so it must rebuild instead of running.
+      if (placing.length && state.effects.get(k)?.placed.length !== placing.length) throw new Restart(`agentrun-kernel: effect ${k} placed a withdrawn submission; the drive must be rebuilt`);
+      // An effect that may not run twice runs only once its start is durable: after a lost box the next drive finds
+      // the start with no end and reports it interrupted, rather than finding nothing and running it again.
+      if (effectOptions.replay !== "safe") await writer.sync();
+      const partial: unknown[] = [];
+      let output: T;
+      try {
+        output = await fn({ signal: effectSignal, stepId, progress: (chunk) => { partial.push(chunk); } });
+      } catch (error) {
+        // The drive is stopping, or must be rebuilt: no outcome is written; the next drive resolves the intent.
+        if (effectSignal.aborted || error instanceof Restart || error instanceof Fatal) throw error;
+        const failed = { message: String((error as Error)?.message ?? error), ...(error instanceof EffectInterrupted ? { interrupted: true } : {}), ...(partial.length ? { partial } : {}) };
+        await append([{ kind: KERNEL_RECORDS.end, data: { stepId, status: "failed", error: failed as never } }], checkpoint);
+        throw new EffectFailure(failed);
+      }
+      await append([{ kind: KERNEL_RECORDS.end, data: { stepId, status: "completed", output: (output === undefined ? null : output) as never } }], checkpoint);
+      return output;
+    } finally {
+      inflight.delete(k);
+    }
+  }
 }
