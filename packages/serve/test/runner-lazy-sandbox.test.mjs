@@ -15,7 +15,6 @@ import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs"
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
-import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -295,18 +294,17 @@ test("a run its provider's refusal ended serves the provider's words", { timeout
   assert.match(run.view.error?.message ?? "", /this model takes no tools/, JSON.stringify([run.row.summary, run.view.error]));
 });
 
-// A run its computer's start ended is stopped for good in the start's words (paid-calls.ts stopRun), and its model's next
-// request is refused in them. pi asks a request again when its error reads as a provider's passing failure (pi-ai
-// isRetryableAssistantError: a bare 503, "timed out", "connection" words), and Archil's words for a 503 hold one: the
-// proxy's refusal ends in CAP_FINAL, which pi reads as final, so the run ends at once instead of waiting on pi's tries.
-test("a first bash whose run's folder its disk answers 503 for ends the run, failed, at once: pi does not ask its refused request again", { timeout: 120_000 }, async (t) => {
+// A run its computer's start ended is stopped for good in the start's words (paid-calls.ts stopRun). pi asks a refused
+// request again when its error reads as a provider's passing failure (pi-ai isRetryableAssistantError: a bare 503, "timed
+// out", "connection" words), and Archil's words for a 503 hold one. Once the run is stopped for good its retry policy is
+// off, so the run ends at once whatever the stop's words, instead of waiting on pi's tries.
+test("a first bash whose run's folder its disk answers 503 for ends the run, failed, at once: pi asks nothing again once the run is stopped for good", { timeout: 120_000 }, async (t) => {
   const started = Date.now();
   const run = await syncedRun(t, { failing: 0, onCreate: (disk) => { disk.getRangeStream = async function* () { throw new FakeDiskError(503, "ServiceUnavailable", "Service Unavailable"); }; } });
   const ms = Date.now() - started;
   assert.equal(run.row.state, "failed", said(run.rows));
   assert.match(run.row.summary, /^Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: .*\(HTTP 503\)/, run.row.summary);
   assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: run.row.summary }), true, "the stop's own words read as retryable: the case this guards");
-  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: `refused before it was sent: ${run.row.summary}${CAP_FINAL}` }), false, "the proxy's refusal in them is final");
   assert.deepEqual(run.events, ["create c1", "release c1"], "one create, let go, no command");
   assert.ok(ms < 30_000, `no retry backoff: ${ms} ms`);
 });
