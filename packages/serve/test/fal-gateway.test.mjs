@@ -86,11 +86,14 @@ function work() {
 }
 /** A job's deps: `models` given as {id: USD} is the agent's ids and the operator's prices of them (AGENT_FAL_PRICES), as a
  *  gateway server's config sets them; a list is the agent's ids alone. */
+/** fal's OpenAPI as these tests read it: no default image size, so a job naming none is refused, and nothing is fetched
+ *  (fal-default-image-size.test.mjs covers the default). */
+const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
 const deps = (over = {}) => {
   const models = over.models ?? MODELS;
   const ids = Array.isArray(models) ? models : Object.keys(models);
   const prices = over.prices ?? (Array.isArray(models) ? undefined : { prices: new Map(Object.entries(models)) });
-  return { base: BASE, key: () => KEY, wait: async () => {}, ...over, models: ids, prices };
+  return { base: BASE, key: () => KEY, wait: async () => {}, lengths: NO_DEFAULT, ...over, models: ids, prices };
 };
 const run = (book, args, given) => bookedIn({ call: "call-1", paid: book.paid }, () => falJob(args, given));
 
@@ -575,7 +578,9 @@ test("gateway: a model the operator prices no job of (none set, or a list withou
     const { answer, book, gw } = await boundJob([MODEL], prices);
     assert.equal(answer.ok, false, JSON.stringify(answer));
     assert.match(answer.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: .* Nothing was sent\.$/);
-    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && call.url.startsWith(`${BASE}/fal-pricing?`)), JSON.stringify(gw.calls));
+    // Price reads through the gateway, and (the job names no image_size) one read of the model's OpenAPI for its default
+    // size, which this fetch answers 404: nothing else, nothing submitted.
+    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && (call.url.startsWith(`${BASE}/fal-pricing?`) || call.url.startsWith("https://fal.ai/api/openapi/"))), JSON.stringify(gw.calls));
     assert.equal(book.admits.length, 0, "nothing booked");
   }
 });

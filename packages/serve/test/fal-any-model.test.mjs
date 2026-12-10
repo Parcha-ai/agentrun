@@ -49,7 +49,9 @@ function ledger() {
 const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-any-")));
 function job(base, gw, { models = [], find, route, input = SIZED } = {}) {
   const book = ledger();
-  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models, ...(find ? { find } : {}), ...(route ? { route } : {}) };
+  // fal's OpenAPI read offline with no default size, so an unsized job is refused rather than quoted again over the network.
+  const lengths = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }) };
+  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models, lengths, ...(find ? { find } : {}), ...(route ? { route } : {}) };
   return { book, answer: bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input }, deps)) };
 }
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
