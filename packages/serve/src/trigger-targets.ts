@@ -247,11 +247,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
+    // The run as the write turn last read it: what the catch below decides on, since the door it took was read off it.
+    let seen = run;
     try {
       // Its text is cut of what the run holds, read in the turn that writes it, as a trigger's message is.
       const sent = await deps.runWrite(run.agentId, run.id, async () => {
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
+        seen = now;
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         answers: "question",
         origin: from,
@@ -268,10 +271,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
-      // It ended between its read and its door: read again, a run that completed opens again with the message; a steer
-      // alone is refused instead, nothing written.
-      if (error instanceof RunFinal && !run.terminal && steerOnly) throw modeNotExpected("follow_up");
-      if (error instanceof RunFinal && !run.terminal) {
+      // It ended between its write turn's read and its door: read again, a run that completed opens again with the
+      // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
+      // before it: a run read completed, opened again since, took the queue's door and may have ended once more.
+      if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
+      if (error instanceof RunFinal && !seen.terminal) {
         const again = await deps.momentOf(run.id);
         if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
       }
