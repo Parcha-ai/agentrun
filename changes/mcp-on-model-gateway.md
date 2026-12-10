@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+An MCP server can live on the model gateway: save it with `auth: {type: "gateway"}` and its path there as `url` (`/mcp/<server>`). The server keeps no credential and stores the path, resolving it against `AGENT_MODEL_BASE_URL` at each use, and reads show the path, never the gateway's address. Each run calls the server with its own model key (`model_key`), never the server's key; a run that holds none has its calls refused unsent, in words. Only that gateway's address takes the exception model requests take (loopback, no address check of its own): every other MCP server keeps the address rule, and a server with no gateway refuses such a save. fal's submission keys are scoped to the run for a `fal` server on the gateway, as on fal's own host. A gateway that lists each tool under a prefix of its own (LiteLLM's `<server>-`) takes `tool_prefix` on the save: its tools are recorded, granted, priced and metered by their own names, and each call sends the prefix before the name, the name the gateway listed.

@@ -20,8 +20,10 @@ import { refIn } from "./onepassword/resolve.js";
 /** The names AgentRun's own tools are called by, which no MCP server takes: claude-agent calls the kernel's host tools
  *  as `mcp__hands__<tool>` (tool-gate.ts settingsKeyOf reads it as AgentRun's). */
 const RESERVED_MCP_NAMES: readonly string[] = ["hands"];
-/** `per_run`: the server keeps no credential; each run's caller hands one with the run (mcp_auth), held for that run alone. */
-export const MCP_AUTH_TYPES = ["none", "bearer", "headers", "oauth", "github_app", "per_run"] as const;
+/** `per_run`: the server keeps no credential; each run's caller hands one with the run (mcp_auth), held for that run alone.
+ *  `gateway`: a server on this server's model gateway (AGENT_MODEL_BASE_URL), its url a path there, called with each run's
+ *  own model key and never another (isGatewayPath). */
+export const MCP_AUTH_TYPES = ["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"] as const;
 /** Where an owner updates a saved MCP server, as people read it. */
 const MCP_SETTINGS = "Settings → MCP servers";
 /** Why a saved credential can't be used for a run's calls, each with its own remedy and no other, as the model reads it
@@ -35,6 +37,10 @@ export const UNUSABLE = {
   silent: "the sign-in server didn't answer; try again",
   /** An access token past its expiry whose refresh the address check refused unsent (mcp-oauth.ts), followed by its words. */
   blocked: "its sign-in server's address is refused here",
+  /** A gateway server's run that holds no model key of its own for this server's gateway: the server's own key never calls it. */
+  gatewayNoKey: "this server is on the model gateway and is called with each run's own model key, and this run holds none for it: its caller sends one as model_key when it starts the run or sends it a message",
+  /** A gateway server on a run whose runner names no model gateway, or one at another address than it. */
+  gatewayNone: "this server is on the model gateway, and this runner has none (AGENT_MODEL_BASE_URL is not set)",
   /** A per_run server's run that was handed no credential for it (mcp_auth), or whose credential was erased at its end. */
   perRunMissing: "this server takes its credential from each run, and this run was handed none: its caller sends one as mcp_auth when it starts the run or sends it a message",
   /** A per-run Composio server's binding of a Composio user the owner connects here (composio-owners.ts), which the API
@@ -164,6 +170,8 @@ export function credentialInQuery(url: string | URL): string | undefined {
  *  provider may put a key in either: Zapier's /mcp/<key>/sse, or a token query no list names). The whole URL is used only to call
  *  the server. A body that sends this back unchanged for a saved server means its saved URL (savedOrGiven). */
 export function shownUrl(url: string): string {
+  // A gateway server's path, as saved: the gateway's own address is the operator's, never shown.
+  if (isGatewayPath(url)) return url;
   const parsed = URL.parse(url);
   if (!parsed) return "(not a URL)";
   return `${parsed.origin}/${parsed.pathname !== "/" || parsed.search ? "…" : ""}`;
@@ -176,6 +184,70 @@ export function savedOrGiven(given: unknown, saved: string | undefined): unknown
 
 /** What a URL with a credential in its query says, wherever it is refused. */
 export const credentialInQueryWords = (name: string) => `${name} in the URL's query looks like a credential; send it as a header instead (Headers).`;
+
+/** Whether `url`, a saved server's, is a gateway server's: a path on the model gateway (gatewayUrlOf), never an address of
+ *  its own. Every other saved url is absolute. */
+export const isGatewayPath = (url: string): boolean => url.startsWith("/") && !url.startsWith("//");
+
+/** The address a gateway server's `path` (isGatewayPath) is called at: on the gateway at `base` (run-model-key.ts
+ *  runGatewayBase: its origin, and the path it serves under), then the path. */
+export const gatewayAddress = (base: string, path: string): URL => new URL(`${base.replace(/\/+$/, "")}${path}`);
+
+/** The longest `tool_prefix` a gateway server's save takes. */
+export const MAX_TOOL_PREFIX = 64;
+
+/** A save body's `tool_prefix`: the prefix a gateway adds to each tool name it lists (LiteLLM's `<server>-`), so its
+ *  tools are recorded by their own names (unprefixed) and called by the names the gateway listed (prefixedName). Only a
+ *  gateway server takes one; null clears it; absent: the server keeps the one it has. */
+export function toolPrefixOf(value: unknown, type: unknown, issues: InputIssue[]): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (type !== "gateway") return void issues.push({ field: "tool_prefix", reason: "not_allowed", message: "tool_prefix is only for auth.type gateway: the prefix the gateway adds to each tool name it lists." });
+  if (value === null) return null;
+  if (typeof value !== "string" || value === "") return void issues.push({ field: "tool_prefix", reason: "wrong_type", message: "tool_prefix is text, or null for none." });
+  if (value.length > MAX_TOOL_PREFIX) return void issues.push({ field: "tool_prefix", reason: "too_long", message: `tool_prefix is at most ${MAX_TOOL_PREFIX} characters.` });
+  if (CONTROL.test(value)) return void issues.push({ field: "tool_prefix", reason: "invalid", message: "tool_prefix holds a control character." });
+  return value;
+}
+
+/** A gateway's listing with its `prefix` taken off each tool name that starts with it (and is longer), so the tools are
+ *  recorded, granted, priced and metered by their own names. A name without it is kept as listed. Where the gateway lists
+ *  a tool both ways, the one it prefixed is kept: each recorded name is called with the prefix (prefixedName). */
+export function unprefixed<T extends { tools: McpTool[] }>(listed: T, prefix: string | undefined): T {
+  if (!prefix) return listed;
+  const own = (name: string) => (name.length > prefix.length && name.startsWith(prefix) ? name.slice(prefix.length) : name);
+  const stripped = new Set(listed.tools.filter((tool) => own(tool.name) !== tool.name).map((tool) => own(tool.name)));
+  return { ...listed, tools: listed.tools.filter((tool) => own(tool.name) !== tool.name || !stripped.has(tool.name)).map((tool) => ({ ...tool, name: own(tool.name) })) };
+}
+
+/** The name a gateway server's recorded tool `name` is called by: its gateway's `prefix` (tool_prefix), then the name. */
+export const prefixedName = (name: string, prefix: string | undefined): string => (prefix ? `${prefix}${name}` : name);
+
+/** A gateway server's url as a body gives it (auth.type `gateway`): a path on this server's model gateway, `base`
+ *  (runGatewayBase), kept as that path and called at gatewayAddress, so a save outlives a move of the gateway and no read
+ *  shows the gateway's own address. An absolute URL on the gateway itself is taken too, and kept as its path there. A
+ *  server with no gateway takes none. Refused: a path that climbs (a `.` or `..` segment, as given or encoded), a
+ *  backslash, whitespace or a control character, a fragment, a credential in its query, another origin. */
+export function gatewayUrlOf(value: unknown, base: string | undefined, issues: InputIssue[]): { path: string; url: URL } | undefined {
+  if (typeof value !== "string" || value === "") return void issues.push({ field: "url", reason: value === undefined ? "missing" : "wrong_type", message: "url is the server's path on this server's model gateway, as text (/mcp/<server>)." });
+  if (base === undefined) return void issues.push({ field: "url", reason: "not_allowed", message: "auth.type gateway is a server on this server's model gateway, and this server has none (AGENT_MODEL_BASE_URL is not set)." });
+  if (value.length > MAX_URL) return void issues.push({ field: "url", reason: "too_long", message: `url is at most ${MAX_URL} characters.` });
+  if (/[\s\\#]/.test(value) || CONTROL.test(value)) return void issues.push({ field: "url", reason: "invalid", message: "url holds whitespace, a backslash, a fragment or a control character." });
+  const gateway = new URL(base);
+  let path = value;
+  if (!isGatewayPath(value)) {
+    const given = URL.parse(value);
+    const under = gateway.pathname.replace(/\/+$/, "");
+    if (!given || given.origin !== gateway.origin || given.username || given.password || !(given.pathname === under || given.pathname.startsWith(`${under}/`))) return void issues.push({ field: "url", reason: "not_allowed", message: "auth.type gateway takes the server's path on this server's model gateway (/mcp/<server>), never an address of its own." });
+    path = `${given.pathname.slice(under.length) || "/"}${given.search}`;
+  }
+  // The URL parser resolves dot segments, so they are looked for in the text as given, as a gateway base's are.
+  if (value.split("?")[0]!.split("/").some((segment) => /^(\.|%2e){1,2}$/i.test(segment))) return void issues.push({ field: "url", reason: "invalid", message: "url has a . or .. path segment." });
+  const url = gatewayAddress(base, path);
+  if (url.origin !== gateway.origin) return void issues.push({ field: "url", reason: "not_allowed", message: "url is a path on this server's model gateway." });
+  const inQuery = credentialInQuery(url);
+  if (inQuery) return void issues.push({ field: "url", reason: "invalid", message: credentialInQueryWords(inQuery) });
+  return { path, url };
+}
 
 export function urlOf(value: unknown, issues: InputIssue[]): URL | undefined {
   if (typeof value !== "string" || value === "") return void issues.push({ field: "url", reason: value === undefined ? "missing" : "wrong_type", message: "url is the MCP server's Streamable HTTP endpoint, as text." });
@@ -197,7 +269,7 @@ export function urlOf(value: unknown, issues: InputIssue[]): URL | undefined {
 /** The body's auth: its type and, when it sends one, its credential as the headers it becomes. */
 export function authOf(value: unknown, issues: InputIssue[]): Auth | undefined {
   if (value === undefined) return { type: "none" };
-  if (!isObject(value)) return void issues.push({ field: "auth", reason: "wrong_type", message: "auth is {type: none|bearer|headers|oauth|github_app|per_run, token?, headers?}." });
+  if (!isObject(value)) return void issues.push({ field: "auth", reason: "wrong_type", message: "auth is {type: none|bearer|headers|oauth|github_app|per_run|gateway, token?, headers?}." });
   const before = issues.length;
   issues.push(...unknownFields(value, ["type", "token", "headers"]).map((issue) => ({ ...issue, field: `auth.${issue.field}` })));
   const type = value.type;
@@ -209,6 +281,7 @@ export function authOf(value: unknown, issues: InputIssue[]): Auth | undefined {
   };
   let headers: HeaderMap | undefined;
   if (type === "github_app" && value.token !== undefined) issues.push({ field: "auth.token", reason: "not_allowed", message: "auth.type github_app takes no token: the connected GitHub App's installation token is minted for each run." });
+  if (type === "gateway" && value.token !== undefined) issues.push({ field: "auth.token", reason: "not_allowed", message: "auth.type gateway takes no token: each run calls it with its own model key. Its headers, when sent, only list the server's tools now, never kept." });
   if (type === "per_run" && value.token !== undefined) issues.push({ field: "auth.token", reason: "not_allowed", message: "auth.type per_run takes headers to list the server's tools with, never kept: a run's own credential is its mcp_auth." });
   if ((type === "none" || type === "oauth") && (value.token !== undefined || value.headers !== undefined)) issues.push({ field: "auth", reason: "not_allowed", message: type === "none" ? "auth.type none sends no credential." : "auth.type oauth takes its credential from a sign-in, never from a body." });
   if (type === "bearer") {
@@ -218,7 +291,7 @@ export function authOf(value: unknown, issues: InputIssue[]): Auth | undefined {
       headers = { authorization: `Bearer ${String(value.token)}` };
     }
   }
-  if (type === "headers" || type === "github_app" || type === "per_run") {
+  if (type === "headers" || type === "github_app" || type === "per_run" || type === "gateway") {
     if (type === "headers" && value.token !== undefined) issues.push({ field: "auth.token", reason: "not_allowed", message: "Named headers are auth.headers." });
     if (value.headers !== undefined) headers = headersOf("auth.headers", value.headers, issues, type === "github_app" ? "A github_app server's Authorization is the installation token minted for each run, never a saved one." : undefined);
   }

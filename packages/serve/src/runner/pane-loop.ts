@@ -49,7 +49,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -483,6 +483,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
                   ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
+                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId, grants)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
                 })

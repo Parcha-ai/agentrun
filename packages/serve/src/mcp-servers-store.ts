@@ -12,8 +12,9 @@ import { heldApiOnlyMcpOrigins, offApiOnlyMcpOrigins, onPublicHttpsAlone, worksp
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import {
   type Auth, authOf, vaultRefIssues, canonical, credentialInQuery, credentialInQueryWords, credentialMissing, type HeaderMap, savedOrGiven, shownUrl, type Listed, listServer, marked, MAX_OAUTH_VALUE_BYTES, type McpPrices,
-  type McpTool, nameOf, notFound, oauthValueValid, pricesListed, pricesOf, scopesValid, urlOf,
+  type McpTool, nameOf, notFound, oauthValueValid, pricesListed, pricesOf, scopesValid, urlOf, isGatewayPath, gatewayAddress, gatewayUrlOf, toolPrefixOf, unprefixed, UNUSABLE,
 } from "./mcp-probe.js";
+import { runGatewayBase } from "./run-model-key.js";
 import { listMcpServers, openMcpRow, putPendingSignIn, removeMcpServer, removeMcpServerIfCredential, rewriteMcpServer, saveMcpServerIfCredential, takePendingSignIn, type RemovedMcpServer } from "./mcp-store.js";
 import { checkPrivateHosts, privateOAuthHosts, savePrivateOAuthHosts } from "./mcp-private-hosts.js";
 // MCP's secret writes, registered with the one gate as the registry loads (the server's dispatch reads them).
@@ -262,25 +263,28 @@ export class McpServersOverStore {
       if (issues.length) throw invalid(issues);
       const name = String(body.name);
       const kept = await this.need(name);
-      const url = new URL(kept.url);
+      const url = this.dial(kept.url);
       const strict = await this.strictAt(url);
       const send = await this.reached(kept.auth, url, stop, undefined, strict);
-      return marked(kept.url, await this.signInNoted(url, this.listServer(url, await this.withAppToken(kept.auth, url, (await this.opened(name, kept, "name")).headers, stop), send, stop, await this.perRunComposio(name, kept)), stop, strict));
+      return marked(kept.url, unprefixed(await this.signInNoted(url, this.listServer(url, await this.withAppToken(kept.auth, url, (await this.opened(name, kept, "name")).headers, stop), send, stop, await this.perRunComposio(name, kept)), stop, strict), await this.toolPrefix(kept)));
     }
     // `name` with a url: the saved server the form is editing. Its address as every read shows it (shownUrl), sent back
     // unchanged, is the saved one here too (as save and sign-in map it): the browser never gets the real address back.
     // Not over a server the token saved, for anyone but the token (givenUrl): its whole address is given.
     const { name: editing, ...asked } = body;
     const saved = editing === undefined ? undefined : await this.store.mcp.server(String(editing));
-    const { url, auth } = this.admit({ ...asked, ...(asked.url !== undefined ? { url: await this.givenUrl(asked.url, saved, byToken) } : {}) }, false, byToken);
+    const { url, stored, auth, toolPrefix } = this.admit({ ...asked, ...(asked.url !== undefined ? { url: await this.givenUrl(asked.url, saved, byToken) } : {}) }, false, byToken);
     // A github_app server's credential is a token of the App, minted here, as for a saved one: its static headers are optional.
-    // A per_run server's are optional too: they only list its tools, for a server that lists them only to a caller it knows.
-    if (auth.type !== "none" && auth.type !== "github_app" && auth.type !== "per_run" && !auth.headers) throw invalid([credentialMissing(auth.type, "A preview needs the credential it is to connect with.")]);
+    // A per_run server's are optional too: they only list its tools, for a server that lists them only to a caller it knows,
+    // and a gateway server's (each run calls it with its own model key).
+    if (auth.type !== "none" && auth.type !== "github_app" && auth.type !== "per_run" && auth.type !== "gateway" && !auth.headers) throw invalid([credentialMissing(auth.type, "A preview needs the credential it is to connect with.")]);
     const strict = await this.strictAt(url);
     const send = await this.reached(auth.type, url, stop, undefined, strict);
     // The edit form of a per-run Composio server at its saved address lists it as a preview by name does.
-    const perRun = !!saved && auth.type === "headers" && saved.url === url.href && (await this.perRunComposio(String(editing), saved));
-    return marked(url.href, await this.signInNoted(url, this.listServer(url, await this.withAppToken(auth.type, url, auth.headers ?? {}, stop), send, stop, perRun), stop, strict));
+    const perRun = !!saved && auth.type === "headers" && saved.url === stored && (await this.perRunComposio(String(editing), saved));
+    // A gateway server's tools by their own names (unprefixed): its prefix as sent, else the one saved under the name.
+    const prefix = toolPrefix !== undefined ? (toolPrefix ?? undefined) : saved?.auth === auth.type ? await this.toolPrefix(saved) : undefined;
+    return marked(url.href, unprefixed(await this.signInNoted(url, this.listServer(url, await this.withAppToken(auth.type, url, auth.headers ?? {}, stop), send, stop, perRun), stop, strict), prefix));
   }
 
   /** What an agent's save pins of the saved server `name` (mcp-gateway.ts mcpPinOf): its URL, its tools as it lists them
@@ -296,16 +300,17 @@ export class McpServersOverStore {
     const off = await offApiOnlyMcpOrigins(this.store, name, row);
     if (off) throw new ApiError("agent_not_runnable", off);
     const { toolkit } = await this.sourceOf(row);
-    const url = new URL(row.url);
+    const prefix = await this.toolPrefix(row);
+    const url = this.dial(row.url);
     const pinned = (tools: McpTool[]) => {
       const listed = marked(row.url, { tools });
       return { url: row.url, tools: listed.tools, prices: pricesListed((row.prices ?? undefined) as McpPrices | undefined, listed.tools), toolkit };
     };
     const send = await this.reached(row.auth, url, stop, { name, row });
     try {
-      return pinned((await this.listServer(url, await this.withAppToken(row.auth, url, (await this.opened(name, row, "name")).headers, stop), send, stop, await this.perRunComposio(name, row))).tools);
+      return pinned(unprefixed(await this.listServer(url, await this.withAppToken(row.auth, url, (await this.opened(name, row, "name")).headers, stop), send, stop, await this.perRunComposio(name, row)), prefix).tools);
     } catch (error) {
-      if ((row.auth === "per_run" || row.auth === "oauth") && error instanceof ApiError && error.code === "auth_required") return pinned((row.tools as McpTool[]) ?? []);
+      if ((row.auth === "per_run" || row.auth === "oauth" || row.auth === "gateway") && error instanceof ApiError && error.code === "auth_required") return pinned((row.tools as McpTool[]) ?? []);
       throw error;
     }
   }
@@ -345,7 +350,7 @@ export class McpServersOverStore {
     const was = await this.store.mcp.server(name);
     // Its URL as every read shows it (shownUrl), sent back unchanged: the saved one; over a server the token saved, only
     // in the token's own save (givenUrl).
-    const { url, auth, prices, toolkit, standIn } = this.admit({ ...body, ...(body.url !== undefined ? { url: await this.givenUrl(body.url, was, byToken) } : {}) }, true, byToken);
+    const { url, stored, auth, prices, toolkit, toolPrefix, standIn } = this.admit({ ...body, ...(body.url !== undefined ? { url: await this.givenUrl(body.url, was, byToken) } : {}) }, true, byToken);
     // What the server is (its source and toolkit, mcp-sources.ts): from what made it and the owner's toolkit, over what it
     // is now, checked before anything is listed; written once the server is, for the row it wrote.
     const sourceIssues: InputIssue[] = [];
@@ -357,10 +362,15 @@ export class McpServersOverStore {
     // An ordinary save that moves a Composio preset row to another address makes it another service's server: it stops being
     // Composio's, whatever its path looks like, so its delete never sends the key it holds to Composio. It is url's, with the
     // toolkit the same save names, else none.
-    const moved = !made && !standIn && was !== undefined && wasSource.source === "composio" && was.url !== url.href;
+    const moved = !made && !standIn && was !== undefined && wasSource.source === "composio" && was.url !== stored;
     const written = sourceToWrite(made ?? standIn, toolkit, moved ? { source: "url", toolkit: null } : wasSource, auth.type, sourceIssues);
-    const source = moved ? (written ?? { source: "url" as const, toolkit: null }) : written;
+    const named = moved ? (written ?? { source: "url" as const, toolkit: null }) : written;
     if (sourceIssues.length) throw invalid(sourceIssues);
+    // A gateway server's tool prefix (toolPrefixOf): the one sent, none for null, else the one it has as a gateway server.
+    // Each gateway save writes its record, so the prefix it names (or none) is the one read back.
+    const prefix = auth.type !== "gateway" ? undefined : toolPrefix !== undefined ? (toolPrefix ?? undefined) : was?.auth === "gateway" ? wasSource.tool_prefix : undefined;
+    const kept = named ?? (wasSource.source === "url" ? wasSource : { source: "url" as const, toolkit: null });
+    const source: SourceRecord | undefined = auth.type === "gateway" ? { source: kept.source, toolkit: kept.toolkit, ...(prefix ? { tool_prefix: prefix } : {}) } : named;
     const send = await this.reached(auth.type, url, stop);
     // The credential this save may write over: the one the secret-write gate let it through against (`checkedAgainst`,
     // its credentialMark), else the one read here. The write compares it in its own statement, after the listing's wait.
@@ -376,16 +386,17 @@ export class McpServersOverStore {
       // at the same origin only, as any saved credential.
       if (headers) credential = { type: "headers", headers };
       else if (was?.auth === "github_app" && was.sealed !== null) {
-        if (new URL(was.url).origin !== url.origin) throw invalid([credentialMissing(auth.type, `The address moved from ${new URL(was.url).origin} to ${url.origin}: send the headers again, so saved ones never go to another origin.`)]);
+        if (this.originOf(was.url) !== url.origin) throw invalid([credentialMissing(auth.type, `The address moved from ${this.originOf(was.url)} to ${url.origin}: send the headers again, so saved ones never go to another origin.`)]);
         const open = await this.opened(name, was, "auth.headers");
         headers = open.headers;
         keeping = true;
       }
-    } else if (auth.type === "per_run") {
-      // Keeps no credential: the headers sent, if any, only list its tools now. Each run hands its own (mcp_auth).
+    } else if (auth.type === "per_run" || auth.type === "gateway") {
+      // Keeps no credential: the headers sent, if any, only list its tools now. Each run hands its own (mcp_auth), or for
+      // a gateway server calls it with its own model key.
     } else if (auth.type !== "none" && !headers) {
       if (!was || was.auth !== auth.type) throw invalid([credentialMissing(auth.type, `The server ${name} has no saved ${auth.type} credential to keep.`)]);
-      if (new URL(was.url).origin !== url.origin) throw invalid([credentialMissing(auth.type, `The address moved from ${new URL(was.url).origin} to ${url.origin}: send the credential again, so a saved one never goes to another origin.`)]);
+      if (this.originOf(was.url) !== url.origin) throw invalid([credentialMissing(auth.type, `The address moved from ${this.originOf(was.url)} to ${url.origin}: send the credential again, so a saved one never goes to another origin.`)]);
       const open = await this.opened(name, was, credentialMissing(auth.type, "").field);
       headers = open.headers;
       // A key read from the environment is no sealed one to keep: the row is written sealing none again.
@@ -407,8 +418,8 @@ export class McpServersOverStore {
     // is one written since. Checked in the write below, on the row this save read.
     const held = byToken && made === undefined && (await heldApiOnlyMcpOrigins(this.store)) !== undefined;
     // A per-run Composio server, made so now (`stands`) or saved so and kept at its address by an ordinary save.
-    const perRun = Boolean(stands?.per_run) || (!made && was !== undefined && auth.type === "headers" && was.url === url.href && (await this.perRunComposio(name, was)));
-    const listed = await this.listServer(url, await this.withAppToken(auth.type, url, headers ?? {}, stop), send, stop, perRun);
+    const perRun = Boolean(stands?.per_run) || (!made && was !== undefined && auth.type === "headers" && was.url === stored && (await this.perRunComposio(name, was)));
+    const listed = unprefixed(await this.listServer(url, await this.withAppToken(auth.type, url, headers ?? {}, stop), send, stop, perRun), prefix);
     // The Composio preset prices each action it granted (its price_usd): one its server doesn't list goes unpriced, as the
     // preset's answer names it (not_served), never a refusal. An owner's prices name only tools the server lists.
     const asked = made && prices ? pricesListed(prices, listed.tools) : prices;
@@ -418,9 +429,9 @@ export class McpServersOverStore {
     // still listed at the same address; a preset save over a preset row keeps them at the new address its Composio server
     // has (each preset save makes one), so a re-save never leaves a priced action unmetered.
     const fields = (row: McpServerRow | undefined) => {
-      const priced = asked ?? (row && (row.url === url.href || (made && wasPreset)) ? pricesListed((row.prices ?? undefined) as McpPrices | undefined, listed.tools) : undefined);
+      const priced = asked ?? (row && (row.url === stored || (made && wasPreset)) ? pricesListed((row.prices ?? undefined) as McpPrices | undefined, listed.tools) : undefined);
       return {
-        name, url: url.href, auth: auth.type, protocol: listed.protocol, tools: listed.tools, serverInfo: listed.server_info, instructions: listed.instructions ?? null,
+        name, url: stored, auth: auth.type, protocol: listed.protocol, tools: listed.tools, serverInfo: listed.server_info, instructions: listed.instructions ?? null,
         ...(priced && Object.keys(priced).length ? { prices: priced } : {}),
       };
     };
@@ -539,9 +550,10 @@ export class McpServersOverStore {
    *  Composio server's account is read again at Composio too (checkAccount). */
   async refresh(name: string, stop?: AbortSignal) {
     const was = await this.need(name);
-    const send = await this.reached(was.auth, new URL(was.url), stop);
+    const at = this.dial(was.url);
+    const send = await this.reached(was.auth, at, stop);
     const open = await this.opened(name, was, "name");
-    const listed = await this.listServer(new URL(was.url), await this.withAppToken(was.auth, new URL(was.url), open.headers, stop), send, stop, await this.perRunComposio(name, was));
+    const listed = unprefixed(await this.listServer(at, await this.withAppToken(was.auth, at, open.headers, stop), send, stop, await this.perRunComposio(name, was)), await this.toolPrefix(was));
     const before = new Map((was.tools as McpTool[]).map((tool) => [tool.name, canonical(tool)]));
     const after = new Map(listed.tools.map((tool) => [tool.name, canonical(tool)]));
     // A refresh re-lists the tools and leaves the credential as it is (rewriteKeeping: a run's refreshed set kept meanwhile
@@ -809,6 +821,23 @@ export class McpServersOverStore {
     return composioPerRun(row, await this.store.settings.get(composioMadeKey(name)));
   }
 
+  /** The address the saved url `url` is called at: a gateway server's path (isGatewayPath) on this server's model gateway
+   *  now (gatewayAddress), refused in words when there is none; any other url as it is. */
+  private dial(url: string): URL {
+    if (!isGatewayPath(url)) return new URL(url);
+    const base = runGatewayBase(this.env);
+    if (base === undefined) throw invalid([{ field: "url", reason: "not_allowed", message: `${UNUSABLE.gatewayNone.charAt(0).toUpperCase()}${UNUSABLE.gatewayNone.slice(1)}.` }]);
+    return gatewayAddress(base, url);
+  }
+
+  /** The origin the saved url `url` is called at (dial), as a credential's origin is compared: for a gateway server with no
+   *  gateway now, a name no address has, so it is never the same as another's. */
+  private originOf(url: string): string {
+    if (!isGatewayPath(url)) return new URL(url).origin;
+    const base = runGatewayBase(this.env);
+    return base === undefined ? "(the model gateway)" : new URL(base).origin;
+  }
+
   /** How a request to the MCP server at `url` goes, or a 422 on url before anything is sent to it (or a token minted for
    *  it): a github_app server anywhere but GitHub's hosted MCP (GITHUB_MCP_ONLY, as withAppToken says), and at it, as it
    *  is, since that one origin is this server's to name, never the owner's; any other server held to the address rule
@@ -826,6 +855,14 @@ export class McpServersOverStore {
       if (!githubMcpUrl(url, this.appOrigin)) throw invalid([{ field: "url", reason: "not_allowed", message: GITHUB_MCP_ONLY }]);
       return fetch;
     }
+    // A gateway server is on the model gateway this server's operator named (AGENT_MODEL_BASE_URL) and nowhere else: reached
+    // there as the server's model requests are, loopback or not, with no address check of its own; anything else refused.
+    if (type === "gateway") {
+      const base = runGatewayBase(this.env);
+      if (base === undefined || url.origin !== new URL(base).origin) throw invalid([{ field: "url", reason: "not_allowed", message: "A gateway server is reached only on this server's model gateway (AGENT_MODEL_BASE_URL)." }]);
+      return fetch;
+    }
+    // Any other server on the model gateway's own address is held to the address rule below, as any server is.
     const strict = decided ?? (await this.strictAt(url, of));
     // A URL on loopback as written, on a server its operator never said is a local install: refused, saying how to say so.
     if (!strict && !this.loopback && LOOPBACK.test(url.hostname)) throw invalid([{ field: "url", reason: "not_allowed", message: loopbackWords(url.hostname) }]);
@@ -869,11 +906,11 @@ export class McpServersOverStore {
       const got = composioEnvKey(name, row.url, keyEnv, this.composioOrigin);
       if ("refused" in got) throw invalid([{ field, reason: got.reason, message: got.refused }]);
       const headers = { "x-api-key": got.key };
-      return { headers, credential: { type: "headers", headers, origin: new URL(row.url).origin }, env: keyEnv };
+      return { headers, credential: { type: "headers", headers, origin: this.originOf(row.url) }, env: keyEnv };
     }
     // No credential kept: none for a server that takes none, nor for a github_app server with no static headers, nor for a
     // per_run server (each run hands its own).
-    if (row.auth === "none" || row.sealed === null) return { headers: {}, credential: { type: "headers", headers: {}, origin: new URL(row.url).origin } };
+    if (row.auth === "none" || row.sealed === null) return { headers: {}, credential: { type: "headers", headers: {}, origin: this.originOf(row.url) } };
     const open = openMcpRow(this.sealKey, row);
     if (!("credential" in open)) throw invalid([{ field, reason: "missing", message: `The saved credential of ${name} does not open here (sealed under another seal key, or damaged): send it again.` }]);
     const credential = open.credential;
@@ -939,6 +976,12 @@ export class McpServersOverStore {
     return sourceOf(row, await this.store.settings.get(mcpSourceKey(row.name)));
   }
 
+  /** The prefix a saved gateway server's gateway adds to each tool name it lists (its record's tool_prefix); none for
+   *  any other server. */
+  private async toolPrefix(row: RecordedRow & { name: string }): Promise<string | undefined> {
+    return row.auth === "gateway" ? (await this.sourceOf(row)).tool_prefix : undefined;
+  }
+
   /** The API token's Composio save stands on no auth config a server the owner saved stands on (ownersAuthConfig,
    *  mcp-secret-writes.ts), named (before anything is sent) or found as the toolkit's own (before anything is made):
    *  composio-preset.ts composioSave `standsOn`. 403, naming the owner's server, nothing saved. */
@@ -999,7 +1042,7 @@ export class McpServersOverStore {
 
   private async view(row: McpServerRow) {
     const name = row.name;
-    const { source, toolkit } = await this.sourceOf(row);
+    const { source, toolkit, tool_prefix: prefix } = await this.sourceOf(row);
     const settings = this.toolSettings();
     const tools = (row.tools as McpTool[]) ?? [];
     const prices = (row.prices ?? undefined) as McpPrices | undefined;
@@ -1009,7 +1052,7 @@ export class McpServersOverStore {
     // Its save's record, read once: the key's variable and the account kept for it.
     const made = row.auth === "headers" ? recordedMade(await this.store.settings.get(composioMadeKey(name)), row.createdAt) : undefined;
     const keyEnv = row.sealed === null ? made?.key_env : undefined;
-    const opened = keyEnv || row.auth === "none" || row.auth === "per_run" || (row.auth === "github_app" && row.sealed === null) ? null : openMcpRow(this.sealKey, row);
+    const opened = keyEnv || row.auth === "none" || row.auth === "per_run" || row.auth === "gateway" || (row.auth === "github_app" && row.sealed === null) ? null : openMcpRow(this.sealKey, row);
     const cred = opened && "credential" in opened ? opened.credential : undefined;
     const set = cred?.type === "oauth" ? (cred.set as TokenSet) : undefined;
     const expired = cred?.type === "oauth" && (cred as { expired?: true }).expired === true;
@@ -1025,6 +1068,8 @@ export class McpServersOverStore {
       // Where its tools come from and the toolkit they are: what a template's MCP needs are matched on at apply.
       source,
       toolkit,
+      // A gateway server's prefix to the tool names its gateway lists: its tools below are named without it.
+      ...(row.auth === "gateway" && prefix ? { tool_prefix: prefix } : {}),
       ...(prices && Object.keys(prices).length ? { prices } : {}),
       ...listed,
       // Each priced tool's price in USD a call, as the owner saved them, on every read.
@@ -1048,20 +1093,24 @@ export class McpServersOverStore {
   }
 
   /** A body's URL, auth and prices, and a save's source and toolkit (`priced`: a save's body), or 422. */
-  private admit(body: Record<string, unknown>, priced = false, byToken = false): { url: URL; auth: Auth; prices?: McpPrices; toolkit: string | null | undefined; standIn?: SourceRecord } {
-    const issues: InputIssue[] = unknownFields(body, priced ? ["url", "auth", "prices", "toolkit", ...(this.standIns ? ["source"] : [])] : ["url", "auth"]);
-    const url = urlOf(body.url, issues);
+  private admit(body: Record<string, unknown>, priced = false, byToken = false): { url: URL; stored: string; auth: Auth; prices?: McpPrices; toolkit: string | null | undefined; toolPrefix: string | null | undefined; standIn?: SourceRecord } {
+    const issues: InputIssue[] = unknownFields(body, priced ? ["url", "auth", "prices", "toolkit", "tool_prefix", ...(this.standIns ? ["source"] : [])] : ["url", "auth", "tool_prefix"]);
+    // A gateway server's url is its path on this server's model gateway, kept as that path (gatewayUrlOf); every other
+    // server's is an address of its own.
+    const onGateway = isObject(body.auth) && body.auth.type === "gateway" ? (gatewayUrlOf(body.url, runGatewayBase(this.env), issues) ?? null) : undefined;
+    const url = onGateway !== undefined ? onGateway?.url : urlOf(body.url, issues);
     const auth = authOf(body.auth, issues);
     // A 1Password reference only where the owner saves a headers or bearer credential (vaultRefIssues).
     if (auth) issues.push(...vaultRefIssues(auth, !byToken && workspaceNow() === undefined));
     const prices = pricesOf(body.prices, issues);
     const toolkit = priced ? toolkitGiven(body, issues) : undefined;
+    const toolPrefix = toolPrefixOf(body.tool_prefix, isObject(body.auth) ? body.auth.type : undefined, issues);
     const standIn = priced && this.standIns ? standInGiven(body, toolkit, issues) : undefined;
     // The App's tokens go to GitHub alone: a github_app server is GitHub's hosted MCP, nothing else, refused in that rule's
     // words in place of any other its URL drew.
     if (url && auth?.type === "github_app" && !githubMcpUrl(url, this.appOrigin)) issues.splice(0, issues.length, ...issues.filter((issue) => issue.field !== "url"), { field: "url", reason: "not_allowed", message: GITHUB_MCP_ONLY });
     if (issues.length) throw invalid(issues);
-    return { url: url!, auth: auth!, ...(prices ? { prices } : {}), toolkit, ...(standIn ? { standIn } : {}) };
+    return { url: url!, stored: onGateway ? onGateway.path : url!.href, auth: auth!, ...(prices ? { prices } : {}), toolkit, toolPrefix, ...(standIn ? { standIn } : {}) };
   }
 
   /** `headers` and, for a github_app server, an installation token of the connected App to list its tools with. Its URL

@@ -8305,6 +8305,7 @@ class _SaveComposioServerResponseServerRequired(TypedDict):
 
 
 class SaveComposioServerResponseServer(_SaveComposioServerResponseServerRequired, total=False):
+    tool_prefix: str
     oauth: SaveComposioServerResponseServerOauth
     instructions: str
     prices: dict[str, float]
@@ -8314,7 +8315,7 @@ class SaveComposioServerResponseServer(_SaveComposioServerResponseServerRequired
 
 
 class _SaveComposioServerResponseServerAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class SaveComposioServerResponseServerAuth(_SaveComposioServerResponseServerAuthRequired, total=False):
@@ -8897,6 +8898,7 @@ class _GetMcpServerResponseRequired(TypedDict):
 
 
 class GetMcpServerResponse(_GetMcpServerResponseRequired, total=False):
+    tool_prefix: str
     oauth: GetMcpServerResponseOauth
     instructions: str
     prices: dict[str, float]
@@ -8906,7 +8908,7 @@ class GetMcpServerResponse(_GetMcpServerResponseRequired, total=False):
 
 
 class _GetMcpServerResponseAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class GetMcpServerResponseAuth(_GetMcpServerResponseAuthRequired, total=False):
@@ -8974,6 +8976,7 @@ class _ListMcpServersResponseServersItemRequired(TypedDict):
 
 
 class ListMcpServersResponseServersItem(_ListMcpServersResponseServersItemRequired, total=False):
+    tool_prefix: str
     oauth: ListMcpServersResponseServersItemOauth
     instructions: str
     prices: dict[str, float]
@@ -8983,7 +8986,7 @@ class ListMcpServersResponseServersItem(_ListMcpServersResponseServersItemRequir
 
 
 class _ListMcpServersResponseServersItemAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class ListMcpServersResponseServersItemAuth(_ListMcpServersResponseServersItemAuthRequired, total=False):
@@ -9044,11 +9047,12 @@ class _PreviewMcpServerBodyObject1Required(TypedDict):
 
 class PreviewMcpServerBodyObject1(_PreviewMcpServerBodyObject1Required, total=False):
     auth: PreviewMcpServerBodyObject1Auth
+    tool_prefix: str | None
     name: str
 
 
 class _PreviewMcpServerBodyObject1AuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class PreviewMcpServerBodyObject1Auth(_PreviewMcpServerBodyObject1AuthRequired, total=False):
@@ -9118,6 +9122,7 @@ class _RefreshMcpServerResponseServerRequired(TypedDict):
 
 
 class RefreshMcpServerResponseServer(_RefreshMcpServerResponseServerRequired, total=False):
+    tool_prefix: str
     oauth: RefreshMcpServerResponseServerOauth
     instructions: str
     prices: dict[str, float]
@@ -9127,7 +9132,7 @@ class RefreshMcpServerResponseServer(_RefreshMcpServerResponseServerRequired, to
 
 
 class _RefreshMcpServerResponseServerAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class RefreshMcpServerResponseServerAuth(_RefreshMcpServerResponseServerAuthRequired, total=False):
@@ -9184,10 +9189,11 @@ class SaveMcpServerBody(_SaveMcpServerBodyRequired, total=False):
     auth: SaveMcpServerBodyAuth
     prices: dict[str, float]
     toolkit: str | None
+    tool_prefix: str | None
 
 
 class _SaveMcpServerBodyAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class SaveMcpServerBodyAuth(_SaveMcpServerBodyAuthRequired, total=False):
@@ -9210,6 +9216,7 @@ class _SaveMcpServerResponseRequired(TypedDict):
 
 
 class SaveMcpServerResponse(_SaveMcpServerResponseRequired, total=False):
+    tool_prefix: str
     oauth: SaveMcpServerResponseOauth
     instructions: str
     prices: dict[str, float]
@@ -9220,7 +9227,7 @@ class SaveMcpServerResponse(_SaveMcpServerResponseRequired, total=False):
 
 
 class _SaveMcpServerResponseAuthRequired(TypedDict):
-    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]
+    type: Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]
 
 
 class SaveMcpServerResponseAuth(_SaveMcpServerResponseAuthRequired, total=False):
@@ -10953,7 +10960,7 @@ class FeaturesHarnessKeys(TypedDict):
 
 class _FeaturesMcpClientRequired(TypedDict):
     transports: list[Literal["streamable-http"]]
-    auth: list[Literal["none", "bearer", "headers", "oauth", "github_app", "per_run"]]
+    auth: list[Literal["none", "bearer", "headers", "oauth", "github_app", "per_run", "gateway"]]
     at_rest: Literal["sealed"]
     harnesses: list[str]
     composio_per_run: bool
