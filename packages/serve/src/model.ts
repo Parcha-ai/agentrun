@@ -594,7 +594,8 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // and so does a model the catalog does not list.
     const thinking = catalogThinking(catalog, id, namedOf.get(id));
     // Its window (catalogWindow): pi sizes each request's output from it, so a stand-in smaller than the model's own leaves
-    // a long input almost nothing to answer in. gpt-6.1's and gpt-6.2's from the catalog, under their price tier; 128k else.
+    // a long input almost nothing to answer in. gpt-6.1's, gpt-6.2's and gpt-6.3's from the catalog, under their price
+    // tier; 128k else.
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
     const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
     return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
@@ -996,12 +997,12 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
 /** The context window of a gateway model whose window is not raised (catalogWindow). */
 const GATEWAY_WINDOW = 128_000;
 
-/** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1 and gpt-6.2 models,
- *  whose gateway routes go to OpenAI and take more input than the catalog's window. Every other model keeps
+/** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
+ *  models, whose gateway routes go to OpenAI and take more input than the catalog's window. Every other model keeps
  *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
  *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
-const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][12]-/]]);
+const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/]]);
 
 /** Whether `vendor`'s model `own` (its id less any vendor segment) is one RAISED_WINDOWS names: it takes its catalog window,
  *  under its first price tier, on the gateway and on the route's own translation (model-route.ts translatedWindow). */
