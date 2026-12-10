@@ -13,6 +13,7 @@ import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAME
 import { planOf } from "../chatgpt-plan.js";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
+import { ROLLOUT } from "./pane-rollout.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
  *  cuts, for the live ticker alone (live-ticker.ts), which must cut what is not whole text (a value still streaming, whose
@@ -532,6 +533,43 @@ function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown 
   return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapPieces(one, text)]));
 }
 
+/** A pane's mirrored piece of its CLI's session file (pane-rollout.ts ROLLOUT): its text is whole lines of JSONL. */
+const isRollout = (one: unknown): one is { kind: string; data: { text: string } } => {
+  if (one === null || typeof one !== "object" || (one as { kind?: unknown }).kind !== ROLLOUT) return false;
+  return typeof (one as { data?: { text?: unknown } }).data?.text === "string";
+};
+
+/** `value` with each rollout piece's text put through `text` (its data copied); every other part as it is. */
+function mapRollouts(value: unknown, text: (piece: string) => string): unknown {
+  if (isRollout(value)) return { ...value, data: { ...value.data, text: text(value.data.text) } };
+  if (Array.isArray(value)) return value.map((one) => mapRollouts(one, text));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapRollouts(one, text)]));
+}
+
+/** A rollout piece's text cut with `cut` line by line, and within a line of JSON string by string (cutDeep), so every
+ *  line stays and every JSON line still parses: the session file a later claim restores from the journal
+ *  (pane-loop.ts restoreThreads) is one its CLI can resume. Cut whole, a text the carried cut answers as "[redacted]"
+ *  (a value in a form only its decoding finds, or decodings past its read budget) lost its lines and its newline, and
+ *  the next piece's first line was glued onto it. A line it changes nothing in is kept byte for byte; a line that is
+ *  not JSON is cut as the line it is, its newline kept. */
+function rolloutCut(text: string, cut: Redact): string {
+  return text
+    .split("\n")
+    .map((line) => {
+      if (!line) return line;
+      let record: unknown;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        return cut(line);
+      }
+      const again = JSON.stringify(cutDeep(record, cut, true));
+      return again === JSON.stringify(record) ? line : again;
+    })
+    .join("\n");
+}
+
 /** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names
  *  too, except that the pieces of each blob in it (a native journal's record over its inline limit, all its pieces in
  *  one commit) are cut as the one record they hold, never piece by piece: their text joined, read as the JSON it is, cut
@@ -541,6 +579,20 @@ function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown 
  *  in the same number of pieces, which no longer join to the name (the read then fails in words that say so) and hold no
  *  carried value. A blob whose pieces are not all in the commit, or whose text is not JSON, is cut piece by piece. */
 export function cutCarriedWrites<T>(given: T, cut: Redact): T {
+  // Each rollout piece is cut line by line (rolloutCut), then left out of the cut below (put as "", which every cut
+  // keeps) and put back in the same order: cut again as one text, it could still be answered whole.
+  const rollouts: string[] = [];
+  const outside = mapRollouts(given, (text) => {
+    rollouts.push(rolloutCut(text, cut));
+    return "";
+  }) as T;
+  if (!rollouts.length) return blobCut(given, cut);
+  let at = 0;
+  return mapRollouts(blobCut(outside, cut), () => rollouts[at++]!) as T;
+}
+
+/** cutCarriedWrites of a commit whose rollout pieces are already cut: its blobs read whole, the rest cut deep. */
+function blobCut<T>(given: T, cut: Redact): T {
   const groups = new Map<string, Map<number, string>>();
   mapPieces(given, (piece) => {
     const layout = `${piece.hash}/${piece.count}`;
