@@ -126,3 +126,11 @@ test("an image too large to pass as is, cut while it is scaled, ends as the cut 
   controller.abort();
   await assert.rejects(pdfPages({ path: "company-a/big.png" }, { work: ws, documents, signal: controller.signal }), (error) => error?.name === "AbortError" && !/did not scale/.test(error.message));
 });
+
+test("a PDF cut before poppler has read it ends as the cut it is, not as a file poppler cannot read", async (t) => {
+  const { documents, ws } = await layout(t);
+  await writeFile(join(documents, "company-a", "filing.pdf"), "%PDF-1.4 a document poppler is never asked about");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(pdfPages({ path: "company-a/filing.pdf" }, { work: ws, documents, signal: controller.signal }), (error) => error?.name === "AbortError" && !/not a PDF/.test(error.message));
+});
