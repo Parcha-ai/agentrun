@@ -678,6 +678,7 @@ async function command(entry, argv, env, io) {
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
+  if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -690,6 +691,17 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `fs ls`: the answer as `send` prints it; and when the server's list stopped short (`truncated`: past 2,000 files, or
+ *  16 folders deep), a line on stderr that says so and how to list one folder, since a cut list shows no sign of it. */
+async function diskListed(client, req) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const done = printed(client, req, response, bytes);
+  const answer = JSON_TYPE.test(response.headers.get("content-type") ?? "") ? jsonOf(bytes)?.value : undefined;
+  if (answer?.truncated === true) client.io.stderr.write("agentrun fs ls: the list stopped at 2,000 files or 16 folders deep (truncated). List one folder with --under, such as --under desk or --under agents/<agent>.\n");
+  return done;
+}
 
 /** How long `runs stop` reads the run for once its stop is taken, and how often. */
 const STOP_SETTLE_MS = 10_000;

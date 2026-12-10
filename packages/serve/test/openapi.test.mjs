@@ -14,6 +14,7 @@ import { MCP_PATH } from "../dist/mcp.js";
 import { AUDIENCE, AUDIENCES, BROWSER_ONLY } from "../dist/audience.js";
 import { API_ONLY_ROUTES } from "../dist/api-only.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
+import { NEVER_SHED } from "../dist/load-shed.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { capabilities } from "../dist/index.js";
@@ -164,6 +165,24 @@ test("the contract's operations are as vendored; this server's own are added and
         if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
       }
     }
+    // shed/1: every read but those answered before the credential check (NEVER_SHED) may be 503 unavailable while the
+    // server is behind; without it, the operation is what its other marks say.
+    if (method === "get" && !NEVER_SHED.has(op.operationId)) {
+      assert.ok(op.responses?.["503"], `GET ${path}: 503 where a read may be shed`);
+      if (!original?.responses?.["503"] && op["x-agentrun-serve"] === undefined) assert.equal(op.responses["503"].$ref, "#/components/responses/Unavailable");
+      // A file's read had its 503 before (filecut/1, its cut's deadline), checked with it below.
+      if (original && !original.responses?.["503"] && op.operationId !== "readRunFile") {
+        op = structuredClone(op);
+        delete op.responses["503"];
+        if (op["x-agentrun-serve-changed"]?.responses === "shed/1") {
+          assert.ok(doc.info["x-agentrun-serve"].changed.includes(`GET ${path}`), `${op.operationId} is listed as changed`);
+          delete op["x-agentrun-serve-changed"].responses;
+          if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
+        }
+      }
+    } else if (method === "get" && original) {
+      assert.equal(op.responses?.["503"]?.$ref, original?.responses?.["503"]?.$ref, `GET ${path}: never shed, its 503 as vendored`);
+    }
     if (!original) {
       assert.ok(op["x-agentrun-serve"] === true || /^[a-z]+\/\d+$/.test(op["x-agentrun-serve"]), `${method.toUpperCase()} ${path} is this server's own, and marked`);
       own.push(`${method.toUpperCase()} ${path}`);
@@ -306,10 +325,11 @@ test("the contract's operations are as vendored; this server's own are added and
     if (op.operationId === "createRun") {
       // How long a run create's key replays (its description, after the contract's), replayonly/1: the create read as
       // what its key holds, a header parameter after the contract's own, fetchgroup/1: the run's fetch group, after it, and
+      // browsersends/1: the operator's browser send limits and words, after it, and
       // pane/2 (EXPERIMENTAL): a pane start that finds the agent's live pane answers it, 200 with the Run (Run.existing), a
       // response the contract does not have.
-      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Fetch-Group", "description", "parameters", "responses"]);
-      assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1"]);
+      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note", "AgentRun-Fetch-Group", "description", "parameters", "responses"]);
+      assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"], changes["AgentRun-Browser-Sends"], changes["AgentRun-Browser-Sends-Note"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1", "browsersends/1", "browsersends/1"]);
       assert.equal(original.responses["200"], undefined, "the contract has no 200 here");
       const { "200": existing, ...vendoredAnswers } = op.responses;
       assert.deepEqual(vendoredAnswers, original.responses, "every answer the contract has is as vendored");
@@ -318,7 +338,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(!(doc.components.schemas.Run.required ?? []).includes("existing"), "absent on every other answer");
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
-      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"]]);
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"], ["AgentRun-Browser-Sends", "header", "browsersends/1"], ["AgentRun-Browser-Sends-Note", "header", "browsersends/1"]]);
       const { description: _a, parameters: _p, responses: _r, ...same } = rest;
       const { description: _b, parameters: _q, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description, its added header and its added 200");
@@ -871,7 +891,7 @@ test("a run billed in credits is in the document as credits/1, for a host that b
   const dollar = { usd: 0.25, basis: "charge", charge_state: "settled", cap_usd: 1 };
   for (const answer of [credit, dollar]) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, answer), [], JSON.stringify(answer));
   assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, { ...credit, credits_held: -1 }), [], "a negative figure is refused");
-  const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
+  const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
   for (const answer of [unbooked, { ...unbooked, reason: "credits", credits_charged: 43, credits_held: 3, charge_state: "held" }]) assert.deepEqual(schemaProblems(doc, usage, answer), [], JSON.stringify(answer));
 });
 

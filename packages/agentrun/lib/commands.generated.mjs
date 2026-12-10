@@ -3786,6 +3786,51 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "rollouts",
+      "list"
+    ],
+    "operationId": "listRollouts",
+    "method": "GET",
+    "path": "/rollouts",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: opaque."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many runs (1 to 500, default 500)."
+      },
+      {
+        "name": "agent",
+        "type": "string",
+        "required": false,
+        "description": "Only this agent's pane runs."
+      },
+      {
+        "name": "since",
+        "type": "string",
+        "required": false,
+        "description": "Only the runs started at or after this time, and the ones still going."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the pane runs whose session files can be read"
+  },
+  {
+    "command": [
       "runs",
       "archive"
     ],
@@ -3952,6 +3997,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends",
+        "type": "string",
+        "required": false,
+        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends-Note",
+        "type": "string",
+        "required": false,
+        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
       }
     ],
     "bodyFlags": [
@@ -4694,6 +4751,41 @@ export const COMMANDS = [
   {
     "command": [
       "runs",
+      "rollouts"
+    ],
+    "operationId": "listRunRollouts",
+    "method": "GET",
+    "path": "/runs/{run_id}/rollouts",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: pieces after it."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many pieces (1 to 500, default 500)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece"
+  },
+  {
+    "command": [
+      "runs",
       "start"
     ],
     "operationId": "createRun",
@@ -4725,6 +4817,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends",
+        "type": "string",
+        "required": false,
+        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
+      },
+      {
+        "name": "AgentRun-Browser-Sends-Note",
+        "type": "string",
+        "required": false,
+        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
       }
     ],
     "bodyFlags": [

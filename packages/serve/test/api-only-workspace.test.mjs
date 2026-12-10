@@ -137,6 +137,9 @@ const TABLE = {
   raiseRunCap: { method: "PATCH", path: "/v2/runs/{run}", row: "run", body: { max_cost_usd: 5 } },
   getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
   getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
+  listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
+  // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
+  listRollouts: { apart: "rollouts.test.mjs" },
   getRunUsage: { method: "GET", path: "/v2/runs/{run}/usage", row: "run" },
   pauseRun: { method: "POST", path: "/v2/runs/{run}/pause", row: "run", body: {} },
   resumeRun: { method: "POST", path: "/v2/runs/{run}/resume", row: "run", body: {} },

@@ -58,19 +58,19 @@ const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
 test("per megapixel, no image_size: priced and sent at the model's own default size, read from its OpenAPI", async () => {
   const base = baseOf();
   const gw = gateway(base, "megapixels");
-  const fal = lengths({ size: "square_hd" });
+  const fal = lengths({ size: "landscape_4_3" });
   const { book, answer: pending } = run(base, gw, fal.rules, { prompt: "a red bicycle" });
   const answer = await pending;
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(fal.asked, [MODEL], "the default is read once, for the model");
   const submits = gw.submits();
   assert.equal(submits.length, 1);
-  assert.deepEqual(submits[0].body, { prompt: "a red bicycle", image_size: "square_hd" }, "the size priced is named in the job sent");
-  // square_hd is 1024 x 1024, 2 megapixels as fal counts them, at $0.009.
+  assert.deepEqual(submits[0].body, { prompt: "a red bicycle", image_size: "landscape_4_3" }, "the size priced is named in the job sent");
+  // landscape_4_3 is 1024 x 768, one megapixel however a megapixel is counted, at $0.009.
   assert.equal(book.admits.length, 1);
-  assert.ok(near(book.admits[0].holdUsd, 0.018), `held at the default size: ${book.admits[0].holdUsd}`);
-  assert.match(book.admits[0].basis, /image_size square_hd, the size fal makes .* by default/);
-  assert.match(answer.sized, /^image_size square_hd/, "the answer says which size was named");
+  assert.ok(near(book.admits[0].holdUsd, 0.009), `held at the default size: ${book.admits[0].holdUsd}`);
+  assert.match(book.admits[0].basis, /image_size landscape_4_3, the size fal makes .* by default/);
+  assert.match(answer.sized, /^image_size landscape_4_3/, "the answer says which size was named");
 });
 
 test("a default given as a width and height is named as one", async () => {
