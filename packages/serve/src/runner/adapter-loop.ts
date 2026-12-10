@@ -1179,6 +1179,27 @@ export function createAdapterLoop(spec: (claim: Claim, run: AdapterRun) => Adapt
   return (deps) => adapterLoop(spec, options, deps);
 }
 
+type ModelPass = {
+  spec?: AdapterRunSpec;
+  parkClosed?: Error;
+  booking?: ModelBooking;
+  /** Issued tickets, including ones whose spend read is still pending. */
+  unbooked: number;
+  readonly bookedAll: (() => void)[];
+  /** Admissions can have a durable request before they are ready to send. */
+  admissionsPending: number;
+  admissionsDrained?: () => void;
+  /** Bookings already writing get the store's booking bound. */
+  bookingsWriting: number;
+  readonly writtenAll: (() => void)[];
+  /** Only ready requests can be cut at the end. A failed booking returns its turn for a recut. */
+  readonly openTurns: Set<number>;
+  readonly endCutTurns: Set<number>;
+  readonly returnedTurns: Set<number>;
+  cutOpen?: (on: Harness, conversation: Conversation) => Promise<number>;
+  cutLate: boolean;
+};
+
 function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec | Promise<AdapterRunSpec>, options: AdapterLoopOptions, deps: LoopDeps): Loop {
   mustHold(deps.redact, "An adapter loop");
   const restartLimit = options.restartLimit ?? DEFAULT_RESTART_LIMIT;
@@ -1562,39 +1583,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let outputRetrySent = false;
   /** Whether this loop asked the run to go on (sendContinue): never a second time. */
   let continueSent = false;
-  /** The session's paid requests admitted and not yet booked (its model port's beforeRequest, then its afterRequest), and
-   *  who waits for none: the run's end waits for them, since a booking written after the end (the run's release) is
-   *  fenced and lost, and its request read back at its hold. */
-  let unbooked = 0;
-  let bookedAll: (() => void)[] = [];
-  // A request may have a durable record before its start is flushed and it can join openTurns.
-  let admissionsPending = 0;
-  let admissionsDrained: (() => void) | undefined;
   let admissionClosed: Error | undefined;
-  const parkAdmissions = new WeakMap<Gate, { closed?: Error }>();
+  const modelPasses = new WeakMap<Gate, ModelPass>();
   const closeParkAdmission = (theGate: Gate): void => {
-    parkAdmissions.get(theGate)!.closed ??= new Error("the run parked before the request could be sent");
+    modelPasses.get(theGate)!.parkClosed ??= new Error("the run parked before the request could be sent");
   };
-  let modelBooking: ModelBooking | undefined;
-  /** Of those, the ones whose booking has begun (the request answered or ended, its runner.turn on its way to the
-   *  store), and who waits for none: a booking under way is waited for past CLOSE_MS (bookingsSettled), so a busy store
-   *  never lets the end, or an answer's cost, go ahead of it. */
-  let bookingsWriting = 0;
-  let writtenAll: (() => void)[] = [];
-  /** The turns of those requests (their tickets'), admitted and not yet booked: what the end books cut when it cannot wait
-   *  for them (cutAtEnd). */
-  const openTurns = new Set<number>();
-  /** The turns the end booked cut: their own booking, should their answer still come, is never written beside it (a
-   *  request is booked once). */
-  const endCutTurns = new Set<number>();
-  /** Own bookings that took their turn out of openTurns and then failed: returned to the end's cut until that cut or a
-   *  retry books them. */
-  const returnedTurns = new Set<number>();
-  /** Books every request in openTurns cut, at its hold, in the session's booking, with its end mark on the root for a pi
-   *  run (cutAtEnd's body, bound to the open session's writer): how many it booked. Undefined before a session opens. */
-  let cutOpenNow: ((on: Harness) => Promise<number>) | undefined;
-  /** The end went on without cutOpenNow (past its bound): a cut it had not claimed yet is never written. */
-  let cutLate = false;
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
    *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. */
   const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; ceiling?: { usd: number | undefined }; keyUsd?: number; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
@@ -2233,10 +2226,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         fault = undefined;
         const passGate = new Gate(deps.journal(claim));
         gate = passGate;
-        const parkAdmission: { closed?: Error } = {};
-        parkAdmissions.set(passGate, parkAdmission);
-        // An admission can finish after a fault restarts the pass. Its park decision still belongs to the old pass.
-        const stoppedAdmission = () => admissionClosed ?? parkAdmission.closed;
+        // A callback can finish after a fault restarts the pass. Its admission and booking still belong to the old pass.
+        const modelPass: ModelPass = {
+          unbooked: 0, bookedAll: [], admissionsPending: 0, bookingsWriting: 0, writtenAll: [],
+          openTurns: new Set(), endCutTurns: new Set(), returnedTurns: new Set(), cutLate: false,
+        };
+        modelPasses.set(passGate, modelPass);
+        const stoppedAdmission = () => admissionClosed ?? modelPass.parkClosed;
         const requireAdmission = () => {
           const closed = stoppedAdmission();
           if (closed) throw closed;
@@ -2572,6 +2568,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (traceOn?.content && spec.session.system.length) trace?.event({ type: "instructions", parts: spec.session.system });
         mcp = spec.mcp;
         specNow = spec;
+        modelPass.spec = spec;
         specKnown = true;
         // The run's cap can judge from here: a paid step that waited on the spec goes on.
         capJudges = true;
@@ -3103,7 +3100,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           deferRequestReady: true,
         });
         bookingNow = booking;
-        modelBooking = booking;
+        modelPass.booking = booking;
         // A paid request an earlier claim admitted and never saw answered (its runner lost while the request was out): the
         // provider may have billed it, so it is booked once, as cut, at its hold and bound, and told as any answered request
         // is, before this claim sends anything (the harness runner's bookCut, main's cut booking).
@@ -3350,12 +3347,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The session's model port, counting what it admitted and has not booked yet (a stop's booking comes once the
         // session's proxy sees its upstream end, which can be after pi went idle).
         const port = booking.models;
-        unbooked = 0;
-        bookingsWriting = 0;
-        openTurns.clear();
-        endCutTurns.clear();
-        returnedTurns.clear();
-        cutLate = false;
         // The conversation each request of this claim was asked in, by its turn, where its client named one.
         const askedIn = new Map<number, string>();
         // Each admitted model request's chat span, by its turn, until its afterRequest ends it (a paid tool's step is none).
@@ -3368,7 +3359,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
             if (askCut.armed && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
-            admissionsPending += 1;
+            modelPass.admissionsPending += 1;
             let taken: typeof carried;
             let ticket: Awaited<ReturnType<typeof port.beforeRequest>> = undefined;
             let issued = false;
@@ -3382,9 +3373,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // The request holds its note until it ends. A refusal or a dropped note gives it back.
               taken = (request as { noted?: boolean }).noted === true && carried?.turn === undefined ? carried : undefined;
               ticket = await port.beforeRequest(request);
-              if (parkAdmission.closed) throw parkAdmission.closed;
+              if (modelPass.parkClosed) throw modelPass.parkClosed;
               // Park waits for an issued ticket, including one still reading the wrap-up's spend.
-              unbooked += 1;
+              modelPass.unbooked += 1;
               issued = true;
               if (taken && carried === taken) {
                 if (ticket && !(ticket as { noteDropped?: true }).noteDropped) taken.turn = ticket.turn;
@@ -3438,20 +3429,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               }
               if (ticket) {
                 booking.requestReady(ticket.turn);
-                openTurns.add(ticket.turn);
+                modelPass.openTurns.add(ticket.turn);
               }
               return ticket;
             } catch (error) {
               if (taken && carried === taken) carried = undefined;
               if (ticket) await booking.withdrawRequest(ticket.turn).catch(() => undefined);
-              // A withdrawal from an abandoned park cannot finish a booking of the pass that replaced it.
-              if (issued && (!parkAdmission.closed || gate === passGate)) {
-                finishedBooking();
-              }
+              if (issued) finishedBooking(modelPass);
               throw error;
             } finally {
-              admissionsPending -= 1;
-              if (admissionsPending === 0) admissionsDrained?.();
+              modelPass.admissionsPending -= 1;
+              if (modelPass.admissionsPending === 0) modelPass.admissionsDrained?.();
             }
           },
           afterRequest: async (usage, ticket, ended) => {
@@ -3468,29 +3456,29 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // route's failure in words included: the client drops it and asks again).
             const row = held && ended?.end === "answered" && ended.label !== "error" ? tell(held) : undefined;
             // One the run's end booked cut already (cutAtEnd) is booked once: its own booking is never written beside that one.
-            const cutByEnd = ticket !== undefined && endCutTurns.has(ticket.turn);
-            if (ticket) openTurns.delete(ticket.turn);
+            const cutByEnd = ticket !== undefined && modelPass.endCutTurns.has(ticket.turn);
+            if (ticket) modelPass.openTurns.delete(ticket.turn);
             // Its booking has begun: waited for past CLOSE_MS, as long as its write takes (bookingsSettled).
-            bookingsWriting += 1;
+            modelPass.bookingsWriting += 1;
             try {
               if (!cutByEnd) {
                 await hooks.beforeBooking?.();
                 await port.afterRequest(usage, ticket, ended);
-                if (ticket) returnedTurns.delete(ticket.turn);
+                if (ticket) modelPass.returnedTurns.delete(ticket.turn);
               }
             } catch (error) {
               // Its own booking did not land. Give the turn back to the end's cut; the cut that raced this write may have
               // read while it was absent, so cutAtEnd checks returned turns again after every writer settles.
-              if (ticket && !endCutTurns.has(ticket.turn)) {
-                openTurns.add(ticket.turn);
-                returnedTurns.add(ticket.turn);
+              if (ticket && !modelPass.endCutTurns.has(ticket.turn)) {
+                modelPass.openTurns.add(ticket.turn);
+                modelPass.returnedTurns.add(ticket.turn);
               }
               throw error;
             } finally {
-              bookingsWriting = Math.max(0, bookingsWriting - 1);
+              modelPass.bookingsWriting = Math.max(0, modelPass.bookingsWriting - 1);
               if (row) await row();
-              if (bookingsWriting === 0) for (const wake of writtenAll.splice(0)) wake();
-              finishedBooking();
+              if (modelPass.bookingsWriting === 0) for (const wake of modelPass.writtenAll.splice(0)) wake();
+              finishedBooking(modelPass);
             }
           },
           ...(port.responded ? { responded: port.responded.bind(port) } : {}),
@@ -3513,7 +3501,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // this claim gives.
         const given = new Set(turnsOf(await writer.read().catch(() => [] as SessionRecord[])));
         const bookedCost = async (conversation?: string): Promise<number | null | undefined> => {
-          await bookingsSettled();
+          await bookingsSettled(modelPass);
           const booking = bookingOfAnswer(await writer.read().catch(() => [] as SessionRecord[]), given, (turn) => askedIn.get(turn) === conversation);
           for (const turn of booking.turns) {
             given.add(turn);
@@ -3533,8 +3521,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const sessionWriter = writer;
         const runId = claim.runId;
         const piMarks = spec.record !== "loop";
-        cutOpenNow = async (on: Harness): Promise<number> => {
-          const turns = [...openTurns].filter((turn) => !endCutTurns.has(turn));
+        modelPass.cutOpen = async (on, conversation): Promise<number> => {
+          const turns = [...modelPass.openTurns].filter((turn) => !modelPass.endCutTurns.has(turn));
           if (turns.length === 0) return 0;
           const records = await sessionWriter.read();
           const requests = new Map<number, Record<string, unknown>>();
@@ -3545,13 +3533,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (record.kind === RUNNER_RECORDS.request) requests.set(data.turn, data);
             if (record.kind === RUNNER_RECORDS.turn) answered.add(data.turn);
           }
-          await specNow?.endCutRead?.();
+          await spec.endCutRead?.();
           // Checked again after the read, and claimed with no await between the check and the claim: a request that
           // answered during the read has left openTurns (its own booking begun), and one still in it finds endCutTurns
           // when it answers, so its booking is never written beside this one.
-          const cut = cutLate ? [] : turns.filter((turn) => openTurns.has(turn) && !endCutTurns.has(turn) && !answered.has(turn));
+          const cut = modelPass.cutLate ? [] : turns.filter((turn) => modelPass.openTurns.has(turn) && !modelPass.endCutTurns.has(turn) && !answered.has(turn));
           if (cut.length === 0) return 0;
-          for (const turn of cut) endCutTurns.add(turn);
+          for (const turn of cut) modelPass.endCutTurns.add(turn);
           const holdOf = (data: Record<string, unknown> | undefined): number | undefined => {
             const hold = data?.heldUsd;
             return typeof hold === "number" && Number.isFinite(hold) && hold > 0 && data?.paid !== true ? hold : undefined;
@@ -3566,16 +3554,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           });
           try {
             await sessionWriter.append(booked.map((one) => ({ kind: RUNNER_RECORDS.turn, data: one.data as unknown as SessionRecord["data"] })));
-            for (const turn of cut) returnedTurns.delete(turn);
+            for (const turn of cut) modelPass.returnedTurns.delete(turn);
           } catch (error) {
             // Not booked: an answer that still comes books itself.
-            for (const turn of cut) endCutTurns.delete(turn);
+            for (const turn of cut) modelPass.endCutTurns.delete(turn);
             throw error;
           }
           const unheld = booked.filter((one) => !("bookedUsd" in one.data)).length;
           console.warn(`[runner] ${runId}: ${cut.length} model request(s) still out at the run's end, booked cut${unheld ? `, ${unheld} with no hold at no known cost` : " at their hold"}`);
-          if (piMarks && gate && !gate.sealed && !cutLate) {
-            const conversation = root ?? (await on.root(context));
+          if (piMarks && !passGate.sealed && !modelPass.cutLate) {
             const marks = booked.filter((one) => one.host === undefined).map((one) => one.mark);
             if (marks.length) await on.commit(async (tx) => {
               for (const data of marks) await tx.appendEntry(conversation.id, { kind: REQUEST_ENDED, data: data as unknown as JsonValue });
@@ -4121,7 +4108,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const cutBy = stopReason as StopReason | undefined;
             if (step === "park" && cutBy?.kind !== "command") {
               await releaseHost(harness);
-              await drainParkAdmissions();
+              await drainParkAdmissions(modelPasses.get(passGate)!);
               await keepAtPark(harness, "workflow");
               gate.seal(new Parked());
               return { state: "parked" };
@@ -4240,7 +4227,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const cutOff = restartLimited(settledEntries);
           // A turn whose booked spend passed the run's cap ends the run failed in the cap's words (overCap), its crossing
           // answer booked: main's end of a run over its cap, before any pause (a question to the person, a cap refusal).
-          await bookingsSettled();
+          await bookingsSettled(modelPass);
           // A run a paid call stopped for good (paid-calls.ts stopRun) ends in that call's words, past its cap too.
           const stoppedBy = pendingPause?.forGood ? pendingPause : undefined;
           const over = cutOff || stoppedBy ? undefined : await overCap();
@@ -5143,6 +5130,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function askEndOfRun(claim: Claim, over: () => Promise<string | undefined>, prompt: string, deadlineMs: number, again = false, round = 1, keep?: EndOfRunKept, step?: string): Promise<EndOfRunAnswer> {
     if (!session || !harness || !gate || !root) throw new Error("the run's session is not open");
     const on = harness;
+    const modelPass = modelPasses.get(gate)!;
     const conversation = root;
     const theSession = session;
     const requestId = reflectRequestId(claim.runId, again, round, step);
@@ -5187,7 +5175,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // learning's ceiling (overCap reads capAdmitting while the run learns, never the run's cap), the turn fails in the
       // cap's words, and the learning is dropped as a refusal drops it (reflect-hook.ts CAP_REFUSAL: learning_bound), its
       // spend still booked. The run keeps the end its job's turn gave it.
-      await bookingsSettled();
+      await bookingsSettled(modelPass);
       const passed = await over();
       if (passed) return withKept({ failed: { code: "refused", message: passed } });
       const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), context);
@@ -5352,13 +5340,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  the park cuts (its call held at the tool bridge) may still be streaming its answer: closed under it, its booking
    *  would be lost and the next claim would book the turn cut, at an unknown price. Past the bound, it is that cut. */
   async function parkClaim(on: Harness, theGate: Gate, cause: ParkCause): Promise<LoopEnd> {
+    const modelPass = modelPasses.get(theGate)!;
     // A run that waits on no one (AdapterRunSpec.neverWaits) ends here instead: its park's entry (the ask, the budget, the
     // question) landed with it parked, and this end, in the same claim, withdraws what waits (writeEnd), books what it
     // spent, and lets nothing go parked.
     const never = specNow?.neverWaits;
     if (never !== undefined && root) return writeEnd(on, root, theGate, { state: "failed", summary: `${never}: it would wait on ${WAITS_ON[cause]}`, cause: "refused" }, []);
     await releaseHost(on);
-    await drainParkAdmissions();
+    await drainParkAdmissions(modelPass);
     await keepAtPark(on, cause);
     theGate.seal(new Parked());
     return { state: "parked" };
@@ -5395,66 +5384,66 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await parkedAt;
   }
 
-  function finishedBooking(): void {
-    unbooked = Math.max(0, unbooked - 1);
-    if (unbooked === 0) for (const wake of bookedAll.splice(0)) wake();
+  function finishedBooking(pass: ModelPass): void {
+    pass.unbooked = Math.max(0, pass.unbooked - 1);
+    if (pass.unbooked === 0) for (const wake of pass.bookedAll.splice(0)) wake();
   }
 
   /** Waits, at most CLOSE_MS, until every paid request the session admitted is booked: a person's stop is booked at what
    *  streamed once the session's proxy sees its upstream end. Then, for a booking whose write has begun, as long as that
    *  write takes (bookingWriteMs). Past the bounds the end is written anyway, and a request left unbooked reads at its
    *  hold and bound, the worst it can have cost, and the run's cost unknown: never a known figure that leaves it out. */
-  async function bookingsSettled(): Promise<void> {
-    if (unbooked === 0) return;
-    specNow?.hooks?.awaitingBookings?.();
+  async function bookingsSettled(pass: ModelPass): Promise<void> {
+    if (pass.unbooked === 0) return;
+    pass.spec?.hooks?.awaitingBookings?.();
     let timer: NodeJS.Timeout | undefined;
-    await Promise.race([new Promise<void>((resolve) => bookedAll.push(resolve)), new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
+    await Promise.race([new Promise<void>((resolve) => pass.bookedAll.push(resolve)), new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
     clearTimeout(timer);
-    await bookingWritesSettled();
+    await bookingWritesSettled(pass);
   }
 
   /** A booking whose write has begun (its request answered) is waited for as long as its write takes, bounded
    *  (bookingWriteMs, BOOKING_WRITE_MS): written after the end, it would be fenced and lost, and the run's cost read
    *  unknown for good. */
-  async function bookingWritesSettled(): Promise<void> {
-    if (bookingsWriting === 0) return;
+  async function bookingWritesSettled(pass: ModelPass): Promise<void> {
+    if (pass.bookingsWriting === 0) return;
     let timer: NodeJS.Timeout | undefined;
-    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
-    const written = await Promise.race([new Promise<boolean>((resolve) => writtenAll.push(() => resolve(true))), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
+    const boundMs = pass.spec?.bookingWriteMs ?? BOOKING_WRITE_MS;
+    const written = await Promise.race([new Promise<boolean>((resolve) => pass.writtenAll.push(() => resolve(true))), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
     clearTimeout(timer);
-    if (!written) console.warn(`[runner] ${bookingsWriting} paid request booking(s) still being written after ${boundMs / 1000} s; going on without them: each reads at its hold, and the run's cost unknown`);
+    if (!written) console.warn(`[runner] ${pass.bookingsWriting} paid request booking(s) still being written after ${boundMs / 1000} s; going on without them: each reads at its hold, and the run's cost unknown`);
   }
 
   /** After admission closes, let pending requests withdraw their durable records while the journal is still writable. */
-  async function admissionsSettled(): Promise<void> {
-    if (admissionsPending === 0) return;
-    specNow?.endWaitForAdmissions?.();
-    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
+  async function admissionsSettled(pass: ModelPass): Promise<void> {
+    if (pass.admissionsPending === 0) return;
+    pass.spec?.endWaitForAdmissions?.();
+    const boundMs = pass.spec?.bookingWriteMs ?? BOOKING_WRITE_MS;
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        new Promise<void>((resolve) => (admissionsDrained = resolve)),
+        new Promise<void>((resolve) => (pass.admissionsDrained = resolve)),
         new Promise<void>((resolve) => (timer = setTimeout(resolve, boundMs))),
       ]);
     } finally {
-      admissionsDrained = undefined;
+      pass.admissionsDrained = undefined;
       clearTimeout(timer);
     }
-    if (admissionsPending > 0) console.warn(`[runner] model request admission did not settle within the booking bound (${boundMs / 1000} s)`);
+    if (pass.admissionsPending > 0) console.warn(`[runner] model request admission did not settle within the booking bound (${boundMs / 1000} s)`);
   }
 
-  async function drainParkAdmissions(): Promise<void> {
-    await Promise.all([bookingsSettled(), admissionsSettled()]);
-    await withdrawAdmissions("park");
+  async function drainParkAdmissions(pass: ModelPass): Promise<void> {
+    await Promise.all([bookingsSettled(pass), admissionsSettled(pass)]);
+    await withdrawAdmissions(pass, "park");
   }
 
-  async function withdrawAdmissions(at: "end" | "park" = "end"): Promise<boolean> {
-    if (!modelBooking) return true;
-    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
+  async function withdrawAdmissions(pass: ModelPass, at: "end" | "park" = "end"): Promise<boolean> {
+    if (!pass.booking) return true;
+    const boundMs = pass.spec?.bookingWriteMs ?? BOOKING_WRITE_MS;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        modelBooking.withdrawPending(),
+        pass.booking.withdrawPending(),
         new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs))),
       ]);
     } catch (error) {
@@ -5470,15 +5459,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  while it streams) is waited for, at most the spec's endSiblingsMs (END_SIBLINGS_MS), and booked as it answers, at
    *  what it reported. A person's stop or cancel, a lost claim or a shutdown waits for none (nor cuts this wait short
    *  only to wait again): what they leave out is booked cut by cutAtEnd. */
-  async function endSiblingsSettled(): Promise<void> {
+  async function endSiblingsSettled(pass: ModelPass): Promise<void> {
     const cutting = AbortSignal.any([deps.signal, stopAbort.signal]);
-    if (unbooked === 0 || cutting.aborted) return;
-    specNow?.hooks?.awaitingBookings?.();
+    if (pass.unbooked === 0 || cutting.aborted) return;
+    pass.spec?.hooks?.awaitingBookings?.();
     let timer: NodeJS.Timeout | undefined;
     let onCut: (() => void) | undefined;
     await Promise.race([
-      new Promise<void>((resolve) => bookedAll.push(resolve)),
-      new Promise<void>((resolve) => (timer = setTimeout(resolve, specNow?.endSiblingsMs ?? END_SIBLINGS_MS))),
+      new Promise<void>((resolve) => pass.bookedAll.push(resolve)),
+      new Promise<void>((resolve) => (timer = setTimeout(resolve, pass.spec?.endSiblingsMs ?? END_SIBLINGS_MS))),
       new Promise<void>((resolve) => cutting.addEventListener("abort", (onCut = () => resolve()), { once: true })),
     ]);
     clearTimeout(timer);
@@ -5486,34 +5475,35 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   }
 
   /** The run's end, once it can wait no longer (endSiblingsSettled, then bookingsSettled): each model request of the
-   *  session still out is booked cut at its hold before the end reads the run's cost (cutOpenNow), so the run's cost is
+   *  session still out is booked cut at its hold before the end reads the run's cost, so the run's cost is
    *  a bound that says so (`upper_bound`, `cut_at_end`), never an unpriced request left open with no word of why, nor $0.
    *  A booking that fails returns its request to the cut, which checks again after the writers settle. Bounded as a
    *  booking's write is (the spec's bookingWriteMs, BOOKING_WRITE_MS): past it the end goes on, and a cut not yet claimed
    *  is never written (cutLate); one whose write is under way lands before the end or is fenced with the claim. */
-  async function cutAtEnd(on: Harness): Promise<void> {
-    if (openTurns.size === 0 || !cutOpenNow) return;
-    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
+  async function cutAtEnd(on: Harness, conversation: Conversation, pass: ModelPass): Promise<void> {
+    const { cutOpen } = pass;
+    if (pass.openTurns.size === 0 || !cutOpen) return;
+    const boundMs = pass.spec?.bookingWriteMs ?? BOOKING_WRITE_MS;
     const cutWithinBound = async (): Promise<void> => {
       let timer: NodeJS.Timeout | undefined;
-      const cutting = cutOpenNow!(on).then(
+      const cutting = cutOpen(on, conversation).then(
         () => true,
         (error: unknown) => (console.warn(`[runner] the requests still out at the run's end could not be booked cut: ${said(error)}`), true),
       );
       const done = await Promise.race([cutting, new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
       clearTimeout(timer);
       if (!done) {
-        cutLate = true;
+        pass.cutLate = true;
         console.warn(`[runner] the requests still out at the run's end not booked cut after ${boundMs / 1000} s; going on without them: the run's cost reads unknown`);
       }
     };
     await cutWithinBound();
-    // A request that answered while the cut read the bookings was left to its own booking (cutOpenNow): its write is
+    // A request that answered while the cut read the bookings was left to its own booking: its write is
     // waited for as any other.
-    await bookingWritesSettled();
+    await bookingWritesSettled(pass);
     // A writer that failed after taking its turn out of openTurns returned it. The first cut may already have read past it;
     // claim that returned turn now, before the end seals the journal.
-    if (!cutLate && returnedTurns.size > 0) await cutWithinBound();
+    if (!pass.cutLate && pass.returnedTurns.size > 0) await cutWithinBound();
   }
 
   /** The phase row naming a claim's runner and its build (HOST_PHASE, its data's `runner` and `version` kept beside the
@@ -5552,6 +5542,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  (the store refuses one still waiting: RunPatch.keepsEnd). */
   async function writeEnd(on: Harness, conversation: Conversation, theGate: Gate, base: EndData, take: readonly number[], also: readonly AlsoRow[] = [], failedWith?: string, keptAt?: number): Promise<LoopEnd> {
     admissionClosed ??= new Error("the run ended before the request could be sent");
+    const modelPass = modelPasses.get(theGate)!;
     // A person's stop of a run that holds its computer ends its agent, not the hold (computer-held.ts): the end, and the
     // computer's release after it, wait for the owner's release or the hold's lapse, the owner's calls still answered.
     // A cancel, a lost claim or a shutdown meanwhile ends the wait; a cancel's end is then the run's, taking both rows.
@@ -5573,10 +5564,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await releaseHost(on);
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
-    await endSiblingsSettled();
-    await Promise.all([bookingsSettled(), admissionsSettled()]);
-    const admissionsComplete = await withdrawAdmissions();
-    await cutAtEnd(on);
+    await endSiblingsSettled(modelPass);
+    await Promise.all([bookingsSettled(modelPass), admissionsSettled(modelPass)]);
+    const admissionsComplete = await withdrawAdmissions(modelPass);
+    await cutAtEnd(on, conversation, modelPass);
     let projectCheckpoint: ProjectCheckpoint | undefined;
     if (specNow?.projectCheckpoint) {
       const project = specNow.projectCheckpoint;
