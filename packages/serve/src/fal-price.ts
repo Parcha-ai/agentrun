@@ -918,6 +918,49 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
     },
   };
 }
+/** The price per credit Vidu's endpoints bill at on fal: each model page states "price 0.05" with a blank billing unit,
+ *  and $0.20 for its 4 s video, 4 credits (read 2026-12-10). */
+const VIDU_CREDIT_USD = 0.05;
+/** A Vidu endpoint fal bills a flat `credits` a video (https://fal.ai/models/fal-ai/vidu/image-to-video and its
+ *  start-end-to-video and reference-to-video siblings, read 2026-12-10: "For 4s video your request will cost $0.20",
+ *  $0.40 for reference-to-video). No input sets its length, resolution or count: every job makes one 4 s video. */
+const viduVideo = (credits: number): Bound => ({
+  unit: "credits",
+  base: VIDU_CREDIT_USD,
+  of: () => ({ units: credits, rate: VIDU_CREDIT_USD, words: `${credits} credits, one 4 s video` }),
+});
+/** Vidu template-to-video's tiers by `template` (https://fal.ai/models/fal-ai/vidu/template-to-video and its OpenAPI's
+ *  `template` description, read 2026-12-10): Standard 4 credits ($0.20), Premium 6 ($0.30), Advanced 10 ($0.50). The
+ *  page names the tier of these templates only ("hug, kiss, love_pose, etc."), so any other template, or a value that is
+ *  not one, is held at the dearest tier, Advanced. Its default is hug. */
+const VIDU_TEMPLATE_TIERS: Readonly<Record<string, readonly [string, number]>> = {
+  hug: ["Standard", 4],
+  kiss: ["Standard", 4],
+  love_pose: ["Standard", 4],
+  lunar_newyear: ["Premium", 6],
+  dynasty_dress: ["Premium", 6],
+  dreamy_wedding: ["Premium", 6],
+  live_photo: ["Advanced", 10],
+};
+const VIDU_TEMPLATE: Bound = {
+  unit: "credits",
+  base: VIDU_CREDIT_USD,
+  of: (input) => {
+    const given = input.template ?? "hug";
+    const named = typeof given === "string" && Object.hasOwn(VIDU_TEMPLATE_TIERS, given) ? VIDU_TEMPLATE_TIERS[given] : undefined;
+    const [tier, credits] = named ?? ["Advanced", 10];
+    const which = `template ${JSON.stringify(given)}${input.template === undefined ? ", its default" : ""}`;
+    return { units: credits, rate: VIDU_CREDIT_USD, words: `${credits} credits: ${which}, ${named ? `a ${tier} template` : "whose tier fal's page does not name, held at the Advanced tier"}` };
+  },
+};
+/** fal's price for endpoints its pricing API names no price for (no entry, a blank unit or $0), from each model page,
+ *  read 2026-12-10: the meter (falMeter) holds a job of one at this price only when fal's pricing API names none for it,
+ *  and a price it does state is used instead. Each is priced from its input by its BOUNDED entry, in the same unit.
+ *  Vidu: https://fal.ai/models/fal-ai/vidu/image-to-video (and start-end-to-video, reference-to-video,
+ *  template-to-video) states "price 0.05" with a blank billing unit, $0.05 a credit. */
+export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: number }> = new Map(
+  ["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
+);
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
@@ -1400,6 +1443,10 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["ideogram/v4.5/edit", byQuality({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 })],
   ["ideogram/v4.6", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.1 }, { low: 0.06, medium: 0.12, high: 0.2 }, false)],
   ["ideogram/v4.6/edit", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 }, { low: 0.06, medium: 0.2, high: 0.6 }, true)],
+  ["fal-ai/vidu/image-to-video", viduVideo(4)],
+  ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
+  ["fal-ai/vidu/reference-to-video", viduVideo(8)],
+  ["fal-ai/vidu/template-to-video", VIDU_TEMPLATE],
   ...RATE_TABLES.map((table) => [table.id, table.id === LTX13 ? atFrameRate(tableBound(table)) : tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
   ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
@@ -2083,13 +2130,20 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
  *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
  *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
 export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean } = {}): McpMeter {
-  type Read = { unitPrice: number; unit: string; at: number } | { why: string };
+  /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
+   *  and a price fal comes to state is used from then on. */
+  type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
    *  `signal` is the signal of the call that sent it. */
   const reading = new Map<string, { read: Promise<Read>; signal: AbortSignal }>();
   const readPrice = async (endpoint: string, ask: Parameters<McpMeter["quote"]>[2]): Promise<Read> => {
-    const unread = (why: string) => ({ why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` });
+    // No usable price from fal's pricing API (no answer, an error, no entry, $0): the price fal's model page states, where
+    // FAL_OMITTED_PRICES names one for the endpoint; else the job is unpriceable.
+    const unread = (why: string): Read => {
+      const omitted = FAL_OMITTED_PRICES.get(endpoint);
+      return omitted ? { ...omitted, at: now(), omitted: true } : { why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` };
+    };
     // get_pricing reads a price and runs no job: an error or no answer is asked once more, never kept as the price.
     let answer = await ask("get_pricing", { endpoint_id: endpoint });
     if (!answer || answer.isError === true) answer = await ask("get_pricing", { endpoint_id: endpoint });
@@ -2138,7 +2192,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     if (!job.endpoint) return { job, why: "this job names no endpoint_id to price" };
     const price = await unitPrice(job.endpoint, ask, signal);
     if ("why" in price) return { job, why: price.why };
-    return pricedJob(job, job.endpoint, price, {
+    const quoted = await pricedJob(job, job.endpoint, price, {
       played: (urls) => played(urls, { media, upload, copied, ask }, signal),
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
@@ -2146,6 +2200,8 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       onlyFalMedia,
       estimate,
     });
+    if (!price.omitted || "why" in quoted) return quoted;
+    return { ...quoted, words: `${quoted.words} (fal's pricing API names no price for it: $${price.unitPrice} per ${oneOf(price.unit)}, its model page's, read 2026-12-10)` };
   };
   return {
     bills: falBills,
