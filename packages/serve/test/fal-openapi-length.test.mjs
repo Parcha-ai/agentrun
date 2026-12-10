@@ -133,7 +133,7 @@ test("a hand rule wins: an endpoint in NAMED_LENGTH never reads the OpenAPI", as
   assert.deepEqual(reader.reads, []);
   const { derivesLength } = await load();
   // A hand length rule, input media, a talking head, compose's timeline, and a rate priced by settings here (RATE_TIERS).
-  for (const endpoint of [HAND, "fal-ai/elevenlabs/dubbing", "veed/fabric-1.0", "fal-ai/ffmpeg-api/compose", "fal-ai/veo3.1/reference-to-video"]) assert.equal(derivesLength(endpoint, "seconds"), false, endpoint);
+  for (const endpoint of [HAND, "fal-ai/elevenlabs/dubbing", "veed/fabric-1.0", "fal-ai/ffmpeg-api/compose", "fal-ai/veo3.1/image-to-video"]) assert.equal(derivesLength(endpoint, "seconds"), false, endpoint);
   assert.equal(derivesLength(FLASH, "seconds"), true);
   assert.equal(derivesLength(FLASH, "minutes"), false, "only per-second endpoints");
 });
