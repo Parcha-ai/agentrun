@@ -215,3 +215,40 @@ test("a resumed read that fails gives up the records it held: copies in later fi
   const after = await scan(undefined, state);
   assert.deepEqual(after, await scan(), "the next pass is the fresh pass");
 });
+
+test("a synchronous reader failure drops its partial keys and any saved cursor", async (t) => {
+  const dir = await tempHome(t);
+  const OTHER = "00000000-0000-4000-8000-0000000000c3";
+  const shared = [
+    claudeUser({ uuid: "u1", text: PROMPT, i: 0 }),
+    claudeAnswer({ uuid: "a1", msg: "msg_1", req: "req_1", usage: anthropicUsage(10, 20), i: 1 }),
+  ];
+  const first = await writeJsonl(claudeFile(dir), shared);
+  const copy = await writeJsonl(claudeFile(dir, OTHER), shared.map((record) => ({ ...record, sessionId: OTHER })));
+  await utimes(first, 1_000, 1_000);
+  await utimes(copy, 2_000, 2_000);
+
+  for (const resumed of [false, true]) await t.test(resumed ? "saved cursor" : "fresh locator", async () => {
+    const options = { sources: ["claude-code"], catalog: false };
+    const state = {};
+    const real = READERS["claude-code"];
+    const error = Object.assign(new Error("injected"), { code: "EIO" });
+    let invoked = 0;
+    const failing = { ...real, read(locator, cursor, options) {
+      if (locator.file !== first) return real.read(locator, cursor, options);
+      assert.equal(cursor !== undefined, resumed && invoked++ === 0);
+      options.seen.add("u:u1");
+      options.seen.add("u:a1");
+      options.seen.add("u:partial");
+      throw error;
+    } };
+    if (resumed) await parseHome(dir, { ...options, state });
+
+    const failures = [];
+    const rows = await parseHome(dir, { ...options, state, failures, readers: { "claude-code": failing } });
+    assert.deepEqual(failures.map(({ file, error }) => [file, error]), [[first, error]]);
+    assert.deepEqual(rows.map(({ id, calls, tokens }) => [id, calls, tokens.input, tokens.output]), [[OTHER, 1, 10, 20]]);
+    assert.deepEqual([...state.sources["claude-code"].cursors.keys()], [copy]);
+    assert.deepEqual(await parseHome(dir, { ...options, state }), await parseHome(dir, options));
+  });
+});
