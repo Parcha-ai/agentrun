@@ -77,7 +77,7 @@ import {
 	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
-import { type ComputerError, failFor, ok, type Result } from "../result.js";
+import { type ComputerError, failAs, failFor, ok, type Result } from "../result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "../screen-watch.js";
 import { countTested } from "../test-connection.js";
 import { waitUntil } from "../wait.js";
@@ -527,6 +527,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #configuration: KindCapabilities;
 	readonly #label: string;
 	readonly #fail: ReturnType<typeof failFor>;
+	/** `error` in new words, as #fail names this provider, keeping the status its vendor answered with (failAs). */
+	readonly #failAs = (error: ComputerError, message: string): Result<never> => failAs({ ...error, vendor: error.vendor ?? this.id }, message);
 	readonly #daemonPath: string;
 	readonly #kind: "desktop" | "linux";
 	readonly #desktop: Required<DesktopOptions> | undefined;
@@ -1402,7 +1404,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!mayHaveMade(code)) return created;
 			this.#end(name);
 			const swept = await this.#deleteNamed(name, nameAsk(this.host, spec));
-			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
+			return this.#failAs(created.error, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
@@ -1439,7 +1441,7 @@ export class HostedProvider implements ComputerProvider {
 		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, read.sha256);
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
 		const baked = await this.#bake(key, image, read);
-		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
+		return baked.ok ? ok(baked.image) : this.#failAs(baked.error, baked.error.message);
 	}
 
 	/**
@@ -1664,7 +1666,7 @@ export class HostedProvider implements ComputerProvider {
 			: gone.error.code === "aborted"
 				? `was deleted, and the wait for it to go was aborted; ${this.#label} ends it at its deadline if the delete did not take`
 				: `could not be deleted (${gone.error.message}); it ends at its deadline`;
-		return this.#fail(error.code, `the computer ${ref.name} ${after}: ${error.message}`);
+		return this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
 	}
 
 	/**
@@ -1837,7 +1839,7 @@ export class HostedProvider implements ComputerProvider {
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
 		marked(mark, "upload", at);
-		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+		if (!uploaded.ok) return this.#failAs(uploaded.error, `the daemon's upload was refused: ${uploaded.error.message}`);
 		return ok(undefined);
 	}
 

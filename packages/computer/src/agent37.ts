@@ -17,7 +17,7 @@ import type { ProviderSecrets } from "./descriptor.js";
 import { AGENT37, AGENT37_BASE_TEMPLATE } from "./descriptors/agent37.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
-import { boundOf, codeOfError, orThrow } from "./hosted/process.js";
+import { boundOf, codeOfError, orThrow, statusOfError } from "./hosted/process.js";
 import { httpsBase, jsonOf, type Rest, rest } from "./hosted/rest.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { pemOf, type Ssh2Module, SshExec, SshTunnelError, type SshTunnel } from "./hosted/ssh-exec.js";
@@ -523,7 +523,7 @@ class Agent37Host implements MachineHost {
 		const name = `agentrun-${hash.slice(0, 12)}`;
 		const failed = (error: unknown) => {
 			const said = error instanceof Error ? error.message : String(error);
-			return new HostError(codeOfError(this, error), `this server's own SSH key ${fingerprint} could not be registered on the Agent37 workspace: ${said}`);
+			return new HostError(codeOfError(this, error), `this server's own SSH key ${fingerprint} could not be registered on the Agent37 workspace: ${said}`, statusOfError(error));
 		};
 		const listed = await this.#rest<{ data?: unknown }>("GET", "/v1/ssh-keys", undefined, { timeoutMs: SSH_KEY_CALL_MS }).catch((error: unknown) => {
 			throw failed(error);
