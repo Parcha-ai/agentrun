@@ -79,6 +79,20 @@ test("a current cap-refused marker costs nothing without refusal words", async (
   assert.equal(await spentOverStore(store, "run-refused", context), 0, "the marker, not the words, says nothing was sent");
 });
 
+test("an interrupted cap-refused marker cannot take a later normal request's priced error", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-interrupted-refusal", agentId: "agent-1", revisionId: "rev-1" });
+  const journal = store.journal(await store.claim("run-interrupted-refusal", "runner-a", { leaseMs: 60_000 }));
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: { capRefused: true } } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 4, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "the provider refused the sent request", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+  ], context);
+  assert.equal(await spentOverStore(store, "run-interrupted-refusal", context), 0.02, "the normal start abandons the interrupted refusal marker");
+});
+
 test("an older crash-cut request followed by an unmarked refusal stays unknown live and after purge", async (t) => {
   const { store } = await storeOn(t);
   await agentWithRevision(store);
