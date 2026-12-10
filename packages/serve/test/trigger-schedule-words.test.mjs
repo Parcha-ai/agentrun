@@ -25,8 +25,7 @@ test("a cron line whose field gives a number out of range names the field as giv
     ["0 25 * * *", `cron's hour field, "25", does not read: it takes 0 to 23, ${TAKES.hour}`],
     ["0 9 32 * *", `cron's day-of-month field, "32", does not read: it takes 1 to 31, L (the last day) or nW (the weekday nearest day n), ${TAKES["day-of-month"]}`],
     ["0 9 * 13 *", `cron's month field, "13", does not read: it takes 1 to 12 or JAN to DEC, ${TAKES.month}`],
-    ["0 0 * */15 *", `cron's month field, "*/15", does not read: it takes 1 to 12 or JAN to DEC, ${TAKES.month}`],
-    ["0 0 * * 1,15", `cron's day-of-week field, "1,15", does not read: it takes 0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month, k 1 to 5) or nL (its last), ${TAKES["day-of-week"]}`],
+    ["0 0 * * 1,15", `cron's day-of-week field, "1,15", does not read: it takes 0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month: k 1 to 5, or L for its last) or nL (its last), ${TAKES["day-of-week"]}`],
   ];
   for (const [cron, message] of cases) {
     const said = refusal(cron);
@@ -35,10 +34,15 @@ test("a cron line whose field gives a number out of range names the field as giv
   }
 });
 
-test("a cron line whose field gives only numbers in range keeps the library's reason beside the field as evidence", () => {
-  // A reversed range, an empty list entry, a modifier out of its own range, a step of 0, a name croner does not know:
-  // the field's range text alone would not say why.
+test("a cron line whose field gives only values in range keeps the library's reason beside the field as evidence", () => {
+  // A reversed range, an empty list entry, an nth weekday or a step croner refuses, a name croner does not know: the
+  // field's range text alone would not say why. A step and a #k are not values, so a large one keeps the reason too.
   const cases = [
+    ["0 0 */0 * *", "day-of-month", "*/0", /illegal stepping: 0/],
+    ["0 5/30 * * *", "hour", "5/30", /numeric prefix/],
+    ["0 0 1/40 * *", "day-of-month", "1/40", /numeric prefix/],
+    ["0 0 1-31/0 * *", "day-of-month", "1-31/0", /illegal stepping: 0/],
+    ["0 0 * */15 *", "month", "*/15", /steps cannot be greater/],
     ["0 9 * * 7-1", "day-of-week", "7-1", /From value is larger than to value/],
     ["1,2,,3 * * * *", "minute", "1,2,,3", /is empty/],
     ["0 0 * * 5#6", "day-of-week", "5#6", /nth weekday out of range/],
@@ -51,6 +55,8 @@ test("a cron line whose field gives only numbers in range keeps the library's re
     assert.ok(message.startsWith(`cron's ${name} field, ${JSON.stringify(field)}, does not read: it takes `), message);
     assert.ok(message.includes(`${TAKES[name]} (the cron library: `), message);
     assert.match(message, reason, cron);
+    // croner's own numbering of the line's entries counts a seconds field and shows names as numbers.
+    assert.doesNotMatch(message, /configuration entry/, cron);
   }
 });
 
@@ -74,7 +80,12 @@ test("an empty stored line is missing its fields, not a field short", () => {
 test("a zone the cron library cannot use is said as the zone, never as fields that do not read together", () => {
   // croner throws for a zone only when asked for a time; this server's zone check runs first, so this is the ICU case.
   const said = cronRefused("0 9 * * 1", "Not/AZone", new Error("CronDate: a zone it cannot use"));
-  assert.match(said, /^zone, "Not\/AZone", does not read in the cron library \(the cron library: .+\)$/);
+  assert.equal(said.on, "timezone");
+  assert.match(said.says, /^"Not\/AZone" does not read in the cron library \(the cron library: .+\)$/);
+});
+
+test("the nth-weekday forms the day-of-week refusal names read", () => {
+  for (const cron of ["0 0 * * 5#2", "0 0 * * 5#L", "0 0 * * 5L"]) assert.equal(schedule.parse({ kind: "schedule", cron }, Date.now(), () => assert.fail(cron), [])?.cron, cron);
 });
 
 test("every example a refusal gives reads in its own field", () => {
@@ -88,6 +99,6 @@ test("every example a refusal gives reads in its own field", () => {
 
 test("a line these words name no cause for keeps the cron library's message as its evidence", () => {
   // Every field reads alone, so no field is blamed: what croner said is the only record of why the line was refused.
-  const said = cronRefused("0 9 * * 1", "UTC", new Error("CronPattern: a rule across two fields"));
+  const said = cronRefused("0 9 * * 1", "UTC", new Error("CronPattern: a rule across two fields")).says;
   assert.equal(said, "fields do not read together: minute hour day-of-month month day-of-week (the cron library: CronPattern: a rule across two fields)");
 });
