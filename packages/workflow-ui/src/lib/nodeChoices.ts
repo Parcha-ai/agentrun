@@ -23,7 +23,7 @@ export type NodeFormCapabilities = {
     node_tools?: readonly string[];
     /** The providers a decision node's questions run on: whether each runs here, and why not, and the models a node may
      *  name on each here (`models`, absent where it does not run or none are known yet). */
-    decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string; models?: readonly string[] }[] };
+    decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string; models?: readonly string[]; closed?: boolean }[] };
   };
 };
 
@@ -40,8 +40,9 @@ const isTier = (value: string): value is typeof TIERS[number] => (TIERS as reado
 
 /** The provider a decision node that names none runs on: serve's DEFAULT_DECISION_PROVIDER (packages/serve/src/decisions.ts). */
 const DEFAULT_DECISION_PROVIDER = "jev";
-/** The providers whose `models` are the only models they take, as GET /v2/capabilities' contract says of them: Parallel,
- *  one a mode. Every other provider's list is suggestions, so a model off it may be typed. */
+/** The providers whose `models` are the only models they take, for a server that does not say so itself (an offer's
+ *  `closed`, from decisions/5): Parallel, one a mode. Every other provider's list is suggestions, so a model off it may be
+ *  typed. */
 const CLOSED_MODEL_LISTS: readonly string[] = ["parallel"];
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -139,10 +140,11 @@ export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeFie
   if (field.name === "model") {
     const named = nodeAt(doc, path)?.provider;
     const provider = typeof named === "string" ? named : DEFAULT_DECISION_PROVIDER;
-    const listed = capabilities?.workflows?.decisions?.providers?.find((offer) => offer.id === provider)?.models ?? [];
+    const offer = capabilities?.workflows?.decisions?.providers?.find((each) => each.id === provider);
+    const listed = offer?.models ?? [];
     if (listed.length) {
       const options = listed.map((model) => ({ value: model, label: model }));
-      return CLOSED_MODEL_LISTS.includes(provider) ? keep(value, options, `Not a model ${provider} takes.`) : { many: false, options, other: "Another model…" };
+      return (offer?.closed ?? CLOSED_MODEL_LISTS.includes(provider)) ? keep(value, options, `Not a model ${provider} takes.`) : { many: false, options, other: "Another model…" };
     }
   }
   const providers = capabilities?.workflows?.decisions?.providers ?? [];

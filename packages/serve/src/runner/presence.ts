@@ -220,10 +220,12 @@ export function knowsSaid(version: string | null, server: string = RUNNER_VERSIO
 
 /** The first release that knows a message's `expect_mode` (messagemode/1): its runner's end refuses a steer row marked
  *  `reopens: false` instead of opening the completed run again for it (store run-patch.ts refuseLeftovers, which runs in
- *  the end's own commit, on the runner that ends the run). The release that carries this change sets it before it is
- *  tagged: if that is not 0.1.0-beta.519 (the release after v0.1.0-beta.518, the latest when this was written), the floor
- *  moves to the release that is. Every release before it reopens a run for any untaken steer. */
-export const EXPECT_MODE_FLOOR = "0.1.0-beta.519";
+ *  the end's own commit, on the runner that ends the run). Set past the release the change was written after
+ *  (v0.1.0-beta.548), with room for the releases tagged before it lands: a floor at or below a release without the change
+ *  lets that release's runner reopen a run for a steer marked never to, and one above the first release with it only waits
+ *  for a later runner. If a release at or past this floor is tagged without it, the floor moves past that release. Every
+ *  release before it reopens a run for any untaken steer. */
+export const EXPECT_MODE_FLOOR = "0.1.0-beta.570";
 
 /** Whether a runner whose row says `version` knows a message's `expect_mode` (EXPECT_MODE_FLOOR), by knowsLearn's rule. */
 export function knowsExpectMode(version: string | null, server: string = RUNNER_VERSION): boolean {

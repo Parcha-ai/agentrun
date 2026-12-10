@@ -14,10 +14,15 @@ globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; });
 
-const PRICING_GATEWAY = "each job is held and booked at the operator's price for its model (AGENT_FAL_PRICES, this server's config), the model gateway's price for its route";
+const PRICING_GATEWAY = "each job is held at fal's list price for its input, read through the model gateway: a model with no price shown is priced when it runs";
 const GATEWAY: FalModelsPage = {
   route: "gateway", pricing: PRICING_GATEWAY,
-  models: [{ id: "fal-ai/flux/schnell", price_usd: 0.003 }, { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }],
+  models: [
+    { id: "fal-ai/flux/schnell", name: "FLUX.1 [schnell]", category: "text-to-image", featured: true, priced_by: "count", price_usd: 0.003 },
+    { id: "fal-ai/new-image", name: "New Image", category: "text-to-image", priced_by: "count" },
+    { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 },
+  ],
+  next_cursor: "Mg",
 };
 const DIRECT: FalModelsPage = {
   route: "direct", pricing: "each job is priced at fal's list price for its input",
@@ -68,22 +73,27 @@ describe("FalModels", () => {
     expect(inputs.map((i) => i.getAttribute("aria-label"))).toEqual(["Search fal models"]);
   });
 
-  it("on the gateway, lists the operator's priced models, read-only, and adds a pick as an id; fal's other settings are kept", async () => {
+  it("on the gateway, lists fal's priced catalog with the operator's price where it sets one, read-only, and adds a pick as an id; fal's other settings are kept", async () => {
     const page = await render({ fal: { permission: "ask" }, web_search: { provider: "firecrawl" } } as ToolSettings);
     expect(page.asked).toEqual([{}]);
     expect(page.row("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
-    expect(page.host.textContent).toContain("the operator's price for its model");
-    expect(page.host.querySelector('[aria-label="Category"]')).toBeNull();
+    expect(page.row("fal-ai/flux/schnell")!.textContent).toContain("featured");
+    expect(page.row("fal-ai/new-image")!.textContent).toContain("priced when it runs");
+    expect(page.row("fal-ai/new-image")!.textContent).not.toMatch(/\$[\d.]+ a job/);
+    expect(page.host.textContent).toContain("priced when it runs");
+    expect(page.host.querySelector('[aria-label="Category"]')).not.toBeNull();
+    expect(page.byText("More models")).toBeTruthy();
     await click(page.button("Add fal-ai/flux/schnell"));
     expect(page.last()).toEqual({ fal: { permission: "ask", models: ["fal-ai/flux/schnell"] }, web_search: { provider: "firecrawl" } });
     expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
     expect(page.button("fal-ai/flux/schnell is listed").disabled).toBe(true);
   });
 
-  it("on the gateway, marks a listed model the operator does not price: its jobs are refused", async () => {
+  it("on the gateway, a listed model the operator does not price is priced when it runs, never marked refused", async () => {
     const page = await render({ fal: { models: ["fal-ai/flux/schnell", "fal-ai/unpriced"] } } as ToolSettings);
-    expect(page.listed("fal-ai/unpriced")!.textContent).toContain("no operator price: refused");
-    expect(page.listed("fal-ai/flux/schnell")!.textContent).not.toContain("refused");
+    expect(page.listed("fal-ai/unpriced")!.textContent).toContain("priced when it runs");
+    expect(page.listed("fal-ai/unpriced")!.textContent).not.toContain("refused");
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
   });
 
   it("reads the shape before as its ids, uses none of its prices, and writes the ids alone when asked", async () => {
@@ -149,6 +159,18 @@ describe("FalModels", () => {
     expect(page.asked[2]).toEqual({});
     expect(page.host.querySelector('[role="alert"]')).toBeNull();
     expect(page.row("fal-ai/flux/schnell")).toBeTruthy();
+  });
+
+  it("on the gateway, a category keeps the operator's price of a listed model its page does not name", async () => {
+    const VIDEO: FalModelsPage = { ...GATEWAY, models: [{ id: "fal-ai/kling-video/v3/pro/text-to-video", category: "text-to-video", priced_by: "length" }] };
+    const page = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings, [GATEWAY, VIDEO]);
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    await click(page.host.querySelector('button[aria-label="Category"]')!);
+    await act(async () => document.querySelector<HTMLElement>('[role="option"][data-value="text-to-video"]')!.click());
+    await flush();
+    expect(page.asked[1]).toEqual({ category: "text-to-video" });
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).not.toContain("priced when it runs");
   });
 
   it("a page still being read when the search changes never lands on the new one", async () => {

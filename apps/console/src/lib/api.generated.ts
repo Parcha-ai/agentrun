@@ -262,6 +262,7 @@ export interface components {
       meta?: boolean;
       sandbox_only?: boolean;
       runner_only?: boolean;
+      by_default?: boolean;
       available: boolean;
       reason?: string;
       missing?: string[];
@@ -306,6 +307,7 @@ export interface components {
           note?: string;
           route?: "parallel" | "openrouter";
           models?: string[];
+          closed?: boolean;
         }[];
       };
     };
@@ -768,6 +770,10 @@ export interface components {
     fetch_budget?: {
       header: "AgentRun-Fetch-Group";
       groups: true;
+    };
+    browser_sends?: {
+      header: "AgentRun-Browser-Sends";
+      note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
       routes: boolean;
@@ -1545,6 +1551,22 @@ export interface components {
       reason: "output_limit";
       output_tokens: number | null;
       message: string;
+    };
+    artifact?: {
+      main: {
+        kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+        path?: string;
+        content_type?: string;
+        size_bytes?: number;
+        field: string;
+        title?: string;
+      } | null;
+      embeds: string[];
+      problem: {
+        code: "unset" | "outside_workspace" | "input_file" | "missing";
+        field: string;
+        path: string | null;
+      } | null;
     };
   };
   RunState: "working" | "waiting" | "idle";
@@ -4384,6 +4406,10 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
       }[] | null;
+      browser_sends: {
+        count: number;
+        refused: number;
+      } | null;
       computer_intervals: {
         provider: string;
         provider_id: string;
@@ -6471,6 +6497,21 @@ export interface operations {
       next_cursor: string | null;
     };
   };
+  listRollouts: {
+    body: never;
+    answer: {
+      runs: {
+        run_id: string;
+        agent_id: string;
+        harness: string;
+        state: string;
+        started_at: string;
+        ended_at: string | null;
+      }[];
+      cursor: string | null;
+      has_more: boolean;
+    };
+  };
   listRunFiles: {
     body: never;
     answer: components["RunFileList"];
@@ -6479,6 +6520,20 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRollouts: {
+    body: never;
+    answer: {
+      run_id: string;
+      harness: string;
+      rollouts: {
+        entry_id: number;
+        path: string;
+        text: string;
+      }[];
+      cursor: string;
+      has_more: boolean;
     };
   };
   listRuns: {

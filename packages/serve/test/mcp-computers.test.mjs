@@ -53,9 +53,9 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
     ["computers_call", { id: "run/1", method: "files.list", params: { path: "/" } }, { method: "POST", path: "/computers/held/run%2F1/call", body: { method: "files.list", params: { path: "/" } } }],
     ["computers_list", {}, { method: "GET", path: "/computers/held" }, { method: "GET", path: "/runs", query: { label: "agentrun.mcp:computer", limit: 100 } }],
     ["computers_release", { id: "run-1" }, { method: "DELETE", path: "/computers/held/run-1" }],
-    // Named volumes: needs.volumes on a start, volumes=true on a ranking, and their own list and delete.
+    // Named volumes: needs.volumes on a start, the same map as volumes=true on a ranking, and their own list and delete.
     ["computers_start", { kind: "sandbox", volumes: { "/data": "cache-1" }, idempotency_key: "job-4" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } }, headers: { "idempotency-key": "job-4" } }],
-    ["computers_providers", { kind: "sandbox", volumes: true }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", volumes: "true" } }, VIEW],
+    ["computers_providers", { kind: "sandbox", volumes: { "/data": "cache-1" } }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", volumes: "true" } }, VIEW],
     ["computers_volumes", {}, { method: "GET", path: "/computers/volumes" }],
     ["computers_volume_delete", { name: "cache-1" }, { method: "DELETE", path: "/computers/volumes/cache-1" }],
     // A push: the archive's bytes as the body, its folder, patterns (comma-joined) and force as the query.
@@ -78,6 +78,29 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
     await assert.rejects(tool(name).run(args, context), (error) => error.field === field, `${name} ${JSON.stringify(args)}`);
     assert.deepEqual(sent, []);
   }
+});
+
+test("computers_providers takes computers_start's volumes map: one with a volume keeps the providers that keep named volumes, an empty one asks nothing, anything else is wrong_type in words", async () => {
+  // The needs a start is given rank the providers as they are: a map with a volume is volumes=true, an empty map no filter.
+  for (const [volumes, query] of [[{ "/data": "x" }, { volumes: "true" }], [{ "/data": "x", "/models": "y" }, { volumes: "true" }], [{}, {}]]) {
+    const { sent, context } = recording();
+    await tool("computers_providers").run({ volumes }, context);
+    assert.deepEqual(sent[0], { method: "GET", path: "/computers/providers", query }, JSON.stringify(volumes));
+  }
+  // The old true, a string, an array, null or a map of something but names: refused on volumes, nothing sent.
+  for (const volumes of [true, false, "x", ["/data"], null, { "/data": 1 }]) {
+    const { sent, context } = recording();
+    await assert.rejects(tool("computers_providers").run({ volumes }, context), (error) => {
+      assert.equal(error.field, "volumes");
+      assert.equal(error.reason, "wrong_type");
+      assert.equal(error.message, `volumes is computers_start's map of named volumes by path, {"/data": "my-cache"}: only providers that keep named volumes are listed`);
+      return true;
+    }, JSON.stringify(volumes));
+    assert.deepEqual(sent, []);
+  }
+  // The schema is computers_start's own.
+  assert.equal(tool("computers_providers").inputSchema.properties.volumes.type, "object");
+  assert.deepEqual(tool("computers_providers").inputSchema.properties.volumes.additionalProperties, tool("computers_start").inputSchema.properties.volumes.additionalProperties);
 });
 
 test("a route's input_invalid is the tool's error with its fields named as the tool's arguments: minutes, gpu, image, isolation", async () => {

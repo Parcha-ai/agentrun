@@ -101,7 +101,6 @@ packages/serve/src/mcp-gateway.ts	file	mcp-servers.ts	9ac093bfd906ead5af0aec6639
 packages/serve/src/mcp-meta.ts	file	ts/packages/cli/src/utils/meta-tool-slugs.ts	e81dae70cfb41d89ab1251c1f4dfb6882457c7dee493ce69828ab8b16e8e2e54
 packages/serve/src/model.ts	file	app.ts	39cf734fc88b1604c35bc34e2ac44f1c7d2b87f650ef5e5ab3987a74b9778b41
 packages/serve/src/model.ts	file	app.ts	5c0f37155dee7078f5eccc8697cf9430d6d04ba7a005fc92ea6d0a9b61d5d125
-packages/serve/src/page.ts	file	apps/console/src/workflow-ui/components/NodeDrawer.tsx	fb1969cb5cd25819634920ab4ff8214b8bc752b2dce992ce306c0ca66c53bd6c
 packages/serve/src/place-offers.ts	file	hosted/network.ts	9241fc42ac8da82a38f7548430681a4583ff263e71fc92faac724c3dfff1be24
 packages/serve/src/port-models.ts	file	adapters/pi.ts	0f8d5a2f2e069c516fba8eef4e889cbc05eca95c751d4f5a398ad1fdc1a111f2
 packages/serve/src/port-models.ts	file	adapters/pi.ts	af51ef8a6076fef02575c2f926641290c22c76929a9bd69c6a86af7c5eeb64ed
@@ -280,7 +279,6 @@ packages/serve/src/secret-rules.ts	ruling	XXIII	78acf80fa831d1bffca9743047a3ab4f
 packages/serve/src/secret-rules.ts	ruling	XXIV	98ec4c60c42826fecc9ee27fd1278bec8a47da6b028c54dd36ef2d943d278e20
 packages/serve/src/secret-rules.ts	ruling	XXIV	cf9aeed22ebf354929183898f789a81bbcb73d6511e46ef676bde6bcaa3a5b70
 packages/serve/src/secret-rules.ts	ruling	XXIV	f33ac89e5284db53c6e375d42958a4d305a4c665af2850fa1fc59737393c7bf2
-packages/serve/src/secret-rules.ts	ruling	XXIX	24b4371ebdebf06582c61011378b04ab5f1b24b28fb1cda1758795ca23487257
 packages/serve/src/secret-rules.ts	ruling	XXIX	e00813d3478245a0bdc3a4c63d5d01b5847459f4bda216c2118a08680115f18d
 packages/serve/src/secret-rules.ts	ruling	XXV	c4771dc07670a562e5db67b660dbcc75fd7e50b467b929f88701aa8f66c16db8
 packages/serve/src/secret-rules.ts	ruling	XXV, XXVIII	6b5c04e1dcfa3db4bddc121616399160340820a3e6860679d3838c8b51b19f8f

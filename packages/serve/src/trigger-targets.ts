@@ -181,7 +181,7 @@ function carriedEntryBytes(entry: unknown): number {
  *  max_cost_usd: handedCap), the cap the hook told it for the firing (`told`: HandedStart's), and the launch secrets it
  *  carries (`sealed`: its model_key, keys and mcp_auth, sealed for the run; `keys`: the keys' names). Its effort is
  *  taken only when the target sets none. */
-export type HostStart = { readonly body: Json; readonly admittedAt: number; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"]; readonly fetchGroup?: StartOptions["fetchGroup"] };
+export type HostStart = { readonly body: Json; readonly admittedAt: number; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"]; readonly fetchGroup?: StartOptions["fetchGroup"]; readonly browserSends?: StartOptions["browserSends"] };
 
 /** A handed run's cap: its bound (the target's cap, else the agent's default on the revision the run starts on), which a
  *  host's own may lower and never raise; with no bound, the host's. A host's value that is no number is passed on, for
@@ -247,11 +247,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
+    // The run as the write turn last read it: what the catch below decides on, since the door it took was read off it.
+    let seen = run;
     try {
       // Its text is cut of what the run holds, read in the turn that writes it, as a trigger's message is.
       const sent = await deps.runWrite(run.agentId, run.id, async () => {
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
+        seen = now;
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         answers: "question",
         origin: from,
@@ -268,10 +271,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
-      // It ended between its read and its door: read again, a run that completed opens again with the message; a steer
-      // alone is refused instead, nothing written.
-      if (error instanceof RunFinal && !run.terminal && steerOnly) throw modeNotExpected("follow_up");
-      if (error instanceof RunFinal && !run.terminal) {
+      // It ended between its write turn's read and its door: read again, a run that completed opens again with the
+      // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
+      // before it: a run read completed, opened again since, took the queue's door and may have ended once more.
+      if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
+      if (error instanceof RunFinal && !seen.terminal) {
         const again = await deps.momentOf(run.id);
         if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
       }
@@ -341,7 +345,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host?.browserSends ? { browserSends: host.browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
       );
       return { run_id: run.id };
     },
@@ -395,6 +399,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       } catch (error) {
         if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
         if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
+        // It ended between its write turn's read and its door: a delivery sent as a steer or an answer is refused as the
+        // follow-up it would be now (412 mode_not_expected), nothing written, as a conversation's is.
+        if (error instanceof RunFinal && (expected === "steer" || expected === "answer")) throw modeNotExpected("follow_up");
         throw error;
       }
     },
