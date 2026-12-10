@@ -16,6 +16,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import type { RunLaunch } from "../run-launch.js";
 import { pinAnnotations, toolClassOf, toolWord } from "./replay-calls.js";
 import { type CostStop, type PromotionRecord, promotionStartOf, servingOf, type ServingState, servingStateOf } from "./promote.js";
+import { runRevision } from "../default-tools.js";
 
 /** What every shadow run's id starts with: its served run's id follows (shadowRunId). No server-minted id starts so. */
 export const SHADOW_PREFIX = "audit.";
@@ -130,9 +131,10 @@ export const AUDIT_READ_TOOLS: readonly string[] = ["read", "web_fetch", "web_se
 /** The first tool agent revision `revision` can call (its grants, and what its computer brings) that is not read-only:
  *  an MCP tool by its pinned annotations, readOnlyHint (learn/replay-calls.ts toolClassOf), a built-in by
  *  AUDIT_READ_TOOLS; undefined when every one only reads. An agent that can call one is never audited: its shadow, a
- *  second run of the agent on the same input, could do that write again. */
-export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined): string | undefined {
-  const body = revision?.body as { tools?: unknown; computer?: unknown } | undefined;
+ *  second run of the agent on the same input, could do that write again. Given a run's `launch`, the run's own tools:
+ *  its revision's and those its start gave it by default (default-tools.ts runRevision: the browser, a writer). */
+export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined, launch?: { readonly defaultTools?: readonly string[] }): string | undefined {
+  const body = (revision && launch ? runRevision(revision, launch) : revision)?.body as { tools?: unknown; computer?: unknown } | undefined;
   const granted = Array.isArray(body?.tools) ? body.tools.filter((tool): tool is string => typeof tool === "string") : [];
   const annotations = pinAnnotations(revision?.mcpPin as McpPin | null | undefined);
   const reads = (tool: string) => (tool.startsWith("mcp:") ? toolClassOf(tool, annotations) === "read" : AUDIT_READ_TOOLS.includes(tool));

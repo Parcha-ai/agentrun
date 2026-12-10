@@ -14,10 +14,12 @@ import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
+import type { LeftOut } from "./default-tools.js";
 import type { ToolQuota } from "./tool-quotas.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { ID, isObject, type Json } from "./validate.js";
+import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 
@@ -64,6 +66,12 @@ export interface RunLaunch {
   readonly ceilingUsd?: number;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
+  /** The tools its start granted it by default, beside its definition's (default-tools.ts): every reader of the run's
+   *  tools takes both (runTools). */
+  readonly defaultTools?: readonly string[];
+  /** The default tools its start could not give it, each with why in words (default-tools.ts): the run starts without
+   *  them, and its record says so. */
+  readonly toolsLeftOut?: readonly LeftOut[];
   /** Whether a person can answer a tool call's approval for this run. */
   readonly approvers?: boolean;
   /** The documents directory a workflow's reads are rooted at, when the server gives one. */
@@ -137,6 +145,10 @@ export interface RunLaunch {
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
   readonly toolQuotas?: readonly ToolQuota[];
+  /** The operator's limits on the run's browser sends, as its start's AgentRun-Browser-Sends header named them
+   *  (browser-sends.ts). Absent: its sends are counted, never refused. Kept as `browser_sends`; one kept that can't be read
+   *  makes the whole launch unreadable, so its claim fails rather than send unheld. */
+  readonly browserSends?: BrowserSendLimits;
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. */
@@ -269,6 +281,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
+    ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
+    ...(launch.toolsLeftOut?.length ? { tools_left_out: launch.toolsLeftOut.map((one) => ({ tool: one.tool, why: one.why })) } : {}),
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
@@ -287,6 +301,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
+    ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
   };
 }
@@ -339,6 +354,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const limits = runLimitsOf(stored.limits);
   const toolQuotas = readToolQuotas(stored.tool_quotas);
   if (toolQuotas === null) return undefined;
+  const browserSends = readBrowserSends(stored.browser_sends);
+  if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
@@ -357,6 +374,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
+    ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
+    ...(readLeftOut(stored.tools_left_out) ? { toolsLeftOut: readLeftOut(stored.tools_left_out)! } : {}),
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
@@ -375,6 +394,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
+    ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
   };
 }
@@ -447,3 +467,10 @@ const SEED_FAILURES: readonly string[] = ["unreadable", "not_copied", "other_dis
 /** A learning start with no seed (no commit of main, runs-over-store.ts learningStartFor): the run learns nothing, is
  *  never asked what to keep, and so is never told it learns. Why is its `seedFailed`, when its start records one. */
 export const seedFailed = (start: NonNullable<RunLaunch["learning"]>): boolean => start.seed === null;
+
+/** A launch's stored `tools_left_out`: each entry a tool and why, both text; undefined for none, or one not in that shape. */
+function readLeftOut(stored: unknown): LeftOut[] | undefined {
+  if (!Array.isArray(stored) || stored.length === 0) return undefined;
+  const read = stored.filter((one): one is LeftOut => isObject(one) && typeof one.tool === "string" && typeof one.why === "string");
+  return read.length === stored.length ? read.map((one) => ({ tool: one.tool, why: one.why })) : undefined;
+}

@@ -225,7 +225,7 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       log("workflow-first: an auxiliary audit requires its own project placement for this moved agent; no audit was started. Start a normal run to use the saved project.");
       return;
     }
-    const writer = auditWriterOf(revision);
+    const writer = auditWriterOf(revision, launch);
     if (writer !== undefined) {
       log(`workflow-first: ${serve.name} at ${serve.digest} serves this run, never audited: ${auditsOffWords(writer)}`);
       return;

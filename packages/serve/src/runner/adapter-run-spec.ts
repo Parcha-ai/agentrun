@@ -57,7 +57,7 @@ import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpC
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { withoutKindSkill } from "../workspace/kind-skills.js";
+import { BROWSER_SKILL, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -73,6 +73,7 @@ import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
+import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
@@ -168,11 +169,17 @@ export const BROWSER_TOOL = "browser";
  *  durable extension runs in the claim's Harness, its tools pi's own tool tasks (their memo, task and conversations); on
  *  another harness, its extension in the same Harness and its tools host tools (browserHostTools). */
 export const BROWSER_ON_RUNNER = true;
+const browserBinds = (paid: boolean, granted: readonly string[], browserComputer: boolean): boolean => BROWSER_ON_RUNNER && paid && (granted.includes(BROWSER_TOOL) || browserComputer);
 /** Whether the runner installs the browser for a run whose revision grants `granted`, or whose computer is a browser
  *  (host.browserComputer), fail closed: only where the runner offers it (BROWSER_ON_RUNNER), and only with the run's
  *  ledger booking on its ToolHost (host.ledger.paid), so no browser call is held on this process's own spend. */
 export const browserListed = (host: Pick<ToolHost, "ledger" | "browserComputer">, granted: readonly string[]): boolean =>
-  BROWSER_ON_RUNNER && host.ledger?.paid !== undefined && (granted.includes(BROWSER_TOOL) || host.browserComputer !== undefined);
+  browserBinds(host.ledger?.paid !== undefined, granted, host.browserComputer !== undefined);
+/** Whether a claim lays the browser's skill (kind-skills.ts, layOwnSkills `browser`), decided before its computer starts:
+ *  where the browser may be bound (browserListed), the agent's computer setting standing for the computer the claim will
+ *  start. The skill is named to the run only where the browser was bound after all (withoutSkill). */
+export const browserSkillLaid = (ledger: ToolHost["ledger"], granted: readonly string[], computerKind: string | undefined): boolean =>
+  browserBinds(ledger?.paid !== undefined, granted, computerKind === "browser");
 
 /** A claim's run row and its revision, as its runner read them (AdapterSpecDeps.claimRead). */
 export interface ClaimRead {
@@ -796,7 +803,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // what it said could repeat a pointer nothing can cut, so it ends failed at its claim, in main's words (runs.ts).
   if (!(await (deps.sealKey ? handedSignInReadsBack(deps.store, deps.sealKey, runRow) : heldOrThrow("a handed sign-in's read-back").signInReadsBack()))) throw new ClaimRefused(UNREADABLE_SIGN_IN, { failure: "harness_signin" });
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
-  const body = (revisionRow.body ?? {}) as RevisionBody;
+  // Its tools are the run's: its definition's and those its start gave it by default (default-tools.ts runTools).
+  const body = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
   const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
   const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, sourceOptions);
   const revision = { kind: revisionRow.kind, body } as { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } };
@@ -881,8 +889,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // pinned snapshot), never read back from the run's folder, and the run's read answers a path there from them too.
   // A computer held with no agent lays none: no agent reads them.
   const skillTexts: Readonly<Record<string, string | Uint8Array>> = agentless ? {} : movedProject
-    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
-    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
+    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
+    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
   const currentSkills = Object.keys(skillTexts);
   mark("child.skills", at, { count: currentSkills.length });
   at = stepNow();
@@ -991,7 +999,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
   // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
   at = stepNow();
-  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
   // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
@@ -1232,7 +1240,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const liveAt = await claimLiveAt(deps, claim.runId);
   // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
   // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
-  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
+  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
   const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
@@ -1259,7 +1267,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
-  const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
+  // The browser's skill is named only where its extension was bound (bindNonHandTools, above).
+  const browsing = native.some((extension) => extension.name === BROWSER_TOOL);
+  const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
+  const skills = browsing ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
   const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
@@ -1270,7 +1281,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The folder is named by its absolute name in a computer (/workspace), whose shell's home is the computer's own: a local
   // folder's shell has the folder as its home, and its path, one per run, would split the prompt's cache across runs.
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
-  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, outputSchema: body.outputSchema, learned: seeded, guidance });
+  // With the browser bound (its durable extension among the run's native ones), pi renders its section itself: the prompt
+  // takes none of it, only the # Web line that points at it.
+  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded, guidance });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the
@@ -1677,7 +1690,7 @@ export function buildToolHost(opts: {
   readonly redact: HeldRedact;
   /** The run's launch (its trigger and origin, as the email tools read them, and whether a raise will come to it, as the
    *  browser reads it: RunLaunch.raises) and its agent's own tool settings. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises">;
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises" | "browserSends">;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -1699,6 +1712,8 @@ export function buildToolHost(opts: {
     ...(opts.loopback ? { calendarLoopback: true } : {}),
     ...(opts.own ? { serverOwn: opts.own } : {}),
     ...(opts.saveSlots ? { saveSlots: opts.saveSlots } : {}),
+    // The operator's limits on the run's browser sends (browser-sends.ts), as its launch keeps them.
+    ...(opts.launch?.browserSends ? { browserSends: opts.launch.browserSends } : {}),
     // The run's directory and its per-claim environment: the hands come from runTools, so the non-hand tools get the run's
     // environment only.
     where: { root, work: root, ref: { id: claim.runId } },
@@ -1788,11 +1803,13 @@ function browserHostOf(host: ToolHost, plane: RunLaunch["plane"]): ToolHost {
  *  tasks are the run's Harness's, and its reconcile, release and drain on the host's lifecycle (the spec's `lifecycle`).
  *  Each of its registrations is a host tool (host-tools.ts hostToolOf, RUNS_ONCE: a call a crash cut off is answered
  *  interrupted, its session left to the next claim's reconcile), under the adapter loop's one gate (spec.gate), which
- *  holds each to the table's `browser` (tool-gate.ts BROWSER_REGISTRATIONS). None unless browserListed. */
-export async function browserHostTools(host: ToolHost, granted: readonly string[], plane: RunLaunch["plane"], ctx: HostToolCtx): Promise<HostTool[]> {
-  if (!browserListed(host, granted)) return [];
+ *  holds each to the table's `browser` (tool-gate.ts BROWSER_REGISTRATIONS). None unless browserListed. `section`: the
+ *  browser's prompt text, pi's section's own (ToolBinding.section), for the session's tool names: the CLI's system prompt
+ *  carries it (system-prompt.ts browser), since only pi renders an extension's section. */
+export async function browserHostTools(host: ToolHost, granted: readonly string[], plane: RunLaunch["plane"], ctx: HostToolCtx): Promise<{ tools: HostTool[]; section: (tools: readonly string[]) => string | undefined }> {
+  if (!browserListed(host, granted)) return { tools: [], section: () => undefined };
   const binding = await toolOf(BROWSER_TOOL)!.bind(browserHostOf(host, plane));
-  return binding.tools.flatMap((registration) => hostToolOf(BROWSER_TOOL, registration, ctx, RUNS_ONCE) ?? []);
+  return { tools: binding.tools.flatMap((registration) => hostToolOf(BROWSER_TOOL, registration, ctx, RUNS_ONCE) ?? []), section: binding.section ?? (() => undefined) };
 }
 
 async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly string[], run: AdapterRun, context: Context, results: ToolResults, root: string, plane: RunLaunch["plane"], workflows: readonly LearnedWorkflow[], native: Extension[], permissions: RunPermissions, tiers: ReadonlyMap<string, LearnedTier>, mcp?: ClaimMcp, modelName?: (tier: string | undefined) => string | undefined, replay?: ReplayCalls): Promise<AdapterRunSpec["session"]["tools"]> {

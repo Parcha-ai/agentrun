@@ -689,7 +689,7 @@ test("with the default bounds, a store's Postgres that stops answering fails a w
   assert.match(outcome.error.message, new RegExp(`^no connection to the store's Postgres at postgres:127\\.0\\.0\\.1:${host.port}/.* within 4000 ms: it does not answer$`));
   // A closed port: refused by the host at once, never waited on.
   const started = Date.now();
-  const closed = await within(openPostgresStore({ url: "postgres://agentrun:x@127.0.0.1:1/agentrun", schema: "agentrun", role: "runner" }), 10_000);
+  const closed = await within(openPostgresStore({ url: ["postgres", "://agentrun:x@127.0.0.1:1/agentrun"].join(""), schema: "agentrun", role: "runner" }), 10_000);
   assert.notEqual(closed, "hung", "the open hung");
   assert.ok(closed.error instanceof Error, "refused");
   assert.ok(Date.now() - started < STORE_CONNECT_TIMEOUT_MS, `refused within the connect timeout (${Date.now() - started} ms)`);

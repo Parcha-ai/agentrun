@@ -59,6 +59,19 @@ test("a request a crash cut (marked, no answer) is 1 not priced once the run is 
   assert.deepEqual(usageOf(entries, false), { usd: 0.01, requests: 2 }, "in flight: not unknown yet, so neither field");
 });
 
+test("an older request's answer leaves the newest request in flight until the turn is cut", () => {
+  const entries = [user("go"), started(), started(), priced("the older answer", 0.01)];
+  assert.deepEqual(usageOf(entries, false), { usd: 0.01, requests: 2 }, "live: the newest request is still in flight");
+  assert.deepEqual(usageOf(entries), { usd: null, requests: 2, so_far_usd: 0.01, unpriced: 1 }, "settled: the newest request was cut");
+});
+
+test("a side request between generation starts and an answer does not close the newest generation request", () => {
+  const side = { request: "compaction" };
+  const entries = [user("go"), started(), custom(REQUEST_STARTED, side), custom(REQUEST_COST, { ...side, usd: 0.02 }), started(), priced("the older answer", 0.01)];
+  assert.deepEqual(usageOf(entries, false), { usd: 0.03, requests: 3 }, "live: the generation request is still in flight");
+  assert.deepEqual(usageOf(entries), { usd: null, requests: 3, so_far_usd: 0.03, unpriced: 1 }, "settled: the generation request was cut");
+});
+
 test("a cost still pending is not priced until its late cost comes; then the cost is known", () => {
   const pending = [user("go"), started(), priced("one", 0.01), started(), noPrice("early"), custom(REQUEST_COST_PENDING, { request: 2 })];
   assert.deepEqual(usageOf(pending), { usd: null, requests: 2, so_far_usd: 0.01, unpriced: 1 });
@@ -82,7 +95,7 @@ test("a paid tool charge no one knows, or a call a crash cut, is a charge with n
   const charged = (usd, call = "c1") => custom(TOOL_COST, { tool: "monid.run", charged_by: "monid", call, usd });
   const unknownCharge = [user("go"), started(), priced("one", 0.01), marked(), charged(null)];
   assert.deepEqual(usageOf(unknownCharge), { usd: null, requests: 1, so_far_usd: 0.01, unpriced: 1 });
-  assert.equal(rowOf(unknownCharge).summary, "Cost so far: $0.0100 known, 1 not priced, over 1 model request and 1 paid tool call");
+  assert.equal(rowOf(unknownCharge).summary, "Cost so far: $0.0100 known, 1 not priced, over 1 model request and 1 metered tool call");
   assert.deepEqual(usageOf([user("go"), started(), priced("one", 0.01), marked()]), { usd: null, requests: 1, so_far_usd: 0.01, unpriced: 1 }, "a call the crash cut");
   assert.deepEqual(usageOf([user("go"), started(), priced("one", 0.01), marked(), charged(0.2)]), { usd: 0.21, requests: 1 }, "a known charge is in the cost");
 });

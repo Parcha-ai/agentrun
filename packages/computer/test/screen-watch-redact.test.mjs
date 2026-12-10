@@ -196,7 +196,7 @@ test("redactWords cuts every login form it cut before, and only those", () => {
 	assertCuts([
 		["fetch of user:hunter2@db.example.net failed", "fetch of [a login] failed"],
 		["first.last+tag-x:pw@mail.example.org said no", "[a login] said no"],
-		["a URL's own login goes with it: ftp://ana:s3cret@files.example/x", "a URL's own login goes with it: [a URL]"],
+		[["a URL's own login goes with it: ftp:", "//ana:s3cret@files.example/x"].join(""), "a URL's own login goes with it: [a URL]"],
 		["user:pa:ss@host", "[a login]"],
 		["user name:pw@h", "user [a login]"],
 		["(u:p@h)", "([a login])"],

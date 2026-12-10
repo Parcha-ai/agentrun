@@ -866,10 +866,13 @@ test("(run learning) a revision saved after the asking run wins for a run served
   const served = await w.start("moved-1", "Question for moved-1", await asked());
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
   assert.ok(await w.shadowOf("moved-1"), "drawn at the run's audit_every 1");
-  await noteRunLearning(w.server, "agent-1", served.id, served.startedAt);
   // Saved after the asking run, current from here, at every default; the runs here stay on the revision before it.
   await w.server.agents.addRevision({ id: "rev-2", agentId: "agent-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning: true } });
   assert.ok((await w.server.agents.revision("rev-2")).createdAt > served.startedAt, "the revision was saved after the asking run");
+  // Named at its start (its `at`), as its start names it, but written only now: the shadow's settle runs in the
+  // background once the shadow ends (runner/audit.ts settleWhenShadowEnded), and one that read the name before rev-2 was
+  // saved would hold at the asking run's 1 of 1 for good. Until now no run asked, so any settle took the revision's 3 of 10.
+  await noteRunLearning(w.server, "agent-1", served.id, served.startedAt);
   const next = await w.start("moved-next", "Question next", await asked());
   assert.equal((await w.audits()).find((one) => one.run === "moved-1")?.agreed, false, "the disagreement is in the ledger");
   assert.equal(next.metrics?.path, "workflow", `not held on 1 of the revision's 10: ${JSON.stringify(next.metrics)}`);

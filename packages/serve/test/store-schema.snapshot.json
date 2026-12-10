@@ -730,6 +730,52 @@
     "indexes": {},
     "triggers": []
   },
+  "computer_owed": {
+    "columns": {
+      "from_ms": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "priced": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "provider": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "provider_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "to_ms": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      }
+    },
+    "primaryKey": [
+      "provider",
+      "provider_id",
+      "from_ms"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [
+      "to_ms > from_ms"
+    ],
+    "indexes": {},
+    "triggers": []
+  },
   "computer_viewers": {
     "columns": {
       "at": {

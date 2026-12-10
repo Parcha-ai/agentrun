@@ -19,7 +19,7 @@ import { commandData } from "./harness-owned.js";
 import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
-import type { ModelRef } from "./model.js";
+import { gatewayBilledCost, type ModelRef } from "./model.js";
 import { OLLAMA_PROVIDER } from "./ollama-provider.js";
 import { HarnessUnavailable, heldRefusedProvider, type InstallFix, type Provider, providerFor } from "./provider.js";
 import { keyShaped } from "./secret-cut.js";
@@ -303,7 +303,7 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  runner's pass of claude-agent's CLI there (harness-table.ts vouch), which a run's own process keeps in place of its own
  *  sha256 read and `claude --version` while the CLI is the same file. `codexStateSeed`: the seed of Codex's state databases
  *  its runner holds in memory (startCodexStateSeed, for runs of its own user), asked for by codexOf alone. */
-export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined> };
+export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined> };
 
 /** The limits of a model the route translates onto a harness's wire (`provider.fetch`: provider.ts routedProvider), for
  *  an adapter that takes them: its window and its most output tokens, from the model's pi-ai entry in the run's models
@@ -374,14 +374,18 @@ export function harnessModelKeys(harness: string, env: NodeJS.ProcessEnv, model?
  *  harness's request and pi's are priced alike: a request whose prompt (its input, cache reads and cache writes) is past
  *  one of its model's long-context tiers is priced wholly at that tier. Null when the model has no price. The usage's
  *  input is net of the cached tokens, which are priced at their own rate; a price that names no cache rate prices them
- *  at none. On a gateway, this is what a streamed answer is booked at: its cost header is written before it is priced. */
+ *  at none. On a gateway, this is what a streamed answer is booked at: its cost header is written before it is priced;
+ *  where the host says its gateway bills uncached input as cache writes (AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached), a
+ *  Responses answer that reports no writes has its uncached input at the cache-write rate (model.ts gatewayBilledCost). */
 export function priceOf(needs: AdapterNeeds) {
   return (_model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }): number | null => {
     // A model serve has no price for (runModels' `unpriced`) carries a placeholder cost of zeros: unknown, never $0.
     if (needs.unpriced?.has(needs.model.modelId)) return null;
-    const cost = needs.models.getModel(needs.model.provider, needs.model.modelId)?.cost;
+    const model = needs.models.getModel(needs.model.provider, needs.model.modelId);
+    const cost = model?.cost;
     if (!cost || typeof cost.input !== "number" || typeof cost.output !== "number") return null;
-    const rates: ModelCost = { input: cost.input, output: cost.output, cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0, ...(cost.tiers?.length ? { tiers: cost.tiers } : {}) };
+    const listed: ModelCost = { input: cost.input, output: cost.output, cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0, ...(cost.tiers?.length ? { tiers: cost.tiers } : {}) };
+    const rates = gatewayBilledCost({ ...model, provider: needs.model.provider }, listed, usage);
     const counted: Usage = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead ?? 0, cacheWrite: usage.cacheWrite ?? 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
     return calculateCost({ cost: rates } as Model<never>, counted).total;
   };
