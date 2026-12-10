@@ -392,6 +392,7 @@ const server = createServer(async (req, res) => {
     }
     if (action === "abort" && req.method === "POST") {
       if (gatedAbort) await reachGate("/abort");
+      if (process.env.FAKE_OPENCODE_ABORT_REFUSED === "1") return json(res, 503);
       if (process.env.FAKE_OPENCODE_IGNORE_ABORT !== "1") running.get(sid)?.abort();
       return json(res, 200, true);
     }

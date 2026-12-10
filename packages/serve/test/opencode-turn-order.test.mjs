@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { foldSession } from "@parcha/agentrun-kernel/kernel";
+import { foldSession, openDrive } from "@parcha/agentrun-kernel/kernel";
 import { transcriptOf } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
+import { openCodeHarness } from "../dist/harness-opencode/harness.js";
 
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
 const fake = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
@@ -20,7 +21,7 @@ const completedEvents = [{ type: "text", delta: "Done." }, { type: "turn_end", s
 async function start(t, {
   reconnect = false, busy = false, refused = false, late = false, earlyIdle = false, staleBusy = false,
   statusFailures = 0, messageFailures = 0, throwOnText = false, eventConnectMs,
-  earlyStreamError = false, cut = false, omitRecoveredAnswer = false, holdStatus = false, gatedAbort = false,
+  earlyStreamError = false, cut = false, omitRecoveredAnswer = false, holdStatus = false, gatedAbort = false, abortRefused = false,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-turn-order-"));
   const trace = join(dir, "trace.jsonl");
@@ -56,7 +57,7 @@ async function start(t, {
   let admitted = 0;
   const booked = [];
   let sent = 0;
-  const adapter = openCodeAdapter({
+  const adapterOptions = {
     model: "gpt-test",
     provider: { origin: "https://provider.invalid", credential: () => "test-key" },
     sessionsDir: dir,
@@ -72,6 +73,7 @@ async function start(t, {
       ...(omitRecoveredAnswer ? { FAKE_OPENCODE_OMIT_RECOVERED_ANSWER: "1" } : {}),
       ...(holdStatus ? { FAKE_OPENCODE_HOLD_STATUS: "1" } : {}),
       ...(gatedAbort ? { FAKE_OPENCODE_GATED_ABORT: "1" } : {}),
+      ...(abortRefused ? { FAKE_OPENCODE_ABORT_REFUSED: "1" } : {}),
       FAKE_OPENCODE_STATUS_FAILURES: String(statusFailures),
       FAKE_OPENCODE_MESSAGE_FAILURES: String(messageFailures),
     } },
@@ -90,8 +92,8 @@ async function start(t, {
       logs.push(message);
       if (message === "opencode: an event that is not JSON was skipped") markers.shift()?.resolve();
     },
-  });
-  session = await adapter.open({ key: "turn-order", label: "turn", system: [], tools: [], context: "fresh" }, {
+  };
+  const io = {
     writer,
     models: {
       beforeRequest: async () => ({ turn: ++admitted }),
@@ -102,12 +104,29 @@ async function start(t, {
       if (throwOnText && event.type === "text") throw new Error("fixture rejected a recovered delta");
       events.push(event);
     },
-  });
-  await session.send("Answer once.");
+  };
+  let drive;
+  if (abortRefused) {
+    // Use the real drive's door to queue input while the first turn still owns the child.
+    drive = await openDrive({ ...io, live: io.onEvent });
+    await drive.submit({ id: "first", kind: "prompt", text: "Answer once." });
+    const harness = openCodeHarness({
+      ...adapterOptions,
+      dir, tools: [], hooks: io.models, contextWindow: 272_000,
+      command: { ...adapterOptions.standIn, args: [...adapterOptions.standIn.args, "serve", "--hostname", "127.0.0.1", "--port", "0"] },
+    });
+    const running = harness.drive(drive);
+    running.catch(() => {});
+    session = { turnEnd: () => running, close: () => running.catch(() => {}) };
+  } else {
+    session = await openCodeAdapter(adapterOptions).open({ key: "turn-order", label: "turn", system: [], tools: [], context: "fresh" }, io);
+    await session.send("Answer once.");
+  }
   const requests = () => readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   return {
     abort, events, logs, answer, status: status.promise, messages: messages.promise, idleDelivered: secondMarker.promise, session,
     abortRequest: abortRequest.promise,
+    drive, childPid: () => requests()[0].pid,
     async transcript() { return transcriptOf(foldSession(writer.key, await writer.read())).map(({ data }) => data); },
     async heldReply() {
       const [reply] = await Promise.all([prompt.promise, firstMarker.promise]);
@@ -119,6 +138,7 @@ async function start(t, {
     },
     paid() { return { sent, admitted, booked: booked.map(({ turn }) => turn) }; },
     aborts() { return requests().filter(({ method, path }) => method === "POST" && /^\/session\/[^/]+\/abort$/.test(path)).length; },
+    prompts() { return requests().filter(({ method, path }) => method === "POST" && /^\/session\/[^/]+\/prompt_async$/.test(path)).length; },
     reads() {
       const gets = requests().filter(({ method }) => method === "GET");
       return {
@@ -266,7 +286,8 @@ for (const statusFailures of [1, 3]) {
 test("a stream error before acceptance survives a successful read-back", options, async (t) => {
   const s = await start(t, { reconnect: true, earlyIdle: true, earlyStreamError: true });
   (await s.heldReply())();
-  (await s.messages)();
+  const resumeRead = await Promise.race([s.messages, s.session.turnEnd().then(() => undefined)]);
+  resumeRead?.();
   const failed = { status: "failed", error: "503 stream refused" };
   assert.deepEqual(await endWithin(s), failed);
   assert.deepEqual((await s.transcript()).at(-1), { type: "turn", ...failed });
@@ -276,7 +297,8 @@ test("a stream error before acceptance survives a successful read-back", options
 test("an output cut in read-back survives a completed stream end before acceptance", options, async (t) => {
   const s = await start(t, { reconnect: true, earlyIdle: true, cut: true });
   (await s.heldReply())();
-  (await s.messages)();
+  const resumeRead = await Promise.race([s.messages, s.session.turnEnd().then(() => undefined)]);
+  resumeRead?.();
   assert.deepEqual(await endWithin(s), completed);
   const end = { status: "completed", stopReason: "length", outputTokens: 3 };
   assert.deepEqual((await s.transcript()).at(-1), { type: "turn", ...end });
@@ -298,4 +320,25 @@ test("a hung catch-up GET times out and a fresh read recovers the turn", options
   assert.deepEqual(await endWithin(s), completed);
   assert.deepEqual(s.reads(), { status: 2, messages: 1 });
   assert.equal(s.aborts(), 0);
+});
+
+test("a refused abort stops the child once and leaves the next prompt queued", options, async (t) => {
+  const s = await start(t, { reconnect: true, busy: true, statusFailures: 100, gatedAbort: true, abortRefused: true, eventConnectMs: 1_000 });
+  (await s.heldReply())();
+  const resumeAbort = await Promise.race([s.abortRequest, endWithin(s).then(() => undefined)]);
+  assert.equal(typeof resumeAbort, "function");
+  const pid = s.childPid();
+  const kill = process.kill;
+  const signals = t.mock.method(process, "kill", (target, signal) => kill.call(process, target, signal));
+  await s.drive.submit({ id: "next", kind: "prompt", text: "Stay queued." });
+  resumeAbort();
+  assert.equal(await endWithin(s), undefined);
+  assert.deepEqual((await s.transcript()).filter((entry) => entry.type === "turn"), [
+    { type: "turn", status: "failed", error: "OpenCode's status could not be read after its event stream reconnected" },
+  ]);
+  assert.equal(s.aborts(), 1);
+  assert.equal(s.prompts(), 1);
+  assert.deepEqual(s.drive.pending().map(({ id }) => id), ["next"]);
+  assert.equal(signals.mock.calls.filter(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL").length, 1);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });

@@ -15,7 +15,7 @@ import type { AdapterEvent, AdapterSession, AgentAdapter, GateCall, HostTool, Se
 import { abortedOutcome, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
-import { openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { ConfineChild } from "./host/server.js";
 import { verifyOpenCode } from "./verify.js";
@@ -24,9 +24,6 @@ import { learnedFront } from "../learn/workflow-draft.js";
 /** A name OpenCode keeps whole for an MCP tool (it turns anything else into `_`), short enough that `hands_<name>` is a
  *  function name the Responses API takes (at most 64). */
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_-]{1,${64 - TOOL_PREFIX.length}}$`);
-
-/** How long a stop waits for OpenCode to end the turn itself before the drive is halted. */
-const INTERRUPT_MS = 3_000;
 
 /** `opencode serve` on this machine only, on a port of its choosing (its listening line says which). */
 const SERVE_ARGS = ["serve", "--hostname", "127.0.0.1", "--port", "0"]; // key-gate: loopback-rule opencode serve listens on 127.0.0.1 only, on a port of its choosing
