@@ -23,7 +23,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { FAUX_PARALLEL_ENV } = await import("../dist/decisions.js");
 const { FAUX_ENV } = await import("../dist/model.js");
-const { paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
+const { paidHoldsOf, paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 /** The run's timeline rows that speak of a paid tool's charge: its Tool cost rows and its Not metered ones. */
@@ -319,11 +319,17 @@ test("an llm call node's hold a runner died holding, nothing sent under it, is g
     if (Date.now() - from > 30_000) assert.fail(`the run never left running: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
     await sleep(20);
   }
-  const holds = await paidRequestsOf(server);
+  const holds = await paidHoldsOf(server);
   // A's hold and B's, each the call's reserve before its model request: B's handed over to its request, A's given back by
   // B's claim (nothing went under it: an llm call's request is written and flushed after its hold is given back). Never
   // A's booked cut at its hold beside B's request: $0.002 counted for one $0.001 call.
   assert.equal(holds.length, 2, `A's hold and B's: ${JSON.stringify(holds.map((hold) => hold.model))}`);
+  // What the one request sent is charged: before, A's hold was booked cut at its full amount beside B's request, two
+  // charges for one request and the run's cost unknown. Now each hold is given back at $0 (B's by B, handed to its
+  // request; A's by B's claim) and the request is the one charge.
+  const counted = holds.filter((hold) => hold.ended?.givenBack !== true);
+  assert.equal(counted.length + origin.counts["CALL-ONE"], 1, `one charge for the one request, never a dead runner's hold beside it: ${JSON.stringify(holds)}`);
+  assert.deepEqual(holds.map((hold) => hold.ended?.usd), [0, 0], `both holds given back at $0: ${JSON.stringify(holds)}`);
   const cost = { state: row.state, costUsd: row.costUsd, costAtMostUsd: row.costAtMostUsd, summary: row.summary };
   assert.equal(row.state, "ended", `the read sent again completes the run: ${JSON.stringify(cost)}`);
   assert.deepEqual(origin.counts, { "CALL-ONE": 1 }, "sent once, by runner B");
