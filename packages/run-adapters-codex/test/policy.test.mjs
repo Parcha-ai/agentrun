@@ -7,7 +7,7 @@ import { request } from 'node:http';
 import { after, test } from 'node:test';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import * as host from '@parcha/agentrun-kernel/host';
-import { codexPolicy, usageOf, webSearchUsd, withWebSearches } from '../dist/host/policy.js';
+import { codexPolicy, usageOf, webSearchUsd, withoutCutAnswer, withWebSearches } from '../dist/host/policy.js';
 
 const { startModelProxy } = host;
 
@@ -327,6 +327,54 @@ test('a request asking for more output than the session allows is clamped to it;
   const { p, forwarded } = await proxy();
   for (const asked of [10_000_000, 32_001, 100]) assert.equal((await send(p.url, { body: { ...RECORDED_REQUEST, max_output_tokens: asked } })).status, 200);
   assert.deepEqual(forwarded.map((f) => f.body.max_output_tokens), [32_000, 32_000, 100]);
+});
+
+// Codex keeps each item of an answer in its history as the item completes, so the request it sends again after a stream
+// cut mid-answer ends on that answer's reasoning and message. Vertex Gemini (through a LiteLLM gateway) refuses a request
+// that ends on the model's own turn, with a 400, as newer Claude models refuse a prefill.
+const userTurn = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Go on.' }] };
+const cutReasoning = { type: 'reasoning', summary: [], encrypted_content: 'enc-cut' };
+const cutMessage = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Half an ans' }] };
+const lookup = [{ type: 'function', name: 'lookup', parameters: { type: 'object', properties: {} } }];
+
+test("a request sent again after a cut answer reaches the provider ending on the client's last item, never on the cut answer's reasoning or message", async () => {
+  const { p, forwarded } = await proxy();
+  const head = [...RECORDED_REQUEST.input, userTurn];
+  for (const tail of [[cutReasoning, cutMessage], [cutReasoning], [cutMessage], [{ role: 'assistant', content: 'Half' }]]) {
+    assert.equal((await send(p.url, { body: { ...RECORDED_REQUEST, tools: lookup, input: [...head, ...tail] } })).status, 200);
+  }
+  for (const f of forwarded) assert.deepEqual(f.body.input, head, 'the cut answer is dropped; everything before it goes as sent');
+});
+
+test('a developer message after a cut answer stays and the cut answer still goes, as a gateway may lift that message out of the conversation; an input of the model alone is left as it is', () => {
+  const developer = { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Context.' }] };
+  const head = [...RECORDED_REQUEST.input, userTurn];
+  assert.deepEqual(withoutCutAnswer([...head, cutReasoning, developer, cutMessage]), [...head, developer]);
+  assert.deepEqual(withoutCutAnswer([developer, cutMessage]), [developer, cutMessage]);
+  assert.deepEqual(withoutCutAnswer([]), []);
+});
+
+test("the model's own items before the client's last item go as sent: a tool call's answer, and a message the user answered", async () => {
+  const { p, forwarded } = await proxy();
+  const call = { type: 'function_call', call_id: 'c1', name: 'lookup', arguments: '{}' };
+  const output = { type: 'function_call_output', call_id: 'c1', output: 'found' };
+  const bodies = [
+    [...RECORDED_REQUEST.input, cutReasoning, call, output],
+    [...RECORDED_REQUEST.input, cutReasoning, cutMessage, userTurn],
+  ];
+  for (const input of bodies) assert.equal((await send(p.url, { body: { ...RECORDED_REQUEST, tools: lookup, input } })).status, 200);
+  assert.deepEqual(forwarded.map((f) => f.body.input), bodies);
+});
+
+test("the host's note on a request sent again after a cut answer follows the client's last item, not the cut answer", async () => {
+  let given = false;
+  const hooks = { beforeRequest: async () => {}, afterRequest: async () => {}, note: () => (given ? undefined : ((given = true), 'Wrap up now.')) };
+  const { p, forwarded } = await proxy({ hooks });
+  const head = [...RECORDED_REQUEST.input, userTurn];
+  assert.equal((await send(p.url, { body: { ...RECORDED_REQUEST, tools: lookup, input: [...head, cutReasoning, cutMessage] } })).status, 200);
+  const input = forwarded[0].body.input;
+  assert.deepEqual(input.slice(0, -1), head);
+  assert.deepEqual(input.at(-1), { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Wrap up now.' }] });
 });
 
 test('a paid answer cut at its output limit (response.incomplete) is booked at its usage and priced, not unknown', async () => {
