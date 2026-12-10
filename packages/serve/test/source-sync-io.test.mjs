@@ -10,6 +10,24 @@ async function pair(t) {
   await agentWithRevision(first.store); return { store: first.store, other: second.store, clock: first.clock };
 }
 
+test('a source I/O receipt is reserved only for its exact process repository; another process sees an unresolved owner', async t => {
+  const { store, other } = await pair(t), { sourceIORepository } = await api();
+  const operation = 'auxiliary:reserved-run';
+  const owner = sourceIORepository(store, { instanceId: 'fixture-owner' });
+  const observer = sourceIORepository(other, { instanceId: 'fixture-observer' });
+
+  assert.deepEqual(await owner.state('agent-1', operation), { kind: 'settled' });
+  const receipt = await owner.reserve('agent-1', 'placement', operation);
+  assert.deepEqual(await owner.state('agent-1', operation), { kind: 'reserved' });
+  assert.deepEqual(await observer.state('agent-1', operation), { kind: 'unresolved' },
+    'an owner unknown to this process may still be running in another live replica');
+  await assert.rejects(observer.requireIdle('agent-1'), /source.*write|source.*operation/i);
+
+  await receipt.settled();
+  assert.deepEqual(await owner.state('agent-1', operation), { kind: 'settled' });
+  assert.deepEqual(await observer.state('agent-1', operation), { kind: 'settled' });
+});
+
 test('a reserved auxiliary operation has one durable writer across handles, with no timed takeover', async t => {
   const { store, other } = await pair(t), { beginSourceIO, sourceIOPrefix } = await api();
   const first = await beginSourceIO(store, 'agent-1', 'placement', 'auxiliary:reserved-run');
