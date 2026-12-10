@@ -638,6 +638,44 @@ test('headers for this hop only never travel on: the fixed hop-by-hop names, and
 	}
 });
 
+// Open refuses port 25, mail between mail servers, in words and by name, before any lookup and with no dial, whichever way
+// a program asks; mail submission (465, 587) and HTTPS stay open. A list refuses 25 as it always has, as a port off it.
+test('open refuses port 25 before any lookup (CONNECT, plain HTTP, SOCKS5), and 465, 587 and 443 stay open; a list refuses 25 as before', async () => {
+	const MAIL = { ...NAMES, 'mx.test': [PUBLIC], 'smtp.test': [PUBLIC_B] };
+	const t = await proxy({ names: MAIL });
+	try {
+		const words = "mx.test:25 is closed on this box's network: port 25 carries mail between mail servers; send mail through a mail provider on port 465 or 587, or its HTTPS API";
+		const refused = head((await talk(t.path, CONNECT('mx.test:25'), ended)).got);
+		assert.equal(refused.line, `HTTP/1.1 403 ${words}`);
+		assert.match(refused.text, /^x-egress-refused: port-25$/im);
+		assert.equal(head((await talk(t.path, CONNECT(`${PUBLIC}:25`), ended)).got).status, 403, 'an address');
+		assert.equal(head((await talk(t.path, 'GET http://mx.test:25/ HTTP/1.1\r\nHost: mx.test:25\r\n\r\n')).got).status, 403, 'plain HTTP');
+		assert.equal((await socks(t.path, 1, 3, 'mx.test', 25)).reply, 2, 'SOCKS5');
+		assert.deepEqual([t.lookups, t.dials], [[], []], 'port 25 was never looked up or dialled');
+		assert.ok(t.lines.length === 4 && t.lines.every((line) => line.endsWith('class=port-25')), t.lines.join('\n'));
+		assert.equal(t.lines[0], 'egress connect host="mx.test" port=25 ip=- class=port-25');
+		for (const target of ['smtp.test:465', 'smtp.test:587', 'origin.test:443']) {
+			const { got, socket } = await talk(t.path, CONNECT(target), ended);
+			assert.equal(head(got).status, 200, target);
+			socket.destroy();
+		}
+		const submit = await socks(t.path, 1, 3, 'smtp.test', 587);
+		assert.equal(submit.reply, 0, 'SOCKS5 to 587');
+		submit.socket.destroy();
+		assert.deepEqual(t.dials, [`${PUBLIC_B}:465`, `${PUBLIC_B}:587`, `${PUBLIC}:443`, `${PUBLIC_B}:587`]);
+	} finally {
+		await t.close();
+	}
+	const list = await proxy({ names: MAIL, options: { allow: ['smtp.test'] } });
+	try {
+		const port = head((await talk(list.path, CONNECT('smtp.test:25'), ended)).got);
+		assert.equal(port.line, "HTTP/1.1 403 smtp.test:25 is not open on this box's network list, which takes ports 80 and 443 only");
+		assert.match(port.text, /^x-egress-refused: not-listed$/im);
+	} finally {
+		await list.close();
+	}
+});
+
 // A host list: the box reaches only the names on it, on ports 80 and 443, and a name off it is never looked up.
 const LISTED = { ...NAMES, 'pypi.org': [PUBLIC], 'files.pythonhosted.org': [PUBLIC], 'pythonhosted.org': [PUBLIC], 'pythonhosted.org.evil.com': [PUBLIC], 'example.com': [PUBLIC], 'meta.pypi.org': [METADATA], 'FILES.PythonHosted.ORG.': [PUBLIC], 'pypi.org.': [PUBLIC] };
 const ALLOW = ['pypi.org', '*.pythonhosted.org', 'meta.pypi.org'];

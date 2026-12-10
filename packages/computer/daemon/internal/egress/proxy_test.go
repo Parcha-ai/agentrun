@@ -359,6 +359,80 @@ func TestAllowRefusesOffTheListBeforeAnyLookup(t *testing.T) {
 	}
 }
 
+// Open refuses port 25, mail between mail servers, in words and by name, before any lookup and with no dial, whichever
+// way a program asks (HTTP CONNECT, plain HTTP or SOCKS5; a name or an address), and keeps mail submission (465, 587) and
+// HTTPS open. A list refuses 25 as it always has, as a port off the list; none has no proxy at all.
+func TestOpenRefusesPort25AndKeepsMailSubmissionOpen(t *testing.T) {
+	names := map[string][]string{
+		"mx.example.com":   {"93.184.215.20"},
+		"smtp.example.com": {"93.184.215.21"},
+		"example.com":      {"93.184.215.14"},
+	}
+	h := newHarnessTunnels(t, nil, names, netip.AddrPort{}, 8)
+	for _, target := range []string{"mx.example.com:25", "93.184.215.20:25", "[2606:2800:21f:cb07:6820:80da:af6b:8b2c]:25"} {
+		status, refused, _ := h.connect(t, target)
+		if !strings.HasPrefix(status, "403") || refused != "port-25" {
+			t.Errorf("CONNECT %s: %q refused %q; want 403 port-25", target, status, refused)
+		}
+	}
+	words := "mx.example.com:25 is closed on this computer's network: port 25 carries mail between mail servers; send mail through a mail provider on port 465 or 587, or its HTTPS API"
+	if status, _, _ := h.connect(t, "mx.example.com:25"); status != "403 "+words {
+		t.Errorf("CONNECT mx.example.com:25: %q; want 403 and the words %q", status, words)
+	}
+	if code, _ := h.socksConnect(t, "mx.example.com", 25); code != 2 {
+		t.Errorf("socks CONNECT mx.example.com:25: reply %d; want 2, not allowed", code)
+	}
+	via, err := url.Parse("http://" + h.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(via)}, Timeout: wait}
+	answer, err := client.Get("http://mx.example.com:25/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = answer.Body.Close()
+	if answer.StatusCode != 403 || answer.Header.Get("x-egress-refused") != "port-25" {
+		t.Errorf("GET http://mx.example.com:25/: %d refused %q; want 403 port-25", answer.StatusCode, answer.Header.Get("x-egress-refused"))
+	}
+	if got := h.lookups(); len(got) != 0 {
+		t.Errorf("looked up %q; want no lookup for port 25", got)
+	}
+	if got := h.dials(); len(got) != 0 {
+		t.Errorf("dialled %q; want no dial for port 25", got)
+	}
+	if logs := h.logs(); !slices.Contains(logs, `egress connect host="mx.example.com" port=25 ip=- class=port-25`) {
+		t.Errorf("logged %q; want the refusal's line with its class", logs)
+	}
+	for _, target := range []string{"smtp.example.com:465", "smtp.example.com:587", "example.com:443"} {
+		status, refused, conn := h.connect(t, target)
+		if !strings.HasPrefix(status, "200") || refused != "" {
+			t.Errorf("CONNECT %s: %q refused %q; want 200", target, status, refused)
+		}
+		_ = conn.Close()
+	}
+	if code, conn := h.socksConnect(t, "smtp.example.com", 587); code != 0 {
+		t.Errorf("socks CONNECT smtp.example.com:587: reply %d; want 0", code)
+	} else {
+		_ = conn.Close()
+	}
+	if got, want := h.dials(), []string{"93.184.215.21:465", "93.184.215.21:587", "93.184.215.14:443", "93.184.215.21:587"}; !slices.Equal(got, want) {
+		t.Errorf("dialled %q; want %q", got, want)
+	}
+	allow, err := ParseAllow("smtp.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := newHarness(t, &allow, names)
+	status, refused, _ := listed.connect(t, "smtp.example.com:25")
+	if status != "403 smtp.example.com:25 is not open on this computer's network list, which takes ports 80 and 443 only" || refused != "not-listed" {
+		t.Errorf("CONNECT smtp.example.com:25 on a list: %q refused %q; want 403 not-listed, as before", status, refused)
+	}
+	if _, err := NetworkOf("none"); err == nil {
+		t.Errorf("NetworkOf(\"none\"): read; want a refusal, since none starts no proxy")
+	}
+}
+
 // A host or LAN service is reachable on no network setting: a private address or CIDR is no list entry, and a listed
 // LAN name that resolves to a private address is refused, never dialled.
 func TestALANServiceIsReachableOnNoNetworkSetting(t *testing.T) {

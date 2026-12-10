@@ -18,6 +18,9 @@ package egress
 //   - a log line holds the host, the port, the address and the class, never a path, a query, a header or a body;
 //   - with a host list, a host off it and any port but 80 and 443 are refused before any lookup, so a name off the list
 //     never leaves the machine; an IP literal is reached only inside a CIDR on the list, of its own family;
+//   - open, every public host is reached on every port but 25 (MailPort), refused before any lookup as port-25: mail
+//     between mail servers, which no program here needs, while 465 and 587 (mail submitted with the sender's own
+//     account) and every other port stay open;
 //   - with a public egress (the operator's <IPv4>:<port>, for a vendor whose machines reach only addresses the operator
 //     allows), a tunnel to port 443 (HTTP CONNECT or SOCKS5 CONNECT) that every check above passed opens TCP to that
 //     address instead of the checked one, and carries the client's bytes unchanged: the TLS a program speaks inside the
@@ -51,9 +54,14 @@ import (
 // ListedPorts are the ports a host list opens: plain HTTP and HTTPS.
 var ListedPorts = []int{80, 443}
 
+// MailPort is the one port open refuses: SMTP between mail servers, a program's direct delivery to a recipient's mail
+// server, the way out spam takes. A program that sends mail submits it to its mail provider on 465 or 587, with that
+// account's own credentials, or through the provider's HTTPS API; those stay open.
+const MailPort = 25
+
 // Options are a proxy's policy and its seams.
 type Options struct {
-	// Allow is the host list; nil is every public host (open).
+	// Allow is the host list; nil is every public host (open), on every port but MailPort.
 	Allow *Allow
 	// MaxTunnels bounds the connections open at once; MaxConnections the connections in all, for the proxy's life.
 	MaxTunnels     int
@@ -195,14 +203,18 @@ func (p *proxy) handle(conn net.Conn) {
 	p.http(conn, reader, head)
 }
 
-// offList is the refusal of a target off the list, or nil: checked before any lookup.
+// offList is the refusal of a target the network does not take, or nil: off the list, or under open MailPort. Checked
+// before any lookup.
 func (p *proxy) offList(host string, port int) *refusal {
-	if p.Allow == nil {
-		return nil
-	}
 	shown := host
 	if !plainHost.MatchString(host) {
 		shown = "the host"
+	}
+	if p.Allow == nil {
+		if port == MailPort {
+			return &refusal{status: 403, reason: "port-25", socks: 2, words: fmt.Sprintf("%s:%d is closed on this computer's network: port 25 carries mail between mail servers; send mail through a mail provider on port 465 or 587, or its HTTPS API", shown, port)}
+		}
+		return nil
 	}
 	var words string
 	if address, ok := literal(host); ok {
