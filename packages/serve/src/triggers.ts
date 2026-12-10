@@ -1724,7 +1724,10 @@ export class Triggers {
     } catch (error) {
       // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
       if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {
-        if (error instanceof ApiError && !RETRYABLE.has(error.code)) await this.undelivered(trigger.id, firing, runId, conversation, error);
+        // A delivery that named the mode it is sent as (expect_mode) and was refused for it leaves the firing as it was:
+        // the host delivers it again as the mode the run takes it as, or as its next turn.
+        const modeRefused = error instanceof ApiError && error.code === "precondition_failed" && (error.extra.details as { reason?: unknown } | undefined)?.reason === "mode_not_expected";
+        if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
         throw error;
       }
     }

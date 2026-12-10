@@ -88,6 +88,41 @@ test("a command for an ended run is refused: in the insert once it is final, and
   await assert.rejects(sendCommand(server, "run-1", { kind: "stop" }), { name: "RunFinal" });
 });
 
+test("a steer its host held no turn for (reopens false), written while the run still ran and untaken at its end, never opens the completed run again: the end refuses it", async (t) => {
+  // As above: the steer is written once the loop's first delivery is done, so it is a late one the end finds untaken.
+  const faux = fauxLoops({ turns: 40, turnMs: 25 });
+  let letFirstReadGo;
+  const firstReadMayGo = new Promise((resolve) => (letFirstReadGo = resolve));
+  let firstRead = true;
+  const slowFirstRead = (store) => ({
+    ...store,
+    watchCommands: () => () => {},
+    commands: async (runId, after) => {
+      if (firstRead) {
+        firstRead = false;
+        await Promise.race([firstReadMayGo, new Promise((resolve) => setTimeout(resolve, 10_000).unref())]);
+      }
+      return store.commands(runId, after);
+    },
+  });
+  const { server } = await runner(t, faux.createLoop, { commandPollMs: 60_000 }, slowFirstRead);
+  await queue(server, "run-1");
+  await until(() => faux.loops[0]?.claim, "the loop runs");
+  letFirstReadGo();
+  await faux.loops[0].deps.delivered;
+  const late = await sendCommand(server, "run-1", { kind: "steer", body: { text: "steer alone", reopens: false } });
+
+  const row = await until(async () => {
+    const now = await commandRow(server, "run-1", late.id);
+    return now.takenAt !== null && now;
+  }, "the end settles the late steer");
+  assert.match(row.refused ?? "", /ended/, `refused with the end's reason: ${JSON.stringify(row)}`);
+  const run = await server.runs.get("run-1");
+  assert.equal(run.state, "ended", "the completed run was not opened again");
+  assert.equal(faux.loops.length, 1, "no second turn was claimed");
+  await assert.rejects(sendCommand(server, "run-1", { kind: "steer", body: { text: "x", reopens: true } }), /reopens/);
+});
+
 test("a command of no known kind, or a body its kind cannot take, is refused before it is a row", async (t) => {
   const { server } = await stores({ runners: 0 });
   await queue(server, "run-1");

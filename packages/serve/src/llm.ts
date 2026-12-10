@@ -10,7 +10,9 @@ const MAX_PROMPT = 400_000;
 const MAX_TOKENS = 64_000;
 const TIERS = ["fast", "default", "strong"] as const;
 
-export type LlmAnswer = { text: string; model: string; usage: { input_tokens: number; output_tokens: number; cached_input_tokens: number } | null; cost_usd: number | null };
+/** `warning`: present only when the model wrote no text (whitespace alone is none). The answer stands, "" included: an
+ *  empty write-up is not a failure, and the run's drawer shows the warning on the call. */
+export type LlmAnswer = { text: string; model: string; usage: { input_tokens: number; output_tokens: number; cached_input_tokens: number } | null; cost_usd: number | null; warning?: string };
 /** LlmAnswer as JSON Schema, served as llm's `output_schema` in capabilities.tools (tools.ts): open, as PDF_PAGES_OUTPUT_SCHEMA. */
 export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
   type: "object",
@@ -20,6 +22,7 @@ export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freez
     model: { type: "string" },
     usage: { type: ["object", "null"], properties: { input_tokens: { type: "integer" }, output_tokens: { type: "integer" }, cached_input_tokens: { type: "integer" } } },
     cost_usd: { type: ["number", "null"] },
+    warning: { type: "string", description: "Present only when the model wrote no text: says so, and how the model stopped." },
   },
 });
 
@@ -70,6 +73,6 @@ export function completer(models: Models, pick: (tier: string | undefined) => { 
     const cached = (message.usage?.cacheRead ?? 0) + (message.usage?.cacheWrite ?? 0);
     const usage = message.usage ? { input_tokens: message.usage.input + cached, output_tokens: message.usage.output, cached_input_tokens: cached } : null;
     const cost = priced && typeof message.usage?.cost?.total === "number" ? message.usage.cost.total : null;
-    return { text, model: ref.named ?? `${ref.provider}/${ref.modelId}`, usage, cost_usd: cost };
+    return { text, model: ref.named ?? `${ref.provider}/${ref.modelId}`, usage, cost_usd: cost, ...(text.trim() ? {} : { warning: `The model wrote no text (it stopped: ${message.stopReason ?? "unknown"}).` }) };
   };
 }

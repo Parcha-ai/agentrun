@@ -14,7 +14,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { type EntryLike, REQUEST_COST, type RunMetrics, runMetricsOf } from "./timeline/index.js";
 import { defaultData } from "./files.js";
-import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, withRetired, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
+import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, type ReadOptions, withRetired, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
 import { type Found, hoursOf, type OpenAt, summaryLines } from "./import-summary.js";
 import { stopOnce } from "./stop-signals.js";
 import { catalogPrices, type Listed, providerModels } from "./model.js";
@@ -428,7 +428,7 @@ async function findKeys(plan: Plan, add: (keys: readonly string[]) => void, cut:
           over = true;
           break;
         }
-        const part = stats ? await readSession(locatorOf(entry), listed.source, { seen, lookups: lookupsOf(plan) }).catch(() => undefined) : undefined;
+        const part = stats ? await readImportPart(locatorOf(entry), listed.source, { seen, lookups: lookupsOf(plan) }).catch(() => undefined) : undefined;
         if (!part || !stats) continue;
         stamps.set(locatorKey(locatorOf(entry)), stampOf(stats));
         parts.push(part);
@@ -705,7 +705,7 @@ export async function planImport({ home, sources = SOURCES, all = false, deleted
           over = true;
           break;
         }
-        const part = await readSession(locatorOf(listed), listed.source, { seen: seen(listed.source), lookups }).catch(() => undefined);
+        const part = await readImportPart(locatorOf(listed), listed.source, { seen: seen(listed.source), lookups }).catch(() => undefined);
         if (part) read.push(part);
       }
       if (over) {
@@ -752,7 +752,7 @@ export async function untiedFound(plan: Plan): Promise<Found[]> {
   for (const { locator, source } of plan.untied) {
     const stats = await sizeNow(locator, source);
     if (!stats || stats.bytes > MAX_SESSION_BYTES) continue;
-    const session = await readSession(locator, source, { seen: counted(source), lookups: lookupsOf(plan) }).catch(() => undefined);
+    const session = await readImportPart(locator, source, { seen: counted(source), lookups: lookupsOf(plan) }).catch(() => undefined);
     if (session) threads.set(`${source}:${session.id}`, [...(threads.get(`${source}:${session.id}`) ?? []), session]);
   }
   const found: Found[] = [];
@@ -922,6 +922,14 @@ function staged(base: Set<string>): { seen: Set<string>; commit(): void } {
   const seen = { has: (record: string) => added.has(record) || base.has(record), add: (record: string) => added.add(record) } as Set<string>;
   return { seen, commit: () => added.forEach((record) => base.add(record)) };
 }
+// An unreadable part must leave its copy keys available to the next part.
+async function readImportPart(locator: Locator, source: Source, { seen, ...options }: ReadOptions & { seen: Set<string> }): Promise<Session> {
+  const part = staged(seen);
+  const read = await readSession(locator, source, { ...options, seen: part.seen });
+  part.commit();
+  return read;
+}
+
 const LARGE_CHILD: Pick<Skipped, "why" | "kind"> = { why: `a subagent of it is over ${MAX_SESSION_BYTES} bytes`, kind: "large" };
 
 /** A run's subagents, theirs, and so on down, each once (the import's children relation, as readChildren walks it):
@@ -972,7 +980,7 @@ async function readChildren(plan: Plan, session: Session, parts: readonly Sessio
       // Every subagent read is held with the run: one more than the run's cap holds ends the read, and the run is left out.
       // No subagent is passed over for its size: the run would be kept without its usage.
       if (!fits(budget, stats.bytes)) throw new RunTooLarge();
-      const child = await readSession(locator, session.source, { seen, lookups: lookupsOf(plan), ...(chain ? { chain } : {}) }).catch(() => undefined);
+      const child = await readImportPart(locator, session.source, { seen, lookups: lookupsOf(plan), ...(chain ? { chain } : {}) }).catch(() => undefined);
       if (!child) continue;
       out.push(child);
       // A subagent's own subagents (Codex names each one's parent thread) are the run's too.
@@ -1404,7 +1412,7 @@ export async function runImport(store: ImportStore, plan: Plan, options: ImportO
         over = true;
         break;
       }
-      const part = stats ? await readSession(locatorOf(entry), listed.source, { seen: run.seen, lookups: lookupsOf(plan), ...(cached(listed.source) ? { chain: true } : {}) }).catch((error: unknown) => void report.skipped.push(unread(file, error))) : void report.skipped.push({ what: file, why: "gone since it was listed", kind: "vanished" });
+      const part = stats ? await readImportPart(locatorOf(entry), listed.source, { seen: run.seen, lookups: lookupsOf(plan), ...(cached(listed.source) ? { chain: true } : {}) }).catch((error: unknown) => void report.skipped.push(unread(file, error))) : void report.skipped.push({ what: file, why: "gone since it was listed", kind: "vanished" });
       if (!part || !stats) continue;
       searched.push(part);
       if (part.sourceTitle !== undefined && (!titled || stats.mtimeMs >= titled.at)) titled = { at: stats.mtimeMs, title: part.sourceTitle };

@@ -18,14 +18,23 @@ import { serveFile } from "./serve-file.js";
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
 // icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. `blob:` is the page's own object
 // URLs: a workflow run's page images, which the console reads with its client and draws from the bytes
-// (apps/console/src/workflow-ui/components/NodeDrawer.tsx RunImage). Everything else is this origin's.
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
+// (packages/workflow-ui/src/components/NodeDrawer.tsx RunImage). frame-src: this origin's pages (a run's own HTML runs
+// in artifact-frame.html, sandboxed) and the page's own object URLs: a run's PDF, read from its route and typed
+// application/pdf by the console whatever the route said (ArtifactView.tsx PdfView), so the browser's PDF viewer shows it and
+// it never reads as a page. Everything else is this origin's.
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; frame-src 'self' blob:; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 const SECURITY = { "content-security-policy": CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" };
 /** The share page's CSP (share.html at /share/<run>): this origin's scripts, styles, data and images, and nothing from
  *  anywhere else. It is the page a share host serves, under the same policy; no favicon host, so a URL in a run's answer
  *  can never make a third party fetch anything. */
 export const SHARE_PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const HTML = "text/html; charset=utf-8";
+/** The page a run's own HTML runs inside (apps/console public/artifact-frame.html): the console frames it sandboxed with
+ *  scripts alone, an opaque origin, and sends it the run's page, which it frames with nothing allowed (the page's scripts never
+ *  run: WebRTC answers to no policy) under this policy: its own inline script, inline style, images, media and fonts as data, and nothing fetched, sent or framed from anywhere but this page's
+ *  own frame. Only this server's own pages may frame it. */
+export const ARTIFACT_FRAME = "/artifact-frame.html";
+export const ARTIFACT_FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; media-src data:; frame-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 /** Strict-Transport-Security for a server whose public address (AGENTRUN_PUBLIC_URL) is https: a browser that saw it
  *  once opens the address over https only, for a year. None over http or with no public address (a browser would pin
  *  the loopback address to https and lose the console). */
@@ -185,6 +194,7 @@ async function answer(req: IncomingMessage, res: ServerResponse, raw: string, se
   const dir = server.console ?? CONSOLE_DIR;
   if (raw.startsWith(SHARE)) return share(req, res, raw, dir, server, held);
   if (MOVED.has(raw)) return redirect(res, `/${(req.url ?? "").slice(raw.length)}`);
+  if (raw === ARTIFACT_FRAME) return file(req, res, raw, dir, ARTIFACT_FRAME.slice(1), 200, { headers: { "content-security-policy": ARTIFACT_FRAME_CSP } });
   if (raw !== "/") return file(req, res, raw, dir, raw.slice(1));
   const given = launch(req, res, raw, server, raw);
   if (given === "answered") return;

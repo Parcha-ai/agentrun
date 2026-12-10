@@ -272,10 +272,18 @@ function binDir(name, host) {
 async function turn({ model, script, run, waitOn, steer }) {
   const ran = [];
   const told = [];
+  const running = { now: 0, peak: 0 };
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
-    if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
-    ran.push(args.q);
-    return { text: `found ${args.q}` };
+    running.now += 1;
+    running.peak = Math.max(running.peak, running.now);
+    try {
+      if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
+      if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
+      ran.push(args.q);
+      return { text: `found ${args.q}` };
+    } finally {
+      running.now -= 1;
+    }
   } };
   let n = 0;
   let waited = false;
@@ -322,7 +330,7 @@ async function turn({ model, script, run, waitOn, steer }) {
   try {
     await session.send('Look one thing up, then say done.');
     const end = await session.turnEnd();
-    return { ...end, ran, told, events, asked };
+    return { ...end, ran, told, events, asked, peak: running.peak };
   } finally {
     await session.close();
   }
@@ -399,6 +407,8 @@ const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
 const NOTIFY_JS = (n, ms) => `for (let i = 1; i <= ${n}; i++) { notify(\`Read \${i}/${n} threads\`); await new Promise((r) => setTimeout(r, ${ms})); }`;
 /** How long the tool takes when asked for "slow": past the silence the host is allowed (code-mode.ts HOST_SILENCE_MS). */
 const SLOW_MS = HOST_SILENCE_MS + 3_000;
+/** A `par` lookup's time: long enough that calls run one at a time take seconds. */
+const PAR_MS = 150;
 /** The script the stand-ins that go quiet are handed: it asks Codex to yield after 1 s, so the host's silence is timed from there. */
 const QUICK_YIELD_JS = `// @exec: {"yield_time_ms": 1000}\n${LOOKUP_JS}`;
 const real = () => binDir(`real-${++dirs}`, 'real');
@@ -412,6 +422,28 @@ describe('live', { concurrency: true }, () => {
       completed(r);
       assert.deepEqual(r.ran, ['x']);
       assert.match(r.told[0] ?? '', /^Script completed\n/);
+    });
+    // A script's calls made at once run at once, a few at a time: one at a time, 300 reads of a workspace took minutes on
+    // staging (about 0.45 s each), the model waited on them, and its script was ended before they were done.
+    test("a script's replay-safe calls made at once run several at a time, never more than the slot's bound", { skip, timeout: 120_000 }, async () => {
+      const script = 'const r = await Promise.all(Array.from({ length: 40 }, (_, i) => tools.lookup({ q: `par${i}` }))); text(String(r.length));';
+      const started = Date.now();
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { yield_time_ms: 30_000 } });
+      const took = Date.now() - started;
+      completed(r);
+      assert.equal(r.ran.length, 40, `every call ran: ${r.ran.length}`);
+      assert.ok(r.peak > 1 && r.peak <= 8, `calls in flight at once: ${r.peak} (one at a time would take ${40 * PAR_MS} ms; took ${took} ms)`);
+    });
+
+    // A coding agent's script that reads a repository's files through its tools all at once. Codex 0.164.0's host died
+    // under a few hundred such calls in flight (from 256: "early eof", exit 0, "closed its stdout"), so every run that
+    // wrote one failed; 0.174.0's host runs 3,000.
+    test('control: a script with 512 nested calls in flight at once runs them all', { skip, timeout: 120_000 }, async () => {
+      const script = 'const r = await Promise.all(Array.from({ length: 512 }, (_, i) => tools.lookup({ q: `f${i}` }))); text(String(r.length));';
+      const r = await turn({ model: 'gpt-6-sol', script, run: real() });
+      completed(r);
+      assert.equal(r.ran.length, 512);
+      assert.match(r.told[0] ?? '', /^Script completed\n[\s\S]*\n512$/);
     });
     test('control: a script that throws is the script\'s own failure ("Script failed", the header the binary builds at run time)', { skip, timeout: 120_000 }, async () => {
       const r = await turn({ model: 'gpt-6-sol', script: 'throw new Error("the script\'s own failure");', run: real() });

@@ -942,6 +942,31 @@ gives the three busiest functions with their callers. It opens no port, and hold
 value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
 
+A server that falls behind refuses reads before it starts them, so a run's start, message, stop and cancel, and the
+health, liveness and capabilities checks, still answer while clients poll more than it can serve. Only a read (a GET or
+HEAD, after its credential is checked) is refused, with `503 unavailable`, `retryable: true`, `retry_after_ms`,
+`details.reason` and a `Retry-After` header; nothing of it was read. A read is refused when:
+
+- `loop_behind`: over the last 5 s, the 99th percentile of the event loop's lag (the measure `GET /v2/live` reads) is
+  `AGENTRUN_SHED_LAG_MS` (default 500) or more, and the loop was held for `AGENTRUN_SHED_HELD_PCT` (default 50) percent
+  of that time or more. One stall of a second is not a loop behind; holds one after another are. Reads are let in again
+  once either falls below. A loop that falls behind
+  again within 10 s of that keeps reads refused for a cool-off past it, 5 s the first time, doubling up to 30 s. The wait
+  named is the cool-off plus the 5 s window.
+- `server_busy`: `AGENTRUN_SHED_READS` (default 64) reads are in flight on the server. The wait named is 1 s.
+- `caller_busy`: the read's caller already has as many in flight as it may. A caller is a workspace (a server token's
+  `AgentRun-Workspace`), a person (its `AgentRun-Caller`) or an API key, `AGENTRUN_SHED_CALLER_READS` (default 4) each; a
+  server token sent for no one, or the console's session, `AGENTRUN_SHED_HOST_READS` (default 32). The wait named is 1 s.
+
+A server token's list of working runs in the light view (`GET /v2/runs?status=working&view=light`, a host's sweep of the
+runs under way) has a lane of its own, `AGENTRUN_SHED_SWEEP_READS` (default 2), which no other caller's reads count
+against, and the loop's lag and `AGENTRUN_SHED_READS` never refuse it: refusing it would send the host to read each run on
+its own. The timeline's event stream and long poll (`wait_ms`) are not counted in flight, since they mostly wait; the
+loop's lag still refuses them before they start. `AGENTRUN_SHED=0` turns shedding off, and a bound that is not a number of 1 or more
+reads as its default; each is read at start. The `server_gauge` line, every minute, says `reads_in_flight` and how many
+reads were refused that minute for each reason (`shed_loop_behind`, `shed_server_busy`, `shed_caller_busy`), beside the
+loop's `loop_p99_ms`.
+
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
@@ -2822,7 +2847,9 @@ is used in its place.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
   what this server's pricer makes of one job at a fal unit price its caller read: `{usd, unit, units, words}`, or
   `{unpriceable}` with why. It is the hold a server on its own `FAL_KEY` puts on that job at that price. Only the server's
-  own token reaches it, sent for no person and in no workspace; it holds no fal key and stores nothing.
+  own token reaches it, sent for no person and in no workspace; it holds no fal key and stores nothing. An API-only
+  server serves it, and the list of models it can price (`GET /v2/settings/fal/models`, below), to that token too, so
+  a backend's catalog offers only the models a job of can be priced.
 - **The shape before.** A definition or a package that still writes `{"<id>": <USD>}` reads for one more release, as its
   ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
   stored is migrated. A save also warns of an operator price list that does not read.
@@ -3425,7 +3452,8 @@ An agent is granted [monid](https://monid.ai)'s data endpoints on one key, `MONI
 lists for the provider, at most 50). Each grant is read against monid's listing when the agent is saved, and pinned on
 that revision with the endpoint's description, its input schema (`pathParams`, `queryParams`, `body`) and its price; a
 provider or endpoint monid does not list, or a grant saved with no monid key, is refused at the save in words. An
-endpoint monid prices by usage (per result, per unit, metered, or a matrix or tier with a usage part) is pinned too,
+endpoint monid prices by usage (every price but a flat per-call one: per result, per unit, metered, a per-unit matrix
+or a tiered price) is pinned too,
 named or from a wildcard, and the save's `warnings` name each one (`reason` `priced_by_usage`): "monid:<provider>/<endpoint>
 is priced by usage: monid can't cap what it charges, so a call can cost more than its estimate and more than the run's
 cap allows." What one such call costs is known only after it has run, and monid's `maxCost` checks only its estimate,
@@ -3446,19 +3474,30 @@ its own name or its provider's wildcard in tool settings.
 Each run is paid per call from the monid workspace's wallet, and is sent once, never retried. An async provider's
 run is read until it ends, about two minutes at most, and asked to stop at monid when the run stops or it outlasts that.
 A refusal comes back as `{error, status?}` in words: the wallet too low (402), a workspace control such as its budget
-(`BLOCKED`), `FAILED`, `TIMED_OUT`, the provider's own error (not charged). The model reads each answer as JSON cut at
+(`BLOCKED`), `FAILED`, `TIMED_OUT`, the provider's own error (not charged). A provider's error is said in its own
+words, as monid passes them through: a lone message as it is, any other body (a string, an `error` beside a `detail`,
+a nested object) as compact JSON, so the field it wants reaches the model; cut of the monid key and of anything shaped
+like a secret, and shown to 1,000 characters. A gateway's web page in place of an answer never reaches the model: a
+provider's 504 page reads "the provider's gateway timed out (504); retry later" (not charged), and monid's own reads
+"monid's gateway timed out (504): the run may have gone ahead at monid, and is not sent again" (its charge unknown,
+counted at its hold). An async run whose reads keep failing (no answer, a 429 or a 5xx) for 30 s is asked to stop then,
+not waited on to the two minutes; a stop monid does not take (a 409) reads the run once more, and one that has ended
+answers as it ended, its output and cost. The model reads each answer as JSON cut at
 60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. An answer carries what monid
 charged (`cost`, in dollars), and that charge is the run's spend: booked once in the run's own records as a tool cost
 (`agentrun.tool_cost`: `tool` the endpoint's name, `charged_by` `"monid"`, `usd`), shown in its timeline on a line of its
 own (`Tool cost: monid charged $0.0260 for monid:apollo/people/match`) and summed into its cost, the total its
 [spend cap](#spend-cap) reads, and `/usage` grouped by meter shows it as its own meter, `tools`, apart from `tokens`.
-Each run is marked in the run's records before it is sent, held at its pinned price (a per-call price; the dearest
-variant of a matrix; a tiered price's default and every tier), and its approval card shows that hold; its charge
-settles the mark. It is sent with that hold as monid's `maxCost`, so an endpoint monid prices higher now than when the
-agent was saved is refused by monid unrun and uncharged, never booked past its hold. Once the cap lets it go, its
-price is read again from monid (an inspect, which monid does not charge). One monid has moved to usage pricing since
-the save is still held and sent at its pinned price, so monid runs it only at an estimate within it; its charge can
-pass it (below). A call of an endpoint pinned as priced by usage is held at monid's estimate for the call's own input
+Each run is marked in the run's records before it is sent, a fixed-price endpoint's (a per-call price, its flat fee
+included) at its pinned price, and its approval card shows that hold; its charge settles the mark. Once the cap lets it
+go, its price is read again from monid (an inspect, which monid does not charge), and it is sent with monid's price now
+as `maxCost`, so monid refuses it unrun if it estimates it higher, and it is never booked past its hold: one monid
+prices lower now is sent at the lower price, and one monid prices above its pin is refused unsent and uncharged,
+"<name> was not sent: monid now prices it at $X a call, above the $Y it was pinned at when the agent was saved. A
+call is never sent above its pin." An edit carries a grant's pin, so it does not take the new price. One monid has
+moved to usage pricing since the save, and a per-unit matrix or
+tiered price an older save pinned as a fixed price, gives its mark back unsent and goes as an endpoint pinned as priced
+by usage does, below: held at monid's estimate for its input, never at the stale pin. A call of an endpoint pinned as priced by usage is held at monid's estimate for the call's own input
 instead. Its approval card reads "Priced by usage: monid estimates the cost when the call runs, and can charge more."
 (`pending.price` `"priced by usage"`), and monid is sent nothing while the call waits. Once the call may run (after
 the person's allow, or at once when it needs no ask), the call is first sent with `maxCost` 0, which monid refuses unrun
@@ -6448,6 +6487,28 @@ the text the model wrote before the cut, never with the note in it. `cut` is abs
 `reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
 the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
 AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
+
+Every completed run's `result` also has `artifact` (`x-agentrun-serve: "artifact/1"`): `{main, embeds, problem}`, the
+deliverable a console shows first. What names it travels with the agent, never a guess from a file's name:
+
+- An agentic agent's `output_schema` may name, in the root keyword `x-artifact`, one string field: a root property, or
+  one under object properties named with dots (`film.path`), never one inside an array. A Markdown string
+  (`contentMediaType: "text/markdown"`) is the report itself; any other string is the path of one of the run's files
+  (`"x-artifact": "video_path"` with `video_path: "media/launch.mp4"`). Without it, the first Markdown field is the
+  report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
+  that names no string property (`422`, field `definition.output_schema.x-artifact`).
+- An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
+- A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
+
+`main` is `{kind, path?, content_type?, size_bytes?, field, title?}`: `kind` is `report`, `html`, `video`, `audio`,
+`image`, `pdf`, `slides` or `file`, read from the file's extension; `path` is the run file (read it at
+`GET /v2/runs/{id}/files/{path}`), absent for a report held as text. `embeds` lists the run files the report shows as
+images (`![title](media/launch.mp4)`), in order, each once: the run's other deliverables. A path must be relative, stay in
+the run's folder and not be under `inputs/`; one that doesn't, or an empty field, leaves `main` null and says why in
+`problem` (`{code: unset | outside_workspace | input_file | missing, field, path}`): nothing else is shown in its place.
+Only the run's own read (`GET /v2/runs/{id}`) looks for the file in the run's folder, adding its `size_bytes` or
+`missing`; every other read names it by its path alone. `artifact` is absent on a run whose output is withheld and on a
+run that ended before it was added.
 
 ## Learning
 

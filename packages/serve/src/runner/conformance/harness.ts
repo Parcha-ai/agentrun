@@ -55,10 +55,19 @@ const RUN = "run-1";
 /** A case's bound, and the cap on a wait for a runner process's own event: caps on waits for events, never a sleep. */
 const CASE_TIMEOUT_MS = 180_000;
 const EVENT_WAIT_MS = 60_000;
+const FENCED_RENEW_WAIT_MS = 15_000;
 /** A cancelled run's summary, as main's cancel ends a run: its state stopped, its summary "cancelled" (runs.ts settle). */
 const CANCELLED = "cancelled";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A fixture's revival retries only a skipped row. Fenced and every other answer are final. */
+export async function retryBusy<T extends { kind: string }>(attempt: () => Promise<T | undefined>, by: number, { now = Date.now, wait = sleep }: { now?: () => number; wait?: (ms: number) => Promise<unknown> } = {}): Promise<T | undefined> {
+  for (;;) {
+    const answer = await attempt();
+    if (answer?.kind !== "busy" || now() >= by) return answer;
+    await wait(Math.min(10, Math.max(0, by - now())));
+  }
+}
 async function until<T>(check: () => Promise<T | false | undefined | null> | T | false | undefined | null, what: string, ms = 10_000): Promise<T> {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -391,7 +400,7 @@ interface Case {
 }
 
 /** One event of the runner process (child.ts): a claim, a lost claim, a commit's outcome by epoch, and when. */
-export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; claim?: { epoch: number }; end?: string };
+export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; kind?: string; claim?: { epoch: number }; end?: string };
 
 /** What the process wrote after it said it stops at the point, in its file's order (each line is appended synchronously),
  *  or everything when it never said so. One millisecond of the clock can hold the loop's last write before the stop and
@@ -560,7 +569,22 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
   const countFile = join(w.dir, "tool-runs");
   const { tools, ran } = suiteTools(countFile);
   const eventsFile = join(w.dir, "runner-process-events.jsonl");
-  const config = { dataDir: w.dir, storeEnv: w.storeEnv, module: subject.process!.module, export: subject.process!.export, tool, point, countFile, eventsFile, clockFile: w.clockFile, ...(stall ? { stopOnce: true } : {}) };
+  const config = {
+    dataDir: w.dir,
+    storeEnv: w.storeEnv,
+    module: subject.process!.module,
+    export: subject.process!.export,
+    tool,
+    point,
+    countFile,
+    eventsFile,
+    clockFile: w.clockFile,
+    // The stalled case resumes between renews on purpose: its first write reaches the expired lease before a periodic
+    // renew can decide the claim, as a process paused at any point in its renew interval can.
+    // After the first stale write is refused, the fixture renews that same epoch briefly. It deterministically models the
+    // runner renewal that can land between the refused commit and the loop reporting its failure.
+    ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250, renewAfterFencedWaitMs: FENCED_RENEW_WAIT_MS } : {}),
+  };
   const launch = processLaunch(config, w.storeUrl);
   const child = spawn(process.execPath, launch.args, { env: childEnv(), stdio: ["pipe", "ignore", "pipe"] });
   child.stdin!.end(launch.stdin);
@@ -587,6 +611,26 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     // A write before the stop can share the millisecond in which the case went on. Only consider events after the stop.
     const outcome = (event: Seen) => (event.at ?? 0) >= continuedAt && (event.type === "commit-landed" || event.type === "commit-refused");
     await until(() => child.exitCode !== null || child.signalCode !== null || afterStop(childEvents(eventsFile) as Seen[]).some(outcome), "the old loop writes once it goes on, or the process ends", 15_000);
+    const after = afterStop(childEvents(eventsFile) as Seen[]);
+    const refused = after.find((event) => event.type === "commit-refused" && event.name === "Fenced");
+    assert.ok(refused, `the controlled stale commit is refused by the store fence: ${JSON.stringify(childEvents(eventsFile))}`);
+    const laterRenew = await until(
+      () => afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "later-renew" && event.epoch === refused.epoch),
+      "the fixture renews the refused epoch",
+      FENCED_RENEW_WAIT_MS,
+    );
+    assert.deepEqual(laterRenew && { epoch: laterRenew.epoch, kind: laterRenew.kind }, { epoch: refused.epoch, kind: "renewed" }, `the fixture renews the refused epoch before the loop decides it: ${JSON.stringify(childEvents(eventsFile))}`);
+    await until(
+      () => afterStop(childEvents(eventsFile) as Seen[]).some((event) => event.type === "claim-lost" || event.type === "released" || event.type === "error" || (event.type === "claimed" && event.claim !== undefined && event.claim.epoch > refused.epoch!)),
+      "the fenced commit records the claim lost",
+      15_000,
+    );
+    const decided = afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "claim-lost" || event.type === "claim-revived" || event.type === "released" || event.type === "error");
+    assert.deepEqual(
+      decided && { type: decided.type, epoch: decided.epoch, why: decided.why },
+      { type: "claim-lost", epoch: refused.epoch, why: "fenced" },
+      `the fenced commit loses its claim before a revival or end: ${JSON.stringify(childEvents(eventsFile))}`,
+    );
     const revivedEpoch = fenceHeld(childEvents(eventsFile) as Seen[], continuedAt);
     if (revivedEpoch !== undefined) {
       const finished = await until(async () => {

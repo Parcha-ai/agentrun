@@ -11,7 +11,7 @@ import { regionOf, type Locate } from "./clip.js";
 import { captureWithinBudget, SCREENSHOT_MAX_BASE64_BYTES, SCREENSHOT_MAX_EDGE_PX, tilesOf, type BudgetedScreenshot, type Capture, type ScreenshotOptions } from "./images.js";
 import { decodeEntities } from "./entities.js";
 import { FrameScan } from "./page-scan.js";
-import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, thousands } from "./read-page.js";
+import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, shownOnLoop, thousands } from "./read-page.js";
 import { orderFacts, receiptFacts, sha256Hex } from "./receipts.js";
 import { scrubPageUrl, type Redact } from "./redact.js";
 import { UNANSWERED_CALL } from "./unanswered.js";
@@ -78,7 +78,8 @@ export type PageDriver = BrowserDriver & {
   screenshot(options: ScreenshotOptions): Promise<{ data: string; mimeType: string }>;
   /** Where an element or the viewport is now (see clip.ts); an element is scrolled into view first. Absent: no region can be placed. */
   locate?: Locate;
-  page(): Promise<{ url: string; title: string; text: string; html: string }>;
+  /** The page as it stands; `contentType` is the document's MIME type (`application/pdf` for Chrome's PDF viewer), when the driver reads it. */
+  page(): Promise<{ url: string; title: string; text: string; html: string; contentType?: string }>;
   setInputFiles?(selector: string, file: { name: string; mimeType: string; buffer: Uint8Array }): Promise<void>;
 };
 
@@ -238,6 +239,35 @@ async function framesOf(html: string, pageUrl: string, redact: Redact): Promise<
     }
     return { frames: [...origins], frameText: [...texts] };
   } catch { return { frames: [], frameText: [] }; }
+}
+/** The PDF a page shows in place of its text, or null. A document typed application/pdf is the PDF itself. A page with no text whose live
+ *  markup (FrameScan over shownOnLoop: no comment, script or template, and no element the page hides) holds an `<embed>` or `<object>` typed application/pdf shows
+ *  that element's http(s) source, resolved against the page's base. An element with no fetchable source (Chrome's own viewer,
+ *  `src="about:blank"`) names the page itself, but only for a driver that reports no content type: an HTML page with such an element has
+ *  no PDF to send anywhere, and is read as it is. */
+async function pdfShown(page: { url: string; text: string; html: string; contentType?: string }): Promise<string | null> {
+  const type = page.contentType?.split(";")[0].trim().toLowerCase();
+  if (type === "application/pdf") return page.url;
+  if (page.text.trim()) return null;
+  try {
+    const scan = new FrameScan(await shownOnLoop(page.html.slice(0, FRAME_SCAN_CHARS)), decodeEntities, 0);
+    while (!scan.step(FRAME_STEP_CHARS)) await yieldToLoop();
+    const { pdfs, base: baseHref } = scan.result();
+    let base = page.url;
+    if (baseHref) { try { base = new URL(baseHref, page.url).href; } catch { /* a base that does not parse: the page's own URL stands */ } }
+    for (const source of pdfs) {
+      try {
+        const url = source?.trim() ? new URL(source.trim(), base) : null;
+        if (url && (url.protocol === "http:" || url.protocol === "https:")) return url.href;
+      } catch { /* a source that does not parse is not fetchable */ }
+      if (type === undefined) return page.url;
+    }
+  } catch { /* a page that cannot be read shows no PDF */ }
+  return null;
+}
+function pdfInViewer(url: string): BrowserFailure {
+  const note = `Fetch ${url} with web_fetch, which reads a PDF's text and files it as evidence.`;
+  return { ok: false, code: "not_content", retryable: false, effect: "none", message: `The browser is showing a PDF, ${url}, which browser_read cannot read: the page holds none of the document's text. ${note}`, detail: "", next: { action: "other_source", note } };
 }
 type Cut = NonNullable<Session["interrupted"]>;
 /** How a page tool meets custody's journal: a replay-unsafe action carries its key; a look clears a refused cut. */
@@ -606,6 +636,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         // A browser that has loaded no page yet, on an about:blank nothing has written into, is fresh, not walled: it says
         // so, and where to go. A script that wrote a title or text into about:blank made a page, which is read.
         if (page.url === "about:blank" && loadedNoPage(s.record) && !page.title.trim() && !page.text.trim()) throw new BrowserFailureError(freshBrowser(s.replaced ?? null));
+        const pdf = what === "markdown" || what === "html" || what === "text" ? await pdfShown(page) : null;
+        if (pdf) throw new BrowserFailureError(pdfInViewer(pageUrl(call, pdf)));
         const read: Read = what === "markdown" ? await markdown(page.html, page.text, call.signal, readDeadlineMs)
           : what === "html" ? { body: page.html, extractor: "raw", ext: "html" }
           : what === "text" ? { body: page.text, extractor: "inner-text", ext: "txt" }
