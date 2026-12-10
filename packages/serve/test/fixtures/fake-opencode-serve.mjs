@@ -50,6 +50,11 @@ const goneAfter = Number(process.env.FAKE_OPENCODE_EVENTS_GONE ?? 0);
 const turnGate = process.env.FAKE_OPENCODE_PROMPT_REPLY_GATE;
 const gatedBusy = process.env.FAKE_OPENCODE_GATED_BUSY === "1";
 const gatedLateAnswer = process.env.FAKE_OPENCODE_GATED_LATE_ANSWER === "1";
+const gatedEarlyIdle = process.env.FAKE_OPENCODE_GATED_EARLY_IDLE === "1";
+const gatedStaleBusy = gatedBusy && dropBusy;
+let statusFailures = Number(process.env.FAKE_OPENCODE_STATUS_FAILURES ?? 0);
+let messageFailures = Number(process.env.FAKE_OPENCODE_MESSAGE_FAILURES ?? 0);
+let gateStatus = gatedBusy;
 let holdPromptReply = Boolean(turnGate);
 let markReconnect = false;
 let replayAnswer;
@@ -66,7 +71,7 @@ const emit = (type, properties) => {
   const data = `data: ${JSON.stringify({ id: id("evt"), type, properties })}\n\n`;
   for (const res of subscribers) res.write(data);
 };
-const reachGate = async (path) => { await fetch(new URL(path, turnGate), { method: "POST" }); };
+const reachGate = async (path) => { await fetch(new URL(path, turnGate), { method: "POST" }).catch(() => {}); };
 const dropStream = () => {
   for (const res of subscribers) res.end();
   subscribers.clear();
@@ -197,6 +202,7 @@ async function loop(sid, user) {
   const signal = controller.signal;
   if (dropBusy) {
     dropBusy = false;
+    markReconnect = holdPromptReply;
     for (const res of [...subscribers]) {
       subscribers.delete(res);
       res.end();
@@ -256,6 +262,7 @@ async function loop(sid, user) {
   }
   if (error) emit("session.error", { sessionID: sid, error });
   status(sid, "idle");
+  if (gatedStaleBusy) marker();
   if (release) {
     held = undefined;
     release();
@@ -294,11 +301,16 @@ const server = createServer(async (req, res) => {
     if (held) await held;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     res.write(`data: ${JSON.stringify({ id: id("evt"), type: "server.connected", properties: {} })}\n\n`);
+    subscribers.add(res);
     if (markReconnect) {
       markReconnect = false;
-      res.write("data: fixture stream marker\n\n");
+      if (gatedEarlyIdle) {
+        const sid = sessions.keys().next().value;
+        status(sid, "busy");
+        status(sid, "idle");
+      }
+      marker();
     }
-    subscribers.add(res);
     req.on("close", () => subscribers.delete(res));
     return;
   }
@@ -349,8 +361,15 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { directory: process.cwd(), project: { id: "global", directory: worktree } });
   }
   if (req.method === "GET" && path === "/session/status") {
+    if (statusFailures > 0) {
+      statusFailures--;
+      return json(res, 503);
+    }
     const active = Object.fromEntries([...running.keys()].map((sid) => [sid, { type: "busy" }]));
-    if (gatedBusy) await reachGate("/status");
+    if (gateStatus) {
+      gateStatus = false;
+      await reachGate("/status");
+    }
     return json(res, 200, active);
   }
   const one = /^\/session\/([^/]+)$/.exec(path);
@@ -364,7 +383,12 @@ const server = createServer(async (req, res) => {
     const s = sessions.get(sid);
     if (!s) return json(res, 404, { error: "no session" });
     if (action === "message" && req.method === "GET") {
+      if (messageFailures > 0) {
+        messageFailures--;
+        return json(res, 503);
+      }
       if (gatedLateAnswer) replayAnswer = s;
+      if (gatedEarlyIdle) await reachGate("/messages");
       return json(res, 200, s.messages);
     }
     if (action === "abort" && req.method === "POST") {

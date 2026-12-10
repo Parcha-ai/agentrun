@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { foldSession } from "@parcha/agentrun-kernel/kernel";
+import { transcriptOf } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
 
@@ -15,7 +17,7 @@ const options = { timeout: 20_000 };
 const completed = { status: "completed" };
 const completedEvents = [{ type: "text", delta: "Done." }, { type: "turn_end", status: "completed" }];
 
-async function start(t, { reconnect = false, busy = false, refused = false, late = false } = {}) {
+async function start(t, { reconnect = false, busy = false, refused = false, late = false, earlyIdle = false, staleBusy = false, statusFailures = 0, messageFailures = 0, throwOnText = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-turn-order-"));
   const trace = join(dir, "trace.jsonl");
   const abort = new AbortController();
@@ -23,13 +25,15 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
   const prompt = Promise.withResolvers();
   const status = Promise.withResolvers();
   const lateStream = Promise.withResolvers();
+  const messages = Promise.withResolvers();
   const firstMarker = Promise.withResolvers();
   const secondMarker = Promise.withResolvers();
   const markers = [firstMarker, secondMarker];
-  const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream]]);
+  const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream], ["/messages", messages]]);
   const gate = createServer((req, res) => {
     const reached = req.method === "POST" ? gates.get(req.url) : undefined;
     if (!reached) return res.writeHead(404).end();
+    gates.delete(req.url);
     reached.resolve(() => res.writeHead(204).end());
   });
   let session;
@@ -43,6 +47,8 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
 
   const events = [];
+  const logs = [];
+  const writer = await memorySessionStore().open("turn-order");
   let admitted = 0;
   const booked = [];
   let sent = 0;
@@ -52,10 +58,13 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
     sessionsDir: dir,
     standIn: { command: process.execPath, args: [fake], env: {
       FAKE_OPENCODE_TRACE: trace,
-      ...(reconnect ? { FAKE_OPENCODE_DROP_EVENTS_IN_TURN: "1", FAKE_OPENCODE_PROMPT_REPLY_GATE: `http://127.0.0.1:${gate.address().port}` } : {}),
+      ...(reconnect ? { FAKE_OPENCODE_PROMPT_REPLY_GATE: `http://127.0.0.1:${gate.address().port}`, [staleBusy ? "FAKE_OPENCODE_DROP_BUSY" : "FAKE_OPENCODE_DROP_EVENTS_IN_TURN"]: "1" } : {}),
       ...(busy ? { FAKE_OPENCODE_GATED_BUSY: "1" } : {}),
       ...(refused ? { FAKE_OPENCODE_REJECT_PROMPT: "1" } : {}),
       ...(late ? { FAKE_OPENCODE_GATED_LATE_ANSWER: "1" } : {}),
+      ...(earlyIdle ? { FAKE_OPENCODE_GATED_EARLY_IDLE: "1" } : {}),
+      FAKE_OPENCODE_STATUS_FAILURES: String(statusFailures),
+      FAKE_OPENCODE_MESSAGE_FAILURES: String(messageFailures),
     } },
     fetch: async () => {
       sent++;
@@ -66,21 +75,26 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
       ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
     },
     log: (message) => {
+      logs.push(message);
       if (message === "opencode: an event that is not JSON was skipped") markers.shift()?.resolve();
     },
   });
   session = await adapter.open({ key: "turn-order", label: "turn", system: [], tools: [], context: "fresh" }, {
-    writer: await memorySessionStore().open("turn-order"),
+    writer,
     models: {
       beforeRequest: async () => ({ turn: ++admitted }),
       afterRequest: async (_usage, ticket) => void booked.push(ticket),
     },
     signal: abort.signal,
-    onEvent: (event) => events.push(event),
+    onEvent(event) {
+      if (throwOnText && event.type === "text") throw new Error("fixture rejected a recovered delta");
+      events.push(event);
+    },
   });
   await session.send("Answer once.");
   return {
-    abort, events, answer, status: status.promise, session,
+    abort, events, logs, answer, status: status.promise, messages: messages.promise, idleDelivered: secondMarker.promise, session,
+    async transcript() { return transcriptOf(foldSession(writer.key, await writer.read())).map(({ data }) => data); },
     async heldReply() {
       const [reply] = await Promise.all([prompt.promise, firstMarker.promise]);
       return reply;
@@ -102,6 +116,10 @@ async function start(t, { reconnect = false, busy = false, refused = false, late
 
 const onePayment = { sent: 1, admitted: 1, booked: [1] };
 const noReads = { status: 0, messages: 0 };
+const endWithin = (s) => Promise.race([
+  s.session.turnEnd(),
+  new Promise((resolve) => AbortSignal.timeout(5_000).addEventListener("abort", () => resolve("no turn end"), { once: true })),
+]);
 
 test("a completed prompt is recovered when the stream reconnects before the prompt reply", options, async (t) => {
   const s = await start(t, { reconnect: true });
@@ -110,11 +128,7 @@ test("a completed prompt is recovered when the stream reconnects before the prom
   assert.deepEqual(s.events, [], "the original event stream missed the answer");
   assert.deepEqual(s.reads(), noReads);
   reply();
-  const ended = await Promise.race([
-    s.session.turnEnd(),
-    new Promise((resolve) => AbortSignal.timeout(5_000).addEventListener("abort", () => resolve("no turn end"), { once: true })),
-  ]);
-  assert.deepEqual(ended, completed);
+  assert.deepEqual(await endWithin(s), completed);
   assert.deepEqual(s.events, completedEvents);
   assert.deepEqual(s.reads(), { status: 1, messages: 1 });
   assert.deepEqual(s.paid(), onePayment);
@@ -176,4 +190,50 @@ test("a stop does not wait for the catch-up status reply", options, async (t) =>
   } finally {
     s.answer.resolve();
   }
+});
+
+test("a stream end before the prompt reply still journals the recovered answer", options, async (t) => {
+  const s = await start(t, { reconnect: true, earlyIdle: true });
+  (await s.heldReply())();
+  const resumeRead = await Promise.race([s.messages, s.session.turnEnd().then(() => undefined)]);
+  resumeRead?.();
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual((await s.transcript()).slice(-2), [{ type: "message", role: "assistant", text: "Done." }, { type: "turn", status: "completed" }]);
+  assert.deepEqual(s.events, completedEvents);
+  assert.deepEqual(s.reads(), { status: 1, messages: 1 });
+});
+
+test("idle delivered during a stale busy read prompts a fresh status read", options, async (t) => {
+  const s = await start(t, { reconnect: true, busy: true, staleBusy: true });
+  (await s.heldReply())();
+  const releaseStatus = await s.status;
+  s.answer.resolve();
+  await s.idleDelivered;
+  releaseStatus();
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual(s.events, completedEvents);
+  assert.deepEqual(s.reads(), { status: 2, messages: 1 });
+});
+
+test("three failed catch-up status reads fail the turn by name", options, async (t) => {
+  const s = await start(t, { reconnect: true, statusFailures: 3 });
+  (await s.heldReply())();
+  assert.deepEqual(await endWithin(s), { status: "failed", error: "OpenCode's status could not be read after its event stream reconnected" });
+  assert.deepEqual(s.reads(), { status: 3, messages: 0 });
+});
+
+test("a transient catch-up message read failure is retried without resending the prompt", options, async (t) => {
+  const s = await start(t, { reconnect: true, messageFailures: 2 });
+  (await s.heldReply())();
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual(s.reads(), { status: 1, messages: 3 });
+  assert.deepEqual(s.paid(), onePayment);
+});
+
+test("an exception while delivering a recovered delta is handled", options, async (t) => {
+  const s = await start(t, { reconnect: true, throwOnText: true });
+  (await s.heldReply())();
+  assert.deepEqual(await endWithin(s), { status: "failed", error: "OpenCode's answer could not be recovered after its event stream reconnected" });
+  assert.ok(s.logs.includes("opencode: event stream catch-up failed"));
+  assert.ok(s.logs.every((message) => !message.includes("fixture rejected a recovered delta")));
 });
