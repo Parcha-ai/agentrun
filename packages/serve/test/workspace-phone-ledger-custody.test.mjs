@@ -18,14 +18,18 @@ const pending = { ...active, id: `pending-${request}`, request };
 const spec = { image: active.image, labels, lifetimeMs: 300_000, network: "open" };
 const session = { id: active.id, state: "ready", platform: "android", kind: "emulator", expires_at: Date.parse(deadline) / 1000, request_key: request, gets: 1 };
 
-async function setup(t, { onList, endLag = 0 } = {}) {
+async function setup(t, { onList, onDelete, endLag = 0 } = {}) {
   const { store, file } = await storeOn(t);
   const second = await storeOn(t, { file, role: "runner" });
   const left = storeLedger(store.computerLedger, "phone-harness");
   const right = storeLedger(second.store.computerLedger, "phone-harness");
   const clock = fakeClock(T0);
   const fake = fakePhoneHarness({ clock, others: [session], onList, endLag });
-  const provider = (ledger) => create({ apiKey: KEY, fetch: fake.fetch, adb: fake.adb, ledger, now: clock.now, sleep: clock.sleep, phoned: PHONED_JAR });
+  const fetch = async (url, init) => {
+    if (onDelete && init.method === "DELETE") await onDelete(right);
+    return fake.fetch(url, init);
+  };
+  const provider = (ledger) => create({ apiKey: KEY, fetch, adb: fake.adb, ledger, now: clock.now, sleep: clock.sleep, phoned: PHONED_JAR });
   return { store, clock, left, right, fake, reader: await provider(left), writer: await provider(right), provider };
 }
 
@@ -82,11 +86,17 @@ for (const assigned of [active, released]) {
 }
 
 test("release consumes the old pending row before forgetting its assigned phone", async (t) => {
-  const { left, right, writer, fake } = await setup(t);
+  const otherKey = "a".repeat(64);
+  const unrelated = { ...pending, id: `pending-${otherKey}`, name: `computer-${otherKey.slice(0, 12)}`, request: otherKey };
+  const { left, right, writer, fake } = await setup(t, {
+    onDelete: async (rows) => assert.equal(await rows.get(pending.id), undefined, "the pending key is retired before DELETE"),
+  });
   await left.put(pending);
+  await left.put(unrelated);
   await left.put(active);
-  assert.equal((await writer.release(active, "delete")).ok, true);
-  assert.deepEqual(await right.list(), []);
+  const result = await writer.release(active, "delete");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(await right.list(), [unrelated]);
   assert.deepEqual(fake.requests().filter(({ method }) => method === "POST" || method === "DELETE").map(({ method, path }) => [method, path]), [
     ["DELETE", `/sessions/${active.id}`],
   ]);
