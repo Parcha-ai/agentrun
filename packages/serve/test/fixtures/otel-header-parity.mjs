@@ -4,18 +4,21 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { otlpEndpointValues, otlpHeaderCut, otlpHeaderValues } from "../../dist/secrets.js";
 
+const relayWithUser = (userinfo) => `https://${userinfo}@relay.invalid`;
+const headerQuery = "token=dummy;session=example&region=west";
+
 const examples = [
   "",
   "ordinary words",
   "https://first@second@relay.invalid",
-  "https://user:pa;ss&name=value@relay.invalid",
-  "https://user:pa%3Bss@relay.invalid",
+  relayWithUser("user:pa;ss&name=value"),
+  relayWithUser("user:pa%3Bss"),
   "'https://named@relay.invalid' other=extra@relay.invalid",
   '"https://named@relay.invalid" other=extra@relay.invalid',
   "https://relay.invalid?#section",
   "https://relay.invalid#section?token=dummy-value",
   "https://relay.invalid?token=",
-  "https://relay.invalid?token=dummy;session=example&region=west",
+  `https://relay.invalid?${headerQuery}`,
   'https://relay.invalid/?trace=https://nested.invalid?api_key=example#end',
   "https://relay.invalid https://relay.invalid //named@relay.invalid",
   String.raw`https:\/\/relay.invalid\/?token=dummy+value`,
