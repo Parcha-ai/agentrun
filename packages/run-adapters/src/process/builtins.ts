@@ -187,7 +187,7 @@ export class BuiltinCalls {
         (running ??= (async () => {
           ran = true;
           started();
-          if (this.live) this.ctx.live({ type: 'tool_start', name: call.name, args: call.input, callId: call.callId });
+          if (this.live) this.ctx.live({ type: 'tool_start', name: call.name, args: call.input, callId: call.callId, builtin: true });
           const result = await new Promise<Awaited<typeof outcome>>((resolve, reject) => {
             const stop = () => reject(io.signal.reason ?? new Error('the drive stopped'));
             if (io.signal.aborted) return stop();
