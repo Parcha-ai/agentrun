@@ -265,9 +265,12 @@ export const BACKSTOP_MARGIN_MS = 300_000;
 /** A host's failure whose code it knows: thrown by a host member, read by the adapter as that code, in these words. */
 export class HostError extends Error {
 	readonly code: ComputerErrorCode;
-	constructor(code: ComputerErrorCode, message: string) {
+	/** The HTTP status the vendor's API answered with, where the failure is such an answer (ComputerError.status). */
+	readonly status?: number;
+	constructor(code: ComputerErrorCode, message: string, status?: number) {
 		super(message);
 		this.code = code;
+		if (status !== undefined) this.status = status;
 	}
 }
 

@@ -516,7 +516,7 @@ test("a claude-agent run whose answer misses its output schema is asked once mor
     env: (data) => ({ [DATA_ENV]: data, ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`, ANTHROPIC_BASE_URL: fake.url }),
   });
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
-  const retry = "Your final JSON did not match the output schema: the answer has no fenced json block. Reply again, ending with the corrected json block.";
+  const retry = "Your final JSON did not match the output schema: the answer has no fenced json block. If the task is not finished, finish it with your tools first. Then end with the corrected json block, reporting only what this run's tool results show.";
   assert.deepEqual(messages.map((message) => [message.role, message.text, message.origin?.reason]), [
     ["person", "Say hello.", undefined],
     ["model", "Hello in prose.", undefined],

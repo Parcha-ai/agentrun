@@ -256,7 +256,7 @@ at=2026-10-25T21:04:09.010Z event=auth_failed route=/v2/runs reason=wrong_token
 
 A failed run's `run_ended` says why: `cause`, which part of the run failed (`model_error`, `harness_error`,
 `harness_install`, `harness_signin`, `child_exit`, `refused`, `setup`, `protocol`, `platform`, `limit`,
-`workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
+`no_answer`, `workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
 was handed, so they stay on the run's `error.message`, served under the run's own redaction. A `run_failed` error with no
 more specific `details.reason` carries the same class there.
 
@@ -1524,10 +1524,9 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
-An agent's computer is not the only way it gets a browser: every agentic run on the runner gets the `browser` tool by
-default, beside its computer, where the server holds a browser key, unless the agent sets `browser` to deny ([the
-browser is on by default](#tools)). An agent whose computer is a browser drives that one. A sandbox agent gets it by
-naming `browser` among its tools. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
+An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
+beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
+([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
 and what it files (its evidence, a screenshot's `save_as`, its downloads) lands in the run's folder, which the sandbox
 holds at `/workspace`, so the agent's shell and file tools read it there.
 
@@ -2775,11 +2774,13 @@ and starts without it otherwise, its record saying why (`GET /runs/{run_id}/brow
 never refused for a tool its agent did not ask for. A session opens at the browser's first call, so a run that never
 browses spends nothing on it. To turn it off for an agent, set its permission to deny
 (`"tool_settings": {"browser": {"permission": "deny"}}` in its definition); for every agent, deny it in the server's
-tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`). An agent that names `browser` keeps the
+tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`); for one run, start it with
+`"tool_settings": {"browser": {"permission": "deny"}}` (`POST /agents/{agent_id}/runs` or `POST /runs`, deny only), which
+that run reads as its definition's deny, its record saying why, the stored definition unchanged
+(`capabilities.features.run_tool_denies`). An agent that names `browser` keeps the
 explicit grant: a save warns where the server has no browser key, and a run is refused (`409`) until it does. A
 workflow's model nodes never get it, and an agent whose computer is a browser drives that browser instead. An agent in
-a box gets no default: it names `browser` to have it, and the runner then opens it beside the box, and what it files
-lands in the run's folder at `/workspace`.
+a box gets it too: the runner opens it beside the box, and what it files lands in the run's folder at `/workspace`.
 
 A call tool that fails on its own (an unreadable PDF, a model's refusal) fails its call node; inside a `map` with
 `onItemFailure: "collect"` it fails that item, and the other items go on. A cancel or the node's deadline still
@@ -6496,7 +6497,18 @@ left out: 2 sessions still being written: they come in next time
      on Archil's serverless exec in Mode 2; in Mode 1 a run with no such computer has the file tools alone. The run is
      `queued` until its first message shows. The timeline is read from the run's journal. When the turn ends on the
      agent's answer, the loop writes the run's end and the runner releases the claim. A model error ends it `failed`
-     (`run_failed`). A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
+     (`run_failed`). A turn the model ends of its own accord with no answer (on pi, a last message with no text and no
+     tool call; on the other harnesses, a turn with no text at all) is not one: the
+     server asks the same session once to go on, a message of its own on the timeline ("Your last turn ended without an
+     answer. If the task is not finished, finish it with your tools first. Then reply with your final answer."), sent
+     only once the turn is over, so every tool call's result is in the history the model reads it with, and booked
+     under the run's cap like any turn. When that turn gives no answer either, the run ends `failed`: `run_failed`,
+     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A turn
+     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
+     trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
+     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
+     that finds the continue's turn ended on the record never asks again. A host that bills a run on what it delivered maps this end to no
+     delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
      [below](#spend-cap)). A
      provider's content filter stopping the answer ends it `failed` with `moderated` on every harness, saying so in plain

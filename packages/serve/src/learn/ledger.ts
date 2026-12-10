@@ -174,6 +174,23 @@ export function lookBackSettledOf(proposal: unknown, rowUsd: number | null, epoc
   return settled;
 }
 
+/** A round's job its end-of-run step left pending (`job_pending`: a request of the job still out past the step's wait,
+ *  runner/reflect-hook.ts, which kept the compile turn's own figure from the journal) once the run's cost at that round's
+ *  end (`rowUsd`) is known: that cost less the turn's, the round kept with it settled and the mark gone. The round's
+ *  end closes its turn, so its cost is the job's (everything before the turn) and the turn's alone. Undefined when there
+ *  is nothing to settle or no known figure yet (a cost unknown or only a bound stays unknown, never $0). As
+ *  lookBackSettledOf: only at the end that kept it (`epoch`, stamped as `job_epoch`), never a later end's cost. */
+export function jobSettledOf(proposal: unknown, rowUsd: number | null, epoch: number | undefined): Record<string, unknown> | undefined {
+  const kept = objectOf(proposal);
+  const back = kept.look_back_usd;
+  if (kept.job_pending !== true || kept.job_cost_usd !== null || typeof back !== "number" || rowUsd === null) return undefined;
+  if (epoch === undefined || kept.job_epoch === undefined || Number(kept.job_epoch) !== epoch) return undefined;
+  const settled: Record<string, unknown> = { ...kept, job_cost_usd: Math.max(0, Math.round((rowUsd - back) * 1e9) / 1e9) };
+  delete settled.job_pending;
+  delete settled.job_epoch;
+  return settled;
+}
+
 /** What a run's rounds kept as it answered, as its cost reads it: over every round (roundsLooked) for one a follow-up
  *  opened again, else its one round's, its job settled (settledOf); undefined for one that never answered. */
 export function lookedOf(proposals: readonly unknown[], rowUsd: number | null): Answered | undefined {
@@ -206,19 +223,21 @@ function compilesIn(rounds: readonly { readonly round: number; readonly proposal
  *  A replay run's cost is its revision's check (one on a run's own model key, `replay.paid_by`, that run's), and an
  *  audit's shadow run's the run it audits: a spend row each, beside its own ledger row. `settled`: the job its first
  *  answer kept unknown reads the run's cost now (settledOf, roundsLooked), the late settle its writer says once.
- *  `lookBack`: the newest round's compile spend its step left pending, settled now by the row's cost (lookBackSettledOf),
- *  as its writer keeps the round from now on, so a later end of the run never reads it again. */
+ *  `lookBack`: the newest round's compile spend or job its step left pending, settled now by the row's cost
+ *  (lookBackSettledOf, jobSettledOf), as its writer keeps the round from now on, so a later end of the run never reads it
+ *  again. */
 export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settled?: true; lookBack?: { readonly round: number; readonly proposal: Record<string, unknown> } } {
   const metrics = objectOf(end.metrics);
   const cost: CostState = typeof end.costAtMostUsd === "number" ? "at_most" : end.costUsd === null ? "unknown" : "known";
   const rowUsd = cost === "known" ? end.costUsd : null;
   const sorted = [...end.rounds].sort((a, b) => a.round - b.round);
   const newest = sorted.at(-1);
-  const settledBack = newest && lookBackSettledOf(newest.proposal, rowUsd, end.epoch);
+  const settledBack = newest && (lookBackSettledOf(newest.proposal, rowUsd, end.epoch) ?? jobSettledOf(newest.proposal, rowUsd, end.epoch));
   const lookBack = newest && settledBack ? { round: newest.round, proposal: settledBack } : undefined;
   const rounds = lookBack ? [...sorted.slice(0, -1), lookBack] : sorted;
   const looked = lookedOf(rounds.map((one) => one.proposal), rowUsd);
-  const firstAnswer = rounds.map((one) => answeredOf(one.proposal)).find((one) => one !== undefined);
+  // As its rounds were kept: a job pending until now settles late, and is said so.
+  const firstAnswer = sorted.map((one) => answeredOf(one.proposal)).find((one) => one !== undefined);
   const asAnswered = looked ? looked.job_cost_usd : rowUsd;
   const back = looked ? looked.look_back_usd : 0;
   // What the row holds past the answer and its look-back is a later turn's spend, unknown once the row's cost is; with the

@@ -725,6 +725,7 @@ export interface components {
     caller_revoke?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
+    run_tool_denies?: boolean;
     tool_quota_check?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
@@ -1140,6 +1141,9 @@ export interface components {
       reason?: string;
       used: number;
     }[];
+    tool_settings?: Record<string, {
+      permission: "deny";
+    }>;
     cap_pricing?: "expected";
     raises?: "never";
     paid_calls_refused?: {
@@ -1450,6 +1454,9 @@ export interface components {
       check?: boolean;
       reason?: string;
     }[];
+    tool_settings?: Record<string, {
+      permission: "deny";
+    }>;
     pane?: "codex" | "pi" | "claude" | "agy";
     trigger_firing?: {
       trigger_id: string;
@@ -1501,6 +1508,9 @@ export interface components {
       check?: boolean;
       reason?: string;
     }[];
+    tool_settings?: Record<string, {
+      permission: "deny";
+    }>;
     pane?: "codex" | "pi" | "claude" | "agy";
   };
   RunError: {
@@ -1509,7 +1519,9 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+      model?: string;
+      status?: number;
     };
     limit?: "usd" | "requests";
   };

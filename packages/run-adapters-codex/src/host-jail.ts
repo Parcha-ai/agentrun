@@ -129,29 +129,11 @@ const MAX_LINKS = 40;
 /** The walk of `path` to the file it names, link by link, as the kernel resolves it at exec: every folder entry on every
  *  hop lstat'd, a link's target (absolute, or relative to the folder that holds the link) spliced in before the rest of
  *  the path, so a link anywhere (a folder link mid-path, a link to a link) is seen and checked as an entry of its own.
- *  Each entry must be beyond the run user's (`uid`'s) reach: not its own (an owner can make it writable or retarget a
- *  link), and in a folder it can't write (a folder it writes lets it rename the entry away and put another, or another
- *  link, there), unless the folder is sticky and the entry is not its own. The file at the end must not be writable by
- *  it either. Returns the real path the walk ends at and the entries it went through, or why the run user could change
- *  what `path` runs, naming the entry. Root can change any file. */
-export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1): { real: string; entries: string[] } | { why: string } {
-  if (uid === 0) return { why: "the run user is root, which can change any file" };
+ *  `reach` says why the users the walk keeps out could change an entry (`link` when it is one), `last` why they could
+ *  write the file at the end. Returns the real path the walk ends at and the entries it went through, or the first why. */
+function walkWith(path: string, reach: (at: string, link: boolean) => string | undefined, last: (at: string) => string | undefined): { real: string; entries: string[] } | { why: string } {
   if (!isAbsolute(path)) return { why: `${path} is not an absolute path` };
   const entries: string[] = [sep];
-  const reach = (at: string, link: boolean): string | undefined => {
-    let entry;
-    try {
-      entry = lstatSync(at);
-    } catch (error) {
-      return `${at} can't be read: ${(error as NodeJS.ErrnoException).code}`;
-    }
-    const what = link ? `, a link on the way to ${path}` : "";
-    if (entry.uid === uid) return `${at} is the run user's (uid ${uid})${what}`;
-    if (at === sep) return undefined;
-    const folder = dirname(at);
-    if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})${link ? `, and holds ${at}${what}` : ""}`;
-    return undefined;
-  };
   const root = reach(sep, false);
   if (root) return { why: root };
   let at: string = sep;
@@ -181,8 +163,66 @@ export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1)
     rest = [...target.split(sep).filter(Boolean), ...rest];
     if (isAbsolute(target)) at = sep;
   }
-  if (writable(at)) return { why: `${at} is writable by the run user (uid ${uid})` };
-  return { real: at, entries };
+  const end = last(at);
+  return end ? { why: end } : { real: at, entries };
+}
+
+/** walkWith's lstat of one entry: it, or why it can't be read. */
+function entryOf(at: string): import("node:fs").Stats | string {
+  try {
+    return lstatSync(at);
+  } catch (error) {
+    return `${at} can't be read: ${(error as NodeJS.ErrnoException).code}`;
+  }
+}
+
+/** The walk of `path` (walkWith) for the run user (`uid`). Each entry must be beyond its reach: not its own (an owner
+ *  can make it writable or retarget a link), and in a folder it can't write (a folder it writes lets it rename the entry
+ *  away and put another, or another link, there), unless the folder is sticky and the entry is not its own. The file at
+ *  the end must not be writable by it either. Writable is access(2)'s answer, so `uid` is this process's. Root can
+ *  change any file. */
+export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1): { real: string; entries: string[] } | { why: string } {
+  if (uid === 0) return { why: "the run user is root, which can change any file" };
+  return walkWith(
+    path,
+    (at, link) => {
+      const entry = entryOf(at);
+      if (typeof entry === "string") return entry;
+      const what = link ? `, a link on the way to ${path}` : "";
+      if (entry.uid === uid) return `${at} is the run user's (uid ${uid})${what}`;
+      if (at === sep) return undefined;
+      const folder = dirname(at);
+      if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})${link ? `, and holds ${at}${what}` : ""}`;
+      return undefined;
+    },
+    (at) => (writable(at) ? `${at} is writable by the run user (uid ${uid})` : undefined),
+  );
+}
+
+/** The walk of `path` (walkWith) for every user but root and `owner` (this process's: a runner, about to run the file as
+ *  itself), whichever uids they are: each entry must be root's or `owner`'s, in a folder that neither its group nor other
+ *  users may write unless it is sticky (which keeps them from renaming an entry not their own), and the file at the end
+ *  writable by neither. By the entries' owners and mode bits, not access(2), which answers only for this process. */
+export function walkBeyondOthers(path: string, owner: number = process.getuid?.() ?? -1): { real: string; entries: string[] } | { why: string } {
+  const others = (mode: number) => (mode & 0o002 ? "every user" : mode & 0o020 ? "its group" : undefined);
+  return walkWith(
+    path,
+    (at, link) => {
+      const entry = entryOf(at);
+      if (typeof entry === "string") return entry;
+      const what = link ? `, a link on the way to ${path}` : "";
+      if (entry.uid !== 0 && entry.uid !== owner) return `${at} is uid ${entry.uid}'s, neither root's nor this runner's (uid ${owner})${what}`;
+      if (at === sep) return undefined;
+      const folder = statSync(dirname(at));
+      const who = others(folder.mode);
+      if (who && (folder.mode & 0o1000) === 0) return `${dirname(at)} is writable by ${who}${link ? `, and holds ${at}${what}` : ""}`;
+      return undefined;
+    },
+    (at) => {
+      const who = others(statSync(at).mode);
+      return who ? `${at} is writable by ${who}` : undefined;
+    },
+  );
 }
 
 /** Why the run user (`uid`, this process's: Codex and its host run as it) could change the file at `path`, or put

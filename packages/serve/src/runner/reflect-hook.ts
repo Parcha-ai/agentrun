@@ -21,6 +21,7 @@ import type { CompileSkip, LearnedFile, LearningCompile } from "../learning.js";
 import { type CorrectionApplies, correctionsCapOf, said, STOPPED } from "../learning-words.js";
 import type { AlsoRow, EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 import { END_SIBLINGS_MS } from "./loop.js";
+import type { CostApart } from "./metrics.js";
 
 /** A turn the run's cap rule refused while it learned (the cap's refusal words, cap.ts CAP_REFUSAL_PREFIX): its admissions
  *  then read learning's ceiling (learning-work.ts learningCeilingOf), never the run's cap, so this is learning's runaway
@@ -52,8 +53,11 @@ export interface ReflectDeps {
   /** The run's facts: whether it learns, a person's cancel, and its cost so far as a person is shown it (`costUsd`, kept
    *  as the job's). Never its cap: the cap bounds the agent's work, not its learning, so a run that spent its whole cap
    *  is asked its compile turn all the same, its requests held only by learning's runaway bound (learning-work.ts
-   *  learningCeilingOf, read where they are admitted). */
-  readonly facts: (runId: string) => Promise<{ learns: boolean; cancelled?: boolean; costUsd: number | null; open?: number }>;
+   *  learningCeilingOf, read where they are admitted). `apart`: while the round's compile turn is open, the run's booking
+   *  told apart at its first entry (metrics.ts runCostApart: the job's requests, admitted before it, and the turn's), so
+   *  a job whose own request was still out as the step began is told from its compile once that books. Absent: none told
+   *  apart, and the compile's spend is the run's less the job's alone. */
+  readonly facts: (runId: string) => Promise<{ learns: boolean; cancelled?: boolean; costUsd: number | null; open?: number; apart?: CostApart }>;
   /** The most the step waits, once its compile turn closed, for the run's requests still out (facts' `open`: admitted,
    *  not booked yet) before it reads what the turn cost. Default END_SIBLINGS_MS, the end's own wait for them. */
   readonly settleMs?: number;
@@ -141,12 +145,17 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     // now: `settle` waits for it, bounded (settleMs), so the turn's last booking is counted. One still out past the bound
     // keeps the spend `look_back_pending`, and the run's ledger takes it from the run's cost at its end once that is known
     // (learn/ledger.ts lookBackSettledOf), never $0 or a guess. An unknown with nothing out is the booking's own: kept so.
+    // A job whose own request is still out past the wait before the turn (below) is told from the turn by the journal
+    // (facts' `apart`): known once that request booked, during the turn say; else the turn's own figure is kept, the job
+    // `job_pending`, and the run's ledger takes the job as the run's cost at its end less the turn's (learn/ledger.ts
+    // jobSettledOf). A job unknown with none of its requests out is the booking's own: kept so, unmarked.
     let asked = begun;
-    // The run's facts from `read` on, read again while its cost is unknown only for a request still out (admitted, not
-    // booked yet), bounded (settleMs), so a booking that lands a moment later is counted: the newest read.
-    const settledRead = async (first: Awaited<ReturnType<ReflectDeps["facts"]>>) => {
+    type Facts = Awaited<ReturnType<ReflectDeps["facts"]>>;
+    // The run's facts from `first` on, read again while `waiting` (by default: its cost unknown only for a request still
+    // out, admitted, not booked yet), bounded (settleMs), so a booking that lands a moment later is counted: the newest.
+    const settledRead = async (first: Facts, waiting = (read: Facts) => read.costUsd === null && (read.open ?? 0) > 0) => {
       let read = first;
-      for (let waited = 0, pause = 50, bound = deps.settleMs ?? END_SIBLINGS_MS; read.costUsd === null && (read.open ?? 0) > 0 && waited < bound && !input.signal.aborted; pause = Math.min(pause * 2, 1_000)) {
+      for (let waited = 0, pause = 50, bound = deps.settleMs ?? END_SIBLINGS_MS; waiting(read) && waited < bound && !input.signal.aborted; pause = Math.min(pause * 2, 1_000)) {
         const ms = Math.min(pause, bound - waited);
         await new Promise((resolve) => setTimeout(resolve, ms));
         waited += ms;
@@ -157,10 +166,19 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     const spent = async (settle: boolean) => {
       if (!asked) return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: 0 };
       const first = await deps.facts(input.runId);
-      const read = settle && job !== null ? await settledRead(first) : first;
+      // The job's figure: as the step began, else the journal's for it once its requests all booked.
+      const jobOf = (read: Facts) => job ?? read.apart?.job ?? null;
+      // A job still unknown waits on the turn's own requests alone: its own request waited out its bound already.
+      const read = !settle ? first : jobOf(first) !== null ? await settledRead(first) : await settledRead(first, (one) => one.apart !== undefined && one.apart.turn === null && one.apart.turnOpen > 0);
+      const known = jobOf(read);
+      if (known === null) {
+        const turn = read.apart?.turn ?? null;
+        const pending = turn !== null && (read.apart?.jobOpen ?? 0) > 0;
+        return { answered_at: answeredAt, job_cost_usd: null, look_back_usd: turn, ...(pending ? { job_pending: true } : {}) };
+      }
       const total = read.costUsd;
-      const pending = total === null && job !== null && (read.open ?? 0) > 0;
-      return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: total === null || job === null ? null : Math.max(0, Math.round((total - job) * 1e9) / 1e9), ...(pending ? { look_back_pending: true } : {}) };
+      const pending = total === null && (read.open ?? 0) > 0;
+      return { answered_at: answeredAt, job_cost_usd: known, look_back_usd: total === null ? null : Math.max(0, Math.round((total - known) * 1e9) / 1e9), ...(pending ? { look_back_pending: true } : {}) };
     };
     // An end that asks nothing more: its drop alone, or, when an earlier claim asked the compile turn (stopped during it),
     // with that ask's figures and what the turn spent since, so the run's cost stays the job's own and the rest learning's.
@@ -212,9 +230,9 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     if (compile) {
       // The job's cost unknown as the step began only because a request of the job is still out (a turn beside its last
       // one answered, its booking not written yet when its end was kept): waited for, bounded, before the compile turn's
-      // first request, as `spent` waits for the turn's own. Else the job's figure, and with it the compile's (the run's
-      // spend less the job's), stay unknown for good: no later end can tell the two apart. Past the bound it stays
-      // unknown, as before.
+      // first request, as `spent` waits for the turn's own, so the job's figure, and with it the compile's (the run's spend
+      // less the job's), is known as the turn starts. Past the bound it is unknown here: `spent` reads it from the journal
+      // once its request booked (facts' `apart`), else keeps it `job_pending` for the run's ledger to settle.
       if (!begun && job === null && (facts.open ?? 0) > 0) job = (await settledRead(facts)).costUsd;
       // A revision of main's text keeps the commit of main it was read at (`compile_base`) with each attempt: an attempt
       // an earlier claim asked answers with that claim's commit, never the one this claim read (main may have moved

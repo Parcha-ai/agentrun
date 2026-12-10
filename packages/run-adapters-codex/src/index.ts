@@ -13,8 +13,8 @@ export { codexSchemaProblems } from "./schema.js";
 /** Codex's state databases, made once by the host for its binary and copied into each session (state-seed.ts). */
 export { holdStateSeed, makeStateSeed, readStateSeed, seedBytesWhy, STATE_SEED_FILES } from "./state-seed.js";
 export type { HeldStateSeed } from "./state-seed.js";
-export { verifyCodex, verifyCodexAsync, verifyCodexBinary, verifyCodexBinaryAsync } from "./verify.js";
+export { codexBinaryVouch, keepCodexBinaryVouch, verifyCodex, verifyCodexAsync, verifyCodexBinary, verifyCodexBinaryAsync } from "./verify.js";
 /** The code-mode host under agentrun-jail (host-jail.ts): the wrapper an install writes where Codex looks for its host. */
-export { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostWrapperOf, installHostWrapper } from "./host-jail.js";
+export { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostWrapperOf, installHostWrapper, walkBeyondOthers } from "./host-jail.js";
 export type { CodeModeHostJail } from "./host-jail.js";
 export { CODE_MODE_CATALOG, CODE_MODE_HOST_SHA256, CODE_MODE_HOST_WRAPPER_SHA256, CODEX_BASE_INPUT_TOKENS, CODEX_BINARY_SHA256, CODEX_INSTALL, CODEX_NPM_INTEGRITY, CodexNotInstalled, CodexPinMismatch } from "./versions.js";

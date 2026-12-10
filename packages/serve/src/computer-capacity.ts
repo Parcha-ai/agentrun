@@ -8,7 +8,7 @@ import type { ComputerError } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { ServerCantDial } from "./computer-unoffered.js";
 import { redactSecrets } from "./learn/secrets.js";
-import { asOwnWords, providerError } from "./workspace/provider-error-words.js";
+import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, providerError } from "./workspace/provider-error-words.js";
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
@@ -54,7 +54,8 @@ export const capacityEndMessage = (summary: string | null | undefined): string |
  *  tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
 export const UNREACHED_REASON = "unreached";
 
-const UNREACHED_TAIL = " couldn't be reached. Try again, or pick another place in Settings.";
+/** How an unreachedEnd ends: class down's sentence, not reached or answered with an error on its side (provider-error-words.ts). */
+const UNREACHED_TAILS = [DOWN_UNREACHED, DOWN_ANSWERED];
 
 /** The run's end once `label`'s `kind` computer could not be started because its provider was not reached (`words`:
  *  serve's sentence for a provider down, provider-error-words.ts). It begins with its code, as capacityEnd's does, so a
@@ -63,7 +64,7 @@ export const unreachedEnd = (label: string, kind: string, words: string): string
 
 /** The message of a run's end in unreachedEnd's words: what follows its code; undefined for any other summary. */
 export const unreachedEndMessage = (summary: string | null | undefined): string | undefined =>
-  typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(UNREACHED_TAIL) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;
+  typeof summary === "string" && summary.startsWith(CAPACITY_END) && UNREACHED_TAILS.some((tail) => summary.endsWith(tail)) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;
 
 /** The run's error's `details.reason` for a computer its provider would not start for any other reason than capacity or
  *  an unreached provider (a key refused, a setting it rejects, a workspace to pick): what a client matches, not the

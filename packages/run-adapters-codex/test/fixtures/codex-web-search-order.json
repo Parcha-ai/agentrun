@@ -1,0 +1,113 @@
+{
+  "recorded": "Pinned Codex 0.172.0 app-server (vendor x86_64-unknown-linux-musl), its provider a loopback Responses server streaming each response in the documented order (output items by output_index, a web_search_call as output_item.added, web_search_call.in_progress/searching/completed, output_item.done). Item ids from the stream; the user message id and deltas left out.",
+  "scenarios": {
+    "say-search-say": [
+      {
+        "method": "turn/started"
+      },
+      {
+        "method": "item/started",
+        "type": "agentMessage",
+        "id": "msg_1",
+        "text": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "agentMessage",
+        "id": "msg_1",
+        "text": "Let me search."
+      },
+      {
+        "method": "item/started",
+        "type": "webSearch",
+        "id": "ws_1",
+        "query": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "webSearch",
+        "id": "ws_1",
+        "query": "capital of France"
+      },
+      {
+        "method": "item/started",
+        "type": "agentMessage",
+        "id": "msg_2",
+        "text": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "agentMessage",
+        "id": "msg_2",
+        "text": "Paris is the capital of France."
+      },
+      {
+        "method": "turn/completed"
+      }
+    ],
+    "say-search-silent": [
+      {
+        "method": "turn/started"
+      },
+      {
+        "method": "item/started",
+        "type": "agentMessage",
+        "id": "msg_1",
+        "text": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "agentMessage",
+        "id": "msg_1",
+        "text": "Let me search."
+      },
+      {
+        "method": "item/started",
+        "type": "webSearch",
+        "id": "ws_1",
+        "query": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "webSearch",
+        "id": "ws_1",
+        "query": "capital of France"
+      },
+      {
+        "method": "turn/completed"
+      }
+    ],
+    "search-say": [
+      {
+        "method": "turn/started"
+      },
+      {
+        "method": "item/started",
+        "type": "webSearch",
+        "id": "ws_1",
+        "query": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "webSearch",
+        "id": "ws_1",
+        "query": "capital of France"
+      },
+      {
+        "method": "item/started",
+        "type": "agentMessage",
+        "id": "msg_2",
+        "text": ""
+      },
+      {
+        "method": "item/completed",
+        "type": "agentMessage",
+        "id": "msg_2",
+        "text": "Paris is the capital of France."
+      },
+      {
+        "method": "turn/completed"
+      }
+    ]
+  }
+}
