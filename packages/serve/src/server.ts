@@ -2700,7 +2700,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
     const held = cost.upper_bound === true || (cost as { repair?: unknown }).repair === "pending";
     const learning_spend = learningSpendOf({ capUsd, usd: held ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
-    return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
+    // The view's own figure was known (the run's whole cost: its job and its compile turn together), but its end could
+    // not split the job's part from learning's (a job request booked after its compile turn read the job's cost, reflect-
+    // hook.ts), so `usd` reads null from the job's row: said in `unknown` (costunknown/2: `job_unsplit`), never a bare null.
+    const unsplit = cost.upper_bound !== true && own !== null && all.usd === null && (cost as { unknown?: unknown }).unknown === undefined && (cost as { unpriced?: unknown }).unpriced === undefined ? { unknown: "job_unsplit" as const } : {};
+    return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
   // The agents accessor the routes call, over the one store (module A): the agents-store functions, with the run-row reads
   // the server makes (store-reads) under `.store`. `.request` is a thin pass-through — the store runs its own transactions,

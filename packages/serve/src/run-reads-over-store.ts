@@ -5,6 +5,7 @@
 // journal. The live halves (a run's open browser viewer, the timeline's live stream) read the runner's live state through
 // the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
 import { tookBuild } from "./kept-answers.js";
+import { graphFinished } from "@parcha/agentrun-dsl/graph";
 import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
@@ -269,7 +270,7 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   const revision = await store.agents.revision(facts.revision);
   const workflow = (revision?.body as { workflow?: unknown } | undefined)?.workflow;
   const status = facts.status;
-  const ended = facts.endedAt !== null;
+  const ended = graphFinished(status, facts.endedAt);
   const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   // The run's model-node cost from its rows once it ended (0 before), as the old graph read it from run.rows: a workflow's
   // usage row is its booking's (store-reads/journal.ts bookedUsage), its model nodes', its `llm` calls' and its paid

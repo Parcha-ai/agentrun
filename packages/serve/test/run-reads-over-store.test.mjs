@@ -215,6 +215,23 @@ test("runGraphView reads every requested and applied pause pair from the run fac
   }
 });
 
+test("runGraphView uses every terminal status and a stored end to finish the graph", async () => {
+  const workflow = { v: 2, name: "finished", root: { node: "chain", steps: [] } };
+  const store = await freshStore({ workflow });
+  await store.runs.create({ id: "run-flow", agentId: "a1", revisionId: "r1" }, { body: launchBody({ input: {}, title: "finished", place: { mode: "runner" } }) });
+  const at = "2026-12-10T00:00:00.000Z";
+  const terminal = new Set(["completed", "failed", "cancelled", "stopped", "escalated"]);
+  for (const status of ["queued", "working", "paused", "input_required", ...terminal]) {
+    for (const endedAt of [null, at]) {
+      const graph = await runGraphView(store, "run-flow", deps({
+        runFacts: async () => ({ kind: "workflow", status, pause: { requested: "none", applied: "running" }, agentId: "a1", revision: "r1", createdAt: at, endedAt, unshown: false }),
+        cutValues: async () => ({ values: [] }),
+      }));
+      assert.equal(graph.nodes["/root"].status, terminal.has(status) || endedAt !== null ? "not_run" : "pending", `${status}/${endedAt ?? "live"}`);
+    }
+  }
+});
+
 // ---- runTimelines (paging) ------------------------------------------------------------------------------------------
 
 const row = (id, text) => ({ id, kind: "message", agent_label: null, summary: text, text });

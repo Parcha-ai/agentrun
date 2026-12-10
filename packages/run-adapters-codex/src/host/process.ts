@@ -21,9 +21,8 @@ export interface ExtrasBridge extends ToolBridge {
   take(callId: string): CallExtras | undefined;
 }
 
-export function toolBridge(ctx: Parameters<typeof kernelToolBridge>[0], tools: Parameters<typeof kernelToolBridge>[1], options?: ToolBridgeOptions): ExtrasBridge {
+export function toolBridge(ctx: Parameters<typeof kernelToolBridge>[0], tools: Parameters<typeof kernelToolBridge>[1], options?: ToolBridgeOptions, extras = new Map<string, CallExtras>()): ExtrasBridge {
   const bridge = kernelToolBridge(ctx, tools, options);
-  const extras = new Map<string, CallExtras>();
   return {
     ...bridge,
     call: async (name, args, callId, signal) => {
@@ -37,6 +36,13 @@ export function toolBridge(ctx: Parameters<typeof kernelToolBridge>[0], tools: P
       return taken;
     },
   };
+}
+
+/** `toolBridge`'s, and the same tools unserialized beside it (`fan`): each call's images and value are taken from either
+ *  (one `take`). The caller bounds the unserialized one's calls itself. */
+export function toolBridges(ctx: Parameters<typeof kernelToolBridge>[0], tools: Parameters<typeof kernelToolBridge>[1], options: ToolBridgeOptions = {}): { serial: ExtrasBridge; fan: ExtrasBridge } {
+  const extras = new Map<string, CallExtras>();
+  return { serial: toolBridge(ctx, tools, options, extras), fan: toolBridge(ctx, tools, { ...options, serial: false }, extras) };
 }
 
 /** A child's line protocol: one JSON value per line out, lines in. */
