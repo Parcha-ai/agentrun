@@ -1,7 +1,8 @@
 // A provider that answered a computer's start with its own server's error (a 500) is said to have answered with an error
 // on its side, never that it couldn't be reached: the person is told what happened. It is still class down, so the launch tries
 // it again and the run's end is still computer_unavailable with reason unreached, retryable. A provider not reached (no
-// answer in its bound, a socket not opened, a gateway's 502, 503 or 504) keeps "couldn't be reached". The errors are the
+// answer in its bound, a socket not opened, a gateway's 502, 503 or 504, a proxy's 52x, 530, 598 or 599) keeps "couldn't be
+// reached". Only the words change: what is tried again is as it was. The errors are the
 // shapes the computer package's providers throw; the Orgo one is its upload's own words.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -22,20 +23,27 @@ test("a provider whose server answered a 500 is said to have answered with an er
   assert.equal(launchUnreached(UPLOAD_500), true, "a 500 is still tried again");
 });
 
-test("an answered 5xx is read from the status the error carries, or its words where it carries none: 500, 501 and 505 up", () => {
+test("an answered 5xx is read from the status the error carries, or the first status its words say it answered with", () => {
   for (const error of [
     { code: "vendor", message: "upload failed", status: 500 },
     { code: "vendor", message: "upload failed", response: { status: 507 } },
     { code: "vendor", message: "not implemented", statusCode: 501 },
     { code: "vendor", message: "POST /sandboxes answered 500: internal" },
-    // Text alone, as a provider words an HTTP answer it got: a 501 and a 5xx past 504 are class down too, as the same
-    // status carried on the error is, so they are tried again and said in these words.
-    { code: "vendor", message: "Orgo's POST /files/upload answered 501: Not implemented" },
-    { code: "vendor", message: "Orgo's POST /files/upload answered 507: Upload failed" },
-    { code: "vendor", message: "POST /sandboxes answered 520: unknown" },
+    // The provider's own body after its answer names no transport failure of the request: it answered.
+    { code: "vendor", message: "Docker answered 500: cannot connect to the docker daemon" },
   ]) {
     assert.equal(providerErrorWords(error, AT).words, ANSWERED, JSON.stringify(error));
     assert.equal(launchUnreached(error), true, `tried again: ${JSON.stringify(error)}`);
+  }
+});
+
+// Review of #5502 at 3604c67bb8: a text-only 501, or a 5xx past 504, is no provider down. It stays class other, as on
+// main: said as answered with an error, and never tried again. Only the words of a 5xx the run already tries again move.
+test("a text-only 501 or 507 is still class other and never tried again", () => {
+  for (const message of ["POST /sandboxes answered 501: Not implemented", "Orgo's POST /files/upload answered 507: Upload failed"]) {
+    const error = { code: "vendor", message };
+    assert.equal(providerErrorWords(error, AT).class, "other", message);
+    assert.equal(launchUnreached(error), false, `not tried again: ${message}`);
   }
 });
 
@@ -48,9 +56,27 @@ test("a provider not reached keeps 'couldn't be reached': a bound passed, a sock
     { code: "vendor", message: "GET /sandboxes/x answered 503" },
     { code: "vendor", message: "upstream", status: 504 },
     { code: "vendor", message: "read ECONNRESET after answered 500" },
+    { code: "vendor", message: "connect ENETUNREACH, then answered 500" },
   ]) {
     const said = providerErrorWords(error, AT);
     assert.deepEqual(said, { class: "down", words: UNREACHED }, JSON.stringify(error));
+  }
+});
+
+// Review of #5502: Cloudflare's 520 to 527 and 530, and the 598 and 599 network timeouts, mean the provider's own server
+// was not reached, whatever status the proxy in front of it gave.
+test("a proxy's 52x, 530, 598 or 599 is said as not reached", () => {
+  for (const status of [520, 521, 522, 523, 524, 525, 526, 527, 530, 598, 599]) {
+    const error = { code: "vendor", message: "upstream", status };
+    assert.deepEqual(providerErrorWords(error, AT), { class: "down", words: UNREACHED }, String(status));
+  }
+});
+
+// Review of #5502: a 500 elsewhere in the words (a status the provider's body names, a duration) says nothing of what
+// the provider answered: the first status the words say it answered with decides.
+test("only the first status a provider's words say it answered with decides, not any 500 in them", () => {
+  for (const message of ["GET /sandboxes/x answered 503: upstream returned 500", "socket hang up after 500 ms"]) {
+    assert.deepEqual(providerErrorWords({ code: "vendor", message }, AT), { class: "down", words: UNREACHED }, message);
   }
 });
 

@@ -33,8 +33,8 @@ export type ProviderAt = { readonly provider: string; readonly kind: string; rea
 export type ProviderSaid = { readonly class: ProviderErrorClass; readonly words: string };
 
 /** How class down's sentence ends after the provider's name: the provider was not reached (no answer in its bound, a socket
- *  not opened, a gateway's 502, 503 or 504), or it answered and said its own server failed (downAnswered). Both are tried
- *  again and both end the same way; only what happened differs, so a person isn't told a provider that answered "500"
+ *  not opened, a gateway's 502, 503 or 504, a proxy's 52x, 530, 598 or 599), or it answered and said its own server failed
+ *  (downAnswered). Both are tried again and both end the same way; only what happened differs, so a person isn't told a provider that answered "500"
  *  couldn't be reached. A run whose computer can't be had is stopped in these words, as its model turn's error, and pi
  *  tries a turn again when that error reads as a provider's passing failure (pi-ai isRetryableAssistantError: "server
  *  error", "internal error", "temporarily", a bare 500 or 503, ...): words like those would keep the stopped run waiting
@@ -92,11 +92,16 @@ function statusClass(status: number): ProviderErrorClass | undefined {
   return undefined;
 }
 
+/** The words that say a request never reached its provider's own server: a socket not opened or dropped, a bound
+ *  passed, a gateway in front of it that said so, a Docker daemon not there. One list, read for a class (TEXT_CLASSES) and
+ *  for whether a 5xx was answered (downAnswered). */
+const UNREACHED_WORDS = String.raw`ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect to the docker daemon|docker daemon is not running`;
+
 /** The one table text is read by, in order, where the structure says nothing. */
 const TEXT_CLASSES: readonly (readonly [ProviderErrorClass, RegExp])[] = [
   ["key", /\b(?:unauthori[sz]ed|forbidden|not authenticated|authentication failed|invalid (?:api )?(?:key|token)|(?:api )?(?:key|token) (?:is )?(?:invalid|expired|revoked)|expired (?:key|token)|401|403)\b/i],
   ["quota", /\b(?:quota|billing|insufficient|credits?|payment required|rate limit(?:ed)?|too many requests|402|429)\b/i],
-  ["down", /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect to the docker daemon|docker daemon is not running|50[0234]|answered 5\d\d)\b/i],
+  ["down", new RegExp(String.raw`\b(?:${UNREACHED_WORDS}|50[0234])\b`, "i")],
   ["machine", /\b(?:does not match|not found|no such (?:container|sandbox|machine|computer)|was deleted|no longer has it|404|410)\b/i],
 ];
 
@@ -136,27 +141,34 @@ export function providerErrorWords(error: unknown, at: Pick<ProviderAt, "provide
   return { class: sorted, words: WORDS[sorted](at.provider, at.kind) };
 }
 
-/** A 5xx a provider's own server answers with: 500, 501 and 505 to 599. A gateway's 502, 503 and 504 say the provider
- *  behind it was not reached. */
-const answeredStatus = (status: number): boolean => status >= 500 && status <= 599 && (status < 502 || status > 504);
+/** The 5xx statuses that say the provider's own server was not reached: a gateway's 502, 503 and 504, Cloudflare's 520 to
+ *  527 and 530 (its origin did not answer, refused it, timed out or failed its handshake), and the 598 and 599 network
+ *  timeouts some proxies give. */
+const NOT_REACHED_5XX: ReadonlySet<number> = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530, 598, 599]);
 
-/** The words of a provider's answered 5xx, where its structure carries no status: a bare 500, or "answered <status>" (how the
- *  computer package's providers word an HTTP answer) with a 501 or a 5xx past 504. */
-const ANSWERED_TEXT = /\b(?:500|answered (?:50[01]|5(?:0[5-9]|[1-9]\d)))\b/i;
-/** Words that say the provider was not reached, which outrank any number in the same text. */
-const UNREACHED_TEXT = /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect|not running|did not answer|didn't answer)\b/i;
+/** A 5xx a provider's own server answers with: any but NOT_REACHED_5XX. */
+const answeredStatus = (status: number): boolean => status >= 500 && status <= 599 && !NOT_REACHED_5XX.has(status);
+
+/** The status a provider's words say it answered with ("answered <status>", how the computer package's providers word an
+ *  HTTP answer): the first one, never any other number in them (a status its body names, a duration). */
+const ANSWERED_AS = /\banswered (\d{3})\b/i;
+/** UNREACHED_WORDS, and a bound passed in the computer package's own words ("did not answer"), read in the words before
+ *  that status: what the request met on its way, not the provider's body. */
+const UNREACHED_TEXT = new RegExp(String.raw`\b(?:${UNREACHED_WORDS}|did not answer|didn't answer)\b`, "i");
 
 /** Whether a failure sorted down was answered by the provider's own server with a 5xx (answeredStatus), not left
  *  unanswered: never one whose code says it (a bound passed, a vendor not reached, a socket not opened); else the status
- *  it carries; else its words, where they name such a 5xx and nothing that says not reached. */
-function downAnswered(error: unknown): boolean {
+ *  it carries; else the first status its words say it answered with, where no words before it say not reached. Only the
+ *  sentence it is said in follows from this: whether the start is tried again is its class's (launchUnreached). */
+export function downAnswered(error: unknown): boolean {
   const code = fieldOf(error, "code");
   if (typeof code === "string" && Object.hasOwn(CODE_CLASS, code)) return false;
   for (const status of [fieldOf(error, "status"), fieldOf(error, "statusCode"), fieldOf(fieldOf(error, "response"), "status")]) {
     if (typeof status === "number" && status >= 500 && status <= 599) return answeredStatus(status);
   }
   const text = providerText(error);
-  return ANSWERED_TEXT.test(text) && !UNREACHED_TEXT.test(text);
+  const said = ANSWERED_AS.exec(text);
+  return said !== null && answeredStatus(Number(said[1])) && !UNREACHED_TEXT.test(text.slice(0, said.index));
 }
 
 /** The provider's own words with known credentials and secret shapes cut. */
