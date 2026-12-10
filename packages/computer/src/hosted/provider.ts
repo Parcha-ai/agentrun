@@ -23,7 +23,7 @@ import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.j
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, serverRequestId } from "../labels.js";
+import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -877,7 +877,7 @@ export class HostedProvider implements ComputerProvider {
 		const labels = this.#labelsOf(spec, name, "2026-11-16T04:15:29.481Z", "2026-11-17T04:05:29.481Z");
 		if (packed) {
 			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
-			const fit = this.#stored(required, name);
+			const fit = this.#stored(labels[RUN_START_LABEL] === undefined ? required : labels, name);
 			return "problem" in fit ? { bytes: true, why: fit.problem } : undefined;
 		}
 		const keys = Object.keys(labels);
@@ -989,7 +989,7 @@ export class HostedProvider implements ComputerProvider {
 		const differ = Object.entries(asked)
 			// The GPU is checked in read-back. A packed host may have omitted the optional server label.
 			.filter(([key, value]) => key !== DEADLINE_LABEL && key !== MAX_LABEL && key !== GPU_LABEL && labels[key] !== value)
-			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || packedRoom(this.host) === undefined)
+			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || spec.labels?.[RUN_START_LABEL] !== undefined || packedRoom(this.host) === undefined)
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
@@ -1321,7 +1321,7 @@ export class HostedProvider implements ComputerProvider {
 		let labels = this.#labelsOf(spec, name, deadline, maxDeadline);
 		// Pack the actual create labels. The server marker is optional when the required labels alone fit.
 		let stored = this.#stored(labels, name);
-		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined) {
+		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined && labels[RUN_START_LABEL] === undefined) {
 			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
 			labels = required;
 			stored = this.#stored(labels, name);
@@ -1789,7 +1789,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL] }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL], startedAt: spec.labels?.[RUN_START_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -2145,7 +2145,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId, startedAt }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined; startedAt?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
 		// A computer of the same folder holds it with or without the view at /ws.
 		const folderHolders = async (): Promise<Result<ComputerInfo[]>> => {
 			const { view: _view, ...bare } = mount;
@@ -2161,7 +2161,7 @@ export class HostedProvider implements ComputerProvider {
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(signal ? { signal } : {}) }),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			holders: async () => {
@@ -3109,8 +3109,9 @@ function nameAsk(host: MachineHost, spec: ComputerSpec): Record<string, string> 
 	const run = spec.labels?.[RUN_LABEL];
 	const epoch = spec.labels?.[EPOCH_LABEL];
 	const server = spec.labels?.[RUN_SERVER_LABEL];
+	const start = spec.labels?.[RUN_START_LABEL];
 	return host.facts.labels?.named && typeof run === "string" && typeof epoch === "string"
-		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) }
+		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) }
 		: undefined;
 }
 

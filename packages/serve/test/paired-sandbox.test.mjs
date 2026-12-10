@@ -165,7 +165,7 @@ describe("a paired Linux box's synced folder against computerd in a user namespa
       };
       const workspace = archilWorkspace(disk, ROOT);
       const deps = { mode: 2, kinds: KINDS, sealKey: randomBytes(32), keyOf: async () => undefined, providers: {}, spec: () => ({ image: "attached", lifetimeMs: 60_000, network: "open" }), check: { readBackOf }, workspace, attached: { rows: async () => [row], hub } };
-      return { workspace, held: computerForClaim({ runId: "run-1", epoch, computer: SANDBOX }, store, deps) };
+      return { workspace, held: computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: SANDBOX }, store, deps) };
     };
     return { hub, row, claim };
   };
