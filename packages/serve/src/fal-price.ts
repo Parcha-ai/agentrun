@@ -1005,41 +1005,56 @@ function outputSizes(output: unknown): (readonly [number, number])[] | undefined
  *  megapixels an image (2048 x 2048) and booked at the megapixels its output's images state, up to that hold (at the
  *  hold when they state none). `auto`: image-to-image, whose image_size "auto" (its default) matches the input image,
  *  "capped at ~25MP, up to 8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x
- *  8192 (64 megapixels) an image and booked the same way. */
+ *  8192 (64 megapixels) an image and booked the same way. A job that expands its prompt is refused
+ *  (IDEOGRAM_EXPANSION), after its own settings are checked. */
 const IDEOGRAM_V4_SIDE = 14142;
 const IDEOGRAM_V4_AUTO_SIDE = 8192;
 const IDEOGRAM_V4_PRESET = 4;
+/** Ideogram v4's expansion_model (its OpenAPI, read 2026-12-10): "'None' disables prompt expansion and skips its fee;
+ *  'Medium' is fast; 'Large' uses Ideogram's Magic Prompt", "Medium" by default (fast and instant take "None" or
+ *  "Medium"). No page states that fee, so only a job with expansion_model "None" is priced, at its per-megapixel rate
+ *  alone; one that leaves it out, or names any other, is refused, estimate or not (worstJob holds no bounded job). */
+const IDEOGRAM_EXPANSION: FieldRule = {
+  field: "expansion_model",
+  other_than: ["None"],
+  or_absent: true,
+  why: `expansion_model "Medium" (its default) or "Large" adds a prompt-expansion fee whose amount fal does not state (its OpenAPI, read 2026-12-10: "'None' disables prompt expansion and skips its fee"): pass expansion_model "None" and the job is priced exactly at its per-megapixel rate`,
+};
 function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false): Bound {
+  const held = (input: Record<string, unknown>): Held => {
+    let rate: number;
+    let speed = "";
+    if (typeof perMegapixel === "number") rate = perMegapixel;
+    else {
+      const setting = settingOf(input, "rendering_speed", Object.keys(perMegapixel), "BALANCED");
+      if ("why" in setting) return { why: `has a rate ${setting.why}` };
+      rate = perMegapixel[setting.value as keyof typeof perMegapixel];
+      speed = `, ${setting.words}`;
+    }
+    const count = imagesUpTo(input, 4);
+    if ("why" in count) return count;
+    const size = input.image_size ?? (auto ? "auto" : "square_hd");
+    const left = input.image_size === undefined ? ", its default" : "";
+    // A size it leaves to the model or to a preset: held at its most, booked at what its output states.
+    const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
+    if (auto && size === "auto") {
+      const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
+      return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
+    }
+    if (typeof size === "string" && Object.hasOwn(SIZES, size)) {
+      return heldIn(rate * IDEOGRAM_V4_PRESET * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state), ${count.from}`, book);
+    }
+    const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
+    if ("why" in sized) return sized;
+    const each = megapixels(sized.pixels[0], sized.pixels[1]);
+    return heldIn(rate * each * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left}), ${count.from}`);
+  };
   return {
     unit: "units",
     base,
     of: (input) => {
-      let rate: number;
-      let speed = "";
-      if (typeof perMegapixel === "number") rate = perMegapixel;
-      else {
-        const setting = settingOf(input, "rendering_speed", Object.keys(perMegapixel), "BALANCED");
-        if ("why" in setting) return { why: `has a rate ${setting.why}` };
-        rate = perMegapixel[setting.value as keyof typeof perMegapixel];
-        speed = `, ${setting.words}`;
-      }
-      const count = imagesUpTo(input, 4);
-      if ("why" in count) return count;
-      const size = input.image_size ?? (auto ? "auto" : "square_hd");
-      const left = input.image_size === undefined ? ", its default" : "";
-      // A size it leaves to the model or to a preset: held at its most, booked at what its output states.
-      const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
-      if (auto && size === "auto") {
-        const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
-        return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
-      }
-      if (typeof size === "string" && Object.hasOwn(SIZES, size)) {
-        return heldIn(rate * IDEOGRAM_V4_PRESET * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state), ${count.from}`, book);
-      }
-      const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
-      if ("why" in sized) return sized;
-      const each = megapixels(sized.pixels[0], sized.pixels[1]);
-      return heldIn(rate * each * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left}), ${count.from}`);
+      const job = held(input);
+      return "why" in job ? job : (refusedBy([IDEOGRAM_EXPANSION], input) ?? job);
     },
   };
 }
@@ -1215,22 +1230,33 @@ export type RateTable = {
   per_length: { field: string; default: unknown } | null;
   extras: readonly { what: string; lists: readonly string[]; singles: readonly string[]; usd: number; per_output: boolean; skip_first: boolean }[];
   fixed_usd: number;
-  refuse_when: readonly { field: string; values?: readonly unknown[]; or_absent?: boolean; present?: boolean; null?: boolean; why: string }[];
+  refuse_when: readonly FieldRule[];
   quote: string;
 };
 const jsonOf = (value: unknown): string => JSON.stringify(value);
 const named = (value: unknown): boolean => value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0);
+/** An input that leaves a job's price to what it makes, or to a charge no page states: its `field` given as one of
+ *  `values`, as any value but `other_than`'s, left out or null (`or_absent`), named at all (`present`), or given as
+ *  null (`null`); `why` follows what the job names. */
+type FieldRule = { field: string; values?: readonly unknown[]; other_than?: readonly unknown[]; or_absent?: boolean; present?: boolean; null?: boolean; why: string };
+/** Why `input` is refused by the first of `rules` it meets, in words; else undefined. */
+function refusedBy(rules: readonly FieldRule[], input: Record<string, unknown>): { why: string } | undefined {
+  const among = (list: readonly unknown[] | undefined, value: unknown) => (list ?? []).some((one) => jsonOf(one) === jsonOf(value));
+  for (const rule of rules) {
+    const value = input[rule.field];
+    // `null`: a field given as null (not left out), which hands the setting to the model.
+    const hit = rule.present ? named(value) : rule.null && value === null && rule.field in input ? true : value === undefined || value === null ? rule.or_absent === true : rule.other_than ? !among(rule.other_than, value) : among(rule.values, value);
+    if (hit) return { why: `${value === undefined || value === null ? `leaves out ${rule.field}` : `names ${rule.field} ${jsonOf(value)}`}, and ${rule.why}` };
+  }
+  return undefined;
+}
 /** A job of `table` held at the rate of the settings it names, each it leaves out at its OpenAPI default (or, with none
  *  stated, at its dearest value), times its count or its length in whole seconds, plus its extras and fixed charge; or
  *  why it can't be held: a setting its page names no rate for, a count or length out of range, or an input that leaves
  *  the price to what the job makes (refuse_when). */
 function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
-  for (const rule of table.refuse_when) {
-    const value = input[rule.field];
-    // `null`: a field given as null (not left out), which hands the setting to the model.
-    const hit = rule.present ? named(value) : rule.null && value === null && rule.field in input ? true : value === undefined || value === null ? rule.or_absent === true : (rule.values ?? []).some((one) => jsonOf(one) === jsonOf(value));
-    if (hit) return { why: `${value === undefined || value === null ? `leaves out ${rule.field}` : `names ${rule.field} ${jsonOf(value)}`}, and ${rule.why}` };
-  }
+  const refused = refusedBy(table.refuse_when, input);
+  if (refused) return refused;
   const words: string[] = [];
   let keys: string[][] = [[]];
   for (const setting of table.settings) {
@@ -1482,7 +1508,8 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's
-  // rates. v4's tiling, tiling LoRA and trainer stay refused as the family's (TIERED_FAMILIES).
+  // rates. A v4 job is priced only with its prompt expansion off (IDEOGRAM_EXPANSION). v4's tiling, tiling LoRA and
+  // trainer stay refused as the family's (TIERED_FAMILIES).
   ["ideogram/v4", ideogramV4(0.01, IDEOGRAM_V4)],
   ["ideogram/v4/fast", ideogramV4(0.007, { TURBO: 0.00525, BALANCED: 0.0105, QUALITY: 0.0175 })],
   ["ideogram/v4/instant", ideogramV4(0.005, 0.0075)],
