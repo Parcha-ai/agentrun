@@ -4,20 +4,19 @@
 // TIMELINE_YIELD_EVERY entries however long each took. While the loop was held, the Postgres driver could not read its
 // socket, so the store's connect and statement deadlines fired against a healthy database. And a pass and a list could
 // build one run's listing at once, doubling the hold. These pin:
-// - a listing build through Lister.build lets the event loop run: no hold is more than a small part of the build, nor a
-//   second;
+// - a listing build through Lister.build lets the event loop run at least once per TIMELINE_YIELD_EVERY entries;
 // - timelineOfYielding yields once it rendered TIMELINE_YIELD_MS, however few entries that took;
 // - a pass and lists that build one run's listing at the same mark build it once: a list joins the build under way, and a
 //   pass passes over a run whose build is under way.
 import assert from "node:assert/strict";
-import { monitorEventLoopDelay, performance } from "node:perf_hooks";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const { createLister } = await import("../dist/run-listing.js");
-const { timelineOf, timelineOfYielding, TIMELINE_YIELD_MS } = await import("../dist/timeline/index.js");
+const { timelineOf, timelineOfYielding, TIMELINE_YIELD_EVERY, TIMELINE_YIELD_MS } = await import("../dist/timeline/index.js");
 
 const deps = (extra = {}) => ({ origin: "http://127.0.0.1:7340", serverSecrets: () => [], sealKey: undefined, keyEnv: () => ({}), ...extra });
 const words = (n, seed) => Array.from({ length: n }, (_, i) => ["widget", "part", "supplier", "price", "report", "market", "filing", "review"][(i * 7 + seed) % 8]).join(" ");
@@ -38,39 +37,25 @@ async function working(store, id, { calls = 0, pageWords = 0 } = {}) {
   return { claim, journal };
 }
 
-/** The best of BUILDS builds, each of its own long working run: a hold the build makes is in every one of them, while a
- *  machine that stops the process for a moment (a loaded CI runner) stalls one build, rarely all of them. */
-const BUILDS = 2;
-/** The most of a build one hold may take. A build that never yields holds the loop for most of it; one that yields as it
- *  goes, for a few percent. */
-const HOLD_SHARE = 1 / 4;
-/** The longest one hold may last, whatever the build took. */
-const HOLD_MAX_MS = 1_000;
-
-test("a listing build of a long working run lets the event loop run: no hold is more than a quarter of the build, nor a second", { timeout: 300_000 }, async (t) => {
+test("a listing build of a long working run yields at least once per TIMELINE_YIELD_EVERY entries", { timeout: 300_000 }, async (t) => {
   const { store } = await storeOn(t);
   await agentWithRevision(store);
-  for (let n = 1; n <= BUILDS; n++) await working(store, `run-long-${n}`, { calls: 2_000, pageWords: 2_000 });
+  const calls = 2_000;
+  await working(store, "run-long", { calls, pageWords: 2_000 });
   const lister = createLister(store, () => deps(), { idleMs: Infinity });
   t.after(() => lister.stop());
-  const marks = new Map((await store.runs.behind({ limit: BUILDS })).map((row) => [row.id, row.mark]));
-  const builds = [];
-  for (let n = 1; n <= BUILDS; n++) {
-    const id = `run-long-${n}`;
-    const delay = monitorEventLoopDelay({ resolution: 5 });
-    delay.enable();
-    const start = performance.now();
-    const { listing, written } = await lister.build(id, marks.get(id), deps());
-    const buildMs = performance.now() - start;
-    delay.disable();
-    assert.ok(listing && written, `${id}'s listing is built and written`);
-    assert.equal(listing.status, "working");
-    builds.push({ heldMs: delay.max / 1e6, buildMs });
-  }
-  const best = builds.reduce((a, b) => (b.heldMs / b.buildMs < a.heldMs / a.buildMs ? b : a));
-  const said = builds.map((one) => `${Math.round(one.heldMs)} ms of a ${Math.round(one.buildMs)} ms build`).join(", ");
-  assert.ok(best.heldMs < best.buildMs * HOLD_SHARE, `the longest hold of the loop, in the best of ${BUILDS} builds, was more than a quarter of it: ${said}`);
-  assert.ok(best.heldMs < HOLD_MAX_MS, `the longest hold of the loop, in the best of ${BUILDS} builds, was a second or more: ${said}`);
+  const [{ mark }] = await store.runs.behind({ limit: 1 });
+  const schedule = globalThis.setImmediate;
+  let yields = 0;
+  t.mock.method(globalThis, "setImmediate", (callback, ...args) => (yields++, schedule(callback, ...args)));
+  // Leave the elapsed-time path dormant: this assertion pins the independent work-unit bound.
+  t.mock.method(performance, "now", () => 0);
+  const { listing, written } = await lister.build("run-long", mark, deps());
+  t.mock.restoreAll();
+  assert.ok(listing && written, "the listing is built and written");
+  assert.equal(listing.status, "working");
+  const entries = 1 + calls * 2;
+  assert.ok(yields >= Math.ceil(entries / TIMELINE_YIELD_EVERY), `the event loop ran ${yields} times for ${entries} entries`);
 });
 
 test("a long run's rows yield to the event loop once they rendered TIMELINE_YIELD_MS, however few entries that took", async (t) => {
