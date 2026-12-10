@@ -2104,11 +2104,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         }
         // Read Archil settings and the existing disk while the runner prepares the claim. Disk creation and bindings
         // wait for inputs, after slot admission. A handback before inputs cancels the read and leaves no disk writes.
-        const admission = Promise.withResolvers<void>();
+        let openInputs!: () => void;
+        const admission = new Promise<void>((resolve) => { openInputs = resolve; });
         const prefetch = new AbortController();
         let admitted = false;
         const beforeDiskUse = async () => {
-          await admission.promise;
+          await admission;
           prefetch.signal.throwIfAborted();
           loopDeps.signal?.throwIfAborted();
         };
@@ -2118,12 +2119,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           claim: early,
           admit() {
             admitted = true;
-            admission.resolve();
+            openInputs();
           },
           close() {
             if (!admitted) {
               prefetch.abort();
-              admission.resolve();
+              openInputs();
             }
             void early.then((made) => made?.release(), () => undefined);
           },
