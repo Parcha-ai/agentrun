@@ -2830,10 +2830,14 @@ which serves fal's submit under `/fal-submit`, its request routes under `/fal-re
 holds the fal key, charges the run's key for the job, and bills it beside the run's model requests. A run with no model key of its own makes no job, and no key of the server's
 is used in its place.
 
-- **The agent's models.** An agent lists the models it may use in its own tool settings,
-  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). A model not listed is refused unsent. Each
-  id reaches its own route alone (`/fal-submit/<model>`): an id with `%`, a dot or empty segment, a query or a trailing
-  slash is refused.
+- **The agent's models.** An agent lists its models in its own tool settings,
+  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). On the gateway, a model not listed makes a
+  job when fal's catalog has it as one this server can price; anything else is refused unsent. An agent that sets
+  `definition.tool_settings.fal.only_listed: true` holds its fal tool to the listed models alone, on the gateway too: a
+  model it does not list is refused unsent and fal's catalog is never asked. A save keeps it, and an export writes it
+  as the package's `tool_policy.fal.only_listed`. On a server's own `FAL_KEY` the listed models are the only ones either
+  way. Each id reaches its own route alone (`/fal-submit/<model>`): an id with `%`, a dot or empty segment, a query or a
+  trailing slash is refused.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
   run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
@@ -2891,7 +2895,8 @@ is used in its place.
   own.
 
 Only an agent that names `fal` has it; no workflow node or call node may name it. A package names its models in
-`tool_policy.fal.models` ([templates](templates/README.md)), which apply writes as the agent's `tool_settings.fal.models`.
+`tool_policy.fal.models` ([templates](templates/README.md)), which apply writes as the agent's `tool_settings.fal.models`,
+and `tool_policy.fal.only_listed` beside them as `tool_settings.fal.only_listed`.
 
 On another harness, every host tool's result reaches the model within the host's bound of 120,000 characters
 (`HOST_RESULT_MAX_CHARS`, `@parcha/agentrun-kernel`): the kernel's tool bridge cuts a longer one, its start with a line

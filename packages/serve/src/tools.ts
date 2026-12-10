@@ -971,13 +971,13 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
   // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
   // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), or on the gateway
-  // any other model fal's catalog has that the server can price (falFind), held at fal's
+  // any other model fal's catalog has that the server can price (falFind) unless fal.only_listed holds it to its own, held at fal's
   // list price for its input (on the gateway, the operator's price where AGENT_FAL_PRICES names it), its outputs saved as
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
   // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price, at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
-    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price, at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
     needs: [],
     needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],
     nodes: false,

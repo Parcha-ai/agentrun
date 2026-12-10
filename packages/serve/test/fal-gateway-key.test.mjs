@@ -145,3 +145,12 @@ test("a run's process is started with the operator's fal prices, where the opera
   assert.equal(forRun("AGENT_FAL_PRICES", prices), true);
   assert.equal(runEnv({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: prices, PATH: "/usr/bin" }).AGENT_FAL_PRICES, prices);
 });
+
+test("tool_settings.fal.only_listed: true on fal in an agent's own settings, nothing else, never the server's", () => {
+  const issue = (value, layer = "agent") => settingsIssues(value, "t", layer).map((i) => [i.field, i.reason]);
+  assert.deepEqual(issue({ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }), []);
+  assert.deepEqual(issue({ fal: { models: ["fal-ai/flux/schnell"], only_listed: false } }), [["t.fal.only_listed", "not_an_option"]]);
+  assert.deepEqual(issue({ fal: { models: ["fal-ai/flux/schnell"], only_listed: "yes" } }), [["t.fal.only_listed", "not_an_option"]]);
+  assert.deepEqual(issue({ web_fetch: { only_listed: true } }), [["t.web_fetch.only_listed", "not_allowed"]]);
+  assert.deepEqual(issue({ fal: { only_listed: true } }, "server"), [["t.fal.only_listed", "not_allowed"]]);
+});

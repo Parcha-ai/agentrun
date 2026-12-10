@@ -242,6 +242,7 @@ export type DefinitionInput = {
     fal?: {
       permission?: "allow" | "ask" | "deny";
       models?: Array<string> | Record<string, number>;
+      only_listed?: true;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -7387,6 +7388,7 @@ export type GetTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7513,6 +7515,7 @@ export type ImportTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7632,6 +7635,7 @@ export type ListTemplatesResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;

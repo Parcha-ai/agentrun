@@ -1992,6 +1992,7 @@ class DefinitionToolSettingsWebSave(TypedDict, total=False):
 class DefinitionToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     models: list[str] | dict[str, float]
+    only_listed: Literal[True]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -2528,6 +2529,7 @@ class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
 class DefinitionInputToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     models: list[str] | dict[str, float]
+    only_listed: Literal[True]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -11837,8 +11839,12 @@ class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     fal: GetTemplateResponseTemplateToolPolicyFal
 
 
-class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
+class _GetTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
     models: list[str] | dict[str, float]
+
+
+class GetTemplateResponseTemplateToolPolicyFal(_GetTemplateResponseTemplateToolPolicyFalRequired, total=False):
+    only_listed: Literal[True]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -12020,8 +12026,12 @@ class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     fal: ImportTemplateResponseTemplateToolPolicyFal
 
 
-class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
+class _ImportTemplateResponseTemplateToolPolicyFalRequired(TypedDict):
     models: list[str] | dict[str, float]
+
+
+class ImportTemplateResponseTemplateToolPolicyFal(_ImportTemplateResponseTemplateToolPolicyFalRequired, total=False):
+    only_listed: Literal[True]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -12183,8 +12193,12 @@ class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
     fal: ListTemplatesResponseTemplatesItemToolPolicyFal
 
 
-class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
+class _ListTemplatesResponseTemplatesItemToolPolicyFalRequired(TypedDict):
     models: list[str] | dict[str, float]
+
+
+class ListTemplatesResponseTemplatesItemToolPolicyFal(_ListTemplatesResponseTemplatesItemToolPolicyFalRequired, total=False):
+    only_listed: Literal[True]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):
