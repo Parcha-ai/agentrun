@@ -202,7 +202,8 @@ type SavedPreview = { path: string; kind: "image" | "video" | "audio"; src: stri
  *  other file is opened in the run's viewer (`onOpen`), so a page runs in its frame there and never in the timeline. */
 function savedPreview(saved: string, files: readonly RunFile[] | undefined, fileUrl: ((path: string) => string | undefined) | undefined, onOpen: ((file: RunFile) => void) | undefined): SavedPreview | undefined {
   const path = workspacePath(saved);
-  const file = path !== undefined && fileUrl ? files?.find((f) => f.path === path) : undefined;
+  if (path === undefined || !fileUrl) return undefined;
+  const file = files?.find((f) => f.path === path);
   if (!file) return undefined;
   const kind = embedKind(path);
   if (kind === "image" || kind === "video" || kind === "audio") {
