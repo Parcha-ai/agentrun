@@ -331,8 +331,10 @@ export type WorkflowDeps = {
    *  workflow document: an author's word could hide a real effect. A read cut before it settles (a stop, its deadline) is
    *  abandoned, never an effect whose outcome is unknown: a sibling's failure counts nothing for it, and its deadline is a
    *  timeout its retry may take. Absent, a throw, or any answer but "read" is a write, as before. `shell` and `executor`
-   *  calls run the author's code and are writes whatever it answers. Under recovery (withRecovery) it counts only on a
-   *  journal that can take back a read's admission (RecoveryJournal.retract); on one that cannot, every call is a write. */
+   *  calls run the author's code and are writes whatever it answers. Under recovery it counts only on a journal that can
+   *  take back a read's admission (RecoveryJournal.retract): withRecovery drops it on one that cannot, and a host that
+   *  wires the driver's `recovery` and `wrapEffect` itself must not pass it there, or a cut read the run abandons is one
+   *  its resume refuses as an effect of unknown outcome. */
   effectOf?: (node: CallNode) => "read" | "write";
   runEffect?: (params: {
     node: CallNode;
@@ -2144,7 +2146,12 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         if (outcome.status === "rejected") throw outcome.reason;
         result = outcome.value;
         if (deps.signal?.aborted) throw deps.signal.reason ?? new Error("workflow aborted");
-        if (controller.signal.aborted || performance.now() >= deadlineNow()) throw new EffectDeadlineExceededError(node.label, result);
+        // A read cut before its answer was read changed nothing outside the run: the catch reads it as the cut it was (its
+        // deadline's timeout, or the poll's budget), which a retry may take, never as a late effect to reconcile. A read
+        // that answered past its deadline before the deadline cut it keeps its answer: nothing cut it, and a host may
+        // already have recorded it.
+        if (read && controller.signal.aborted) throw new Error(`call node "${node.label}" answered after it was cut`);
+        if (!read && (controller.signal.aborted || performance.now() >= deadlineNow())) throw new EffectDeadlineExceededError(node.label, result);
         failed = false;
         lastError = undefined;
         break;
