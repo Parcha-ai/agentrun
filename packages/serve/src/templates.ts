@@ -224,7 +224,7 @@ export type Package = {
    *  and writes it as the agent's computer. Absent (or `default` in the manifest): where this server puts a new agent. */
   computer?: ComputerEntry[];
   /** The programs its sandbox must have on its PATH, or libraries its code loads (`needs`, beside `computer: [shell]` alone): apply writes them onto
-   *  the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before any model request
+   *  the sandbox it picks as its needs in the agent's `computers`, which each run checks in its box before any model request
    *  (computer-needs.ts); it names no image, which stays the server's (AGENTRUN_DOCKER_IMAGE). */
   needs?: string[];
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the

@@ -67,6 +67,9 @@ test("a revision body keeps computers, one of each kind; one kept with computer 
   assert.match(computerKeptBefore({ computer: { kind: "sandbox", provider: "docker" } }), /^This agent's revision was saved with `computer`, which this server no longer reads/);
   assert.equal(computerKeptBefore({ computers: [] }), undefined);
   assert.equal(computerKeptBefore({ place: { mode: "runner" } }), undefined);
+  assert.match(computerKeptBefore({ computers: [{ kind: "none", needs: ["ffmpeg"] }] }), /names a computer of kind none in `computers`, with needs, which no run keeps/);
+  assert.match(computerKeptBefore({ computers: [{ kind: "none" }] }), /names a computer of kind none in `computers`, which no run keeps/);
+  assert.equal(computerKeptBefore({ computers: [{ kind: "sandbox", provider: "docker", needs: ["ffmpeg"] }] }), undefined);
 });
 
 test("through the API: a definition with computer is 422; a sandbox with a browser beside it saves, reads back as given, and is placed by its sandbox; a revision kept with computer is refused a run", async (t) => {
@@ -84,6 +87,16 @@ test("through the API: a definition with computer is 422; a sandbox with a brows
   assert.equal(run.status, 409, JSON.stringify(run.body));
   assert.equal(run.body.error.code, "agent_not_runnable");
   assert.match(run.body.error.message, /saved with `computer`, which this server no longer reads: save the agent again with `computers`/);
+  // A computer of kind none in the list, which a save refuses, kept by a write around it: its needs are never dropped
+  // in silence for a run with no computer.
+  const none = await api("POST", "/agents", agent("none", { computers: [{ kind: "none", needs: ["ffmpeg"] }] }));
+  assert.equal(none.status, 422, JSON.stringify(none.body));
+  assert.deepEqual(none.body.error.fields.map((one) => one.field), ["definition.computers[0].kind"]);
+  await store.agents.create({ id: "needy", name: "needy" }, { id: "needy-1", kind: "agentic", body: { instructions: "Answer.", skills: {}, tools: [], computers: [{ kind: "none", needs: ["ffmpeg"] }], place: { mode: "runner" } } });
+  const needy = await api("POST", "/agents/needy/runs", { input: { content: "Go." } });
+  assert.equal(needy.status, 409, JSON.stringify(needy.body));
+  assert.equal(needy.body.error.code, "agent_not_runnable");
+  assert.match(needy.body.error.message, /kind none in `computers`, with needs, which no run keeps/);
 });
 
 test("a computer is {kind, provider?, image?}: a kind of the five, a provider for every kind but none, an image by name, nothing else", () => {

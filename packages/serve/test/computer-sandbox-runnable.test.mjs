@@ -256,7 +256,7 @@ test("a cloud phone on a server with no adb on its PATH is not ready in Settings
 // A computer every tool of which is set to deny is never started (computer-all-denied.test.mjs): its save warns in words,
 // on definition.computer, and its run's start asks nothing of it, so a phone with no adb or no key saved starts the run.
 // With its tools allowed, nothing is said of it at the save. The agent's own deny and the server's alike.
-const ALL_DENIED_PHONE = "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set the computer to none.";
+const ALL_DENIED_PHONE = "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set its computers to [].";
 for (const [where, setUp] of [["for this agent", async () => ({ tool_settings: { phone: { permission: "deny" } } })], ["on this server", async (api) => {
   assert.equal((await api("PUT", "/settings/tools", { phone: { permission: "deny" } })).status, 200);
   return {};

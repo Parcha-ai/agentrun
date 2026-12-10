@@ -98,7 +98,7 @@ test("computerDenied: a computer is denied only when every tool it serves the ru
   assert.equal(computerDenied(agent(PHONE, ["read"]), "local", read({})), undefined, "allowed by default");
   assert.equal(computerDenied(agent({ kind: "browser", provider: "local-chrome" }, ["browser"]), "none", read({ browser: { permission: "deny" } })), "browser");
   assert.equal(computerDenied(agent({ kind: "none" }, ["read"]), "none", read({ read: { permission: "deny" } })), undefined, "no computer");
-  assert.equal(computerDeniedWords("phone"), "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set the computer to none.");
+  assert.equal(computerDeniedWords("phone"), "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set its computers to [].");
 });
 
 // The skill list of a run whose computer is off, a moved project's included (its files read from the folder, the kind's

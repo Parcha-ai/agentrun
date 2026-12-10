@@ -1,4 +1,5 @@
-// What a sandbox must have for its agent's work: `computer.needs`, the programs its box must have on its PATH, such as
+// What a sandbox must have for its agent's work: its `needs` in the agent's `computers`, the programs its box must
+// have on its PATH, such as
 // ["chrome", "ffmpeg", "ffprobe", "hyperframes"] for an agent that renders video, or the libraries its python3 or node
 // must load, such as ["python-pptx", "pptxgenjs"] for one that makes decks. It says what the box must hold and
 // never which image it is: the image is the provider's own (a Docker box's is AGENTRUN_DOCKER_IMAGE's, else the
@@ -81,7 +82,7 @@ function fixFor(entry: Pick<ProviderEntry, "label" | "local" | "imageEnv"> | und
  *  launch's computer are read as given, so the claim refuses this too, never running without them. */
 export function needsNoSandboxWords(needs: readonly string[], what: string): string {
   const list = new Intl.ListFormat("en", { type: "conjunction" }).format(needs);
-  return `This agent needs ${list} in a sandbox (computer.needs), and its computer is ${what}, which is not checked for them, so nothing ran. Make its computer a sandbox on the Docker box. ${DOCKER_IMAGE_FIX}`;
+  return `This agent needs ${list} in a sandbox (the needs of its computers' sandbox), and its computer is ${what}, which is not checked for them, so nothing ran. Make its computer a sandbox on the Docker box. ${DOCKER_IMAGE_FIX}`;
 }
 
 /** The words a run ends with when its box lacks what its agent needs, or could not be asked: nothing ran. */
@@ -89,5 +90,5 @@ export function needsWords(answer: NeedsAnswer, needs: readonly string[], entry:
   const box = `This agent's sandbox${entry ? ` on ${entry.label}` : ""}`;
   if ("unchecked" in answer) return `${box} could not be checked for what it needs (${needs.join(", ")}): ${answer.unchecked.replace(/[.!?]+$/, "")}. Nothing ran.`;
   const list = new Intl.ListFormat("en", { type: "conjunction" }).format(answer.missing);
-  return `${box} lacks ${list}, which the agent needs (computer.needs), so nothing ran. ${fixFor(entry)}`;
+  return `${box} lacks ${list}, which the agent needs (its sandbox's needs in computers), so nothing ran. ${fixFor(entry)}`;
 }

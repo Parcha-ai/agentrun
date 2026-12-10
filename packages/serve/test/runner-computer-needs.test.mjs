@@ -152,7 +152,7 @@ test("a box that lacks programs the agent needs ends the run failed, naming them
   assert.equal(served.status, "failed");
   assert.equal(served.error.code, "run_failed", JSON.stringify(served.error));
   assert.equal(row.summary, served.error.message, "the run's own words");
-  assert.match(served.error.message, /^This agent's sandbox on Docker lacks ffmpeg and hyperframes, which the agent needs \(computer\.needs\), so nothing ran\./, served.error.message);
+  assert.match(served.error.message, /^This agent's sandbox on Docker lacks ffmpeg and hyperframes, which the agent needs \(its sandbox's needs in computers\), so nothing ran\./, served.error.message);
   assert.match(served.error.message, /Set AGENTRUN_DOCKER_IMAGE to an image that has them/);
   assert.match(served.error.message, /packages\/computer\/media\/Dockerfile/, "the media image's build is named");
   assert.deepEqual(run.docker.made.map((one) => one.ref.id), ["c1"], "one box was started, to ask it");
@@ -221,7 +221,7 @@ for (const [computer, what] of [[{ kind: "desktop", provider: "e2b", needs: MEDI
     assert.equal(requests.length, 0, "no model request was made");
     const served = await run.served();
     assert.equal(served.error.code, "run_failed", JSON.stringify(served.error));
-    assert.equal(served.error.message.startsWith(`This agent needs chrome, ffmpeg, ffprobe, and hyperframes in a sandbox (computer.needs), and its computer is ${what}, which is not checked for them, so nothing ran. `), true, served.error.message);
+    assert.equal(served.error.message.startsWith(`This agent needs chrome, ffmpeg, ffprobe, and hyperframes in a sandbox (the needs of its computers' sandbox), and its computer is ${what}, which is not checked for them, so nothing ran. `), true, served.error.message);
     assert.match(served.error.message, /AGENTRUN_DOCKER_IMAGE/);
     assert.deepEqual(run.docker.made, [], "nothing was started");
   });

@@ -242,11 +242,20 @@ export const computerOfDefinition = (definition: Definition): ComputerSetting | 
 /** The list a place says: a sandbox on its box, or none. */
 export const computersOfPlace = (place: PlaceView): ComputerSetting[] => (place.mode === "sandbox" ? [{ kind: "sandbox", provider: place.box }] : []);
 
-/** Why a stored revision body that keeps `computer`, the single computer before `computers`, does not run here, or
- *  undefined for any other: this server reads no `computer`, so a run of it would start without its computer's image,
- *  GPUs, size or exec setting. Saving the agent again with `computers` runs it. */
+/** Why a stored revision body does not run here, or undefined for any other. One that keeps `computer`, the single
+ *  computer before `computers`: this server reads no `computer`, so a run of it would start without its computer's
+ *  image, GPUs, size or exec setting. One whose `computers` names a computer of kind none (no save writes one:
+ *  computersIssues): its run would have no computer and drop what that entry says, its needs say. Saving the agent
+ *  again with `computers` runs it. */
 export function computerKeptBefore(body: unknown): string | undefined {
-  if (!isObject(body) || body.computer === undefined || body.computers !== undefined) return undefined;
+  if (!isObject(body)) return undefined;
+  if (Array.isArray(body.computers)) {
+    const none = body.computers.find((one) => isObject(one) && one.kind === "none") as Record<string, unknown> | undefined;
+    if (!none) return undefined;
+    const said = Object.keys(none).filter((key) => key !== "kind");
+    return `This agent's revision names a computer of kind none in \`computers\`${said.length ? `, with ${said.join(" and ")}` : ""}, which no run keeps: save the agent again with \`computers: []\` for no computer, or a sandbox for what it needs, to run it.`;
+  }
+  if (body.computer === undefined) return undefined;
   return "This agent's revision was saved with `computer`, which this server no longer reads: save the agent again with `computers` (a list: [{kind, provider, ...}], or [] for none) to run it.";
 }
 

@@ -1656,7 +1656,7 @@ prints those that are neither a program `command -v` finds nor such a library, s
 `failed` (`run_failed`), its words naming what is missing and how to give the box an image that has it:
 
 ```text
-This agent's sandbox on Docker lacks chrome, ffmpeg, ffprobe, and hyperframes, which the agent needs (computer.needs),
+This agent's sandbox on Docker lacks chrome, ffmpeg, ffprobe, and hyperframes, which the agent needs (its sandbox's needs in computers),
 so nothing ran. Set AGENTRUN_DOCKER_IMAGE to an image that has them and restart the server. For video (chrome, ffmpeg,
 ffprobe, hyperframes), build the media image: ...
 ```

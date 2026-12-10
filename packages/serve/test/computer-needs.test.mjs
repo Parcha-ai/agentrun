@@ -59,7 +59,7 @@ test("a stored body keeps a sandbox's needs as given (up to 32, the API's cap), 
 test("the words name what the box lacks and the fix in the provider's own setting: Docker's image, a provider's image setting, else the Docker box", async () => {
   const { needsWords } = await import("../dist/computer-needs.js");
   const docker = needsWords({ missing: ["ffmpeg", "hyperframes"] }, MEDIA, { label: "Docker", local: true });
-  assert.match(docker, /^This agent's sandbox on Docker lacks ffmpeg and hyperframes, which the agent needs \(computer\.needs\), so nothing ran\./);
+  assert.match(docker, /^This agent's sandbox on Docker lacks ffmpeg and hyperframes, which the agent needs \(its sandbox's needs in computers\), so nothing ran\./);
   assert.match(docker, /Set AGENTRUN_DOCKER_IMAGE to an image that has them/);
   assert.match(docker, /docker build -t agentrun-media:<first 12 hex of its sha256> - < packages\/computer\/media\/Dockerfile/);
   const hosted = needsWords({ missing: ["chrome"] }, MEDIA, { label: "Daytona", imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT" });
@@ -116,6 +116,6 @@ test("a box with no python3 or no node lacks the libraries that would need it, a
 test("a Docker box that lacks a library is told how to build the documents image, in the same words as the media image's", async () => {
   const { needsWords } = await import("../dist/computer-needs.js");
   const docker = needsWords({ missing: ["python-pptx", "pptxgenjs"] }, ["python-pptx", "pptxgenjs"], { label: "Docker", local: true });
-  assert.match(docker, /^This agent's sandbox on Docker lacks python-pptx and pptxgenjs, which the agent needs \(computer\.needs\), so nothing ran\. Set AGENTRUN_DOCKER_IMAGE to an image that has them and restart the server\./);
+  assert.match(docker, /^This agent's sandbox on Docker lacks python-pptx and pptxgenjs, which the agent needs \(its sandbox's needs in computers\), so nothing ran\. Set AGENTRUN_DOCKER_IMAGE to an image that has them and restart the server\./);
   assert.match(docker, /For decks, documents and sheets \(python-pptx, python-docx, openpyxl, pptxgenjs, docx, exceljs\), build the documents image: docker build -t agentrun-documents:<first 12 hex of the sha256 of its Dockerfile and documents\.sh> packages\/computer\/documents, and name that tag\.$/);
 });
