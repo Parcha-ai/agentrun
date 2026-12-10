@@ -27,6 +27,7 @@ import { providerRefusalOf } from "./responses-end.js";
 import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf } from "../process/cap-cuts.js";
+import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
  *  error (CapRefused, its `code`), or the runner's stop for the cap's verdict (HarnessRunError, its `refusal`: the
@@ -2192,9 +2193,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     } finally {
       res.off("close", onLeft);
     }
+    let finish = initialFinish;
+    const move = (event: FinishEvent): void => {
+      finish = moveFinish(finish, event) ?? finish;
+    };
     /** An admitted request that is not sent after all: refused to its client, and released, booked at nothing, so the
      *  runner's count agrees. */
     const release = async (status: number, message: string) => {
+      move({ kind: "never-sent" });
       if (!res.destroyed) refuse(res, status, message, req);
       if (!route.free) {
         try {
@@ -2203,6 +2209,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): afterRequest threw; the request was not sent and not booked`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
       }
+      move({ kind: "settled" });
     };
     // Admitted while the proxy was closing, and never sent.
     if (closing) return release(503, "the model proxy is closing");
@@ -2295,26 +2302,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     };
     /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
     let sentEnd = "";
-    /** Set once the provider's content-filter stop was told: the answer is read on to its end for its usage, though the
-     *  client (whose turn the harness ends) goes away. */
-    let keepReading = false;
-    /** That the client left before the answer reached it whole (the harness stopped the request). */
-    let clientLeft = false;
-    /** When the request was sent to the provider, and when its client left: the time it was open, which bounds the
-     *  reasoning a stop counts (ProviderPolicy.outputTokensPerSecondMost). */
-    let sentAt: number | undefined;
-    let leftAt: number | undefined;
     /** The bytes of the answer the client was sent (and, for one read on after its content-filter stop, read after its
      *  client left: what the provider streamed). */
     let sentBytes = 0;
-    /** That the answer ended because its client left part way, not because the provider or this proxy ended it. */
-    let stoppedByClient = false;
     res.on("close", () => {
-      if (!answered) {
-        clientLeft = true;
-        leftAt ??= clock();
-      }
-      if (!keepReading) controller.abort();
+      move({ kind: "client-close", at: clock });
+      if (finish.filter.kind !== "draining") controller.abort();
     });
     let head = "";
     /** At least the answer's last USAGE_WINDOW characters, at most twice that: cut back only once it doubles, so keeping
@@ -2322,32 +2315,23 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let tail = "";
     const lastOf = (text: string): string => (text.length > USAGE_WINDOW ? text.slice(-USAGE_WINDOW) : text);
     let length = 0;
-    /** The provider's answer, once it reached the client whole. */
-    let answered: { ok: boolean } | undefined;
-    /** That the provider's answer began, with its status: what a client that left before the end had of it. */
-    let began: { ok: boolean; status: number } | undefined;
     /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
     let outputUntold = hooks.began !== undefined;
-    /** The code of the provider's fetch failing before any response (rejectionCode): a connect-phase one never left. */
-    let failedCode: string | undefined;
     let watchEnd: (() => void) | undefined;
     /** The ids its headers gave it. */
     let ids: Record<string, string> | undefined;
     /** The host of the deployment its gateway says served it. */
     let served: string | undefined;
     let reported: number | undefined;
-    /** Whether the provider's content-filter stop was read (once an answer). */
-    let filteredTold = false;
-    /** Called once the request is booked, when its answer was read on after its stop (the proxy's close waits for it). */
-    let drained: (() => void) | undefined;
     /** The turn this answer opens (ModelProxyOptions.turn), while it is read; and the client tool calls its stream started. */
     let turnSpan: TurnSpan | undefined;
     let toolCalls = 0;
     const settled = (): void => {
       turnSpan?.end();
-      if (!drained) return;
+      move({ kind: "settled" });
+      if (finish.filter.kind !== "draining") return;
       draining.delete(controller);
-      drained();
+      finish.filter.resolve();
     };
     /** The start of the line being read (LINE_START) and of the last whole lines (LINE_STARTS). */
     let lineStart = "";
@@ -2360,7 +2344,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** Tells the harness the provider stopped this answer on its content filter, when `text` (the answer so far, or the
      *  kept window of it) says so: once, and never failing the answer. */
     const tellFiltered = (text: string): void => {
-      if (filteredTold || !policy.filtered) return;
+      if (finish.filter.kind !== "none" || !policy.filtered) return;
       let stopped = false;
       try {
         stopped = policy.filtered(text, starts);
@@ -2368,7 +2352,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): whether the provider's content filter stopped the answer could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
       if (!stopped) return;
-      filteredTold = true;
+      move({ kind: "filter" });
       if (!answering) {
         say(`model proxy (${policy.id}): the provider stopped a side call on its content filter; left to the client`);
         return;
@@ -2377,20 +2361,17 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // The harness ends the turn: until it opens its next, the session's answer requests are refused.
       if (options.onFiltered) stopTold = "stopped on the provider's content filter";
       // Read on to the answer's end for its usage, though the client goes; the proxy's close waits for it, bounded.
-      keepReading = true;
-      draining.set(controller, new Promise<void>((resolve) => (drained = resolve)));
+      draining.set(controller, new Promise<void>((resolve) => move({ kind: "filter-drain", resolve })));
       try {
         options.onFiltered?.(CONTENT_FILTERED);
       } catch (error) {
         say(`model proxy (${policy.id}): onFiltered threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
     };
-    /** Whether the provider's cut at its output limit was read (once an answer). */
-    let cutTold = false;
     /** Tells the harness the provider cut this answer at its output limit, when `text` says so: once, an answer request's
      *  only, and never failing the answer (it is passed and booked as any answer). */
     const tellCut = (text: string): void => {
-      if (cutTold || !answering || !policy.cut || !options.onCut) return;
+      if (finish.cut || !answering || !policy.cut || !options.onCut) return;
       let stop: { outputTokens?: number; capCut?: CapCut } | undefined;
       try {
         stop = policy.cut(text, starts);
@@ -2398,7 +2379,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): whether the provider cut the answer at its output limit could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
       if (!stop) return;
-      cutTold = true;
+      move({ kind: "cut" });
       // Sent with less output than it asked, limited to what the run's cap left: the cut is the cap's.
       const capCut = limit !== undefined && typeof ticket === "object" && ticket !== null ? capCutOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut) stop = { ...stop, capCut };
@@ -2411,12 +2392,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): onCut threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
     };
-    /** Whether this proxy had aborted the request when the answer's first error event was read (undefined: none read
-     *  yet). Each event is read here whole (eventReader) before its client is written the blank line that ends it, and a
-     *  client acts on an event only once that line ends it, so an error read before the abort is the provider's own (a
-     *  refusal, an overload) that its client then read and left on: no stop. One read after the abort may be the
-     *  abort's own end of the stream (a route's "aborted" event), or a refusal raced by the hang-up: a stop. */
-    let errorReadAborted: boolean | undefined;
     /** The answer's stops, read from what has come of it so far: its content-filter stop, and its cut. */
     const tellStops = (text: string): void => {
       tellFiltered(text);
@@ -2431,7 +2406,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
      *  holds it. */
     const tellEvent = (event: StreamEvent): void => {
       if (event.text === undefined) return;
-      if (errorReadAborted === undefined && event.text.includes("error") && streamErrorOf(event.text) !== undefined) errorReadAborted = controller.signal.aborted;
+      const phase = finish.phase;
+      if (phase.kind === "reading" && phase.read.firstError === undefined && event.text.includes("error") && streamErrorOf(event.text) !== undefined) {
+        move({ kind: "stream-error", aborted: controller.signal.aborted });
+      }
       if (event.data.length > 1) tellStops([...event.text.split("\n").filter((each) => !each.startsWith("data:")), `data: ${event.data.join(" ")}`].join("\n"));
     };
     try {
@@ -2439,7 +2417,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
       waitProvider();
-      sentAt = clock();
+      move({ kind: "send", at: clock() });
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, inputRead, answeredError } as RequestInit);
       waitProvider();
@@ -2520,7 +2498,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): responded threw; the request's ids are kept with its booking only`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
       }
-      began = { ok: upstream.ok, status: upstream.status };
+      move({ kind: "headers", reply: { ok: upstream.ok, status: upstream.status } });
       const contentType = upstream.headers.get("content-type") ?? "application/json";
       const sentHeaders: Record<string, string> = { "content-type": contentType };
       // An error answer keeps the provider's word on asking again (RETRY_HEADERS): the client's own retry of a 429 or a
@@ -2652,23 +2630,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       clearTimeout(keepaliveTimer);
       res.end();
-      answered = { ok: upstream.ok };
-      // An upstream that ends its answer on this proxy's abort without throwing (a route's own fetch: pi-ai's stream ends
-      // in its "aborted" error event, and the route closes it) is a stop all the same: its client left, and this proxy's
-      // abort, not the provider, ended it. Never one read on past its client (keepReading: the signal was never aborted),
-      // nor one whose error event was read before the abort (errorReadAborted false): the provider ended it, and its
-      // client left after reading that.
-      stoppedByClient = clientLeft && upstream.ok && controller.signal.aborted && errorReadAborted !== false;
+      move({ kind: "finish-read", end: "eof", aborted: controller.signal.aborted });
     } catch (error) {
-      // Its client had left before this (a stop): read now, as the proxy's own end below closes the response too.
-      // Before any header too: the request left, and the provider may have begun it, as a stop part way. Only this proxy's
-      // abort ends a stop: an answer read on after its client left (its content-filter stop) that the provider ends with
-      // an error is no stop, nor is one whose error event was read before the abort (errorReadAborted false).
-      stoppedByClient = clientLeft && (began === undefined || began.ok) && controller.signal.aborted && errorReadAborted !== false;
-      if (!began) failedCode = rejectionCode(error);
+      const phase = finish.phase;
+      const failedCode = phase.kind !== "reading" || !phase.read.reply ? rejectionCode(error) : undefined;
+      move({ kind: "finish-read", end: "interrupted", aborted: controller.signal.aborted, failedCode });
       clearTimeout(keepaliveTimer);
       say(`model proxy (${policy.id}): the request did not complete`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      if (stalled && !clientLeft) {
+      if (stalled && finish.delivery.kind === "attached") {
         // The provider sent nothing for the stall bound: the client is told in words it does not ask again on, at
         // refusedStatus before the answer began, or as the stream's last event after (both APIs' error shapes in one), and
         // a host that ends turns (onFinal) ends this one, its client's next answer request refused until its next turn.
@@ -2698,6 +2667,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // cut short, one that said no usage, or a usage or a price that could not be read. A booking that fails is
     // reported (the runner stops the node on it).
     if (route.free) return settled();
+    const phase = finish.phase;
+    const result = phase.kind === "settling" && phase.result.kind !== "never-sent" ? phase.result : undefined;
+    const began = result?.read.reply;
+    const answered = result?.kind === "eof" ? began : undefined;
+    const stoppedByClient = result?.stoppedByClient === true;
+    const failedCode = result?.failedCode;
     let usage: ProxyUsage | undefined;
     let usd: number | null = null;
     // Whether `usd` is a figure the provider gave (an error answer's nothing included), not one this proxy made up.
@@ -2868,7 +2843,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const unseen = Math.max(0, hiddenTokens - reasonedBytes);
       const stated = policy.outputTokensPerSecondMost?.(body);
       const rate = typeof stated === "number" && Number.isFinite(stated) && stated > 0 ? stated : OUTPUT_TOKENS_PER_SECOND_MOST;
-      const openMs = sentAt === undefined ? undefined : Math.max(0, (leftAt ?? clock()) - sentAt);
+      const sentAt = result?.read.sentAt;
+      const openMs = sentAt === undefined ? undefined : Math.max(0, (finish.delivery.kind === "left" ? finish.delivery.at : clock()) - sentAt);
       // Only for a streamed answer: a whole JSON body's content is not counted from it (contentBytesOf reads events), so
       // one cut or with no usage keeps its budget and its hold.
       const bounded = openMs !== undefined && wholeBody !== true;
@@ -2901,7 +2877,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
         : !seen.ok ? (answeredErrorRead !== undefined ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
         : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
-        : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
+        : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : finish.filter.kind !== "none" ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
       const { reasoning: _reasoning, ...tokens } = usage;
       await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...stopped }, ticket, ended);
