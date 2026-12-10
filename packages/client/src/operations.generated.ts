@@ -653,7 +653,7 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
-  unknown?: "booking_unread";
+  unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
   tokens?: {
@@ -1250,6 +1250,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   question_asked_at?: string;
+  expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1685,6 +1686,7 @@ export type Features = {
     steer_workflow_runs: boolean;
     said?: boolean;
     learn?: boolean;
+    expect_mode?: boolean;
   };
   timeline: {
     long_poll: boolean;

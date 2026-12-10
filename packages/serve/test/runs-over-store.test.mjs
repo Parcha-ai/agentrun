@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 const { openSqliteStore, RunFinal, StoreLaunchMissing } = await import("../dist/store/index.js");
-const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON } = await import("../dist/runs-over-store.js");
+const { archiveRun, approve, cancel, message, pause, raiseCap, resume, startRun, stop, WAITS_ON_A_PERSON, modeNotExpected, takesAs } = await import("../dist/runs-over-store.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { momentOverStore } = await import("../dist/store-view.js");
 const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
@@ -158,6 +158,63 @@ async function endedRun(store, id, patch) {
   await queuedRun(store, id);
   await store.runs.update(await store.claim(id, "runner-a", { leaseMs: 30_000 }), patch);
 }
+
+test("a steer-only message (expect_mode steer) to a run its moment read working that has ended since never reopens it: 412 mode_not_expected, nothing written", async () => {
+  // The route reads the run working and decides a steer; the run ends before the steer's write. Without steerOnly the
+  // store reopens it as a follow-up turn (the test above); a host that holds no turn for a steer must never see that.
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a");
+  await store.runs.update(claim, { state: "ended" });
+
+  await assert.rejects(message(store, moment({ id }), "check the totals", { steerOnly: true }), (error) => {
+    assert.equal(error.code, "precondition_failed");
+    assert.equal(error.status, 412);
+    assert.deepEqual(error.extra.details, { reason: "mode_not_expected", mode: "follow_up" });
+    return true;
+  });
+  assert.equal((await store.runs.get(id)).state, "ended", "not reopened");
+  assert.deepEqual(await commandsOf(store, id), [], "nothing written");
+  assert.deepEqual(modeNotExpected("steer").extra.details, { reason: "mode_not_expected", mode: "steer" });
+});
+
+test("a steer-only message to a run that is still working is written as its steer", async () => {
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const answer = await message(store, moment({ id }), "do the thing", { steerOnly: true });
+  assert.equal(answer.mode, "steer");
+  assert.deepEqual((await commandsOf(store, id)).map((row) => row.kind), ["steer"]);
+});
+
+test("a steer-only message to a working run that takes no message mid-turn (steers false) is written in the same run, marked to never reopen it; left untaken at the run's end, the end refuses it and the run stays ended", async () => {
+  // The order a host that bills each turn relies on: the queued steer runs while the run still reads working (inside the
+  // turn the host holds), or the end refuses it. Never "completed, then opened again" for it.
+  assert.equal(takesAs({ working: true, steers: false, awaitingAnswer: false }, "steer"), true, "a working run takes a steer, mid-turn or right after");
+  assert.equal(takesAs({ working: false, steers: false, awaitingAnswer: false }, "steer"), false, "an ended run never does");
+  assert.equal(takesAs({ working: false, steers: true, awaitingAnswer: true }, "steer"), false, "nor one waiting on its person");
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  const answer = await message(store, moment({ id, steers: false }), "check the totals", { steerOnly: true });
+  assert.equal(answer.mode, "follow_up", "taken after the turn in flight, in the same run");
+  const [row] = await commandsOf(store, id);
+  assert.deepEqual([row.kind, row.body.reopens], ["steer", false]);
+
+  await store.runs.update(claim, { state: "ended" });
+
+  assert.equal((await store.runs.get(id)).state, "ended", "the end did not open the run again for the steer");
+  const [settled] = await commandsOf(store, id);
+  assert.ok(settled.takenAt !== null && /ended/.test(settled.refused ?? ""), `the end refused it: ${JSON.stringify(settled)}`);
+});
+
+test("a plain message left untaken at a completed run's end still opens it again as its next turn (no expect_mode)", async () => {
+  const store = await freshStore();
+  const id = await queuedRun(store);
+  const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  await message(store, moment({ id, steers: false }), "check the totals");
+  await store.runs.update(claim, { state: "ended" });
+  assert.equal((await store.runs.get(id)).state, "running", "opened again with the message");
+});
 
 test("a message to an agentic run a person stopped reopens it with the message as its next turn", async () => {
   const store = await freshStore();

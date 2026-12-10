@@ -5060,11 +5060,12 @@ serves these routes alone:
   (`GET /triggers/{id}`), its firings (`GET /triggers/{id}/firings`), and its turn on or off
   (`PATCH /triggers/{id}` with `{"enabled": true}` or `{"enabled": false}`; from the CLI,
   `agentrun triggers update <id> --enabled` or `--no-enabled`). A trigger whose firings failed 5 times in
-  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. The PATCH
-  takes `enabled` alone (any other field is `422 not_allowed`), and turns on only a schedule, a feed or a webhook
-  (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start runs on this
-  server's keys or wait on a hook this profile refuses). Turning one off always works. Making, deleting or firing a
-  trigger, and its secret, stay refused;
+  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. With this
+  token and no workspace, the PATCH takes `enabled` alone (any other field is `422 not_allowed`; a request in a
+  workspace changes any field, [below](#workspaces)), and turns on only a schedule, a feed or a
+  webhook (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start
+  runs on this server's keys or wait on a hook this profile refuses). Turning one off always works. Making, deleting or
+  firing a trigger, and its secret, stay refused to it;
 - a Composio server's save (a new name, or a server the token saved) and the delete of a server the token saved, for a
   backend that grants its runs Composio tools. The token here never writes a secret, so the save keeps none:
   - a Composio server (`PUT /settings/mcp-servers/{name}/composio`) names its key with
@@ -5228,8 +5229,14 @@ source or target, or no hook, is `422` and nothing is made. A webhook's signing 
 `signing_secret`: a replay under the same `Idempotency-Key`, a read and a list show none, and the key's record keeps
 none. `POST /triggers/{id}/secret` in the workspace makes a new one and shows it once, and the old one signs nothing
 from then on. The backend in front of the server decides who among its tenant's people is shown it, and keeps none. Its
-edit is `enabled` alone, as above, and its run now (`POST /triggers/{id}/fire`) is served only for a trigger that may be
-on here, so the firing goes to the backend through the launch hook. A request with no header reads, imports, applies
+edit (`PATCH /triggers/{id}`) takes any field, so a trigger is renamed, or its schedule, feed, caps or input changed,
+without a delete and a new make (which would give a webhook a new URL and signing secret). A new source or target is
+held to what a make takes here: a schedule, a feed or a webhook that starts runs of the workspace's own agent, with
+the launch hook set (`422` under `source.kind` or `target.kind` otherwise, nothing changed), and another workspace's
+agent or run is refused in the words an unknown one gets. Turned on, it must be one that may be on here (as above).
+Its run now (`POST /triggers/{id}/fire`) is served only for a trigger that may be on here, so the firing goes to the
+backend through the launch hook. Refusals of a trigger's make, edit or turn on in a workspace name no server setting:
+they reach the tenant's people through the backend. A request with no header reads, imports, applies
 and deletes the packages of no workspace alone: its import of a name a workspace holds is a package of its own, never
 replacing that workspace's.
 

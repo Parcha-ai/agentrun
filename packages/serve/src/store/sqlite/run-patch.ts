@@ -338,10 +338,13 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, r
       return;
     }
   }
+  // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused
+  // with the rest, unless another message's row opens the run, which it then joins.
   if (state === "ended" || state === "stopped") {
     const reopened = await tx.get<{ id: string }>(
       `UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(dialect)}
-        AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer') RETURNING id`,
+        AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer'
+          AND ${dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["reopens"])}) RETURNING id`,
       runId,
     );
     if (reopened) {

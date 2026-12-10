@@ -272,11 +272,19 @@ function binDir(name, host) {
 async function turn({ model, script, run, waitOn, steer, answer }) {
   const ran = [];
   const told = [];
+  const running = { now: 0, peak: 0 };
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
-    if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
-    if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
-    ran.push(args.q);
-    return { text: `found ${args.q}` };
+    running.now += 1;
+    running.peak = Math.max(running.peak, running.now);
+    try {
+      if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
+      if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
+      if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
+      ran.push(args.q);
+      return { text: `found ${args.q}` };
+    } finally {
+      running.now -= 1;
+    }
   } };
   let n = 0;
   let waited = false;
@@ -327,7 +335,7 @@ async function turn({ model, script, run, waitOn, steer, answer }) {
     const end = await session.turnEnd();
     // The model's words as the session's transcript keeps them, after the script's calls had time to drain.
     const said = async () => assistantSaid(await inner.read());
-    return { ...end, ran, told, events, asked, said, records: () => inner.read() };
+    return { ...end, ran, told, events, asked, said, records: () => inner.read(), peak: running.peak };
   } finally {
     await session.close();
   }
@@ -418,6 +426,8 @@ const NOTIFY_JS = (n, ms) => `for (let i = 1; i <= ${n}; i++) { notify(\`Read \$
 const SLOW_MS = HOST_SILENCE_MS + 3_000;
 /** A `tick` lookup's time: a short call, many of which a script queues at once. */
 const TICK_MS = 150;
+/** A `par` lookup's time: long enough that calls run one at a time take seconds. */
+const PAR_MS = 150;
 /** The script the stand-ins that go quiet are handed: it asks Codex to yield after 1 s, so the host's silence is timed from there. */
 const QUICK_YIELD_JS = `// @exec: {"yield_time_ms": 1000}\n${LOOKUP_JS}`;
 const real = () => binDir(`real-${++dirs}`, 'real');
@@ -437,20 +447,22 @@ describe('live', { concurrency: true }, () => {
     // script's calls back, and the turn ended with them still open, so the run kept no answer and its spend was released
     // unbilled.
     test("a script ended by the model's wait (terminate) runs none of its calls still queued, and the turn ends on the model's answer", { skip, timeout: 120_000 }, async () => {
-      const script = '// @exec: {"yield_time_ms": 300}\nconst r = await Promise.all(Array.from({ length: 40 }, (_, i) => tools.lookup({ q: `tick${i}` }))); text(String(r.length));';
+      // More calls than the script's slots drain before the wait ends it, so some still wait for a slot.
+      const CALLS = 200;
+      const script = '// @exec: {"yield_time_ms": 300}\nconst r = await Promise.all(Array.from({ length: ' + CALLS + ' }, (_, i) => tools.lookup({ q: `tick${i}` }))); text(String(r.length));';
       const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { terminate: true, yield_time_ms: 1_000 } });
-      await new Promise((resolve) => setTimeout(resolve, 40 * TICK_MS));
+      await new Promise((resolve) => setTimeout(resolve, (CALLS / 8) * TICK_MS));
       completed(r);
       assert.ok(r.told.some((o) => o.startsWith('Script terminated')), `the wait ended the script: ${JSON.stringify(r.told)}`);
-      assert.ok(r.ran.length < 10, `${r.ran.length} of the script's 40 calls ran, the ones queued after it ended among them`);
+      assert.ok(r.ran.length < CALLS / 2, `${r.ran.length} of the script's ${CALLS} calls ran, the ones queued after it ended among them`);
       // Every call has its outcome in the log: the ones not run say so, never left open as a call that may have run.
       const records = await r.records();
       const started = new Map(records.filter((x) => x.kind === 'kernel.start' && /^tool:exec-/.test(x.data?.key ?? '')).map((x) => [x.data.stepId, x.data.key]));
       const ends = records.filter((x) => x.kind === 'kernel.end' && started.has(x.data?.stepId));
       assert.equal(ends.length, started.size, `every started call ended: ${started.size} started, ${ends.length} ended`);
       const notRun = ends.filter((x) => x.data.status === 'failed' && JSON.stringify(x.data).includes('Not run: the script that made this call had ended'));
-      assert.equal(started.size, 40, `each of the script's calls has its step: ${started.size}`);
-      assert.equal(notRun.length, 40 - r.ran.length, `the calls not run say so: ${notRun.length} of ${40 - r.ran.length}; ${JSON.stringify(ends.find((x) => x.data.status !== 'completed')?.data ?? null).slice(0, 300)}`);
+      assert.equal(started.size, CALLS, `each of the script's calls has its step: ${started.size}`);
+      assert.equal(notRun.length, CALLS - r.ran.length, `the calls not run say so: ${notRun.length} of ${CALLS - r.ran.length}; ${JSON.stringify(ends.find((x) => x.data.status !== 'completed')?.data ?? null).slice(0, 300)}`);
     });
 
     // A script that reads a big file in chunks makes its calls one at a time. The model wrote its answer beside a wait on the
@@ -484,6 +496,18 @@ describe('live', { concurrency: true }, () => {
       assert.equal(took.length, 0, `the script's first call took the model's later words: ${JSON.stringify(took)}`);
       const last = said.at(-1);
       assert.ok(last && last.toolCalls.length === 0 && last.text === answer, `the turn's last message is the model's answer, its own: ${JSON.stringify(said.slice(-3))}`);
+    });
+
+    // A script's calls made at once run at once, a few at a time: one at a time, 300 reads of a workspace took minutes on
+    // staging (about 0.45 s each), the model waited on them, and its script was ended before they were done.
+    test("a script's replay-safe calls made at once run several at a time, never more than the slot's bound", { skip, timeout: 120_000 }, async () => {
+      const script = 'const r = await Promise.all(Array.from({ length: 40 }, (_, i) => tools.lookup({ q: `par${i}` }))); text(String(r.length));';
+      const started = Date.now();
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { yield_time_ms: 30_000 } });
+      const took = Date.now() - started;
+      completed(r);
+      assert.equal(r.ran.length, 40, `every call ran: ${r.ran.length}`);
+      assert.ok(r.peak > 1 && r.peak <= 8, `calls in flight at once: ${r.peak} (one at a time would take ${40 * PAR_MS} ms; took ${took} ms)`);
     });
 
     // A coding agent's script that reads a repository's files through its tools all at once. Codex 0.164.0's host died

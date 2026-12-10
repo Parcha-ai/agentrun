@@ -33,7 +33,7 @@ export function useRunGraph(load: LoadRunGraph, { everyMs = 1000, key = "", enab
         if (ctl.signal.aborted) return;
         setData(g); setError(null);
         setReadAt(asked);
-        if (isFinal(g.run.status)) return;
+        if (isFinal(g.run.status, g.run.endedAt)) return;
       } catch (e) {
         if (ctl.signal.aborted) return;
         setError(e);
@@ -57,7 +57,7 @@ export type { GraphActions };
 export function RunGraphView({ data, actions = {}, readFile, initial = null, lastRead, shared = false }: { data: RunGraph; actions?: GraphActions; readFile: ReadRunFile; initial?: Selection; lastRead?: number; shared?: boolean }) {
   const [selected, setSelected] = useState<Selection>(initial);
   const marks = useMemo(() => runMarks(data, selected), [data, selected]);
-  const final = isFinal(data.run.status);
+  const final = isFinal(data.run.status, data.run.endedAt);
   const [now, setNow] = useState(() => Date.now());
   const readAt = useMemo(() => Date.now(), [data]);
   useEffect(() => {
@@ -106,7 +106,7 @@ export function RunGraphView({ data, actions = {}, readFile, initial = null, las
 }
 
 function Totals({ data, readAt, now, actions, stale }: { data: RunGraph; readAt: number; now: number; actions: GraphActions; stale: number }) {
-  const final = isFinal(data.run.status);
+  const final = isFinal(data.run.status, data.run.endedAt);
   const map = data.graph.nodes.find((n) => n.kind === "map" && data.nodes[n.path]?.items?.length);
   const c = map ? itemCounts(data.nodes[map.path].items) : null;
   const { usd: cost, unknown } = costOf(data);

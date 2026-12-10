@@ -7,9 +7,11 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
-const { spentOverStore } = await import("../dist/store-reads/cap.js");
+const { spendOverStore, spentOverStore } = await import("../dist/store-reads/cap.js");
+const { purgeRun } = await import("../dist/agent-delete.js");
 const { spentFrom } = await import("../dist/cap.js");
 const { runEntries } = await import("../dist/store-reads/journal.js");
+const { REQUEST_STARTED } = await import("../dist/timeline/index.js");
 
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
@@ -34,4 +36,87 @@ test("spentOverStore reads a priced run's cost from A, the same spentFrom reads 
 test("a run with no journal spends 0", async (t) => {
   const { store } = await storeOn(t);
   assert.equal(await spentOverStore(store, "none", context), 0);
+});
+
+test("a marked request whose priced error resembles a cap refusal keeps its spend live and after purge", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-current", agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim("run-current", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: the provider used these words for a sent request", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+  ], context);
+
+  const spend = await spentOverStore(store, "run-current", context);
+  assert.equal(spend, 0.02, "the normal start mark says this request was sent");
+  await store.runs.update(claim, { state: "ended", costUsd: spend });
+  await purgeRun({
+    store,
+    madeFrom: async () => [],
+    forgetCopies: async () => {},
+    forgetRun: async () => {},
+    kept: async (runId) => ({ meters: null, spend: await spendOverStore(store, runId, context), learning: null }),
+    turnOver: async () => false,
+    waitMs: 0,
+    pollMs: 1,
+  }, "run-current");
+  assert.equal(await spentOverStore(store, "run-current", context), 0.02, "the purge tombstone keeps the same spend");
+});
+
+test("a current cap-refused marker costs nothing without refusal words", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-refused", agentId: "agent-1", revisionId: "rev-1" });
+  const journal = store.journal(await store.claim("run-refused", "runner-a", { leaseMs: 60_000 }));
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: { capRefused: true } } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "the request was not sent", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+  ], context);
+  assert.equal(await spentOverStore(store, "run-refused", context), 0, "the marker, not the words, says nothing was sent");
+});
+
+test("an interrupted cap-refused marker cannot take a later normal request's priced error", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-interrupted-refusal", agentId: "agent-1", revisionId: "rev-1" });
+  const journal = store.journal(await store.claim("run-interrupted-refusal", "runner-a", { leaseMs: 60_000 }));
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: { capRefused: true } } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 4, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "the provider refused the sent request", content: [], usage: { cost: { total: 0.02 } }, timestamp: 0 }] } },
+  ], context);
+  assert.equal(await spentOverStore(store, "run-interrupted-refusal", context), 0.02, "the normal start abandons the interrupted refusal marker");
+});
+
+test("an older crash-cut request followed by an unmarked refusal stays unknown live and after purge", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-legacy", agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim("run-legacy", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 3, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [], usage: { cost: { total: 0.001 } }, timestamp: 0 }] } },
+    { type: "entry", value: { id: 4, conversationId: ROOT, kind: REQUEST_STARTED, data: {} } },
+    { type: "entry", value: { id: 5, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "spend_cap_reached: the next model request was not sent. It could cost up to $1.000000, and with $0.001000 spent the run would pass its cap of $1: the run is out of budget.", content: [], usage: { cost: { total: 0 } }, timestamp: 0 }] } },
+  ], context);
+  assert.equal(await spentOverStore(store, "run-legacy", context), null, "the refusal answers no request, so the crash cut stays unknown");
+  await store.runs.update(claim, { state: "ended", costUsd: null });
+  await purgeRun({
+    store,
+    madeFrom: async () => [],
+    forgetCopies: async () => {},
+    forgetRun: async () => {},
+    kept: async (runId) => ({ meters: null, spend: await spendOverStore(store, runId, context), learning: null }),
+    turnOver: async () => false,
+    waitMs: 0,
+    pollMs: 1,
+  }, "run-legacy");
+  assert.equal(await spentOverStore(store, "run-legacy", context), null, "the purge tombstone keeps the unknown spend");
 });
