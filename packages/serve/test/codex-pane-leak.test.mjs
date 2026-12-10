@@ -122,7 +122,10 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
   // front's commands run there too.
   const procs = new Map();
+  // What Codex asks the box's exec-server to start (process/start params), as exec-server receives them (after the
+  // relay); and how many lines written to it were not JSON.
   const boxStarts = [];
+  let unparsedToBox = 0;
   let n = 0;
   const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
@@ -141,11 +144,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       if (method === "process.start") {
         const id = `p${++n}`;
         const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
-        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [], execServer: params.argv.includes("exec-server"), in: "" };
+        const execServer = params.argv.includes("exec-server");
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [], execServer, in: Buffer.alloc(0) };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
         // exec-server's stdout, line by line, as a hosted box's.
         let partial = "";
-        const hosted = params.argv.includes("exec-server")
+        const hosted = execServer
           ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
           : (d) => d;
         child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
@@ -155,15 +159,19 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       }
       const p = procs.get(params?.id);
       if (method === "process.write") {
-        // What Codex asks the box's exec-server to start, as it reaches it (after the relay), line by line.
-        if (p.execServer) {
-          const lines = (p.in + Buffer.from(params.data, "base64").toString("utf8")).split("\n");
-          p.in = lines.pop();
-          for (const line of lines) {
+        // Whole lines of bytes, decoded each as one: a character split across two writes is never cut.
+        if (p?.execServer) {
+          p.in = Buffer.concat([p.in, Buffer.from(params.data, "base64")]);
+          for (let end = p.in.indexOf(10); end !== -1; end = p.in.indexOf(10)) {
+            const line = p.in.subarray(0, end).toString("utf8");
+            p.in = p.in.subarray(end + 1);
+            if (!line.trim()) continue;
             try {
               const frame = JSON.parse(line);
               if (frame?.method === "process/start") boxStarts.push(frame.params ?? {});
-            } catch {}
+            } catch {
+              unparsedToBox++;
+            }
           }
         }
         return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
@@ -382,16 +390,20 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     for (const [where, text] of [["a model request", requests.join("\n")], ["a rollout", rollouts.join("\n")], ["the client", JSON.stringify(got)], ["a log line", lines.join("\n")]]) assert.equal(text.includes(value), false, `the value reached ${where}`);
   });
 
-  await t.test("a command Codex starts in the box is sent none of app-server's own environment: no model key, no pane token, no runner folder", async () => {
-    // Codex sends exec-server its own few variables and the policy (envPolicy); exec-server applies the policy to the
-    // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY), the
-    // pane MCP server's token when there is one, and the runner's folders (HOME, CODEX_HOME, TMPDIR).
-    assert.ok(boxStarts.length > 0, "the turns above started commands in the box");
-    const runnerDirs = [join(root, "home"), join(root, "dir")];
+  await t.test("a command Codex starts in the box is sent none of app-server's own environment: no AgentRun variable, no runner marker or folder", async () => {
+    // Codex sends exec-server its own few variables and its policy (envPolicy); exec-server applies the policy to the
+    // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY), the pane
+    // MCP server's token when it has one (AGENTRUN_PANE_MCP_TOKEN), and the runner's folders (HOME, CODEX_HOME, TMPDIR).
+    // What a frame sends is both its env and its policy's `set`, each checked by name and by value.
+    assert.ok(boxStarts.length > 0, "no command reached the box: this case reads the commands the cases above start (RUNTTY, KEYCMD), so run it with them");
+    assert.equal(unparsedToBox, 0, "a line written to exec-server was not JSON");
+    const runnerValues = [ENV_MARK, join(root, "home"), join(root, "dir")];
     for (const started of boxStarts) {
-      const env = started.env ?? {};
-      assert.deepEqual(Object.keys(env).filter((name) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME"), [], `a command's environment names: ${Object.keys(env).join(", ")}`);
-      assert.deepEqual(Object.entries(env).filter(([, value]) => runnerDirs.some((dir) => String(value).includes(dir))).map(([name]) => name), [], "a command's environment names a runner folder");
+      for (const [where, sent] of [["env", started.env], ["envPolicy.set", started.envPolicy?.set]]) {
+        const entries = Object.entries(sent ?? {});
+        assert.deepEqual(entries.filter(([name]) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME").map(([name]) => name), [], `a command's ${where} names: ${entries.map(([name]) => name).join(", ")}`);
+        assert.deepEqual(entries.filter(([, value]) => runnerValues.some((mark) => String(value).includes(mark))).map(([name]) => name), [], `a command's ${where} holds a runner marker or folder`);
+      }
     }
   });
 
