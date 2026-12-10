@@ -52,8 +52,19 @@ const AGENT = { model: OPUS, instructions: "Answer." };
 const opus = async () => capModelOf(await routeOf(OPUS, ENV, "default", ["anthropic-messages"]));
 
 /** The pinned Claude Code's first prompt in a pane, with both of the pane's MCP servers, through the run's proxy: each
- *  request as the cap was asked to admit it, and the person's words. */
+ *  request as the cap was asked to admit it, and the person's words. Claude Code connects its MCP servers beside its
+ *  prompt, and nothing here says when they are up: a prompt it sent before both were (fewer than their 5 tools in its turn's request)
+ *  is asked again in a fresh pane, up to three times. */
 async function firstPrompt(t, words) {
+  for (let attempt = 1; ; attempt++) {
+    const prompt = await onePrompt(t, words);
+    const turn = prompt.sent.find((request) => request.tools.includes("Bash"));
+    if (attempt === 3 || turn?.tools.filter((tool) => tool.startsWith("mcp__")).length >= 5) return prompt;
+    t.diagnostic(`attempt ${attempt}: the first prompt went before its MCP servers were up (${turn?.tools.length} tools); asked again`);
+  }
+}
+
+async function onePrompt(t, words) {
   const root = scratch(t, "claude-start-box");
   const base = scratch(t, "claude-start");
   const model = await fakeAnthropic({ reply: (request) => ({ text: request.tools.includes("Bash") ? "ALIVE-WORD" : "Pane title" }) });
@@ -114,9 +125,9 @@ test("the pinned Claude Code's first prompt in a pane, as the cap measures it: t
   for (const [what, got, counted] of [["turn", measured.turn, CLAUDE_PANE_BASE_INPUT_BYTES], ["title", measured.title, CLAUDE_PANE_TITLE.baseInputBytes]]) {
     assert.ok(got >= counted && got - counted < 1_000, `${what}: measured ${got}, counted ${counted}`);
   }
-  // These two requests on Opus 5.5 through OpenRouter, at the least the start check asks for (the person's words as the
-  // run's input, so both count them): the title is sent first, with all that is left; the turn's request waits for it
-  // and is judged once it has spent, at most, its least. It is sent.
+  // These two requests on Opus 5.5 through OpenRouter, at the least the start check asks for (which leaves the person's
+  // words out: a few tenths of a cent here): the title is sent first, with all that is left; the turn's request waits
+  // for it and is judged once it has spent, at most, its least. It is sent.
   const model = await opus();
   const short = await shareShortOf(ENV, "claude-agent", AGENT, 0.01, words, undefined, "claude");
   assert.ok(short, "a cent is refused");
@@ -140,12 +151,31 @@ test("a Claude Code pane run on Opus 5.5 through OpenRouter: $0.25 is refused at
   assert.equal(await shareShortOf(ENV, CLAUDE_HARNESS, AGENT, 0.25), undefined);
 });
 
-test("a Claude Code pane's start counts the agent's instructions and the run's input, as its first request carries them", async () => {
+// A pane never sends the run's input to Claude Code: the person types the first prompt into it later, so the input is not
+// counted, however long it is (the server hands the check the create body's input, a pane run's own).
+test("a Claude Code pane's start counts the agent's instructions, which its first request carries, and not the run's input, which the pane never sends", async () => {
   const long = { ...AGENT, instructions: "Answer in full. ".repeat(1_000) };
   assert.equal((await shareShortOf(ENV, CLAUDE_HARNESS, long, 0.25, "", undefined, "claude"))?.leastUsd, 0.37, "16,000 bytes more of instructions");
-  assert.equal((await shareShortOf(ENV, CLAUDE_HARNESS, AGENT, 0.25, "x".repeat(10_000), undefined, "claude"))?.leastUsd, 0.39, "10,000 bytes of input, in the turn's request and the title's");
+  assert.equal((await shareShortOf(ENV, CLAUDE_HARNESS, AGENT, 0.25, "x".repeat(10_000), undefined, "claude"))?.leastUsd, 0.29, "10,000 bytes of input ask for no more");
+  assert.equal(await shareShortOf(ENV, CLAUDE_HARNESS, AGENT, 0.29, JSON.stringify({ content: "x".repeat(100_000) }), undefined, "claude"), undefined, "an input of 100,000 bytes starts at the least");
   // A pi agent run in a Claude Code pane sends Claude Code's requests: checked the same.
   assert.equal((await shareShortOf(ENV, "pi", AGENT, 0.25, "", undefined, "claude"))?.leastUsd, 0.29);
+});
+
+// On Anthropic's own origin the proxy asks Anthropic to count the turn's request and bounds its input at that count
+// (a quarter or so of its bytes), which cannot be known before the pane sends it: the turn is counted at its least output
+// alone there. The title request, which offers no tool and so is never counted, keeps its bytes.
+const DIRECT = { ANTHROPIC_API_KEY: "not-a-secret" };
+const ON_ANTHROPIC = { model: "anthropic/claude-opus-5-5", instructions: "Answer." };
+test("a Claude Code pane on Anthropic's own origin: the turn's input, which Anthropic counts, is left out; its least output and the title's bytes are still asked for", async () => {
+  const model = capModelOf(await routeOf(ON_ANTHROPIC.model, DIRECT, "default", ["anthropic-messages"]));
+  const least = (inputTokens) => requestFigures({ kind: "model", id: "r", model, inputTokens, outputAsked: 1_024, outputTokensLeast: 1_024 }).leastUsd;
+  const need = Math.ceil((least(0) + least(CLAUDE_PANE_TITLE.baseInputBytes)) * 100) / 100;
+  assert.equal(need, 0.07);
+  const short = await shareShortOf(DIRECT, CLAUDE_HARNESS, ON_ANTHROPIC, 0.05, "", undefined, "claude");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.05, leastUsd: 0.07 });
+  assert.equal(await shareShortOf(DIRECT, CLAUDE_HARNESS, ON_ANTHROPIC, 0.07, "", undefined, "claude"), undefined, "the turn's bytes ($0.29 through OpenRouter) are not asked for here");
+  assert.equal(await shareShortOf(DIRECT, CLAUDE_HARNESS, { ...ON_ANTHROPIC, instructions: "Answer in full. ".repeat(1_000) }, 0.07, "", undefined, "claude"), undefined, "nor its instructions' bytes, which Anthropic counts");
 });
 
 test("a Claude Code pane's start is priced on the model its launch runs, at the run's rate; a model with no price here says nothing", async () => {
