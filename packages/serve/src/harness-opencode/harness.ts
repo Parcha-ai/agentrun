@@ -30,6 +30,7 @@ import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
 import { checkProjectRoot, layProjectRoot, onlyRepository, refuseConfigAbove, removeProjectRoot } from "./project-root.js";
+import { evidenceOf, turnRouting, type Outcome, type ReadBack, type ReadScope, type RoutingTurn } from "./turn-routing.js";
 
 /** The journal stream that holds OpenCode's own events for the session, as `/sync/history` gives them. */
 export const SYNC_STREAM = "opencode.sync";
@@ -103,41 +104,6 @@ export interface DriveControl {
    *  end written for the turn (it stays open). Resolves true when that happened within `ms`, false when the drive must be
    *  halted instead. */
   interrupt(ms: number): Promise<boolean>;
-}
-
-/** How a turn ended. `stopReason` "length": its answer was cut at the model's output limit (OpenCode's finish "length"),
- *  with that answer's output tokens; the turn itself completed, and the run decides what a cut answer means. */
-type Outcome = { status: "completed" | "interrupted" | "failed"; error?: string; stopReason?: "length"; outputTokens?: number };
-type Evidence<T> = { kind: "unknown" | "absent" } | { kind: "present"; value: T };
-type Cut = NonNullable<ReturnType<typeof cutOf>>;
-type EndEvidence = { error: Evidence<string>; cut: Evidence<Cut> };
-type TurnPhase =
-  | { kind: "posting" | "accepted" | "owed" | "ended" }
-  | { kind: "reading"; cancel: AbortController }
-  | { kind: "aborting"; accepted: boolean; idle: boolean; confirm: () => void; done: Promise<void> };
-type ActiveTurn = EndEvidence & {
-  messageID: string;
-  phase: TurnPhase;
-  busy: boolean;
-  idles: number;
-  busies: number;
-  pendingEnd?: EndEvidence;
-  refused?: boolean;
-  abortMirrored?: boolean;
-  text: Map<string, string>;
-  finalText: string;
-  end: (outcome: Outcome) => void;
-};
-
-const evidenceOf = <T>(value: T | undefined): Evidence<T> => value === undefined ? { kind: "absent" } : { kind: "present", value };
-
-function endOf(turn: ActiveTurn, recovered?: EndEvidence): Outcome {
-  const streamedCut = turn.cut.kind === "unknown" ? turn.pendingEnd?.cut : turn.cut;
-  const cut = recovered && recovered.cut.kind !== "unknown" ? recovered.cut : streamedCut;
-  const error = recovered?.error.kind === "present" ? recovered.error.value
-    : turn.error.kind === "present" ? turn.error.value
-    : turn.pendingEnd?.error.kind === "present" ? turn.pendingEnd.error.value : undefined;
-  return error ? { status: "failed", error } : { status: "completed", ...(cut?.kind === "present" ? cut.value : {}) };
 }
 
 /** A turn's cut, from its newest answer's info as OpenCode records it: finish "length", and its output tokens. */
@@ -427,9 +393,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       throw error;
     }
 
-    // The turn in flight: what the event stream tells it.
-    // `cut`: the newest finished answer's, when OpenCode records it as cut at the output limit (finish "length").
-    let turn: ActiveTurn | undefined;
+    const turns = turnRouting((delta) => ctx.live({ type: "text", delta }));
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
     let retiring = false;
@@ -438,50 +402,43 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       if (!signal.aborted) child.kill();
       await Promise.race([child.exited, sleep(5_000)]);
     })();
-    const finish = (current: ActiveTurn, outcome: Outcome) => {
-      if (turn !== current || current.phase.kind === "ended") return;
-      if (current.phase.kind === "reading") current.phase.cancel.abort();
-      current.phase = { kind: "ended" };
-      current.end(outcome);
-    };
-    const abort = (current: ActiveTurn, outcome: Outcome, ms = INTERRUPT_MS): Promise<void> => {
+    const abort = (current: RoutingTurn, outcome: Outcome, ms = INTERRUPT_MS): Promise<void> => {
       if (current.phase.kind === "aborting") return current.phase.done;
       if (current.phase.kind === "ended") return Promise.resolve();
       const child = server;
       const id = sessionID;
       if (!child || !id || signal.aborted || !child.alive()) {
-        finish(current, outcome);
+        turns.dispatch(current.token, { kind: "finish", outcome });
         return Promise.resolve();
       }
-      const accepted = current.phase.kind === "accepted" || current.phase.kind === "reading";
-      if (current.phase.kind === "reading") current.phase.cancel.abort();
-      let confirm!: () => void;
-      const idle = new Promise<void>((resolve) => { confirm = resolve; });
-      const phase: Extract<TurnPhase, { kind: "aborting" }> = { kind: "aborting", accepted, idle: false, confirm, done: Promise.resolve() };
-      current.phase = phase;
-      const left = ctx.deadline === undefined ? ms : Math.min(ms, Math.max(0, ctx.deadline - Date.now()));
-      const window = AbortSignal.any([signal, AbortSignal.timeout(left)]);
-      const saved = checkpoint(window);
-      phase.done = (async () => {
+      turns.dispatch(current.token, { kind: "abort", run: async (phase, idle) => {
+        const left = ctx.deadline === undefined ? ms : Math.min(ms, Math.max(0, ctx.deadline - Date.now()));
+        const window = AbortSignal.any([signal, AbortSignal.timeout(left)]);
+        const saved = checkpoint(window);
         const response = await child.request("POST", `/session/${id}/abort`, undefined, window).catch(() => undefined);
         if (response && response.status < 300) await Promise.race([idle, child.exited, wait(left, undefined, { signal: window }).catch(() => {})]);
         const beforeAbort = await saved;
         // Read updates written during the abort wait, including when idle was never confirmed.
         const reachable = child.alive() && !signal.aborted;
-        if (reachable) current.abortMirrored = await checkpoint(window.aborted ? AbortSignal.timeout(INTERRUPT_MS) : window);
+        if (reachable) {
+          const saved = await checkpoint(window.aborted ? AbortSignal.timeout(INTERRUPT_MS) : window);
+          turns.dispatch(current.token, { kind: "abort-mirrored", saved });
+        }
         const mirrored = beforeAbort && (!reachable || current.abortMirrored);
         if (child.alive() && !signal.aborted && !phase.idle) {
           retiring = true;
           await closeChild(child);
         }
         if (!mirrored) retiring = true;
-        finish(current, mirrored ? outcome : { status: "interrupted" });
-      })();
-      return phase.done;
+        turns.dispatch(current.token, { kind: "finish", outcome: mirrored ? outcome : { status: "interrupted" } });
+      } });
+      const phase = turns.current()?.phase;
+      return phase?.kind === "aborting" ? phase.done : Promise.resolve();
     };
 
     control?.({
       async interrupt(ms) {
+        const turn = turns.current();
         if (!turn || turn.phase.kind === "ended") return false;
         await abort(turn, { status: "interrupted" }, ms);
         return true;
@@ -489,56 +446,38 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     });
 
     const onEvent = (event: { type?: string; properties?: Record<string, unknown> }) => {
+      const turn = turns.current();
       if (turn?.phase.kind === "ended") return;
       const p = event.properties ?? {};
       if (event.type === "message.updated" && isPlain(p.info) && typeof p.info.id === "string" && typeof p.info.role === "string") {
         roles.set(p.info.id, p.info.role);
         // An answer that finished: the newest decides whether the turn's answer was cut.
-        if (turn && p.info.role === "assistant" && typeof p.info.finish === "string" && (p.sessionID === undefined || p.sessionID === sessionID)) turn.cut = evidenceOf(cutOf(p.info));
+        if (turn && p.info.role === "assistant" && typeof p.info.finish === "string" && (p.sessionID === undefined || p.sessionID === sessionID)) {
+          turns.dispatch(turn.token, { kind: "finished-answer", cut: evidenceOf(cutOf(p.info)) });
+        }
         return;
       }
       if (p.sessionID !== undefined && p.sessionID !== sessionID) return;
       if (event.type === "message.part.updated" && isPlain(p.part) && typeof p.part.id === "string" && typeof p.part.type === "string") {
         partKinds.set(p.part.id, p.part.type);
         if (turn && p.part.type === "text" && typeof p.part.text === "string" && roles.get(String(p.part.messageID)) !== "user") {
-          turn.text.set(p.part.id, p.part.text);
-          turn.finalText = p.part.text;
+          turns.dispatch(turn.token, { kind: "text", part: { id: p.part.id, text: p.part.text } });
         }
-        if (turn && p.part.type === "tool") turn.finalText = "";
+        if (turn && p.part.type === "tool") turns.dispatch(turn.token, { kind: "tool" });
         return;
       }
       if (event.type === "message.part.delta" && turn && p.field === "text" && typeof p.delta === "string" && typeof p.partID === "string") {
         if (partKinds.get(p.partID) !== "text" || roles.get(String(p.messageID)) === "user") return;
-        const now = (turn.text.get(p.partID) ?? "") + p.delta;
-        turn.text.set(p.partID, now);
-        turn.finalText = now;
-        ctx.live({ type: "text", delta: p.delta });
+        turns.dispatch(turn.token, { kind: "delta", part: { id: p.partID, text: p.delta } });
         return;
       }
       if (!turn) return;
       const status = event.type === "session.status" && isPlain(p.status) ? p.status.type : undefined;
-      if (status === "busy" || status === "retry") {
-        turn.busy = true;
-        turn.busies++;
-        turn.pendingEnd = undefined;
-        if (turn.phase.kind === "aborting") turn.phase.idle = false;
-        return;
-      }
-      if (status === "idle" || event.type === "session.idle") {
-        turn.idles++;
-        if (!turn.busy) return;
-        turn.pendingEnd = { error: turn.error, cut: turn.cut };
-        if (turn.phase.kind === "accepted") finish(turn, endOf(turn));
-        if (turn.phase.kind === "aborting" && turn.phase.accepted) {
-          turn.phase.idle = true;
-          turn.phase.confirm();
-        }
-        return;
-      }
-      if (event.type === "session.error") {
+      if (status === "busy" || status === "retry") turns.dispatch(turn.token, { kind: "busy" });
+      else if (status === "idle" || event.type === "session.idle") turns.dispatch(turn.token, { kind: "idle" });
+      else if (event.type === "session.error") {
         const error = isPlain(p.error) ? p.error : {};
-        turn.error = evidenceOf(error.name === "MessageAbortedError" ? undefined : errorText(error));
-        turn.busy = true;
+        turns.dispatch(turn.token, { kind: "error", error: evidenceOf(error.name === "MessageAbortedError" ? undefined : errorText(error)) });
       }
     };
 
@@ -619,9 +558,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // opened again, at most EVENT_TRIES times in the drive. After a reopen, OpenCode's own status says whether the turn
       // in flight ended in the gap.
       const connectMs = options.eventConnectMs ?? EVENT_CONNECT_MS;
-      const readBack = (current: ActiveTurn, listed: unknown[]): EndEvidence | undefined => {
+      const readBack = (messageID: string, listed: unknown[]): ReadBack | undefined => {
         const messages = listed.filter(isPlain);
-        const asked = messages.findIndex((m) => isPlain(m.info) && m.info.id === current.messageID);
+        const asked = messages.findIndex((m) => isPlain(m.info) && m.info.id === messageID);
         if (asked < 0) return;
         const replies = [];
         for (const m of messages.slice(asked + 1)) {
@@ -630,26 +569,21 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         }
         const last = replies.at(-1)?.info;
         if (!last || last.finish === "tool-calls" || !(typeof last.finish === "string" || isPlain(last.error) || (isPlain(last.time) && typeof last.time.completed === "number"))) return;
+        const recovered: ReadBack["parts"][number][] = [];
         for (const { parts } of replies) {
           for (const part of Array.isArray(parts) ? parts.filter(isPlain) : []) {
-            if (part.type === "tool") current.finalText = "";
-            if (part.type !== "text" || typeof part.id !== "string" || typeof part.text !== "string") continue;
-            const had = current.text.get(part.id) ?? "";
-            if (part.text.length > had.length && part.text.startsWith(had)) ctx.live({ type: "text", delta: part.text.slice(had.length) });
-            current.text.set(part.id, part.text);
-            current.finalText = part.text;
+            if (part.type === "tool") recovered.push({ kind: "tool" });
+            else if (part.type === "text" && typeof part.id === "string" && typeof part.text === "string") {
+              recovered.push({ kind: "text", id: part.id, text: part.text });
+            }
           }
         }
         const error = isPlain(last.error) && last.error.name !== "MessageAbortedError" ? errorText(last.error) : undefined;
-        return { error: evidenceOf(error), cut: typeof last.finish === "string" ? evidenceOf(cutOf(last)) : { kind: "unknown" } };
+        return { parts: recovered, error: evidenceOf(error), cut: typeof last.finish === "string" ? evidenceOf(cutOf(last)) : { kind: "unknown" } };
       };
-      const reconcile = async (current: ActiveTurn) => {
-        const id = sessionID;
-        if (!id || current.phase.kind !== "accepted") return;
-        const phase = { kind: "reading" as const, cancel: new AbortController() };
-        current.phase = phase;
-        const reading = AbortSignal.any([signal, phase.cancel.signal]);
-        const owns = () => turn === current && current.phase === phase && !reading.aborted;
+      const reconcile = async (current: RoutingTurn, id: string, scope: ReadScope) => {
+        const reading = AbortSignal.any([signal, scope.signal]);
+        const owns = () => turns.ownsRead(current.token, scope.id) && !reading.aborted;
         const read = async <T>(path: string, valid: (body: unknown) => body is T): Promise<T | undefined> => {
           let backoff = 100;
           while (owns()) {
@@ -680,25 +614,29 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           const mine = states[id];
           if (isPlain(mine) && (mine.type === "busy" || mine.type === "retry")) {
             if (current.idles !== idles) continue;
-            current.busy = true;
-            current.pendingEnd = undefined;
+            turns.dispatch(current.token, { kind: "read-busy", read: scope.id });
             break;
           }
           if (current.busies !== busies && !current.pendingEnd) continue;
           const messages = await read(`/session/${id}/message`, Array.isArray);
           if (!messages || !owns()) return;
           if (current.busies !== busies && !current.pendingEnd) continue;
-          const recovered = readBack(current, messages);
-          if (recovered || current.pendingEnd) finish(current, endOf(current, recovered));
+          const recovered = readBack(current.messageID, messages);
+          turns.dispatch(current.token, { kind: "read-back", read: scope.id, recovered });
           break;
         }
-        if (owns()) current.phase = { kind: "accepted" };
+        if (owns()) turns.dispatch(current.token, { kind: "read-release", read: scope.id });
       };
-      const catchUp = (current: ActiveTurn) => {
-        void reconcile(current).catch(() => {
-          log("opencode: event stream catch-up failed");
-          if (turn !== current || current.phase.kind !== "reading") return;
-          void abort(current, { status: "interrupted" });
+      const catchUp = (current: RoutingTurn) => {
+        const id = sessionID;
+        if (!id) return;
+        turns.dispatch(current.token, {
+          kind: "read-start",
+          run: (read) => reconcile(current, id, read),
+          failed: (owned) => {
+            log("opencode: event stream catch-up failed");
+            if (owned) void abort(current, { status: "interrupted" });
+          },
         });
       };
       // The stream's end once it has no tries left, or once OpenCode stopped: a turn asked after it fails at once with it,
@@ -723,10 +661,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
                 connected = true;
                 clearTimeout(timer);
                 opened();
-                if (tries > 1 && turn) {
-                  if (turn.phase.kind === "posting") turn.phase = { kind: "owed" };
-                  else if (turn.phase.kind === "accepted") catchUp(turn);
-                }
+                const turn = turns.current();
+                if (tries > 1 && turn) turns.dispatch(turn.token, { kind: "reconnected", catchUp: () => catchUp(turn) });
                 continue;
               }
               onEvent(event);
@@ -741,23 +677,23 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
             refused(signal.reason instanceof Error ? signal.reason : new Error("the drive was stopped before OpenCode's event stream opened"));
             return;
           }
-          if (turn?.phase.kind === "reading") {
-            turn.phase.cancel.abort();
-            turn.phase = { kind: "accepted" };
-          }
+          const disconnected = turns.current();
+          if (disconnected) turns.dispatch(disconnected.token, { kind: "disconnected" });
           await Promise.race([live.exited, sleep(250)]);
           if (!live.alive()) {
             const error = `OpenCode stopped: ${live.stderrTail().trim().slice(-300) || "its process ended"}`;
             streamDown = error;
             refused(new Error(`opencode: ${error}`));
             retiring = true;
-            if (turn && turn.phase.kind !== "aborting") finish(turn, { status: "failed", error });
+            const turn = turns.current();
+            if (turn && turn.phase.kind !== "aborting") turns.dispatch(turn.token, { kind: "finish", outcome: { status: "failed", error } });
             return;
           }
           if (tries >= EVENT_TRIES) {
             const error = `OpenCode's event stream ${connected ? "ended" : "did not open"} ${EVENT_TRIES} times (${why})`;
             streamDown = error;
             refused(new Error(`opencode: ${error}`));
+            const turn = turns.current();
             if (turn) void abort(turn, { status: "failed", error });
             return;
           }
@@ -794,17 +730,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // once OpenCode holds it, sends them again.
         journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers.length ? { covers: [...covers] } : {}) });
         await journal.flush();
-        let end!: (outcome: Outcome) => void;
-        const ended = new Promise<Outcome>((resolve) => { end = resolve; });
-        const current: ActiveTurn = {
-          messageID: id, busy: false, idles: 0, busies: 0, phase: { kind: "posting" },
-          error: { kind: "unknown" }, cut: { kind: "unknown" }, text: new Map(), finalText: "", end,
-        };
-        turn = current;
+        const current = turns.open(id);
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
         // nothing is sent, and the turn ends here, in the records, with why.
         if (streamDown !== undefined) {
-          turn = undefined;
+          turns.dispatch(current.token, { kind: "release" });
           const gone: Outcome = { status: "failed", error: streamDown };
           journal.message({ type: "turn", ...gone } satisfies TranscriptEntry);
           await journal.flush();
@@ -819,33 +749,22 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           model: { providerID: "openai", modelID: options.model },
           parts: [{ type: "text", text }],
         }, signal).then((answer) => {
-          if (turn !== current || current.phase.kind === "ended") return;
-          if (current.phase.kind === "aborting") {
-            current.phase.accepted = answer.status < 300;
-            return;
-          }
           if (answer.status >= 300) {
             const refused: Outcome = { status: "failed", error: `OpenCode refused the message (${answer.status}): ${answer.text.slice(0, 300)}` };
-            if (answer.status === 409) void abort(current, refused);
-            else {
-              current.refused = true;
-              finish(current, refused);
-            }
-            return;
-          }
-          const owed = current.phase.kind === "owed";
-          current.phase = { kind: "accepted" };
-          if (owed) catchUp(current);
-          else if (current.pendingEnd) finish(current, endOf(current));
+            turns.dispatch(current.token, {
+              kind: "refused", outcome: refused,
+              ...(answer.status === 409 ? { conflict: () => { void abort(current, refused); } } : {}),
+            });
+          } else turns.dispatch(current.token, { kind: "accepted", catchUp: () => catchUp(current) });
         }, (error: unknown) => {
-          if (turn !== current || current.phase.kind === "ended" || current.phase.kind === "aborting") return;
+          if (turns.current()?.token !== current.token || current.phase.kind === "ended" || current.phase.kind === "aborting") return;
           promptFailure = { error };
           void abort(current, { status: "interrupted" });
         });
         if (signal.aborted) stop();
-        const outcome = await ended;
+        const outcome = await current.ended;
         signal.removeEventListener("abort", stop);
-        turn = undefined;
+        turns.dispatch(current.token, { kind: "release" });
         if (signal.aborted) throw signal.reason;
         if (promptFailure) throw promptFailure.error;
         // Interrupted, by a person's stop or the server's own: no end is written, as codex's interrupt writes none. The
