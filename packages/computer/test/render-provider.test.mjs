@@ -705,7 +705,7 @@ test("a Render listing by server skips unrelated runs even when their metadata d
 	assert.equal(listed.ok, true, `B's takeover fails on A's sandbox: ${listed.ok ? "" : listed.error.message}`);
 });
 
-test("a run's sandbox is named with the hash of its run with its server and its run's start, so a listing by the run and another server reads no file of it; a labels file whose server is not its name's is unread, and a listing that reads it fails closed rather than list it as the other server's", async () => {
+test("a Render sandbox's vendor name binds the server and run start across listings", async () => {
 	const render = fakeRender();
 	const maker = provider(render).host;
 	const START = "1764547200000";
@@ -719,12 +719,11 @@ test("a run's sandbox is named with the hash of its run with its server and its 
 	const listed = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.run.server": SB }, CTX);
 	assert.deepEqual(listed.map(({ id }) => id), [bSbx]);
 	assert.equal(render.runs().slice(before).some(({ url }) => url.hostname.startsWith(`${aSbx}.`)), false, "A's guest is never read");
-	// The labels file conflicts with its vendor scope. Reading by the owning server fails closed.
+	// The vendor name is the authority for the server. The file still supplies the matching run start.
 	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
 	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.run.server": SB }));
-	const error = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.run.server": SA }, CTX).then((answer) => answer, (caught) => caught);
-	assert.equal(error instanceof Error, true, `the listing should reject the conflicting labels: ${JSON.stringify(error)}`);
-	assert.equal(error.message.includes(`the labels file of ${aSbx} does not match its name`), true, error.message);
+	const owner = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.run.server": SA }, CTX);
+	assert.deepEqual(owner.map(({ id, labels }) => [id, labels["agentrun.run.server"], labels["agentrun.run.start"]]), [[aSbx, SA, START]]);
 });
 
 test("prepareImage shares an import only between providers of one key: a wrong key's refusal is its own", async () => {
