@@ -328,12 +328,15 @@ const FABRIC = byOne("seconds", "resolution", 0.08, new Map([["480p", 0.08], ["7
 const TOKEN_UNIT = "units";
 /** A model fal bills by its token usage (TOKEN_BILLED): `rates`, fal's USD per token for input (text and images), for
  *  output text and thinking, and for output images; `imageTokens`, the output tokens of one image at each resolution;
- *  `thinkingTokens`, the thinking held for one image at each thinking level (null: its default); `inputTokens`, the
- *  input held for one image beyond its prompt, whose own tokens are held at one per 2 characters. */
+ *  `thinking`, the thinking levels it takes (null: its default); `outputLimit`, the most output tokens one model
+ *  request makes (its images, text and thinking: Google's model page for it), which bounds the text and thinking a
+ *  request can bill, none of which its input states; `inputTokens`, the input held for one image beyond its prompt,
+ *  whose own tokens are held at one per 2 characters. */
 type TokenBilled = {
   rates: { input: number; output: number; image: number };
   imageTokens: Readonly<Record<string, number>>;
-  thinkingTokens: Readonly<Record<string, number>>;
+  thinking: readonly string[];
+  outputLimit: number;
   defaults: { resolution: string; thinking: string };
   inputTokens: number;
 };
@@ -344,12 +347,12 @@ type Counted = { n: number; from: string } | { why: string };
  *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at one token per 2 characters; `resolutions`,
  *  the resolutions it takes (all of the table's by default); `defaults`, its own defaults where they are not the
  *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends;
- *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its thinking and its input text are
- *  held once for the job and only the image tokens per output (else each output is a round of its own, as num_images
- *  is with limit_generations, and holds all three); `inputsPerOutput`, an endpoint that sends its input images again
- *  with each output's round, so they are held once per output (else once for the job); `outputLimit`, an endpoint whose
- *  output no input bounds (an SVG of any length), each output held at the model's whole output token limit at its output
- *  image rate, the highest of its output rates, in place of its resolution's image tokens. */
+ *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its text and thinking (up to the output
+ *  limit, less its images) and its input text are held once for the job (else each output is a round of its own, as
+ *  num_images is with limit_generations, and holds all three); `inputsPerOutput`, an endpoint that sends its input
+ *  images again with each output's round, so they are held once per output (else once for the job);
+ *  `allAtImageRate`, an endpoint whose output no input bounds (an SVG of any length), its whole output limit held at
+ *  the output image rate, the highest of its output rates, in place of its resolution's image tokens. */
 type TokenEndpoint = {
   table: TokenBilled;
   outputs: (input: Record<string, unknown>) => Counted;
@@ -360,21 +363,23 @@ type TokenEndpoint = {
   fixedThinking?: boolean;
   oneRequest?: boolean;
   inputsPerOutput?: boolean;
-  outputLimit?: number;
+  allAtImageRate?: boolean;
 };
 const perMillion = (usd: number): number => usd / 1e6;
 /** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
  *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
  *  Google's rate × 1.1765). An image's output tokens are Google's (its Gemini API pricing page, read 2026-12-09): 1,120
- *  at 1K, 1,680 at 2K, 3,780 at 4K, 11,340 at 8K. Thinking is not stated per image anywhere, so it is held at a cap per
- *  level: 2,000 tokens at minimal, 8,000 at medium (the default), 24,000 at high. The input beyond the prompt (its
+ *  at 1K, 1,680 at 2K, 3,780 at 4K, 11,340 at 8K. Its thinking (minimal, medium by default, or high) is not stated per
+ *  image anywhere, and no level caps it: a request's text and thinking are held at the rest of its output token limit,
+ *  65,536 (Google's model page, read 2026-12-10), at the output text rate. The input beyond the prompt (its
  *  instructions and fal's own framing) is held at 4,000 tokens. The quote is the job's hold. A completed job whose output
  *  reports fal's cost (usage.cost, its list price) is booked at that cost, up to the hold; one that reports none is booked
  *  at the hold (unitsAfter, chargeOfJob). */
 const NANO_BANANA_3: TokenBilled = {
   rates: { input: perMillion(1.764), output: perMillion(8.823), image: perMillion(35.294) },
   imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340 },
-  thinkingTokens: { minimal: 2000, medium: 8000, high: 24000 },
+  thinking: ["minimal", "medium", "high"],
+  outputLimit: 65536,
   defaults: { resolution: "1K", thinking: "medium" },
   inputTokens: 4000,
 };
@@ -383,13 +388,11 @@ const NANO_BANANA_3: TokenBilled = {
  *  output text and thinking $8.823, output images $35.294), with output images of 1,120 tokens at 1K, 1,680 at 2K and
  *  3,780 at 4K, its only resolutions (Google's Gemini API model page, read 2026-12-10, states the same), thinking levels
  *  minimal, medium (the default) and high, and its output reporting fal's cost (usage.cost, its fal OpenAPI, read
- *  2026-12-10). Thinking is not stated per image, so it is held at Nano Banana 3's caps per level, as is the input beyond
- *  the prompt. "Each image is billed separately": with num_images above 1 each image is its own generation, its prompt
- *  and, on the edit, every input image counted once per output image. Held at that and booked at the cost fal reports,
- *  up to the hold (unitsAfter, chargeOfJob). */
-const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 } };
-/** Nano Banana 3's output token limit per request (Google's Gemini API model page, read 2026-12-10: 65,536). */
-const NB3_OUTPUT_LIMIT = 65536;
+ *  2026-12-10). Its text and thinking are held at the rest of its output token limit, 32,768 (Google's model page, read
+ *  2026-12-10), and the input beyond the prompt as Nano Banana 3's. "Each image is billed separately": with num_images
+ *  above 1 each image is its own generation, its prompt and, on the edit, every input image counted once per output
+ *  image. Held at that and booked at the cost fal reports, up to the hold (unitsAfter, chargeOfJob). */
+const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 }, outputLimit: 32768 };
 /** An input image, held at the most tokens Google's Gemini 3 models take for one (its media resolution page, read
  *  2026-12-10: 1,120 by default and at high, 2,240 at ultra_high); fal does not say which it sends. */
 const INPUT_IMAGE_TOKENS = 2240;
@@ -430,8 +433,8 @@ function unboundedMedia(input: Record<string, unknown>, fields: readonly string[
  *  finds unnamed can't be counted), at 2K; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
  *  and high thinking; dense-perception, one map at 2K and high thinking; svg-layering (its model page and OpenAPI, read
  *  2026-12-10, its output reporting usage.cost, "the cost of the request"), one layered SVG in one request, at 1K and
- *  medium thinking by default: an SVG of any length, so its output is held at the model's whole output limit
- *  (NB3_OUTPUT_LIMIT) at the output image rate, its thinking cap and input on top. video-to-image reads a video of any
+ *  medium thinking by default: an SVG of any length, so its output is held at the model's whole output limit at the
+ *  output image rate, the highest output rate, and its input on top. video-to-image reads a video of any
  *  length: not bounded by its input, it stays refused as the family's (TIERED_FAMILIES). Nano Banana 2.1 and its edit
  *  are quoted at NANO_BANANA_21. */
 const NB3 = "google/nano-banana-3";
@@ -506,7 +509,7 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     outputs: () => ({ n: 1, from: "1 layered SVG" }),
     inputImages: imagesIn(["image_urls"], []),
     texts: ["prompt", "system_prompt"],
-    outputLimit: NB3_OUTPUT_LIMIT,
+    allAtImageRate: true,
   }],
   ["google/nano-banana-2.1", { table: NANO_BANANA_21, outputs: imagesAsked, inputImages: () => NONE, texts: ["prompt", "system_prompt"] }],
   ["google/nano-banana-2.1/edit", {
@@ -521,11 +524,16 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
 const charactersOf = (input: Record<string, unknown>, fields: readonly string[]): number =>
   fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + text.length, 0);
 
-/** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, its thinking
- *  level's cap and its input, each at fal's rate; or why it can't be quoted. A web or image search is billed per search,
- *  and the searches a job makes can't be counted before it runs; limit_generations false lets its prompt ask for more
- *  images than num_images, each one billed. */
-function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string; tokens: { image: number; thinking: number; input: number }; held: string; settings: string } | { why: string } {
+/** The text and thinking tokens a request making `images` output image tokens is held at, under the model's output
+ *  `limit`: the rest of the limit. Images past the limit would mean the limit does not count them, so the whole limit
+ *  is held then. */
+const textHeld = (images: number, limit: number): number => (images <= limit ? limit - images : limit);
+/** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, the rest of
+ *  the model's output limit as text and thinking, and its input, each at fal's rate; or why it can't be quoted. A web
+ *  or image search is billed per search, and the searches a job makes can't be counted before it runs;
+ *  limit_generations false lets its prompt ask for more images than num_images, each one billed. The thinking level is
+ *  read only to refuse one the model does not take: no level caps the thinking a request bills. */
+function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string; tokens: { image: number; input: number }; held: string; settings: string } | { why: string } {
   const { table } = endpoint;
   const defaults = { ...table.defaults, ...endpoint.defaults };
   for (const search of ["enable_web_search", "enable_image_search"]) {
@@ -536,19 +544,19 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   if ("why" in resolution) return resolution;
   // An endpoint with no thinking setting is held at its default level, whatever the job sends: fal does not read one.
   const level = endpoint.fixedThinking || input.thinking_level === null ? undefined : input.thinking_level;
-  const thinking = settingOf({ thinking_level: level }, "thinking_level", Object.keys(table.thinkingTokens), defaults.thinking);
+  const thinking = settingOf({ thinking_level: level }, "thinking_level", table.thinking, defaults.thinking);
   if ("why" in thinking) return thinking;
   const characters = charactersOf(input, endpoint.texts);
   const inputTokens = table.inputTokens + Math.ceil(characters / 2);
-  const imageTokens = endpoint.outputLimit ?? table.imageTokens[resolution.value as string]!;
-  const held = endpoint.outputLimit ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
-  const thinkingTokens = table.thinkingTokens[thinking.value as string]!;
+  const imageTokens = endpoint.allAtImageRate ? table.outputLimit : table.imageTokens[resolution.value as string]!;
+  const held = endpoint.allAtImageRate ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
+  const textTokens = textHeld(imageTokens, table.outputLimit);
   // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
-  const usd = Math.ceil(Math.round((imageTokens * table.rates.image + thinkingTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
+  const usd = Math.ceil(Math.round((imageTokens * table.rates.image + textTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
   return {
     usd,
-    words: `$${usd} an image: ${held} for ${resolution.words}, up to ${thinkingTokens} thinking tokens for ${thinking.words}, and up to ${inputTokens} input tokens`,
-    tokens: { image: imageTokens, thinking: thinkingTokens, input: inputTokens },
+    words: `$${usd} an image: ${held} for ${resolution.words}, up to ${textTokens} text and thinking tokens (the rest of the model's ${table.outputLimit} output limit) at ${thinking.words}, and up to ${inputTokens} input tokens`,
+    tokens: { image: imageTokens, input: inputTokens },
     held,
     settings: `${resolution.words}, ${thinking.words}`,
   };
@@ -1066,10 +1074,12 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     // Rounded up to the micro-dollar, so a quote is never a hair under the tokens it holds.
     const upMicro = (perMillionUsd: number) => Math.ceil(Math.round(perMillionUsd * 1e3) / 1e3) / 1e6;
     if (tokens.oneRequest) {
-      // One request makes every output: its thinking and input are held once, each output's image tokens apart.
-      const { image, thinking, input: text } = quote.tokens;
+      // One request makes every output: its text and thinking (the rest of the output limit, less every output's image
+      // tokens) and its input are held once, each output's image tokens apart.
+      const { image, input: text } = quote.tokens;
+      const thinking = textHeld(count.n * image, tokens.table.outputLimit);
       const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + images.n * INPUT_IMAGE_TOKENS) * rates.input) * 1e6);
-      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${tokens.outputLimit ? "" : " each"}, up to ${thinking} thinking tokens and ${text} input tokens once${sent}` };
+      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${tokens.allAtImageRate ? "" : " each"}, up to ${thinking} text and thinking tokens and ${text} input tokens once${sent}` };
     }
     // Each input image is sent once, so held once, at the input rate; or once per output, for an endpoint that sends
     // them again with each output's round (inputsPerOutput).

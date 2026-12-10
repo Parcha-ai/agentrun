@@ -8,18 +8,22 @@ const NB3 = "google/nano-banana-3";
 // fal's rates, USD per token: input $1.764/M, output text and thinking $8.823/M, output images $35.294/M.
 const quote = ({ image, thinking, input }) => Math.ceil(Math.round((image * 35.294 + thinking * 8.823 + input * 1.764) * 1e3) / 1e3) / 1e6;
 
-test("one image is quoted from its resolution's image tokens, its thinking level's cap and its input, at fal's rates", async () => {
+// Its output token limit per request (Google's model page): an image's text and thinking are held at the rest of it.
+const LIMIT = 65536;
+
+test("one image is quoted from its resolution's image tokens, the rest of its output limit and its input, at fal's rates", async () => {
   const { unitsBefore } = await load();
+  // No thinking level caps the thinking a request bills: every level is held at the rest of the output limit.
   const table = [
-    [{}, { image: 1120, thinking: 8000, input: 4000 }, 0.11717],
-    [{ resolution: "2K" }, { image: 1680, thinking: 8000, input: 4000 }, 0.136934],
-    [{ resolution: "4K" }, { image: 3780, thinking: 8000, input: 4000 }, 0.211052],
-    [{ resolution: "8K" }, { image: 11340, thinking: 8000, input: 4000 }, 0.477874],
-    [{ thinking_level: "minimal" }, { image: 1120, thinking: 2000, input: 4000 }, 0.064232],
-    [{ thinking_level: "high" }, { image: 1120, thinking: 24000, input: 4000 }, 0.258338],
-    [{ thinking_level: null }, { image: 1120, thinking: 8000, input: 4000 }, 0.11717],
-    [{ resolution: "4K", thinking_level: "high" }, { image: 3780, thinking: 24000, input: 4000 }, 0.35222],
-    [{ resolution: "8K", thinking_level: "high" }, { image: 11340, thinking: 24000, input: 4000 }, 0.619042],
+    [{}, { image: 1120, thinking: LIMIT - 1120, input: 4000 }, 0.614928],
+    [{ resolution: "2K" }, { image: 1680, thinking: LIMIT - 1680, input: 4000 }, 0.629752],
+    [{ resolution: "4K" }, { image: 3780, thinking: LIMIT - 3780, input: 4000 }, 0.685341],
+    [{ resolution: "8K" }, { image: 11340, thinking: LIMIT - 11340, input: 4000 }, 0.885462],
+    [{ thinking_level: "minimal" }, { image: 1120, thinking: LIMIT - 1120, input: 4000 }, 0.614928],
+    [{ thinking_level: "high" }, { image: 1120, thinking: LIMIT - 1120, input: 4000 }, 0.614928],
+    [{ thinking_level: null }, { image: 1120, thinking: LIMIT - 1120, input: 4000 }, 0.614928],
+    [{ resolution: "4K", thinking_level: "high" }, { image: 3780, thinking: LIMIT - 3780, input: 4000 }, 0.685341],
+    [{ resolution: "8K", thinking_level: "high" }, { image: 11340, thinking: LIMIT - 11340, input: 4000 }, 0.885462],
   ];
   for (const [settings, tokens, usd] of table) {
     assert.equal(quote(tokens), usd, JSON.stringify(settings));
@@ -33,7 +37,7 @@ test("the prompt and system prompt are held at one token per 2 characters, beyon
   const { unitsBefore } = await load();
   const prompt = "x".repeat(10_000);
   const units = unitsBefore(NB3, "units", { prompt, system_prompt: "y".repeat(2_000) });
-  assert.equal(units.units, quote({ image: 1120, thinking: 8000, input: 4000 + 6_000 }));
+  assert.equal(units.units, quote({ image: 1120, thinking: LIMIT - 1120, input: 4000 + 6_000 }));
 });
 
 test("num_images multiplies the quote; a count that is not a whole number above 0 is refused", async () => {
