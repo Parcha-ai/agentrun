@@ -3,9 +3,11 @@
 // save's pin: monid-save.test.mjs; a pinned endpoint through the loop: runner-monid-endpoint.test.mjs). No network, no
 // real key.
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { FAUX_ENV } from "../dist/model.js";
 import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -320,6 +322,58 @@ test("a ticking clock preserves the retry delay and full-window wait", async (t)
   assert.equal(await full.slot(end, sleep), true);
   assert.equal(await full.slot(end, sleep), true);
   assert.deepEqual(waits, [999], "one millisecond of the window has elapsed");
+});
+
+function pacedInspects(windowMs) {
+  const sent = [];
+  const client = monidClient({ key: KEY, pace: monidPace({ windowMs, limit: 1 }), fetch: async () => {
+    sent.push(Date.now());
+    return Response.json({});
+  } });
+  return { sent, inspect: (signal) => client.inspect({ provider: "faux", endpoint: "/person/enrich" }, signal) };
+}
+
+for (const [name, shortfall] of [["a second wake in the same millisecond", 1], ["a wall clock five milliseconds behind", 5]]) {
+  test(`the default Monid sleep waits through ${name}`, async (t) => {
+    const start = 1_000_000;
+    const windowMs = 1_000;
+    const due = start + windowMs;
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    const { sent, inspect } = pacedInspects(windowMs);
+    await inspect();
+    const pending = inspect();
+    assert.deepEqual(sent, [start]);
+
+    // Fire the timer, then move Date back before the sleep's continuation reads it.
+    t.mock.timers.tick(windowMs);
+    t.mock.timers.setTime(due - shortfall);
+    await nextTurn();
+    if (shortfall === 1) {
+      t.mock.timers.tick(1);
+      t.mock.timers.setTime(due - 1);
+      await nextTurn();
+    }
+    t.mock.timers.tick(shortfall);
+    await pending;
+    assert.deepEqual(sent, [start, due], "the second read waits until the full window elapses");
+  });
+}
+
+test("the default Monid sleep removes its abort listener on a normal wake or abort", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  for (const abort of [true, false]) {
+    const { sent, inspect } = pacedInspects(1_000);
+    const controller = new AbortController();
+    const { signal } = controller;
+    await inspect();
+    const pending = inspect(signal);
+    assert.equal(getEventListeners(signal, "abort").length, 1);
+    if (abort) controller.abort();
+    else t.mock.timers.tick(1_000);
+    await pending;
+    assert.equal(sent.length, abort ? 1 : 2);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  }
 });
 
 test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async (t) => {
