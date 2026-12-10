@@ -43,6 +43,7 @@ const hooks = registerHooks({
 });
 const { codexAdapter } = await import('@parcha/agentrun-harness-codex').finally(() => hooks.deregister());
 const { HOST_SILENCE_MS, observeCodeMode } = await import(spyUrl);
+const { NESTED_SLOTS } = await import(harnessUrl);
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -279,9 +280,11 @@ function binDir(name, host) {
  *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
  *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
  *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
-async function turn({ model, script, run, waitOn, waitUntilRan, execId = 'call_exec_1', steer, answer }) {
+async function turn({ model, script, run, waitOn, backlog, execId = 'call_exec_1', steer, answer }) {
   const ran = [];
-  const waitReady = Promise.withResolvers();
+  const backlogReady = Promise.withResolvers();
+  let heldLookups = 0;
+  let ranWhenWaitSent;
   const told = [];
   const running = { now: 0, peak: 0 };
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
@@ -291,8 +294,11 @@ async function turn({ model, script, run, waitOn, waitUntilRan, execId = 'call_e
       if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
       if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
       if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
+      if (backlog && ran.length >= backlog.after) {
+        if (++heldLookups === NESTED_SLOTS) backlogReady.resolve();
+        await backlog.release;
+      }
       ran.push(args.q);
-      if (ran.length === waitUntilRan) waitReady.resolve();
       return { text: `found ${args.q}` };
     } finally {
       running.now -= 1;
@@ -318,7 +324,10 @@ async function turn({ model, script, run, waitOn, waitUntilRan, execId = 'call_e
     if (n === 1) items = [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: execId }];
     else if (waitOn && cell && !waited) {
       waited = true;
-      if (waitUntilRan !== undefined) await waitReady.promise;
+      if (backlog) {
+        await backlogReady.promise;
+        ranWhenWaitSent = ran.length;
+      }
       items = [{ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, ...waitOn }), call_id: 'call_wait_1' }];
       // The model's words beside its wait: they come before the calls the script makes while the wait lasts.
       if (answer && waitOn.saying) items.unshift({ ...say(n), content: [{ type: 'output_text', text: answer }] });
@@ -348,7 +357,7 @@ async function turn({ model, script, run, waitOn, waitUntilRan, execId = 'call_e
     const end = await session.turnEnd();
     // The model's words as the session's transcript keeps them, after the script's calls had time to drain.
     const said = async () => assistantSaid(await inner.read());
-    return { ...end, ran, told, events, asked, said, records: () => inner.read(), peak: running.peak };
+    return { ...end, ran, ranWhenWaitSent, told, events, asked, said, records: () => inner.read(), peak: running.peak };
   } finally {
     await session.close();
   }
@@ -466,6 +475,9 @@ describe('live', { concurrency: true }, () => {
       const execId = 'call_exec_terminate_order';
       const order = [];
       const terminated = Symbol('Script terminated');
+      const release = Promise.withResolvers();
+      const finishedBeforeWait = 112;
+      t.after(() => release.resolve());
       const log = () => {};
       observeCodeMode.set(log, (code) => {
         const endedScript = code.endedScript;
@@ -480,14 +492,18 @@ describe('live', { concurrency: true }, () => {
       // Use the rollout end and the admission decision. An admitted call can wait on its journal write before entering the tool.
       t.mock.method(scripts.Scripts.prototype, 'note', function (raw) {
         const event = note.call(this, raw);
-        if (event?.kind === 'finished' && event.exec === execId && event.output.startsWith('Script terminated')) order.push(terminated);
+        if (event?.kind === 'finished' && event.exec === execId && event.output.startsWith('Script terminated')) {
+          order.push(terminated);
+          release.resolve();
+        }
         return event;
       });
       const answer = 'The script has stopped.';
-      // Hold the model's wait until more than half the calls ran, as they can under load.
-      const r = await turn({ model: 'gpt-6-sol', script, run: { ...real(), log }, execId, answer, waitOn: { terminate: true, yield_time_ms: 1_000 }, waitUntilRan: 112 });
-      await new Promise((resolve) => setTimeout(resolve, (CALLS / 8) * TICK_MS));
+      // Replay a delayed wait with more than half the calls finished, then keep every slot occupied until termination.
+      const r = await turn({ model: 'gpt-6-sol', script, run: { ...real(), log }, execId, answer, waitOn: { terminate: true, yield_time_ms: 1_000 }, backlog: { after: finishedBeforeWait, release: release.promise } });
+      await new Promise((resolve) => setTimeout(resolve, (CALLS / NESTED_SLOTS) * TICK_MS));
       completed(r);
+      assert.equal(r.ranWhenWaitSent, finishedBeforeWait, 'the fixture held the lookup slots before sending terminate');
       assert.ok(r.told.some((o) => o.startsWith('Script terminated')), `the wait ended the script: ${JSON.stringify(r.told)}`);
       const end = order.indexOf(terminated);
       assert.ok(end >= 0, 'the rollout recorded the script termination');
