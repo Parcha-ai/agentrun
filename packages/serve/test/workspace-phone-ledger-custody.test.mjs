@@ -192,6 +192,30 @@ for (const caseOf of ["expired", "gone", "closing", "adopted", "refused"]) {
   });
 }
 
+test("phone create retries an assigned ledger read that fails once after recording", async (t) => {
+  const { left, fake, provider } = await setup(t);
+  fake.sessions.clear();
+  let recorded = false;
+  let reads = 0;
+  const maker = await provider({
+    ...left,
+    async consume(was, into) {
+      const consumed = await left.consume(was, into);
+      if (consumed && into?.id === active.id) recorded = true;
+      return consumed;
+    },
+    async get(id) {
+      if (recorded && id === active.id && ++reads === 1) throw new Error("fixture ledger read unavailable");
+      return left.get(id);
+    },
+  });
+  const result = await maker.create(spec, { requestId });
+  const writes = fake.requests().filter(({ method }) => method === "POST" || method === "DELETE");
+  assert.deepEqual(writes.map(({ method }) => method), ["POST"]);
+  assert.deepEqual(await left.get(active.id), active);
+  assert.deepEqual(result, { ok: true, value: { id: active.id, name: active.name } });
+});
+
 test("ordinary phone create and release keep the compute ledger and interval totals", async (t) => {
   const { store, clock, fake, reader } = await setup(t);
   fake.sessions.clear();
