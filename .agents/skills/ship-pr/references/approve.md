@@ -72,4 +72,4 @@ Never merge directly, bypass the queue or use `--admin`. An unsupported queue ac
   queue where permitted, and dismiss only the delegated owner's own affected review, as that owner,
   with the reason. If you cannot, tell the maintainer the exact state at once. Then gate again.
 - **Landing:** follow SKILL.md step 7 for each PR. Report approved, queued and merged separately, and
-  do not call the work done until every PR in scope is merged and its main push run is checked.
+  do not call the work done until every PR in scope is merged and its main check (`main-check.yml`) is checked.
