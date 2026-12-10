@@ -976,6 +976,12 @@ export class McpServersOverStore {
     return sourceOf(row, await this.store.settings.get(mcpSourceKey(row.name)));
   }
 
+  /** Whether this server names a model gateway (AGENT_MODEL_BASE_URL, runGatewayBase): only then does it take a gateway
+   *  server's save (an API-only server serves the generic save for one: api-only.ts apiOnlyMcpSave). */
+  get namesGateway(): boolean {
+    return runGatewayBase(this.env) !== undefined;
+  }
+
   /** The prefix a saved gateway server's gateway adds to each tool name it lists (its record's tool_prefix); none for
    *  any other server. */
   private async toolPrefix(row: RecordedRow & { name: string }): Promise<string | undefined> {
