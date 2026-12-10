@@ -22,7 +22,7 @@ const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/codex-web-search-or
 
 /** One turn of `line` (the stand-in's script): the live events and the host's rows, in the one order they came, the
  *  text events joined between two others. */
-async function turn(line, { slowRow = 0 } = {}) {
+async function turn(line, { slowRow = 0, whileSlow } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-search-order-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify([line]));
@@ -41,7 +41,7 @@ async function turn(line, { slowRow = 0 } = {}) {
   let rows = 0;
   const ownCalls = {
     opened: async (_id, name) => {
-      if (rows++ === 0 && slowRow) await new Promise((resolve) => setTimeout(resolve, slowRow));
+      if (rows++ === 0 && slowRow) await Promise.all([new Promise((resolve) => setTimeout(resolve, slowRow)), whileSlow?.(store, spec.key)]);
       seen.push(`row opened ${name}`);
     },
     nestedIn: () => {},
@@ -86,4 +86,20 @@ test("a second search never passes the words held behind the first, while the fi
     ['text Let me search.', 'tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended', 'text Searched for capital of france.', 'tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended'],
     JSON.stringify(seen)
   );
+});
+
+test("a second search is kept in the log at once, while the first's row is still being written: a drive stopped then still writes it", async () => {
+  const keptSearches = async (store, key) =>
+    (await store.read(key)).flatMap((r) => (r.kind === 'kernel.start' ? (r.data?.input?.streams?.['codex.web_search']?.entries ?? []) : [])).length;
+  let keptWhileSlow = 0;
+  // The first row waits until both searches are kept, for up to 2 s: a second search queued behind it is not.
+  const whileSlow = async (store, key) => {
+    for (let i = 0; i < 40 && keptWhileSlow < 2; i++) {
+      keptWhileSlow = await keptSearches(store, key);
+      if (keptWhileSlow < 2) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const { end } = await turn('search capital of france --before Let me search. --and population of paris --silent', { slowRow: 1, whileSlow });
+  assert.equal(end.status, 'completed');
+  assert.equal(keptWhileSlow, 2, 'both searches kept while the first row was being written');
 });

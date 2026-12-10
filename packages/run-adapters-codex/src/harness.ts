@@ -1175,10 +1175,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
           if (typeof p.item.id === 'string' && p.item.id) {
-            // The search waits for what is already held behind an earlier search (its call, then the words after it), so
-            // its own call never passes them; the words from here wait for it in turn. A turn ends only once it is in.
+            // The search is kept at once (WEB_SEARCH_STREAM, flushed), so a drive that stops while it waits still writes
+            // its call and row when the session opens again. Its call and row wait for what is already held behind an
+            // earlier search (that search's call, then the words after it), so they never pass them; the words from here
+            // wait for it in turn. A turn ends only once it is in.
             const search = { id: p.item.id, input: webSearchInput(p.item) };
-            const done = liveAfter ? liveAfter.then(() => record(search)) : record(search);
+            journal.append(WEB_SEARCH_STREAM, search);
+            const kept = journal.flush();
+            const write = () => kept.then(() => record(search, true), (err) => log('codex: a web search could not be kept', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+            const done = liveAfter ? liveAfter.then(write) : write();
             ending.add(done);
             liveAfter = done;
             void done.finally(() => {
