@@ -594,9 +594,6 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
   // A handle of the test's own on the server's store (as a runner's), for what a test reads of its rows: server.store. The
   // store the server opened: SQLite in its data, or the Postgres AGENTRUN_STORE_URL names (openStore).
   const store = await openStore({ dataDir: data, role: "runner" });
-  // A server on another's data (a restart's): its owner's hook closes it before the directory goes.
-  if (dir) sharing.set(data, new Set());
-  else sharing.get(data)?.add(server);
   // Under a fake docker (fixtures/fake-docker.mjs), a box command that asked for sudo fails the test: the stand-in refused
   // it, and noted it here.
   const dockerState = process.env.FAKE_DOCKER_STATE;
@@ -609,14 +606,16 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
     await store.close().catch(() => {});
     await server.close();
   })());
+  // A fixture on another's data shares its lifetime with the owner, which stops it before removing the directory.
+  if (dir) sharing.set(data, new Set());
+  else sharing.get(data)?.add(stop);
   t.after(async () => {
     // The runner releases its claims and closes its store handle before the server's directory goes.
     await stop();
-    // The servers a test started on this one's data close before it goes: node:test runs after-hooks in the order they
-    // were added, so this one runs before theirs, and a directory removed under a server still writing there fails with
-    // ENOTEMPTY (and a hook that throws skips the rest, their closes among them, so the file hangs).
+    // The owner's after-hook runs before the sharing fixtures' hooks. Stop their runners and stores here, while the
+    // directory is still available, so they cannot write into it during removal.
     if (dir) {
-      for (const other of sharing.get(data) ?? []) await other.close();
+      for (const stopShared of sharing.get(data) ?? []) await stopShared();
       sharing.delete(data);
     }
     const sudo = dockerState ? (await import("./fixtures/sudo-stand-in.mjs")).sudoStandIn(dockerState).calls() : [];
