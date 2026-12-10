@@ -7,12 +7,12 @@
 import { appendFileSync } from "node:fs";
 import type { LoopFactory } from "../loop-contract.js";
 import { startRunner } from "../runner.js";
-import { CONFORMANCE_PROCESS_TIMING, openCaseStore, suiteTools } from "./harness.js";
+import { CONFORMANCE_PROCESS_TIMING, openCaseStore, retryBusy, suiteTools } from "./harness.js";
 import type { ConformanceSubject, KernelHooks, ToolName } from "./subject.js";
 
 // `clockFile`: the case's store clock skew (harness.ts runOut), so this process's store reads the same now as the case's:
 // its claim runs out when the case moves the clock past its until, never by waiting for a real lease.
-const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string; renewEveryMs?: number; pollMs?: number; renewAfterFencedMs?: number; busyReviveOnce?: boolean };
+const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string; renewEveryMs?: number; pollMs?: number; renewAfterFencedMs?: number; renewAfterFencedWaitMs?: number; busyReviveOnce?: boolean };
 /** The store's URL, read whole from stdin (the harness writes it there and closes it): never on argv or in the environment. */
 const input: Buffer[] = [];
 for await (const chunk of process.stdin) input.push(chunk as Buffer);
@@ -69,9 +69,13 @@ const observedLoop: LoopFactory = (deps) =>
             } catch (error) {
               said({ type: "commit-refused", epoch: claim.epoch, name: (error as Error)?.name });
               if ((error as Error)?.name === "Fenced" && config.renewAfterFencedMs) {
-                const renewed = busyReviveOnce
-                  ? (busyReviveOnce = false, { kind: "busy" as const, runId: claim.runId, epoch: claim.epoch })
-                  : (await store.renewMany([claim], { leaseMs: config.renewAfterFencedMs, revive: true }))[0];
+                const renewed = await retryBusy(async () => {
+                  if (busyReviveOnce) {
+                    busyReviveOnce = false;
+                    return { kind: "busy" as const, runId: claim.runId, epoch: claim.epoch };
+                  }
+                  return (await store.renewMany([claim], { leaseMs: config.renewAfterFencedMs, revive: true }))[0];
+                }, Date.now() + (config.renewAfterFencedWaitMs ?? 0));
                 said({ type: "later-renew", epoch: claim.epoch, kind: renewed?.kind });
                 if (renewed?.kind !== "renewed") throw new Error(`the fixture's later renewal was ${renewed?.kind ?? "missing"}`);
               }
