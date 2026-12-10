@@ -60,7 +60,7 @@ function refusedEntriesOf(rows: readonly EntryLike[]): Set<number> {
     if (entry.kind === REQUEST_STARTED) {
       if (data[CAP_REFUSED_FIELD] === true) {
         explicit += 1;
-      }
+      } else if (typeof data.request !== "string") explicit = 0;
     } else if (message?.stopReason === "error") {
       if (explicit > 0) {
         explicit -= 1;
