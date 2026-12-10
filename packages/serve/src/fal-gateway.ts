@@ -143,6 +143,9 @@ export type FalJobDeps = {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   deadlineMs?: number;
   now?: () => number;
+  /** On the gateway: whether fal's catalog has a model the agent does not list, as one this server can price (falFind).
+   *  None: only the agent's models make jobs. */
+  find?: (model: string, signal?: AbortSignal) => Promise<{ found: true } | { why: string }>;
 };
 
 /** The model gateway's base at AGENT_MODEL_BASE_URL by the one rule a run's model key goes by (provider.ts gatewayBase:
@@ -485,7 +488,18 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
   const list = listed(deps.models);
   if (!list.includes(model)) {
-    return { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
+    // On the gateway, a model the agent does not list makes a job too where fal's catalog has it as one this server can
+    // price (find): it is priced as any model is there, at the operator's price where its list names one, else at fal's
+    // price for its input (liveQuote), and a job whose price can't be worked out is refused unsent. Direct, where the
+    // server pays fal on its own key, only the agent's models make jobs.
+    // A job made before is collected by its request_id with no lookup: the gateway answers only for this key's own jobs,
+    // and a catalog that fails then must not keep a paid result from its run.
+    const collecting = given.request_id !== undefined && deps.route !== "direct" && deps.find !== undefined;
+    const found = collecting ? ({ found: true } as const) : deps.route !== "direct" && deps.find ? await deps.find(model, deps.signal) : undefined;
+    if (found === undefined) {
+      return { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
+    }
+    if ("why" in found) return { ok: false, model, refused: `refused: ${model} is not one of this agent's fal models, and ${found.why}. Search fal's catalog ({ search }) for a model this server can price. Nothing was sent.` };
   }
   if (deps.base === undefined) return { ok: false, model, refused: "refused: this server names no model gateway (AGENT_MODEL_BASE_URL) a run's key may go to, which fal runs through. Nothing was sent." };
   const key = deps.key?.();
@@ -712,12 +726,12 @@ export function falDescription(models: FalJobDeps["models"], route: FalRoute = "
     const usd = operatorPrice(prices, id);
     return typeof usd === "number" ? `${id} (${money(usd)})` : usd ? `${id} (no price on this server: refused)` : `${id} (fal's price for its input)`;
   };
-  const names = list.length ? list.map(priceOf).join(", ") : "none: this agent lists no fal models, so every call is refused";
+  const names = list.length ? list.map(priceOf).join(", ") : route === "direct" ? "none: this agent lists no fal models, so every call is refused" : "none listed: search fal's catalog for a model to use";
   const how = route === "direct"
     ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent"
     : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request, at fal's price for its input unless the model's price of one job is named below, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent";
   const heading = route === "direct" ? "Models (each job is priced at fal's price for its own input)" : "Models, with the price of one job where this server's operator names one";
-  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. To find a model (a newer one, or one the user names), call { search: "<words>" }, with category (such as text-to-image) and cursor (an answer's next_cursor) where you need them: it lists fal's models this server can price, with no job and no charge. Search before telling the user a model is not available; a model found makes a job only once this agent's fal models name it. ${heading}: ${names}.`;
+  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. To find a model (a newer one, or one the user names), call { search: "<words>" }, with category (such as text-to-image) and cursor (an answer's next_cursor) where you need them: it lists fal's models this server can price, with no job and no charge. Search before telling the user a model is not available; ${route === "direct" ? "a model found makes a job only once this agent's fal models name it" : "any model a search finds makes a job, priced as the ones below are"}. ${heading}: ${names}.`;
 }
 
 /** The fal tool on `deps` (falJob), each call's signal its own. */
@@ -729,7 +743,7 @@ export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<F
       type: "object",
       additionalProperties: false,
       properties: {
-        model: { type: "string", description: "The fal model id, one of the models this tool lists, e.g. fal-ai/flux/schnell. Required to make or collect a job." },
+        model: { type: "string", description: "The fal model id: one this tool lists, or on the model gateway one a search found, e.g. fal-ai/flux/schnell. Required to make or collect a job." },
         input: { type: "object", description: "The model's input as fal documents it, e.g. {\"prompt\": \"...\"}. Required to make a job." },
         request_id: { type: "string", description: "To collect a job this run made before (an answer's request_id): no new job, no new charge. Leave out to make one." },
         search: { type: "string", description: "Words to search fal's catalog for (a model's name or id), in place of model: lists the models this server can price, with no job and no charge. Empty lists them all." },
@@ -797,5 +811,22 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown
     const { falModelOptions } = await import("./fal-catalog.js");
     return falModelOptions(params, host.env, signal ? { signal } : {});
   };
-  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search);
+  const find = route === "gateway" ? falFind : undefined;
+  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search);
+}
+
+/** Whether fal's catalog has `model` as one this server can price (fal-catalog.ts falCatalogModel and offerOf, read with
+ *  no key and kept as a catalog page is), or why not, in words that complete "<model> is not one of this agent's fal
+ *  models, and ...". */
+export async function falFind(model: string, signal?: AbortSignal): Promise<{ found: true } | { why: string }> {
+  const { falCatalogModel, offerOf } = await import("./fal-catalog.js");
+  let entry: Awaited<ReturnType<typeof falCatalogModel>>;
+  try {
+    entry = await falCatalogModel(model, signal ? { signal } : {});
+  } catch (error) {
+    return { why: `fal's catalog could not be read to look it up (${clip(String((error as Error)?.message ?? error), 200)})` };
+  }
+  if (!entry) return { why: "fal's catalog has no such model" };
+  if (!offerOf(entry)) return { why: "fal's catalog has it, but this server can't price its jobs (a video model whose length no input is known to set, or one whose rate is not decided)" };
+  return { found: true };
 }

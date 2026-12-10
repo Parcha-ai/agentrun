@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-dsl
+kind: feature
+---
+`WorkflowDeps.effectOf(node)` is a new optional hook that lets a host say which `via: "tool"` calls only read, meaning that run again with the same input, the call changes nothing outside the run. When a stop or the call's own deadline cuts a read before it settles, the engine abandons it instead of raising `EffectOutcomeUnknownError`. As a result, a sibling's failure no longer adds "(N sibling effects are uncertain; reconcile each effect before retrying)" for a cut read. A read's deadline becomes a `timeout` that `retry.on` can take, and a collecting map collects that item. `runEffect` receives `readOnly: true` for a read. The `effect.failed` event's detail carries `effect: "read"` and `outcome: "abandoned"`, and a late settlement's `effect.late_settled` event carries `abandoned: true`. Only the host can declare a read: a workflow document has no field for it, and `shell` and `executor` calls are always writes. A host that doesn't set `effectOf` sees no change. Recovery (resume after a process dies mid-read) is unchanged in this release.

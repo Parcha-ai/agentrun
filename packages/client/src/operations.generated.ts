@@ -1146,6 +1146,22 @@ export type RunResult = {
     output_tokens: number | null;
     message: string;
   };
+  artifact?: {
+    main: {
+      kind: "report" | "html" | "video" | "audio" | "image" | "pdf" | "slides" | "file";
+      path?: string;
+      content_type?: string;
+      size_bytes?: number;
+      field: string;
+      title?: string;
+    } | null;
+    embeds: Array<string>;
+    problem: {
+      code: "unset" | "outside_workspace" | "input_file" | "missing";
+      field: string;
+      path: string | null;
+    } | null;
+  };
 };
 
 export type CancelResult = {
@@ -6182,6 +6198,26 @@ export type GetRevisionSkillsResponse = {
   skills: Record<string, string>;
 };
 
+/** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+export interface ListRolloutsParams {
+  after?: string;
+  limit?: number;
+  agent?: string;
+  since?: string;
+}
+export type ListRolloutsResponse = {
+  runs: Array<{
+    run_id: string;
+    agent_id: string;
+    harness: string;
+    state: string;
+    started_at: string;
+    ended_at: string | null;
+  }>;
+  cursor: string | null;
+  has_more: boolean;
+};
+
 /** Answer a tool call that waits for the owner's approval (POST /runs/{run_id}/approvals/{approval_id}). */
 export type AnswerApprovalBody = {
   decision: "allow" | "deny";
@@ -6625,6 +6661,23 @@ export type ResumeRunResponse = {
   run_id: string;
   paused: boolean;
   status: RunStatus;
+};
+
+/** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+export interface ListRunRolloutsParams {
+  after?: string;
+  limit?: number;
+}
+export type ListRunRolloutsResponse = {
+  run_id: string;
+  harness: string;
+  rollouts: Array<{
+    entry_id: number;
+    path: string;
+    text: string;
+  }>;
+  cursor: string;
+  has_more: boolean;
 };
 
 /** Start a run (POST /agents/{agent_id}/runs). */
@@ -9341,6 +9394,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRevisions: {"method":"GET","path":"/agents/{agent_id}/revisions","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setCurrent: {"method":"POST","path":"/agents/{agent_id}/current","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRevisionSkills: {"method":"GET","path":"/agents/{agent_id}/revisions/{revision}/skills","pathParams":["agent_id","revision"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRollouts: {"method":"GET","path":"/rollouts","pathParams":[],"multiSegment":[],"query":["after","limit","agent","since"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9366,6 +9420,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9785,6 +9840,10 @@ export function resources(call: Call) {
       /** Read all skill files saved with one agent revision (GET /agents/{agent_id}/revisions/{revision}/skills). */
       skills: (agentId: string, revision: string, options?: RequestOptions): Promise<GetRevisionSkillsResponse> => call("getRevisionSkills", [agentId, revision], undefined, undefined, options),
     },
+    rollouts: {
+      /** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+      list: (params?: ListRolloutsParams, options?: RequestOptions): Promise<ListRolloutsResponse> => call("listRollouts", [], undefined, params, options),
+    },
     runs: {
       /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
@@ -9828,6 +9887,8 @@ export function resources(call: Call) {
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
+      /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+      rollouts: (runId: string, params?: ListRunRolloutsParams, options?: RequestOptions): Promise<ListRunRolloutsResponse> => call("listRunRollouts", [runId], undefined, params, options),
       /** Start a run (POST /agents/{agent_id}/runs). */
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */

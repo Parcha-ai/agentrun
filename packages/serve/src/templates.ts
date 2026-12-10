@@ -229,7 +229,8 @@ export type Package = {
   needs?: string[];
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
-   *  job of each (fal-gateway.ts) as fal's `models`, the only models its fal tool makes jobs on. */
+   *  job of each (fal-gateway.ts) as fal's `models`, the models its fal tool lists (on the gateway it also runs any other
+   *  model fal's catalog has that the server can price; on a server's own fal key, only these). */
   toolPolicy?: { bash?: BashPolicy; fal?: { models: string[] } };
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
@@ -1600,7 +1601,8 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   // A tool's policy (bash's read-only), written as its setting, whatever its permission: never one an apply grants. With
   // a picked computer, only where the agent's tools hold bash: none for a bash the computer dropped, or never gave.
   if (p.toolPolicy?.bash && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
-  // fal's models, where the agent's tools hold fal: the only models its fal tool makes jobs on.
+  // fal's models, where the agent's tools hold fal: the models its fal tool lists (on the gateway, beside any other model
+  // fal's catalog has that the server can price; on a server's own fal key, the only ones).
   if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models] };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {

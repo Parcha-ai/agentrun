@@ -10,7 +10,7 @@ const LOOK_MS = 100;
 /** How often V8 samples the thread (µs): a hold of a second is 200 samples. */
 const SAMPLE_US = 5_000;
 
-const { beat, afterMs, forMs, everyMs } = workerData as StallProfileWatch;
+const { beat, afterMs, forMs, everyMs, event, fields } = workerData as StallProfileWatch;
 
 /** The server's thread profiled for `forMs`. V8 answers each of these on that thread, between two steps of its JavaScript. */
 async function profiled() {
@@ -41,7 +41,7 @@ for (;;) {
   looked = now;
   if (now - turned < afterMs) continue;
   // The line is made here, so the thread that was held is handed a few words and not the profile.
-  const line = stallProfileLine(await profiled(), now - turned);
+  const line = stallProfileLine(await profiled(), now - turned, event, fields);
   if (line) parentPort!.postMessage(line);
   await sleep(Math.max(0, everyMs - (performance.now() - now)));
   (count = Atomics.load(beat, 0)), (turned = looked = performance.now());

@@ -580,10 +580,12 @@ test("gateway: a model the operator prices no job of (none set, or a list withou
   }
 });
 
-test("gateway: a model the agent does not list is refused unsent, whatever the operator prices", async () => {
+test("gateway: a model the agent does not list that fal's catalog does not have is refused unsent, whatever the operator prices", async () => {
+  // The bound tool looks the model up in fal's catalog (falFind); this fetch answers that lookup 404, so fal has none.
   const { answer, gw, book } = await boundJob(["fal-ai/flux/dev"], { [MODEL]: 0.003, "fal-ai/flux/dev": 0.025 });
-  assert.match(answer.refused, /^refused: fal-ai\/flux\/schnell is not one of this agent's fal models: fal-ai\/flux\/dev\. Nothing was sent\.$/);
-  assert.equal(gw.calls.length + book.admits.length, 0);
+  assert.match(answer.refused, /^refused: fal-ai\/flux\/schnell is not one of this agent's fal models, and fal's catalog has no such model\. Search fal's catalog \(\{ search \}\) for a model this server can price\. Nothing was sent\.$/);
+  assert.ok(gw.calls.every((call) => call.method === "GET" && call.url.startsWith("https://api.fal.ai/v1/models?")), "only the catalog lookup");
+  assert.equal(book.admits.length, 0);
 });
 
 test("gateway: a job made before is collected by its request_id with no operator price for its model: collecting submits and charges nothing", async () => {
