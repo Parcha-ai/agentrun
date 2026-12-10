@@ -3037,7 +3037,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     told: (error) => told(error),
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
-    // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
+    // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
+    // start, at the place it would run.
     shareShort: async (revision, capUsd, limits, input, rateOf, pane) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
