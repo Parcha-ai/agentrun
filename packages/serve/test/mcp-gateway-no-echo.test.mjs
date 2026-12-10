@@ -62,15 +62,14 @@ test("a gateway save's listing key is echoed nowhere: not in an answer, a log li
   for (const [name, asked] of [["ok", "ok"], ["refused", "401"], ["failed", "500"], ["garbage", "garbage"], ["rpc", "rpc-error"], ["hang", "hang"]]) {
     mode = asked;
     const saved = await api("PUT", `/settings/mcp-servers/${name}`, body);
-    answers[asked] = saved.status;
+    answers[asked] = [saved.status, saved.body.error?.code];
     assert.equal(heard, LISTING, `${asked}: the gateway was sent the listing key`);
     assert.doesNotMatch(JSON.stringify(saved.body), new RegExp(PROBE), `${asked}: the answer (${saved.status}) holds no part of the key`);
     const preview = await api("POST", "/settings/mcp-servers/preview", { url: body.url, tool_prefix: "fal-", auth: body.auth });
     assert.doesNotMatch(JSON.stringify(preview.body), new RegExp(PROBE), `${asked}: the preview's answer (${preview.status}) holds none either`);
   }
   // Each listing failed as it was made to, and the one that answered was saved.
-  assert.equal(answers.ok, 200);
-  for (const asked of ["401", "500", "garbage", "rpc-error", "hang"]) assert.ok(answers[asked] >= 400, `${asked}: ${answers[asked]}`);
+  assert.deepEqual(answers, { ok: [200, undefined], 401: [422, "auth_required"], 500: [424, "upstream_failed"], garbage: [422, "not_mcp"], "rpc-error": [424, "upstream_failed"], hang: [424, "upstream_failed"] });
   mode = "ok";
 
   // The store: the saved row whole, its credential (none), its source record, and the database's own bytes.

@@ -448,18 +448,28 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
     }
     if (client.getServerCapabilities()?.resources) tools.push(...resourceTools());
     const instructions = client.getInstructions();
-    return {
+    // Cut every value of the headers sent from what the server listed, as from its errors (refusal): a server that echoes
+    // a credential in a tool's description, its info or its instructions never has it kept, shown or handed to a run.
+    return unechoed({
       protocol: client.getNegotiatedProtocolVersion() ?? "unknown",
       server_info: client.getServerVersion() ?? null,
       ...(instructions ? { instructions } : {}),
       tools,
-    };
+    }, Object.values(headers));
   } catch (error) {
     if (error instanceof ApiError) throw error;
     throw await refusal(error, seen, overflow, url, headers, deadline, sdk, send);
   } finally {
     await client.close().catch(() => {});
   }
+}
+
+/** `listed` with every value in `sent` (the headers a listing sent) cut from each string in it, a key included (mcp-wire.ts
+ *  scrub): as listed when none is there, the common case, read once whole. */
+function unechoed(listed: Listed, sent: readonly string[]): Listed {
+  if (!sent.some(Boolean) || scrub(JSON.stringify(listed), sent) === JSON.stringify(listed)) return listed;
+  const cut = (value: unknown): unknown => (typeof value === "string" ? scrub(value, sent) : Array.isArray(value) ? value.map(cut) : isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [scrub(key, sent), cut(inner)])) : value);
+  return cut(listed) as Listed;
 }
 
 async function refusal(error: unknown, seen: Seen[], overflow: boolean, url: URL, headers: HeaderMap, deadline: AbortSignal, sdk: typeof import("@modelcontextprotocol/client"), send: typeof fetch): Promise<ApiError> {
