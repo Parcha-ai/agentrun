@@ -48,9 +48,9 @@ function ledger() {
   return { admits, paid: { admit: async (request) => (admits.push(request), {}), settle: async () => {} } };
 }
 const work = () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-size-")));
-function run(base, gw, rules, input) {
+function run(base, gw, rules, input, extra = {}) {
   const book = ledger();
-  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models: [MODEL], lengths: rules };
+  const deps = { base, key: () => KEY, wait: async () => {}, fetch: gw.fetch, work: work(), models: [MODEL], lengths: rules, ...extra };
   return { book, answer: bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input }, deps)) };
 }
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
@@ -90,6 +90,28 @@ test("no default stated: refused as before, nothing sent", async () => {
   assert.match(answer.refused, /names no image_size/);
   assert.equal(gw.submits().length, 0);
   assert.equal(book.admits.length, 0);
+});
+
+test("with estimates on, a job its default size prices is priced at that size, never estimated", async () => {
+  const base = baseOf();
+  const gw = gateway(base, "megapixels");
+  const { book, answer: pending } = run(base, gw, lengths({ size: "landscape_4_3" }).rules, { prompt: "a cat", num_images: 3 }, { estimate: true });
+  const answer = await pending;
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(gw.submits()[0].body, { prompt: "a cat", num_images: 3, image_size: "landscape_4_3" });
+  assert.ok(near(book.admits[0].holdUsd, 0.027), `three images at the default size: ${book.admits[0].holdUsd}`);
+  assert.doesNotMatch(book.admits[0].basis, /estimated/);
+});
+
+test("with estimates on, a job no default size prices is held at an estimate and sent as given", async () => {
+  const base = baseOf();
+  const gw = gateway(base, "megapixels");
+  const { book, answer: pending } = run(base, gw, lengths({ why: "states no default for its input's image_size" }).rules, { prompt: "a cat" }, { estimate: true });
+  const answer = await pending;
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(gw.submits()[0].body, { prompt: "a cat" });
+  assert.ok(near(book.admits[0].holdUsd, 0.009), `one megapixel at $0.009: ${book.admits[0].holdUsd}`);
+  assert.match(book.admits[0].basis, /^estimated: /);
 });
 
 test("a job that names its size, or one priced without one, never reads a default", async () => {

@@ -78,3 +78,10 @@ test("the run's meter holds an estimated job at its estimate and books it there,
   const done = { structuredContent: { request_id: "r-1", status: "completed", result: { video: { url: "https://v3.fal.media/files/x.mp4", duration: 15 } } } };
   assert.ok(near(quote.chargeOf(done), 1.4), `booked at its hold: ${quote.chargeOf(done)}`);
 });
+
+test("the fal tool tells the agent a job its input can't price is estimated where estimates are on, refused where they are off", async () => {
+  const { falDescription } = await import("../dist/fal-gateway.js");
+  assert.match(falDescription([], "gateway", undefined, false, true), /held and charged at an estimate, fal's price for ten seconds/);
+  assert.doesNotMatch(falDescription([], "gateway", undefined, false, true), /refused unsent/);
+  assert.match(falDescription([], "gateway"), /a job whose price can't be read from its input is refused unsent/);
+});
