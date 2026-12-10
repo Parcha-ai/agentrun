@@ -197,11 +197,11 @@ test("a job that returns fewer images than it asked for is booked at the images 
 test("flux/schnell is booked per megapixel, each image rounded up to a whole one", async (t) => {
   const run = await setup(t, { run: (args) => reply(args, { result: { images: Array.from({ length: args.input.num_images ?? 1 }, () => ({ url: "https://v3.fal.media/i.jpg", ...(args.input.image_size === "square_hd" ? { width: 1024, height: 1024 } : { width: 1024, height: 768 }), content_type: "image/jpeg" })) } }) });
   await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a lighthouse", image_size: "landscape_4_3", num_images: 1 } });
-  near(run.spent(), 0.003, "1024x768: 1 megapixel at $0.003");
+  near(run.spent(), 0.003, "1024x768: 0.75 of fal's megapixel (1024x1024 pixels), rounded up to 1 at $0.003");
   assert.equal(run.admits[0].basis, "fal's price for fal-ai/flux/schnell: $0.003 per megapixel × 1 (image_size landscape_4_3, 1 image), from get_pricing at 2026-11-20T12:00:00.000Z");
   await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a lighthouse", image_size: "square_hd", num_images: 2 } });
-  near(run.admits[1].holdUsd, 0.012, "1024x1024 is 2 megapixels each, 2 images");
-  near(run.spent(), 0.003 + 0.012, "both jobs");
+  near(run.admits[1].holdUsd, 0.006, "1024x1024 is fal's megapixel, 1 each, 2 images");
+  near(run.spent(), 0.003 + 0.006, "both jobs");
 });
 
 test("a voiceover is booked per 1000 characters of its text", async (t) => {
