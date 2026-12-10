@@ -55,16 +55,10 @@ test("a served run whose branch fails while a sibling llm call is in flight fail
   assert.equal(ended.status, "failed", JSON.stringify(ended));
   assert.ok(existsSync(started), "the slow read was in flight when its sibling failed");
   assert.match(JSON.stringify(ended), /the provider refused the request/, "the run says why it failed");
-  // Whether the cut call is also counted uncertain depends on when its adapter settles after the cut (one that settles at
-  // once is a settled failure), so it is not asserted here: servedEffectOf below and the DSL's own case (recovery-read-
-  // effects, "on a journal without retract a read is no read") pin that a served run declares no read yet.
-});
-
-test("servedEffectOf: a served run declares reads only on a run journal that can take one back", async () => {
-  const { servedEffectOf } = await import("../dist/runner/workflow-host.js");
-  for (const driver of [{}, { retracts: false }]) assert.equal(servedEffectOf(driver), undefined, `no effectOf: ${JSON.stringify(driver)}`);
-  const effectOf = servedEffectOf({ retracts: true });
-  assert.deepEqual(["llm", "web_fetch", "web_search", "pdf_pages", "bash", "mcp:fake/look"].map((tool) => effectOf({ tool })), ["read", "read", "read", "read", "write", "write"]);
+  // A guard, not a change: serve's run journal cannot take back a read yet, so withRecovery keeps no effectOf and a served
+  // run is as it was. Whether the cut call is also counted uncertain depends on when its adapter settles after the cut
+  // (one that settles at once is a settled failure), so it is not asserted here: the DSL's own case (recovery-read-effects,
+  // "on a journal without retract a read is no read") pins the gate with an adapter whose settle it controls.
 });
 
 /** A learned workflow's parallel: `held` (a call that answers only once it is cut), then an `llm` call that fails once

@@ -155,6 +155,8 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
       });
       page = new Uint8Array(await readFile(scaled));
     }
+    // A call cut (its deadline, a sibling's failure, the run's stop) writes nothing into work/.
+    signal?.throwIfAborted();
     await where.work.write(`pages/${stem}/${out}`, page);
     return { name, pageCount: 1, dpi: null, pages: [{ page: 1, image: `pages/${stem}/${out}` }], text: "" };
   }
@@ -176,10 +178,11 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   const pngs = (await readdir(out)).filter((f) => /^p-\d+\.png$/.test(f)).map((f) => ({ f, page: Number(/(\d+)\.png$/.exec(f)![1]) })).sort((a, b) => a.page - b.page);
   const pages: PdfPages["pages"] = [];
   for (const { f, page } of pngs) {
+    const drawn = await readFile(join(out, f));
     // A call cut (its deadline, a sibling's failure, the run's stop) writes no more pages: a read abandoned or retried
     // never goes on drawing into work/ beside its retry.
     signal?.throwIfAborted();
-    await where.work.write(`pages/${stem}/${used}/${page}.png`, await readFile(join(out, f)));
+    await where.work.write(`pages/${stem}/${used}/${page}.png`, drawn);
     pages.push({ page, image: `pages/${stem}/${used}/${page}.png` });
   }
   const { stdout } = await run("pdftotext", ["-l", String(last), "-enc", "UTF-8", file, "-"], { signal, maxBuffer: 16 << 20, env: helperEnv() }).catch((error: Error) => {
