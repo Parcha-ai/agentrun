@@ -120,6 +120,16 @@ test("a lane's tools are a new agent's here: its harness's available tools, no c
   assert.deepEqual(laneTools("pi", undefined, undefined), []);
 });
 
+test("a lane in a box leaves out a tool an older server still marks runner_only, which that server refuses in a box", () => {
+  const tools = [
+    { name: "read", available: true, harnesses: ["pi"] },
+    { name: "browser", available: true, runner_only: true, harnesses: ["pi"] },
+    { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] },
+  ];
+  assert.deepEqual(laneTools("pi", { tools, places: { default_place: { mode: "sandbox", box: "docker" } } }, undefined), ["read", "bash"]);
+  assert.deepEqual(laneTools("pi", { tools, places: { default_place: { mode: "runner" } } }, { kinds: [{ kind: "none" }] }), ["read", "browser"]);
+});
+
 test("a lane is HARNESS/MODEL split at the first slash; a new label is the minute and 12 random hex digits, as the console's", () => {
   assert.deepEqual(laneOf("pi/anthropic/claude-sonnet-4.5"), { harness: "pi", model: "anthropic/claude-sonnet-4.5" });
   assert.equal(laneOf("pi"), undefined);

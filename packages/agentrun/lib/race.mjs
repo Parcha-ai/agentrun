@@ -68,7 +68,7 @@ export function laneTools(harness, capabilities, computers) {
   const shell = none?.shell === "local" ? RUNNER_SHELL : new Set();
   return offers
     .filter((t) => t && typeof t.name === "string" && t.available !== false && !t.call_only && t.meta !== true && Array.isArray(t.harnesses) && t.harnesses.includes(harness))
-    .filter((t) => sandbox || !t.sandbox_only || shell.has(t.name))
+    .filter((t) => (sandbox ? !t.runner_only : !t.sandbox_only || shell.has(t.name)))
     .map((t) => t.name);
 }
 
