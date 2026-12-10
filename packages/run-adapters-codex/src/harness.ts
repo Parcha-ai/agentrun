@@ -4,7 +4,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
+import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -265,6 +265,9 @@ export const KEY_ENV = 'HARNESS_CODEX_GATEWAY_KEY';
 export const LAGGING_NOTE = "[harness] The previous tool call was not run: the session's log had not caught up with it yet. Nothing happened; make the same call again.";
 /** A dynamic tool's result when its call was declined for the same reason. */
 export const LAGGING_RESULT = "Not run: the session's log had not caught up with this call yet. Nothing happened; make the same call again.";
+/** What a script's nested call is answered with when its script ended before the call's turn to run came (code-mode.ts
+ *  endedScript): nothing reads it, as Codex has answered the script already. */
+export const SCRIPT_ENDED_TEXT = "Not run: the script that made this call had ended before the call's turn to run came. Nothing happened.";
 /** A command still running this close to the invocation's end is stopped, with a definite outcome (the kernel's 15 s margin, and time to record it). */
 const COMMAND_MARGIN_MS = 25_000;
 /** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
@@ -322,6 +325,9 @@ interface ActiveTurn {
   stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
+  /** Earlier words of the model's that no call took, each kept apart from the next (a script's call came between them):
+   *  written as the model's own messages before the next entry that takes words (holdSaid, takeSaid). */
+  held: string[];
   /** Agent messages still streaming (item id to text so far). */
   partial: Map<string, string>;
   error?: string;
@@ -916,13 +922,24 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             () => {}
           );
       };
-      const takeSaid = (t: ActiveTurn | undefined) => {
-        if (!t) return '';
+      const saidNow = (t: ActiveTurn) => {
         // The model sometimes repeats a message verbatim (its commentary, then the same as its answer): say it once.
         const text = [...t.said, ...t.partial.values()].filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
         t.said = [];
         t.partial.clear();
         return text;
+      };
+      /** The model's words for the entry about to be written: the words held apart first go in as its own messages. */
+      const takeSaid = (t: ActiveTurn | undefined) => {
+        if (!t) return '';
+        for (const text of t.held.splice(0)) journal.message({ type: 'message', role: 'assistant', text });
+        return saidNow(t);
+      };
+      /** The model's words so far, kept apart from what it says next: a script's call that does not take them came between. */
+      const holdSaid = (t: ActiveTurn | undefined) => {
+        if (!t) return;
+        const text = saidNow(t);
+        if (text) t.held.push(text);
       };
 
       // The provider cut the turn's answer at its output limit, read by the model proxy before Codex has the stop. Codex
@@ -1114,6 +1131,20 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         return undefined;
       };
 
+      /** A nested call of a script that ended before the call's turn in the tool slot came (code-mode.ts endedScript): its
+       *  outcome recorded as failed, saying it was not run, by a step that runs nothing of the tool's; the timeline shows
+       *  it ended so, never as a call cut short that may have taken effect. */
+      const notRun = async (callId: string, name: string, args: unknown): Promise<ToolResult> => {
+        try {
+          await ctx.effect(toolKey(callId), { name: `tool.${name}`, replay: 'safe', input: args as Record<string, unknown> }, async () => {
+            throw new Error(SCRIPT_ENDED_TEXT);
+          });
+        } catch (err) {
+          if (!(err instanceof EffectFailure)) throw err;
+        }
+        return { text: SCRIPT_ENDED_TEXT, isError: true };
+      };
+
       const onRequest = async (req: RpcServerRequest): Promise<unknown> => {
         const p = req.params ?? {};
         switch (req.method) {
@@ -1130,10 +1161,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
             }
             mirror();
-            const text = takeSaid(active);
+            // A script's later call goes in with none of the model's words (code-mode.ts callTakesWords).
+            const takes = code.callTakesWords(callId);
+            if (!takes) holdSaid(active);
+            const text = takes ? takeSaid(active) : '';
             journal.message({ type: 'message', role: 'assistant', text, toolCalls: [{ id: callId, name: String(p.tool) }] });
             // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
-            const run = invocation.fg.run(() => bridge.call(String(p.tool), p.arguments ?? {}, callId));
+            // A nested call of a script that ended while the call waited for the tool slot is not run (code-mode.ts endedScript).
+            const run = invocation.fg.run(() => (code.endedScript(callId) ? notRun(callId, String(p.tool), p.arguments ?? {}) : bridge.call(String(p.tool), p.arguments ?? {}, callId)));
             invocation.inflight.add(run);
             void run.then(
               () => invocation.inflight.delete(run),
@@ -1289,7 +1324,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         let done!: ActiveTurn['done'];
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
-        const t: ActiveTurn = { said: [], partial: new Map(), done, completed };
+        const t: ActiveTurn = { said: [], held: [], partial: new Map(), done, completed };
         active = t;
         const endsBefore = turnEnds;
         const started = await guard(
