@@ -66,7 +66,7 @@ test("a workflow journal kept under NUL keys opens after this build's server rew
   assert.equal(rows.length, 3, "one document of each kind");
   for (const row of rows) await db.run("UPDATE pi_documents SET key_value = ?, record = ? WHERE run_id = ? AND id = ?", asBefore(row.key_value), asBefore(row.record), "run-1", row.id);
   if (onPostgres) {
-    await db.exec("DELETE FROM schema_migrations WHERE version = 43");
+    await db.exec("DELETE FROM schema_migrations WHERE version >= 43");
     await db.exec("UPDATE store_meta SET schema_version = 42 WHERE singleton = 1");
   } else {
     await db.exec("UPDATE store_meta SET schema_version = 18 WHERE singleton = 1");
@@ -79,7 +79,7 @@ test("a workflow journal kept under NUL keys opens after this build's server rew
   const upgraded = await reopen(file, "server");
   t.after(() => upgraded.close().catch(() => {}));
   const after = await raw(file);
-  assert.equal((await after.get("SELECT schema_version FROM store_meta")).schema_version, onPostgres ? 43 : SCHEMA_VERSION);
+  assert.equal((await after.get("SELECT schema_version FROM store_meta")).schema_version, onPostgres ? 44 : SCHEMA_VERSION);
   const keys = (await after.all(`SELECT key_value FROM pi_documents WHERE run_id = ? AND kind IN (${kinds}) ORDER BY id`, "run-1", ...EFFECT_KEY_KINDS)).map((row) => JSON.parse(row.key_value));
   await after.close();
   assert.deepEqual(keys.sort(), [effectKey(KEY, "e1"), effectKey(KEY, ITEM), effectKey(KEY, STATE)].sort());

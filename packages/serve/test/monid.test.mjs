@@ -7,13 +7,13 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { FAUX_ENV } from "../dist/model.js";
-import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid } from "../dist/monid.js";
+import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
 import { scriptValue } from "../dist/runner/meta-tools.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
-import fakeMonid, { calls, KEY, LISTING } from "./fixtures/faux-monid.mjs";
-import { agent, client, follow, scratch, serve, toolLedger, withEnv } from "./support.mjs";
+import fakeMonid, { calls, GATEWAY_PAGE, KEY, LISTING } from "./fixtures/faux-monid.mjs";
+import { agent, client, follow, paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
@@ -432,6 +432,45 @@ test("a refusal is an error in words: the wallet (402), the workspace's budget (
   assert.match((await run("/person/enrich", "not-a-secret")).error, /refused the key \(401\)/);
 });
 
+test("a gateway's web page in place of an answer never reaches the model: monid's own 504 says the run may have gone ahead and is not sent again; a provider's 504 page says retry later, uncharged", async () => {
+  const from = calls.length;
+  const gateway = await monid().run({ provider: "faux", endpoint: "/gateway", input: { body: { name: "Ada" } } });
+  assert.equal(gateway.error, "monid answered 504: monid's gateway timed out (504): the run may have gone ahead at monid, and is not sent again");
+  assert.equal(gateway.status, 504);
+  assert.equal(chargeOf(gateway), null, "it may have run: its charge is unknown, never $0");
+  assert.deepEqual(sent(from), ["POST /v1/run"], "sent once, never again");
+  const provider = await monid().run({ provider: "picky", endpoint: "/search", input: { body: { shape: "gateway" } } });
+  assert.equal(provider.error, "the provider answered 504: the provider's gateway timed out (504); retry later (monid charges nothing for a provider's error)");
+  assert.equal(chargeOf(provider), 0);
+  for (const answer of [gateway, provider]) assert.doesNotMatch(JSON.stringify(answer), /<|html|center/i);
+  // A page in another status, and one that is not a page, said as words.
+  assert.equal(providerWords(GATEWAY_PAGE, KEY, 500), "the provider answered with a web page, not JSON (500)");
+  assert.equal(providerWords("upstream says 1 < 2", KEY, 400), "upstream says 1 < 2");
+});
+
+test("an async run monid's reads keep failing for (a gateway's 504 pages) is stopped early, not waited on to the deadline; a stop monid won't take (409) reads the run once more and answers as it ended, else says it may still bill", async () => {
+  const reads = (from) => calls.slice(from).filter((call) => /^\/v1\/runs\//.test(call.path)).map((call) => `${call.method} ${call.path.replace(/run\d+/, "<run>")}`);
+  // The reads fail for longer than unreadMs, well before the wait's end: stopped then, the stop refused, the run read.
+  const from = calls.length;
+  const ended = await monid({ pollMs: 1, unreadMs: 30, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck" });
+  assert.deepEqual([ended.status, ended.output, ended.cost], ["COMPLETED", { rows: 1 }, { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  assert.deepEqual(reads(from).slice(-2), ["POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"]);
+  assert.equal(chargeOf(ended), 0.002, "settled at what it cost");
+  const gone = await monid({ pollMs: 1, unreadMs: 30, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck-gone" });
+  assert.match(gone.error, /^the run could not be read for 0 s \(monid's last read: 504\); monid would not stop it \(409: it may not be stoppable\), and it may still run and bill what it uses$/);
+  assert.equal(chargeOf(gone), null, "unknown, never $0");
+  assert.doesNotMatch(JSON.stringify(gone), /<|html/i);
+});
+
+test("an async run whose reads hang unanswered is stopped once the first hanging read has been out unreadMs: a read is held to what is left of it, never a request's whole limit", { timeout: 10_000 }, async () => {
+  const from = calls.length;
+  // A request's own limit (requestMs) is 20 s: were a hanging read given all of it, this test would time out.
+  const ended = await monid({ pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000 }).run({ provider: "faux", endpoint: "/stuck-hang" });
+  assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  const reads = calls.slice(from).filter((call) => /^\/v1\/runs\//.test(call.path)).map((call) => `${call.method} ${call.path.replace(/run\d+/, "<run>")}`);
+  assert.deepEqual(reads, ["GET /v1/runs/<run>", "POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"], "one hanging read, then the stop and the read after it");
+});
+
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {
   const charged = async (endpoint, extra = {}, signal) => chargeOf(await monid(extra).run({ provider: "faux", endpoint, input: { body: { name: "Ada" } } }, signal));
   assert.deepEqual(await Promise.all(["/person/enrich", "/tweets", "/missing"].map((endpoint) => charged(endpoint))), [0.003, 0.012, 0], "reported: a micro-dollar charge in dollars, a provider's error at $0");
@@ -442,13 +481,67 @@ test("what a run charged: its cost; nothing when monid charged nothing; unknown,
   assert.equal(await charged("/person/enrich", { fetch: async () => { throw new Error("offline"); } }), null, "it may have gone ahead");
 });
 
-test("what one call is held at: a per-call price; a matrix's dearest variant; a tiered price's default and every tier; nothing for a price by usage", () => {
+test("what one call is held at: a per-call price and its flat fee; nothing for every other price, a per-unit matrix and a tiered one included, which are priced by usage", () => {
   const usd = (value) => ({ value, currency: "USD" });
   assert.equal(fixedUsd({ type: "PER_CALL", amount: usd(0.026) }), 0.026);
-  assert.equal(fixedUsd({ type: "PER_UNIT_MATRIX", variants: [{ price: { type: "PER_CALL", amount: usd(0.01) } }, { price: { type: "PER_CALL", amount: usd(0.04) } }] }), 0.04);
-  assert.equal(fixedUsd({ type: "TIERED", default: { type: "PER_CALL", amount: usd(0.01) }, tiers: [{ price: { type: "PER_CALL", amount: usd(0.02) } }] }), 0.03);
-  for (const price of [{ type: "PER_RESULT", amount: usd(0.001) }, { type: "PER_UNIT", amount: usd(0.5), per: 1, unit: "credit" }, { type: "METERED", amount: usd(0.1), per: { unit: "MINUTE", count: 1 } }, { type: "PER_CALL", amount: { value: 1, currency: "EUR" } }, { type: "TIERED", default: { type: "PER_RESULT", amount: usd(0.1) }, tiers: [] }, { type: "PER_UNIT_MATRIX", variants: [{ price: { type: "PER_CALL", amount: usd(0.01) } }, { price: { type: "PER_RESULT", amount: usd(0.001) } }] }, undefined]) {
+  assert.equal(fixedUsd({ type: "PER_CALL", amount: usd(0.002), flatFee: usd(0.001) }), 0.003, "a flat fee is part of every call");
+  for (const price of [
+    { type: "PER_RESULT", amount: usd(0.001) },
+    { type: "PER_RESULT", amount: usd(0.00012), flatFee: usd(0.012) },
+    { type: "PER_UNIT", amount: usd(0.5), per: 1, unit: "credit" },
+    { type: "METERED", amount: usd(0.1), per: { unit: "MINUTE", count: 1 } },
+    { type: "PER_CALL", amount: { value: 1, currency: "EUR" } },
+    { type: "PER_CALL", amount: usd(0.01), flatFee: { value: 1, currency: "EUR" } },
+    { type: "PER_UNIT_MATRIX", unit: "result", per: 20, variants: [{ when: { route: "a" }, price: { type: "PER_CALL", amount: usd(0.0006) } }, { when: { route: "b" }, price: { type: "PER_CALL", amount: usd(0.0012) } }] },
+    { type: "TIERED", default: { type: "PER_CALL", amount: usd(0.01) }, tiers: [{ label: "Pages", selector: { label: "Pages", key: "pages", in: "output" }, price: { type: "PER_CALL", amount: usd(0.02) } }] },
+    { type: "TIERED", default: { type: "PER_RESULT", amount: usd(0.1) }, tiers: [] },
+    undefined,
+  ]) {
     assert.equal(fixedUsd(price), undefined, JSON.stringify(price));
+  }
+});
+
+test("monid's own anyapi searches (inspect answers read from monid, cut short): each a per-unit matrix, pinned priced by usage with a warning, whatever its dearest variant; its input the body monid gives", async () => {
+  const inspected = JSON.parse(await readFile(new URL("./fixtures/monid-anyapi-inspect.json", import.meta.url), "utf8"));
+  const answer = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const asked = JSON.parse(init.body);
+    return path === "/v1/inspect" && inspected[asked.endpoint] ? new Response(JSON.stringify(inspected[asked.endpoint]), { status: 200 }) : new Response("{}", { status: 404 });
+  };
+  for (const endpoint of ["/twitter.search", "/reddit.search"]) {
+    const { price } = inspected[endpoint];
+    assert.equal(price.type, "PER_UNIT_MATRIX");
+    // The route picks the variant, and with no route monid's source charges what it charges: its dearest variant
+    // (reddit's $0.0012) bounds nothing.
+    assert.ok(price.variants.some((variant) => variant.when.route === false), endpoint);
+    assert.equal(fixedUsd(price), undefined, endpoint);
+  }
+  const grants = ["monid:anyapi/twitter.search", "monid:anyapi/reddit.search"];
+  const pinned = await pinMonid(grants, { key: KEY, fetch: answer });
+  assert.deepEqual(Object.values(pinned.pin).map((one) => one.usd), [null, null]);
+  assert.deepEqual(pinned.warnings.map((warning) => [warning.tool, warning.reason]), [["monid:anyapi/reddit.search", "priced_by_usage"], ["monid:anyapi/twitter.search", "priced_by_usage"]]);
+  // The tool's input is the body monid gives, its required field kept; `bodyType` is no part of it.
+  const twitter = pinned.pin["monid:anyapi/twitter.search"].input;
+  assert.deepEqual([Object.keys(twitter.properties), twitter.required, twitter.properties.body.required], [["body"], ["body"], ["query"]]);
+  assert.ok(twitter.properties.body.properties.route.enum.includes("axolotl"));
+});
+
+test("a provider's error reaches the model in its own words, whatever its shape: a string, a detail beside an error, a nested object; cut of secret-shaped text and the key, and at its length", async () => {
+  const words = async (shape) => (await monid().run({ provider: "picky", endpoint: "/search", input: { body: { shape } } })).error;
+  assert.equal(await words("string"), "the provider answered 400: queryType must be one of Latest, Top (monid charges nothing for a provider's error)");
+  assert.equal(await words("detail"), `the provider answered 400: {"error":"Bad Request","detail":"missing required field: route"} (monid charges nothing for a provider's error)`);
+  assert.equal(await words("nested"), `the provider answered 400: {"error":{"code":"INVALID_ARGUMENT","message":"query is empty","field":"query"}} (monid charges nothing for a provider's error)`);
+  assert.equal(await words("none"), "the provider answered 400: no message (monid charges nothing for a provider's error)");
+  const secret = await words("secret");
+  assert.match(secret, /^the provider answered 400: upstream rejected token \[redacted\] for this query \(monid charges/);
+  assert.doesNotMatch(secret, /Wc3MhT8q/);
+  const long = await words("long");
+  assert.ok(long.length < PROVIDER_ERROR_MAX + 120, `${long.length} characters`);
+  assert.match(long, /^the provider answered 400: x+\.\.\. \(monid charges nothing/);
+  // A lone message is said as it is; the key the call went on never is, in any shape.
+  assert.equal(providerWords({ message: "No match found", status: 404 }, KEY), "No match found");
+  for (const error of [`bad key ${KEY}`, { error: `bad key ${KEY}` }, { message: `bad key ${KEY}`, request: { auth: KEY } }]) {
+    assert.doesNotMatch(providerWords(error, KEY), new RegExp(KEY), JSON.stringify(error));
   }
 });
 
@@ -494,6 +587,88 @@ test("under a cap, a pinned endpoint is refused before it is sent unless the run
   const [first, second] = await Promise.all([run(both), run(both)]);
   assert.deepEqual([[first, second].filter((r) => !r.isError).length, [first, second].filter((r) => r.isError && /spend_cap_reached/.test(said(r).error)).length, sent(from).length], [1, 1, 2]);
   assert.equal(said(await run(await toolLedger(undefined))).status, "COMPLETED", "with no cap, it runs");
+});
+
+test("each pricing type's hold and maxCost: a fixed price held at its pin, its flat fee in it, and sent at monid's price now; every price by usage, a matrix or tiered price an older save pinned as fixed included, held at monid's estimate for the call's input and sent with it", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const one = (usd) => ({ description: "An endpoint.", input: { type: "object" }, usd });
+  const pin = {
+    // A per-call price with a flat fee, pinned as a save pins it now ($0.002 + $0.001).
+    "monid:priced/fee": one(0.003),
+    // A fixed price monid has lowered since the save: held at its $1.50 pin, sent at $1, its price now.
+    "monid:faux/person/lookup": one(1.5),
+    // Priced by usage at the save: per result, per unit, metered.
+    "monid:faux/person/search": one(null),
+    "monid:metered/rows": one(null),
+    "monid:priced/metered": one(null),
+    // A per-unit matrix and a tiered price an older save pinned as fixed, at $0.0012: monid estimates each call higher.
+    "monid:priced/matrix": one(0.0012),
+    "monid:priced/tiered": one(0.0012),
+  };
+  const monidTools = monidForClaim(pin, env, () => localWorkspace(work), "run-holds", () => true);
+  const ledger = await toolLedger(5);
+  const held = {};
+  for (const [i, [name, input]] of [
+    ["monid:priced/fee", {}],
+    ["monid:faux/person/lookup", { body: { name: "Ada" } }],
+    ["monid:faux/person/search", { body: { name: "Ada", limit: 3 } }],
+    ["monid:metered/rows", { body: { limit: 2 } }],
+    ["monid:priced/metered", {}],
+    ["monid:priced/matrix", { body: { route: "b" } }],
+    ["monid:priced/tiered", {}],
+  ].entries()) {
+    const tool = monidTools.tools.find((one) => monidTools.catalogOf(one.name) === name);
+    const callId = `h${i}`;
+    const from = calls.length;
+    const answer = await bookedIn({ call: callId, paid: ledger }, () => tool.call(input, { callId, signal: new AbortController().signal, attempt: 0 }));
+    assert.equal(answer.isError, undefined, `${name}: ${answer.text}`);
+    const run = calls.slice(from).filter((call) => call.path === "/v1/run").at(-1);
+    const booked = paidBookings(await ledger.records()).filter((row) => row.call === callId && row.kind === "agentrun.tool_started");
+    held[name] = { heldUsd: booked.at(-1).heldUsd, maxCost: run.body.maxCost };
+  }
+  assert.deepEqual(held, {
+    "monid:priced/fee": { heldUsd: 0.003, maxCost: 0.003 },
+    "monid:faux/person/lookup": { heldUsd: 1.5, maxCost: 1 },
+    "monid:faux/person/search": { heldUsd: 0.003, maxCost: 0.003 },
+    "monid:metered/rows": { heldUsd: 0.004, maxCost: 0.004 },
+    "monid:priced/metered": { heldUsd: 0.01, maxCost: 0.01 },
+    "monid:priced/matrix": { heldUsd: 0.002, maxCost: 0.002 },
+    "monid:priced/tiered": { heldUsd: 0.0045, maxCost: 0.0045 },
+  });
+});
+
+test("a usage-priced call monid estimates above an older save's pin runs at that estimate: held at it, sent with it as maxCost, settled at its charge, never refused for the stale pin", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const MATRIX = "monid:priced/matrix";
+  const { tools: [tool] } = monidForClaim({ [MATRIX]: { description: "Search.", input: { type: "object" }, usd: 0.0012 } }, env, () => localWorkspace(work), "run-matrix", () => true);
+  const ledger = await toolLedger(1);
+  const from = calls.length;
+  const answer = await bookedIn({ call: "m1", paid: ledger }, () => tool.call({ body: { route: "b" } }, { callId: "m1", signal: new AbortController().signal, attempt: 0 }));
+  assert.equal(JSON.parse(answer.text).status, "COMPLETED", answer.text);
+  // Its price read (an inspect: priced by usage now), its estimate read (maxCost 0, refused unrun), then the call at it.
+  assert.deepEqual(calls.slice(from).map((call) => [call.path, call.body?.maxCost]), [["/v1/inspect", undefined], ["/v1/run", 0], ["/v1/run", 0.002]]);
+  // The pin's hold given back unsent (no charge row), the estimate's read marked at $0 and given back, the call held at
+  // the estimate and settled at its charge.
+  const booked = paidBookings(await ledger.records()).filter((row) => row.call === "m1");
+  assert.deepEqual(booked.map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.0012], ["agentrun.tool_started", 0], ["agentrun.tool_started", 0.002], ["agentrun.tool_cost", 0.002]]);
+  assert.equal(ledger.heldUsd(), 0);
+  assert.equal(Math.round(ledger.spentUsd() * 1e6) / 1e6, 0.002);
+});
+
+test("a fixed price monid has raised past the agent's pin is refused unsent, in words that say to save the agent again: nothing is charged or run", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const LOOKUP = "monid:faux/person/lookup";
+  const { tools: [tool] } = monidForClaim({ [LOOKUP]: { description: "Look a person up.", input: { type: "object" }, usd: 0.5 } }, env, () => localWorkspace(work));
+  const ledger = await toolLedger(5);
+  const from = calls.length;
+  const answer = await bookedIn({ call: "p1", paid: ledger }, () => tool.call({ body: { name: "Ada" } }, { callId: "p1", signal: new AbortController().signal, attempt: 0 }));
+  assert.deepEqual([answer.isError, JSON.parse(answer.text)], [true, { error: `${LOOKUP} was not sent: monid now prices it at $1 a call, above the $0.50 it was pinned at when the agent was saved. A call is never sent above its pin.` }]);
+  assert.deepEqual(sent(from), [], "only its price was read");
+  assert.deepEqual([ledger.spentUsd(), ledger.heldUsd()], [0, 0]);
+  assert.deepEqual(paidBookings(await ledger.records()).map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.5], ["agentrun.tool_cost", 0]], "held at its pin, settled at nothing");
 });
 
 test("a template eval's monid unavailable: every endpoint, fixed-price or priced by usage, answers as monid unreachable does, sends nothing, and holds or books nothing", async (t) => {

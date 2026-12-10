@@ -48,6 +48,7 @@ import { canonical } from "./store/agent-body.js";
 import type { FiringStart } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
+import { defaultTools, runTools } from "./default-tools.js";
 import { WEB_TOOLS } from "./web-search.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -1222,9 +1223,16 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // the run carries resolves a tool as one the host holds would.
   // A pane offers the server's own web_search and web_fetch whatever its agent grants (runner/pane-mcp.ts), so its plane
   // resolves them as a run granted them would.
-  const granted = await toolingOf(revision);
+  // The tools it gets by default (default-tools.ts: the browser), decided here once, in the place the run's check above
+  // was made in, on the same keys and settings as its plane, and kept in its launch: each is granted where an explicit
+  // grant would run, else left out with why, never refused. A native run's tools are its source's, a pane's its CLI's, and
+  // a computer held with no agent runs none: none of them gets any.
+  const planeEnv = withCarried(deps.planeEnv(), carried);
+  const defaults = native || pane !== undefined || agentless ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined });
+  const own = await toolingOf(revision);
+  const granted = defaults?.granted.length ? { ...own, tools: runTools(own.tools, { defaultTools: defaults.granted }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
-  const plane: Plane = tooling ? planeFor(withCarried(deps.planeEnv(), carried), tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
+  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
@@ -1282,6 +1290,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
+    ...(defaults?.granted.length ? { defaultTools: defaults.granted } : {}),
+    ...(defaults?.leftOut.length ? { toolsLeftOut: defaults.leftOut } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),

@@ -55,10 +55,14 @@ export function placesOf(caps: unknown): Places | null {
  *  default, the server keeps no place for it; with no default, the person chooses one). */
 export const newAgentPlace = (places: Places | null | undefined): Place | undefined => (places?.defaultPlace?.mode === "sandbox" ? places.defaultPlace : undefined);
 
+/** A box by its id with its article: "a docker box", "an archil box", "an e2b box". The ids are read letter by letter or
+ *  as words; one that starts with a vowel letter starts with a vowel sound. */
+export const aBox = (box: string): string => `${/^[aeiou]/i.test(box) ? "an" : "a"} ${box} box`;
+
 /** Where an agent runs, as its page's fact: "In a docker box" or "On the server" (agentForm.ts runsWhere: its own place,
  *  else the server's default for it, which the page marks "(server default)"); null, none here to run in (the server has
  *  no default place), so a place is to be chosen; with no place known yet, the server's default place in words. */
-export const placeLabel = (place: Place | null | undefined) => (place === null ? "No place yet: choose a box, or On the server" : !place ? "Where this server's default place is" : place.mode === "sandbox" ? `In a ${place.box} box` : "On the server");
+export const placeLabel = (place: Place | null | undefined) => (place === null ? "No place yet: choose a box, or On the server" : !place ? "Where this server's default place is" : place.mode === "sandbox" ? `In ${aBox(place.box)}` : "On the server");
 
-/** Where a run ran, as its header says it: "in a docker box" or "on the server" (every run view names its place). */
-export const runPlaceWords = (run: Place): string => (run.mode === "sandbox" ? `in a ${run.box} box` : "on the server");
+/** Where a run ran, as its header says it: "in a docker box", "in an archil box" or "on the server" (every run view names its place). */
+export const runPlaceWords = (run: Place): string => (run.mode === "sandbox" ? `in ${aBox(run.box)}` : "on the server");

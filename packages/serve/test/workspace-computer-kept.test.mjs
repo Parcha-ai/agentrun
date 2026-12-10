@@ -2133,6 +2133,39 @@ test("a priced computer's time is booked each stretch, the next held; the rest i
   assert.deepEqual((await intervalsOf(one)).map((row) => [row.cpus, row.memoryMb, row.bookedMs, row.endedAt]), [[2, 4096, 345_000, T0 + 345_000]]);
 });
 
+test("a stretch a lost claim's ledger refused is kept owed on its computer, and the run's next claim books it with that claim's refs, its time then the interval's booked time", async () => {
+  const one = await server();
+  // Claim 3 lost the run while its computer ran: the run's ledger refuses every booking under it (its epoch is no
+  // longer the run's), as the store's fence refuses it.
+  const lost = ledgerOf();
+  const admit = lost.ledger.paid.admit;
+  lost.ledger.paid.admit = async (request) => {
+    if (request.ref !== undefined) throw new Fenced("run-1", 3);
+    return admit(request);
+  };
+  const said = [];
+  const clock = ticker();
+  const held = await one.claim(3, { spec: SIZED, compute: { ledger: lost.ledger, env: PRICES, every: clock.every }, log: (line) => void said.push(line) });
+  one.clock.now = T0 + 300_000;
+  await clock.tick();
+  await until(() => one.store.computerIntervals.owed.size === 1, "the refused stretch kept owed");
+  assert.ok(said.some((line) => line.includes("compute_spend_unbooked")), "said unbooked on the log, as before");
+  await held.release();
+  assert.equal(await bookedMsOf(one, 0), 0, "none of it booked under the lost claim");
+
+  // The run's next claim books what is owed, once, with the refs the lost claim's steps had.
+  const next = ledgerOf();
+  await one.claim(4, { compute: { ledger: next.ledger, env: PRICES, every: ticker().every } });
+  await until(() => one.store.computerIntervals.owed.size === 0, "what was owed booked");
+  const [row] = await intervalsOf(one);
+  const owedRefs = next.admits.filter((step) => step.ref?.startsWith(`compute:e2b:${row.providerId}:`)).map((step) => [step.ref, step.owed === true, Math.round(step.holdUsd * 1e9) / 1e9]);
+  assert.deepEqual(owedRefs.sort(), [
+    [`compute:e2b:${row.providerId}:memory@${T0}-${T0 + 300_000}`, true, 0.0024],
+    [`compute:e2b:${row.providerId}:vcpu@${T0}-${T0 + 300_000}`, true, 0.006],
+  ]);
+  assert.equal(await bookedMsOf(one, 300_000), 300_000, "its time is the interval's booked time");
+});
+
 test("a cap with no room for a computer's next stretch pauses the run once, and the time it runs on is still booked, never refused", async () => {
   const one = await server();
   let full = false;

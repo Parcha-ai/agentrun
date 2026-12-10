@@ -81,7 +81,7 @@ const LOG_LINE = /(?:^|\s)at=(\S+) event=(\S+)/;
 const FIELD = /\s([^\s="]+)=("[^"]*"|[^\s"]*)/g;
 /** A field that measures something, by its unit: a number in its record, so a backend can chart it and alert on it. Every
  *  other field stays text (a status, an id made of digits), as a query on it expects. */
-const MEASURE = /^(?:.+_)?(?:ms|mib|pct)$|^in_flight$/;
+const MEASURE = /^(?:.+_)?(?:ms|mib|pct|in_flight)$|^shed_/;
 const DECIMAL = /^-?\d+(?:\.\d+)?$/;
 
 /** `line` as a log record at `level`, or at the line's own `level` field when that is higher, written at `writtenAt` (see

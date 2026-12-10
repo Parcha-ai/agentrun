@@ -255,8 +255,14 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     try {
       const { FAUX_ENV } = await import("../model.js");
       if (deps.env?.[FAUX_ENV]) return;
-      const revision = await store.agents.revision(run.revisionId);
-      if (!revision) return;
+      const stored = await store.agents.revision(run.revisionId);
+      if (!stored) return;
+      // The run's tools, its start's defaults among them (default-tools.ts): a browser it had by default is swept too.
+      const { runRevision } = await import("../default-tools.js");
+      // A run with no launch has no defaults; any other failed read goes to the catch below, which says so, never a quiet
+      // sweep of nothing while a default browser's sessions keep running.
+      const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+      const revision = runRevision(stored, launch);
       const { PLANE_BROWSER_KEYS, planeBrowserKeys } = await import("../runner/plane-browser.js");
       const { BROWSER_KEYS } = await import("../tool-plane.js");
       const { browserRunScope, planeComputer } = await import("../browser-computer.js");

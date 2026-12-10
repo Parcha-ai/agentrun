@@ -407,6 +407,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     // write it no longer takes is not the call's failure, as a closed pipe's is not.
     async exec(argv: readonly string[], options: ExecOptions): Promise<ExecResult> {
       if (options.network !== undefined) throw new WorkspaceError("REFUSED", "a command in a computer has the computer's own network: its exec takes no network of its own, and nothing ran");
+      if (options.mounts !== undefined && Object.keys(options.mounts).length > 0) throw new WorkspaceError("REFUSED", "a command in a computer sees the computer's own mounts: its exec mounts no other folder, and nothing ran");
       const { timeoutMs, signal } = options;
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new WorkspaceError("REFUSED", "exec's timeoutMs is a number above 0");
       const cap = options.maxOutput ?? EXEC_OUTPUT_MAX;

@@ -11,7 +11,8 @@ const SCHEMAS = { In: { type: 'object', required: ['documents'], properties: { d
 const pages = (label, path) => ({ node: 'call', label, via: 'tool', tool: 'pdf_pages', args: { path }, out: 'Any', as: label, deadline_s: 120 });
 
 /** An effect adapter: `failing`'s call answers with the tool's failure once every other call is in flight; the others
- *  take a while to let go once cut, as a tool rendering pages in another process does. */
+ *  let go only when the test says (settleCut), as a tool rendering pages in another process takes a while to: a timer
+ *  here raced the engine's check for an unsettled effect when the event loop was busy. */
 function adapter(isFailing, others) {
   let started = 0;
   let resolveAll;
@@ -20,9 +21,9 @@ function adapter(isFailing, others) {
   const runEffect = async (params) => {
     if (isFailing(params)) { await allStarted; throw new EffectFailure(MISSING, null, { code: null }); }
     if (++started === others) resolveAll();
-    return new Promise((_, reject) => params.signal.addEventListener('abort', () => cut.push(setTimeout(() => reject(new Error('The operation was aborted')), 20)), { once: true }));
+    return new Promise((_, reject) => params.signal.addEventListener('abort', () => cut.push(() => reject(new Error('The operation was aborted'))), { once: true }));
   };
-  return { runEffect, settleCut: () => cut.forEach(clearTimeout) };
+  return { runEffect, settleCut: () => cut.forEach((release) => release()) };
 }
 
 /** The structure's failure: the tool's failure first and as its cause, then `uncertain` cut effects. */
