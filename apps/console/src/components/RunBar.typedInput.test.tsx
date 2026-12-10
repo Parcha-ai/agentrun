@@ -71,7 +71,18 @@ describe("RunBar, an agent with typed input", () => {
     const m = mount(agent(SCHEMA));
     m.set(m.at("company").querySelector("input")!, "Acme");
     await m.run();
-    expect(m.starts).toEqual([{ input: { company: "Acme" } }]);
+    expect(m.starts).toEqual([{ input: { company: "Acme", limit: 10 } }]);
+  });
+
+  // An agent applied from a template carries its setup's answers as its input's defaults: the form starts at them.
+  it("starts each field at its default, still editable: text, a number and a list a line at a time", async () => {
+    const m = mount(agent({ ...SCHEMA, properties: { ...SCHEMA.properties, company: { type: "string", title: "Company", default: "Acme" }, topics: { type: "array", items: { type: "string" }, default: ["pricing", "hiring"] } } }));
+    expect(m.at("company").querySelector("input")!.value).toBe("Acme");
+    expect(m.at("limit").querySelector("input")!.value).toBe("10");
+    expect(m.at("topics").querySelector("textarea")!.value).toBe("pricing\nhiring");
+    m.set(m.at("company").querySelector("input")!, "Globex");
+    await m.run();
+    expect(m.starts).toEqual([{ input: { company: "Globex", limit: 10, topics: ["pricing", "hiring"] } }]);
   });
 
   it("says a refusal's input.company issue at its field, lists one it has no field for, and drops the field's once it is fixed", async () => {
