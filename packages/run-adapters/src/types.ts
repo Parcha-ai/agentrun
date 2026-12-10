@@ -257,8 +257,11 @@ export interface ModelRequest {
    *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
    *  and leaves it out of the paid tools' figure. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
    *  that does not fit is held at what the cap has left when that holds the least (its admission's fitUsd says what was
-   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
+   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold.
+   *  `reserve`: a call's reserve that its own model request takes over (a workflow `llm` call node's hold, given back
+   *  before that request is written): nothing is ever sent under it, so a lost claim's is given back, never booked as
+   *  cut, as a hold-only step's is; judged in flight like any step (never `stays`). Written on its record. */
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;

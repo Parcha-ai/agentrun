@@ -1555,7 +1555,7 @@ export async function learnedWorkflowHostTool(opts: {
   readonly tiers?: ReadonlyMap<string, LearnedTier>;
   /** The claim's MCP (mcp-run.ts mcpForClaim), when its revision grants an MCP tool: its call nodes may name its tools by
    *  catalog name, each run through the run's own MCP as the loop wraps it. */
-  readonly mcp?: Pick<ClaimMcp, "tools" | "catalogOf">;
+  readonly mcp?: Pick<ClaimMcp, "tools" | "catalogOf" | "annotationsOf">;
   /** The run's own Workspace (Mode 2: its folder on the run's disk): a decision node's images are read through it. */
   readonly workspace?: Workspace;
   /** The model a node on the session's own port runs on (a node of no tier, or of a tier not in `tiers`), as the run's
@@ -1587,7 +1587,7 @@ export async function learnedWorkflowHostTool(opts: {
   const providers = await decisionProvidersIn(opts.env);
   const decisions = providers ? { decisions: { providers, book: opts.run.ledger.decisions, pause: (refusal: Refusal) => opts.run.ledger.pause(refusal) } } : {};
   // A call node's native web_search goes through the session's port too, labelled web_search, as the run's own does.
-  const tool = learnedWorkflowTool({ workflows: flows, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
+  const tool = learnedWorkflowTool({ workflows: flows, granted: opts.granted, ...(opts.plane ? { plane: opts.plane } : {}), env: opts.env, work: opts.work, models: tieredModels(byProvider) as never, modelOf, search: () => opts.run.ledger.models(WEB_SEARCH_TOOL), policy: opts.permissions.policy, denyFrom: opts.permissions.denyFrom, refresh: opts.permissions.refresh, filed: opts.permissions.filed, quota: opts.permissions.quota, mcpTools, ...(opts.mcp?.annotationsOf ? { mcpAnnotations: (name: string) => opts.mcp!.annotationsOf!(name) } : {}), nestedOf: (callId) => nestedBy.get(callId), ...decisions, ...(opts.workspace ? { workspace: opts.workspace } : {}), ...(opts.modelName ? { modelName: opts.modelName } : {}), ...(opts.replay ? { replay: opts.replay } : {}) });
   const host = hostToolOf(LEARNED_WORKFLOW_TOOL, tool as never, opts.ctx);
   if (!host) return undefined;
   // The tool nests calls (HostTool.nests): its MCP nodes are the session's tools called nested in it, which the harness

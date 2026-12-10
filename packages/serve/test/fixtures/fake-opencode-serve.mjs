@@ -30,6 +30,7 @@
 // FAKE_OPENCODE_TURN_GATE_ORIGIN=<origin> names the test's barriers. HOLD_PROMPT_REPLY waits on /prompt-reply. A reconnect emits a diagnostic frame
 // after server.connected so the test can observe when Serve parsed it. GATED_BUSY reconnects with a request still in
 // flight and gates /status. GATED_LATE_ANSWER replays the answer during the mirror and gates /late-stream.
+// FAKE_OPENCODE_TURN_ROUTING selects a held prompt reply, idle and foreign events, or a live answer during read-back.
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -48,6 +49,7 @@ let dropBusy = process.env.FAKE_OPENCODE_DROP_BUSY === "1";
 let slowStart = Number(process.env.FAKE_OPENCODE_SLOW_START ?? 0);
 const goneAfter = Number(process.env.FAKE_OPENCODE_EVENTS_GONE ?? 0);
 const turnGate = process.env.FAKE_OPENCODE_TURN_GATE_ORIGIN;
+const turnRouting = process.env.FAKE_OPENCODE_TURN_ROUTING;
 const gatedBusy = process.env.FAKE_OPENCODE_GATED_BUSY === "1";
 const gatedLateAnswer = process.env.FAKE_OPENCODE_GATED_LATE_ANSWER === "1";
 const gatedEarlyIdle = process.env.FAKE_OPENCODE_GATED_EARLY_IDLE === "1";
@@ -123,6 +125,17 @@ const status = (sid, type) => {
   emit("session.status", { sessionID: sid, status: { type } });
   if (type === "idle") emit("session.idle", { sessionID: sid });
 };
+
+function replayAssistantOnStream(session) {
+  for (const { info, parts } of session.messages.filter((m) => m.info.role === "assistant")) {
+    emit("message.updated", { sessionID: info.sessionID, info });
+    for (const part of parts.filter((p) => p.type === "text")) {
+      emit("message.part.updated", { sessionID: info.sessionID, part: { ...part, text: "" } });
+      emit("message.part.delta", { sessionID: info.sessionID, messageID: info.id, partID: part.id, field: "text", delta: part.text });
+    }
+    status(info.sessionID, "idle");
+  }
+}
 
 async function mcp(method, params, signal) {
   const res = await fetch(mcpEntry.url, {
@@ -352,16 +365,8 @@ const server = createServer(async (req, res) => {
       await new Promise((resolve) => setTimeout(resolve, goneAfter));
     }
     if (replayAnswer) {
-      const s = replayAnswer;
+      replayAssistantOnStream(replayAnswer);
       replayAnswer = undefined;
-      for (const { info, parts } of s.messages.filter((m) => m.info.role === "assistant")) {
-        emit("message.updated", { sessionID: info.sessionID, info });
-        for (const part of parts.filter((p) => p.type === "text")) {
-          emit("message.part.updated", { sessionID: info.sessionID, part: { ...part, text: "" } });
-          emit("message.part.delta", { sessionID: info.sessionID, messageID: info.id, partID: part.id, field: "text", delta: part.text });
-        }
-        status(info.sessionID, "idle");
-      }
       marker();
       await reachGate("/late-stream");
     }
@@ -408,6 +413,12 @@ const server = createServer(async (req, res) => {
     if (action === "message" && req.method === "GET") {
       if (messageFailures > 0) return json(res, 503, { failuresLeft: --messageFailures });
       if (gatedLateAnswer) replayAnswer = s;
+      if (turnRouting === "live-during-read") {
+        status(sid, "busy");
+        replayAssistantOnStream(s);
+        marker();
+        await reachGate("/messages");
+      }
       if (gatedEarlyIdle) await reachGate("/messages");
       if (streamingMessages) {
         const body = JSON.stringify(s.messages);
@@ -456,6 +467,18 @@ const server = createServer(async (req, res) => {
         for (const p of body.parts ?? []) record(sid, "message.part.updated", { sessionID: sid, part: { id: id("prt"), sessionID: sid, messageID: user.id, type: "text", text: p.text }, time: Date.now() });
       }
       note({ prompt: user.id, system: body.system ?? null });
+      if (turnRouting === "quiet-and-foreign") {
+        json(res, 204);
+        await reachGate("/after-accept");
+        status(sid, "idle");
+        status("foreign-session", "busy");
+        emit("session.error", { sessionID: "foreign-session", error: { name: "APIError", data: { statusCode: 503, message: "foreign failure" } } });
+        status("foreign-session", "idle");
+        marker();
+        await reachGate("/routing");
+        void loop(sid, user);
+        return;
+      }
       if (slowStart) {
         const ms = slowStart;
         slowStart = 0;
@@ -467,6 +490,12 @@ const server = createServer(async (req, res) => {
         setTimeout(() => void loop(sid, user), ms);
       } else {
         const continuing = loop(sid, user);
+        if (turnRouting === "early-accept" || turnRouting === "early-refusal") {
+          await continuing;
+          marker();
+          await reachGate("/prompt-reply");
+          if (turnRouting === "early-refusal") return json(res, 400, { name: "BadRequest", data: { message: "prompt refused" } });
+        }
         if (holdPromptReply) {
           holdPromptReply = false;
           if (!gatedBusy) await continuing;
