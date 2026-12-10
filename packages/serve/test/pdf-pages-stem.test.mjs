@@ -99,3 +99,14 @@ test("pdf_pages writes no page once its signal is aborted: a cut or retried read
   await assert.rejects(pdfPages({ path: "company-a/three.pdf", maxPages: 3, dpi: 36 }, { work: cutting, documents, signal: controller.signal }), (error) => error?.name === "AbortError");
   assert.equal(written.length, 1, `one page written, then none: ${JSON.stringify(written)}`);
 });
+
+test("pdf_pages passes no image into work/ once its signal is aborted", async (t) => {
+  const { documents, work, ws } = await layout(t);
+  await writeFile(join(documents, "company-a", "scan.png"), "the bytes of company-a's scan");
+  const controller = new AbortController();
+  controller.abort();
+  const written = [];
+  const watched = new Proxy(ws, { get: (target, key) => key === "write" ? async (path, bytes) => { written.push(path); return target.write(path, bytes); } : Reflect.get(target, key, target) });
+  await assert.rejects(pdfPages({ path: "company-a/scan.png" }, { work: watched, documents, signal: controller.signal }), (error) => error?.name === "AbortError");
+  assert.deepEqual(written, [], `nothing written: ${JSON.stringify(written)}`);
+});
