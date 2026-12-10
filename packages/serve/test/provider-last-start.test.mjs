@@ -246,7 +246,7 @@ test("through the routes: a saved key clears the provider's last start; a passin
   // A save that changes no key a run reads leaves it: nothing given, or a key the environment's value wins over.
   await routes.saveKeys("e2b", {});
   assert.deepEqual(await store.settings.get(key), down);
-  const overridden = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", env: { E2B_API_KEY: "from-env" } });
+  const overridden = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", env: { E2B_API_KEY: "fake-test-key" } });
   await overridden.saveKeys("e2b", { E2B_API_KEY: "saved" });
   assert.deepEqual(await store.settings.get(key), down);
 });
