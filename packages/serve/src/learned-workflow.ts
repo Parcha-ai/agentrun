@@ -524,8 +524,10 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
     return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
   };
-  type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; executionPath?: string; item?: { index: number } };
-  const liveEffect = async ({ node, input: given, signal: own, executionPath, item }: EffectRequest) => {
+  type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; attempt?: number; executionPath?: string; item?: { index: number } };
+  // Each MCP node's last attempt's record key, by its node key, in this run: a retry marks the attempt it follows.
+  const lastAttempt = new Map<string, string>();
+  const liveEffect = async ({ node, input: given, signal: own, attempt, executionPath, item }: EffectRequest) => {
     const tool = node.via === "tool" ? node.tool : undefined;
     // Its call id under the workflow's call: the node, its execution path, its item in a map. Its paid requests are booked
     // under it, as a call of its own.
@@ -543,13 +545,20 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
       const key = nestedKey(node.label, executionPath, item);
       const here = at(key);
       answered(key);
-      const answer = await nested.call(name, given, here, own);
       // A read's attempt cut before it answered (its deadline, a sibling's failure) is recorded too, whatever it answers
-      // late, so whether it was cut is recorded beside it: a rerun, reading this attempt's record, is cut here again (it
-      // waits for its own deadline or sibling) and goes on as the run did, never from the cut attempt's answer. A recorded
-      // answer with no cut record (the process stopped between the two) is read as cut: the run may already have gone on
-      // from its retry. A write keeps what it answered, cut or not: it may have landed, and the engine never retries it.
-      const wasCut = toolClassOf(tool, run.mcpAnnotations) === "read" && await nested.memo(`cut:${here}`, () => (answer.fresh ? own.aborted : true));
+      // late, so whether it was cut is recorded beside it (`cut:<key>`): a rerun, reading this attempt's record, is cut
+      // here again (it waits for its own deadline or sibling) and goes on as the run did, never from its answer. The mark
+      // is written by the attempt once it answers, or first by its retry before the retry asks anything, and the session
+      // commits its writes in the order they are made: so a retry's records always follow the mark, and a recorded answer
+      // with no mark (the process stopped between the two) was never gone on from: it is kept. A retry that finds the
+      // attempt before it marked kept (it answered just as its deadline cut it) answers from that attempt's record, as a
+      // rerun does. A write keeps what it answered, cut or not: it may have landed, and the engine never retries it.
+      const read = toolClassOf(tool, run.mcpAnnotations) === "read";
+      const before = (attempt ?? 1) > 1 ? lastAttempt.get(key) : undefined;
+      lastAttempt.set(key, here);
+      const kept = read && before !== undefined && (await nested.memo<boolean>(`cut:${before}`, true)) === false;
+      const answer = await nested.call(name, given, kept ? before : here, own);
+      const wasCut = read && !kept && await nested.memo(`cut:${here}`, () => (answer.fresh ? own.aborted : false));
       if (wasCut) {
         if (!own.aborted) await new Promise((resolve) => own.addEventListener("abort", resolve, { once: true }));
         throw own.reason ?? new Error("The operation was aborted");

@@ -220,13 +220,20 @@ test("a learned workflow's MCP read cut at its deadline and retried answers from
 
 /** Nested calls as a served run keeps them (NestedCalls), the first send answering by `first(signal)` and later ones
  *  FRESH 150 ms in; `sent()` counts sends. */
-const nestedOf = (first) => {
+const nestedOf = (first, { holdKeptMs = 0 } = {}) => {
   const records = new Map();
   const memos = new Map();
   let sent = 0;
   return {
     records, memos, sent: () => sent,
-    memo: async (key, value) => { if (memos.has(key)) return memos.get(key); const v = typeof value === "function" ? await value() : value; if (!memos.has(key)) memos.set(key, v); return memos.get(key); },
+    memo: async (key, value) => {
+      if (memos.has(key)) return memos.get(key);
+      const v = typeof value === "function" ? await value() : value;
+      if (!memos.has(key)) memos.set(key, v);
+      // A kept mark's commit that the deadline outlasts: recorded, then answered only after the cut.
+      if (holdKeptMs && key.startsWith("cut:") && v === false) await new Promise((resolve) => setTimeout(resolve, holdKeptMs));
+      return memos.get(key);
+    },
     call: async (_name, _args, key, signal) => {
       if (records.has(key)) return { ...records.get(key), fresh: false };
       sent += 1;
@@ -251,18 +258,33 @@ test("a learned workflow's MCP write that answers as its deadline cuts it is nev
   assert.equal(nested.sent(), 1, `the write was sent once, never retried: ${JSON.stringify(out)}`);
 });
 
-test("a learned workflow's MCP read whose cut record a crash lost is read as cut on its rerun: it answers from the retry's record, never the cut attempt's", async () => {
-  const nested = nestedOf((signal) => new Promise((resolve) => signal.addEventListener("abort", () => setTimeout(() => resolve(JSON.stringify({ said: "LATE" })), 50), { once: true })));
+test("a learned workflow's MCP read that answered, its kept mark lost to a crash, keeps its answer on the rerun: nothing went on from a retry", async () => {
+  const nested = nestedOf(async () => JSON.stringify({ said: "ONLY" }));
   const run = mcpRun({ readOnlyHint: true });
   const out = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
-  assert.match(out.text, /FRESH/, out.text);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  // The process stopped between the cut attempt's recorded answer and its cut record: drop the cut attempt's.
-  const cutKey = [...nested.memos.keys()].find((key) => key.startsWith("cut:") && nested.memos.get(key) === true);
-  assert.ok(cutKey, `the run recorded its cut attempt: ${JSON.stringify([...nested.memos])}`);
-  nested.memos.delete(cutKey);
+  assert.match(out.text, /ONLY/, out.text);
+  // The process stopped between the answer's record and its mark: drop the mark.
+  const mark = [...nested.memos.keys()].find((key) => key.startsWith("cut:"));
+  assert.ok(mark && nested.memos.get(mark) === false, `the run marked its answer kept: ${JSON.stringify([...nested.memos])}`);
+  nested.memos.delete(mark);
+  const from = Date.now();
   const again = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
   assert.equal(again.ended, "complete", JSON.stringify(again));
-  assert.match(again.text, /FRESH/, `the rerun answers as the run did: ${again.text}`);
-  assert.equal(nested.sent(), 2, "the rerun sent nothing");
+  assert.match(again.text, /ONLY/, `the rerun keeps the recorded answer: ${again.text}`);
+  assert.equal(nested.sent(), 1, "the rerun sent nothing");
+  assert.ok(Date.now() - from < 400, "never waited out a deadline it was not cut by");
+});
+
+test("a learned workflow's MCP read marked kept as its deadline cuts it is answered by its retry from its own record: the run and its rerun answer alike", async () => {
+  // The answer is recorded and marked kept, and that mark's commit outlasts the 0.5 s deadline: the engine reads the
+  // answer cut and retries.
+  const nested = nestedOf((signal) => new Promise((resolve) => setTimeout(() => resolve(JSON.stringify({ said: "ONLY" })), 300)), { holdKeptMs: 400 });
+  const run = mcpRun({ readOnlyHint: true });
+  const out = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.equal(out.ended, "complete", JSON.stringify(out));
+  assert.match(out.text, /ONLY/, `the retry answers from the kept attempt's record: ${out.text}`);
+  assert.equal(nested.sent(), 1, "the retry sent nothing");
+  const again = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.match(again.text, /ONLY/, `the rerun answers as the run did: ${again.text}`);
+  assert.equal(nested.sent(), 1, "the rerun sent nothing");
 });
