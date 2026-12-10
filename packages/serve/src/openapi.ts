@@ -1021,6 +1021,12 @@ const ALLOW_READS = {
   description: `On an MCP server's wildcard (\`mcp:<server>/*\`) in this server's tool settings only (an agent's own, or any other key, is 422): true lets each of the server's read-only tools run with no one asked, where it would ask; false clears it. A tool is read-only when its annotations say readOnlyHint true; a tool's effect is ${EFFECT_RULE} It never lifts a deny (the server's or the agent's), the agent's own ask, a tool's own key (\`mcp:<server>/<tool>\`), a pin's refusal, or a write's or a destructive tool's ask.`,
   "x-agentrun-serve": "allowreads/1",
 };
+/** What `kernel` names on each tool that offers it, since one word names two things: on web_fetch, AgentRun's own guarded
+ *  direct fetch (tool-plane.ts DIRECT_FETCH), on browser, Kernel's hosted browser. */
+const PROVIDER_KERNEL_WORDS: Partial<Record<string, string>> = {
+  web_fetch: " kernel is AgentRun's own guarded direct fetch, every page read from the host that runs the run (a fetch's result says via direct), not Kernel's hosted browser and no Kernel key: for that, set browser's provider.",
+  browser: " kernel is Kernel's hosted browser, on a Kernel key (KERNEL_API_KEY) set in the server's environment or saved as a key; web_fetch's kernel is a different thing, the guarded direct fetch.",
+};
 /** The tool settings map (tool-plane.ts): the server's (/settings/tools) and an agent's own (definition.tool_settings),
  *  by settings key: each tool of the table, a catalog tool by name, an MCP server's wildcard; a provider only for the
  *  two that have a choice. */
@@ -1030,7 +1036,7 @@ const TOOL_SETTINGS = {
   properties: Object.fromEntries(SETTINGS_TOOLS.map((name) => [name, {
     type: "object", additionalProperties: false,
     properties: {
-      ...((PICKABLE as readonly string[]).includes(name) ? { provider: { enum: [...PROVIDERS[name as Pickable]], description: `Default ${PROVIDERS[name as Pickable][0]}.` } } : {}),
+      ...((PICKABLE as readonly string[]).includes(name) ? { provider: { enum: [...PROVIDERS[name as Pickable]], description: `Default ${PROVIDERS[name as Pickable][0]}.${PROVIDER_KERNEL_WORDS[name] ?? ""}` } } : {}),
       permission: { ...PERMISSION, enum: [...permissionsOf(name)] },
     },
   }])),
@@ -1112,7 +1118,7 @@ const WHY = {
  *  set, by settings key. */
 const TOOL_SETTINGS_ANSWER = {
   type: "object", required: [...PICKABLE], propertyNames: TOOL_SETTINGS.propertyNames,
-  properties: Object.fromEntries(PICKABLE.map((name) => [name, { type: "object", additionalProperties: false, required: ["provider"], properties: { provider: { enum: [...PROVIDERS[name]] }, permission: PERMISSION } }])),
+  properties: Object.fromEntries(PICKABLE.map((name) => [name, { type: "object", additionalProperties: false, required: ["provider"], properties: { provider: { enum: [...PROVIDERS[name]], ...(PROVIDER_KERNEL_WORDS[name] ? { description: PROVIDER_KERNEL_WORDS[name].trim() } : {}) }, permission: PERMISSION } }])),
   additionalProperties: { type: "object", additionalProperties: false, properties: { permission: PERMISSION, pin: PIN, pin_broken: PIN_BROKEN, allow_reads: { const: true, description: "Set: this MCP server's read-only tools run with no one asked (see PUT's `allow_reads`).", "x-agentrun-serve": "allowreads/1" } } },
 };
 /** A revision's MCP pin as the API shows it (agents-store.ts pinView): per server, the granted tools as its save listed
