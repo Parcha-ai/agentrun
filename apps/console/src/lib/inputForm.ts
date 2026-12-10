@@ -121,6 +121,26 @@ export function fieldStartText(form: InputForm): ParameterText {
   return start;
 }
 
+/** A run form's fields as they start: fieldStartText's, and each other field that has a default at it (a list a line
+ *  at a time), so an agent applied from a template starts at its setup's answers; a list only when its lines give it back unchanged. Nothing fills in a run input left
+ *  out, so a default is sent only as the form holds it. */
+export function runStartText(form: InputForm): ParameterText {
+  const start = fieldStartText(form);
+  for (const [key, f] of form.fields) {
+    if (Object.hasOwn(start, key) || f.default === undefined || f.default === null) continue;
+    if (f.array) {
+      // Only a list its lines give back as it is: an entry with a line break, a blank or a padded one would be
+      // reshaped by linesOf before anyone edits it, so such a field starts empty, its default a hint.
+      const entries = Array.isArray(f.default) ? f.default.map(String) : [];
+      const text = entries.join("\n");
+      const lines = linesOf(text);
+      if (entries.length && lines.length === entries.length && lines.every((line, i) => line === entries[i])) start[key] = text;
+    }
+    else if (f.type !== "boolean" && !choicesOf(f) && typeof f.default !== "object") start[key] = String(f.default);
+  }
+  return start;
+}
+
 /** The typed fields the form sends beside the message, in the schema's order. */
 export function fieldValues(form: InputForm, text: ParameterText): Record<string, unknown> {
   const out: Record<string, unknown> = {};
