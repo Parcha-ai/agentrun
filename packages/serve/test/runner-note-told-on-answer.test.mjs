@@ -23,7 +23,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -67,8 +67,8 @@ const FAUX_DEPS = {
   check: { readBackOf },
 };
 
-/** The shared computerForClaim, its computer marked as one that replaced an earlier claim's. */
-const replacedClaim = async (claim, store, deps) => ({ ...(await computerForClaim(claim, store, deps)), replaced: { kind: "desktop", folderKept: false } });
+/** The runner's computer for a claim (claimComputer), its computer marked as one that replaced an earlier claim's. */
+const replacedClaim = async (claim, store, deps) => ({ ...(await claimComputer(claim, store, deps)), replaced: { kind: "desktop", folderKept: false } });
 
 const bodyOf = async (input, init) => JSON.parse(input instanceof Request ? await input.clone().text() : String(init?.body ?? "{}"));
 
@@ -142,7 +142,7 @@ async function opened(t, { on = "sonnet", replaced = false, maxCostUsd, env = {}
   const start = async (name, options, bodies) => {
     const fetch = upstream(options, answering(bodies), bodies);
     const theRoute = await route(fetch);
-    const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => theRoute, computerForClaim: replaced ? replacedClaim : computerForClaim, computerDeps: FAUX_DEPS };
+    const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => theRoute, computerForClaim: replaced ? replacedClaim : claimComputer, computerDeps: FAUX_DEPS };
     const runner = startRunner({
       store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
       createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim), FAST_RETRY) : undefined) }),

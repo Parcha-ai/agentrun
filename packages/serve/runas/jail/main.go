@@ -3,7 +3,7 @@
 // Command agentrun-jail starts a codemode script's host confined, on the runner, with no keys, no network and no way
 // to reach another process:
 //
-//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] -- PROGRAM [ARGS...]
+//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- PROGRAM [ARGS...]
 //
 // On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
 // caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
@@ -16,9 +16,17 @@
 // contents), and the program's own stdio. The parent-death signal holds for a program inside its engine; one past it
 // can drop it (an exec from another thread), and its CPU limit then ends it if it loops.
 //
-//	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR]
+// Three flags fit it to a program its caller can't start as a script host is started, a code-mode host (the Codex
+// adapter's wrapper, which passes all three): --group-leader-ok runs a program its caller made a process-group leader
+// of its own (setsid then answers EPERM) in its caller's session, only with no controlling terminal, its filter
+// refusing TIOCSTI and TIOCLINUX; --unix-pairs lets its filter make an AF_UNIX socketpair, and no socket of any other
+// kind; --threads-hard-ok holds RLIMIT_NPROC to the hard limit in force where the uid's tasks plus --threads pass it
+// (which an unprivileged jail can't raise), where without it the jail refuses.
 //
-// applies the same layers to itself, execs itself as exec execs a program, tries each reach a script must not have
+//	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR] [exec's limits and flags]
+//
+// applies the same layers to itself (with exec's limits and flags as given, and rows for --group-leader-ok, --unix-pairs
+// and the host's memory), execs itself as exec execs a program, tries each reach a script must not have
 // (rows.go) against the victim (by default its parent: the server that asks), and prints what held as JSON; it exits
 // 0 only if every layer held, every reach was blocked, and its report was written (to a pipe or a terminal).
 //
@@ -73,7 +81,8 @@ const (
 )
 
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N]" +
-	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]" +
+	" [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR] [--cpu SECONDS]" +
+	" [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok]" +
 	" | pane [--network-only [--listen N]] --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
 	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
 
@@ -125,6 +134,47 @@ func number(flag, s string) (uint64, error) {
 	return strconv.ParseUint(s, 10, 64)
 }
 
+// policySwitch sets the flag `flag` names, if it is one of the policy's two switches, and says whether it was.
+func policySwitch(p *policy, flag string) bool {
+	switch flag {
+	case "--group-leader-ok":
+		p.groupLeaderOK = true
+	case "--unix-pairs":
+		p.unixPairs = true
+	case "--threads-hard-ok":
+		p.threadsHardOK = true
+	default:
+		return false
+	}
+	return true
+}
+
+// policyLimit sets the limit `flag` names to `value`: known false when `flag` names no limit, err when `value` is no
+// decimal. Its bounds are setLimits' and capThreads' to check.
+func policyLimit(p *policy, flag, value string) (known bool, err error) {
+	var target *uint64
+	switch flag {
+	case "--cpu":
+		target = &p.cpu
+	case "--memory":
+		target = &p.memory
+	case "--data":
+		target = &p.data
+	case "--files":
+		target = &p.files
+	case "--threads":
+		target = &p.threads
+	default:
+		return false, nil
+	}
+	n, err := number(flag, value)
+	if err != nil {
+		return true, err
+	}
+	*target = n
+	return true, nil
+}
+
 func cmdExec(args []string, stderr io.Writer) int {
 	p := policy{cpu: defaultCPU, memory: defaultMemory, data: defaultData, files: defaultFiles, threads: defaultThreads}
 	for {
@@ -134,6 +184,10 @@ func cmdExec(args []string, stderr io.Writer) int {
 		if args[0] == "--" {
 			args = args[1:]
 			break
+		}
+		if policySwitch(&p, args[0]) {
+			args = args[1:]
+			continue
 		}
 		if len(args) < 2 {
 			return usage(stderr)
@@ -157,27 +211,14 @@ func cmdExec(args []string, stderr io.Writer) int {
 			p.parent = int(n)
 			continue
 		}
-		var target *uint64
-		switch flag {
-		case "--cpu":
-			target = &p.cpu
-		case "--memory":
-			target = &p.memory
-		case "--data":
-			target = &p.data
-		case "--files":
-			target = &p.files
-		case "--threads":
-			target = &p.threads
-		default:
+		known, err := policyLimit(&p, flag, value)
+		if !known {
 			return usage(stderr)
 		}
-		n, err := number(flag, value)
 		if err != nil {
 			say(stderr, "%v; nothing ran", err)
 			return exitRefused
 		}
-		*target = n
 	}
 	if len(args) == 0 {
 		return usage(stderr)
@@ -213,7 +254,12 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	// Its caller, read once: the default victim and the parent its layers check.
 	caller := os.Getppid()
 	t := target{victim: caller}
+	p := policy{parent: caller, cpu: defaultCPU, memory: defaultMemory, data: defaultData, files: defaultFiles, threads: defaultThreads}
 	for len(args) > 0 {
+		if policySwitch(&p, args[0]) {
+			args = args[1:]
+			continue
+		}
 		if len(args) < 2 {
 			return usage(stderr)
 		}
@@ -238,7 +284,14 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 				t.scratch = value
 			}
 		default:
-			return usage(stderr)
+			known, err := policyLimit(&p, flag, value)
+			if !known {
+				return usage(stderr)
+			}
+			if err != nil {
+				say(stderr, "%v", err)
+				return exitUsage
+			}
 		}
 	}
 	// A victim of 0 or 1 (the probe as a container's first process, whose parent is outside it), or the probe itself,
@@ -255,12 +308,14 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	// It runs no script: its caller is its parent as it starts.
-	layers, err := confine(policy{parent: caller, reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, data: defaultData, files: defaultFiles, threads: defaultThreads})
+	p.reads = []string{self}
+	layers, err := confine(p)
 	said, _ := json.Marshal(layers)
 	if err != nil {
 		return printReport(stdout, stderr, report{Arch: native.name, Layers: layers})
 	}
-	err = syscall.Exec(self, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said)}, []string{})
+	flags, _ := json.Marshal(rowFlags{GroupLeaderOK: p.groupLeaderOK, UnixPairs: p.unixPairs, HostMemory: p.memory >= hostReserve})
+	err = syscall.Exec(self, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said), string(flags)}, []string{})
 	say(stderr, "probe: exec %s: %v", self, err)
 	return 1
 }
@@ -341,7 +396,7 @@ func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
 	if err == nil {
 		err = rowsRefused(s)
 	}
-	if err != nil || len(args) != 4 {
+	if err != nil || len(args) != 4 && len(args) != 5 {
 		say(stderr, "probe-rows runs only under probe: %v", err)
 		return exitUsage
 	}
@@ -351,8 +406,15 @@ func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "probe-rows: %v", err)
 		return exitUsage
 	}
-	rows := escapeRows(target{victim: victim, secret: args[1], scratch: args[2]})
-	ok := rowsBlocked(rows)
+	var flags rowFlags
+	if len(args) == 5 {
+		if err := json.Unmarshal([]byte(args[4]), &flags); err != nil {
+			say(stderr, "probe-rows: %v", err)
+			return exitUsage
+		}
+	}
+	rows := escapeRows(target{victim: victim, secret: args[1], scratch: args[2], flags: flags})
+	ok := rowsHeld(rows)
 	for _, l := range layers {
 		ok = ok && l.OK
 	}

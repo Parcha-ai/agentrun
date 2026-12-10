@@ -281,11 +281,28 @@ test("threads: a tick mirror reads each file once, so a live CLI that keeps a li
   assert.equal(puts, 1, "one read of the file, one line mirrored; the rest waits for the next tick");
 });
 
-test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
+test("threads: a line longer than one mirror's read goes whole, in one piece, once its end is written; the lines after it are mirrored too", async (t) => {
+  const home = scratch(t, "pane-threads-long-whole");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  const file = join(home, "sessions", "rollout-long.jsonl");
+  // Past one read's 16 MiB, its end not yet written: the mirror waits for it rather than send half a line.
+  const head = `{"a":"${"x".repeat(17 * 1024 * 1024)}`;
+  writeFileSync(file, head);
+  const sizes = new Map();
+  const pieces = [];
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  await mirrorThreads(home, sizes, put);
+  assert.equal(pieces.length, 0, "half a line is not sent");
+  appendFileSync(file, '"}\n{"after":1}\n');
+  for (let pass = 0; pass < 2; pass++) await mirrorThreads(home, sizes, put);
+  assert.deepEqual(pieces.map((p) => p.data.text), [`${head}"}\n{"after":1}\n`], "the long line whole, with the line after it, in one piece");
+});
+
+test("threads: a line longer than a mirror reads whole (32 MiB) is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
   const home = scratch(t, "pane-threads-long");
   mkdirSync(join(home, "sessions"), { recursive: true });
-  // Past 16 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
-  const long = `{"a":"${"x".repeat(16 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
+  // Past 32 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
+  const long = `{"a":"${"x".repeat(32 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
   const file = join(home, "sessions", "rollout-long.jsonl");
   writeFileSync(file, long);
   const sizes = new Map();

@@ -109,7 +109,7 @@ async function server({ setting, groups = DESKTOP_GROUPS, machine = "linux", key
   const lines = [];
   const providers = Object.fromEntries(["e2b", "phone-harness"].map((id) => [id, () => account.provider]));
   const deps = { mode: 1, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), revokeMount: async () => {}, inheritMount: () => {}, recordings: { folder, say: (words) => void lines.push(words), ffmpeg } };
-  const claim = (epoch, extra = {}) => computerForClaim({ runId: "run-1", epoch, computer: setting }, store, { ...deps, check: { readBackOf, epoch }, ...extra });
+  const claim = (epoch, extra = {}) => computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: setting }, store, { ...deps, check: { readBackOf, epoch }, ...extra });
   return { data, root, folder, lines, account, claim };
 }
 

@@ -72,7 +72,7 @@ import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
-import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
+import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
 import { publicMedia } from "./fal-price.js";
@@ -3037,7 +3037,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     told: (error) => told(error),
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
-    // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
+    // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
+    // start, at the place it would run.
     shareShort: async (revision, capUsd, limits, input, rateOf, pane) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
@@ -3149,7 +3150,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const run = await store.runs.get(runId);
     if (run === undefined) return false;
     const place = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.place, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-    return (await settingOf({ runId, epoch: 0, revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
+    return (await settingOf({ revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
   };
   const keptRecordings = keptRecordingsReader(runRecords, recordingsOnDisk, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // A run read as a whole (its own read, its archive) lists its recordings too: those in its recordings folder on this
@@ -4574,8 +4575,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
     // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
     const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
-    // fal's models: prices written beside them (never used) and, on the gateway, a model the operator prices no job of.
-    const fal = falSaveWarnings((revision.body as AgenticBody).toolSettings, envAtPlace(env, shape.place));
+    // fal's models: held to its listed models (only_listed) with none listed, on a revision that grants fal (grantedTools:
+    // a workflow's model and call nodes grant what they name, listed in its tools or not); prices written beside them
+    // (never used); and, on the gateway, an operator price list that does not read.
+    const body = revision.body as { tools?: string[]; workflow?: unknown; toolSettings?: unknown };
+    const granted = await grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow });
+    const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
     return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
   }
 

@@ -552,7 +552,7 @@ const browserTool: ToolEntry = {
   // grant costs nothing.
   byDefault: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -591,12 +591,15 @@ const browserTool: ToolEntry = {
       : await (async (): Promise<{ browser: ClaimBrowser } | { refused: InstanceType<typeof BrowserFailureError> }> => {
           try {
             if (computer) return { browser: computer };
-            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], host.claim, { sweep: false }) };
+            const run = host.planeBrowsers?.claim;
+            if (stand) return { browser: await openPlaneBrowser(stand.computer as Parameters<typeof planeBrowser>[0], run, { sweep: false }) };
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
             if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
-            const serverId = host.claim ? await browserServerOf(host.store) : undefined;
-            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { serverId }) };
+            // Under a claim, its sessions carry this server's id and the run's start beside the run's labels; a claim with no
+            // identity to label them by opens none.
+            if (host.claim && !run) return { refused: new BrowserFailureError(browserFailure("browser_unavailable", "The browser does not run here: this run's claim names no server and start to label its sessions with.")) };
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), run, { sweep: true }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
             // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.

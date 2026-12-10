@@ -92,13 +92,31 @@ export function FalModels({ settings, onChange, search }: {
 
   const gateway = route === "gateway";
   const direct = route === "direct";
+  // Which models a job can be made on beyond the listed ones: none on a server's own fal key or with only_listed; on the
+  // model gateway, otherwise, any model fal's catalog has that the server can price.
+  const onlyListed = (settings.fal as { only_listed?: unknown } | undefined)?.only_listed === true;
+  const nowhere = route === "none";
+  const held = direct || onlyListed;
+  const reach = nowhere
+    ? "This server reaches fal neither through a model gateway nor with its own fal key, so its fal tool makes no job here."
+    : held
+      ? "A model not listed is refused unsent."
+      : gateway
+        ? "On the model gateway a model not listed is still made when fal's catalog has it and this server can price it, unless the agent holds fal to its listed models (only_listed)."
+        : "On a server's own fal key a model not listed is refused unsent; on the model gateway it is made when fal's catalog has it and the server can price it, unless the agent holds fal to its listed models (only_listed).";
+  // With no models listed: no job at all where the listed models bind (held), any priceable model on the gateway otherwise.
+  const empty = nowhere || held
+    ? "This agent lists no fal model, so every fal call is refused. Add one below."
+    : gateway
+      ? "This agent lists no fal model. On the model gateway its fal tool still makes a job on any model fal's catalog has that this server can price: add the models it may use, and hold it to them (only_listed) to keep it there."
+      : "This agent lists no fal model. On a server's own fal key every fal call is refused; on the model gateway its fal tool makes a job on any model fal's catalog has that the server can price, unless it is held to its listed models (only_listed).";
 
   return (
     <section aria-label="fal models" className="space-y-3">
       <div>
         <p className="caps text-label font-semibold text-muted-foreground">fal · models</p>
-        <p className="text-small text-muted-foreground">
-          The models this agent's fal tool may make a job on. A model not listed is refused unsent. Each job's price is the server's, never the agent's{found?.page.pricing ? `: ${found.page.pricing}.` : "."}
+        <p className="text-small text-muted-foreground" data-fal-reach>
+          The models this agent's fal tool may make a job on. {reach} Each job's price is the server's, never the agent's{found?.page.pricing ? `: ${found.page.pricing}.` : "."}
         </p>
       </div>
       {before && (
@@ -108,7 +126,7 @@ export function FalModels({ settings, onChange, search }: {
         </div>
       )}
       {ids.length === 0
-        ? <p className="font-mono text-small text-warning-text" role="status">This agent lists no fal model, so every fal call is refused. Add one below.</p>
+        ? <p className="font-mono text-small text-warning-text" role="status" data-fal-empty>{empty}</p>
         : (
           <ul aria-label="This agent's fal models" className="divide-y border bg-card">
             {ids.map((id) => {

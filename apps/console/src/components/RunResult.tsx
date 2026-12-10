@@ -23,9 +23,10 @@ const NO_FILES: RunFile[] = [];
 export function RunResult(props: RunResultProps) {
   const { run, files = NO_FILES, onOpen, readFile, fileUrl } = props;
   const reads = useMemo(() => ({ files, readFile, fileUrl }), [files, readFile, fileUrl]);
-  const report = <RunReport {...props} />;
-  if (run.status !== "completed" || !run.result?.artifact) return report;
-  return <div className="min-w-0 space-y-8"><MainArtifactView artifact={run.result.artifact} reads={reads} onOpen={onOpen} />{report}</div>;
+  const artifact = run.status === "completed" ? run.result?.artifact : undefined;
+  // One shape with or without the artifact: the run's end read adds it, and the report under it keeps what was opened in
+  // it (its raw JSON) rather than being drawn anew.
+  return <div className="min-w-0 space-y-8">{artifact && <MainArtifactView artifact={artifact} reads={reads} onOpen={onOpen} />}<RunReport {...props} /></div>;
 }
 
 type RunResultProps = { run: Run; rows: TimelineRow[]; files?: RunFile[]; onOpen?: (file: RunFile) => void; schema?: unknown;

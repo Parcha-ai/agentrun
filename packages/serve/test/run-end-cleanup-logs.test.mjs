@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { fail, ok } from "@parcha/agentrun-computer";
+import { fail, ok, runLabels } from "@parcha/agentrun-computer";
 import { ARCHIL_API_KEY_ROW, saveArchilSettings } from "../dist/archil-settings.js";
 import { launchBody } from "../dist/run-launch.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { readKept, writeKept } from "../dist/workspace/computer-kept.js";
+import { serverIdOf } from "../dist/workspace/agent-computer.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
@@ -16,26 +17,28 @@ const KEY = "pebble/clear+thread";
 const DISK = "dsk-1111111111111111";
 const RUN = "run-1";
 const optionsFor = (provider) => ({ kinds: KINDS, providers: { e2b: async () => provider }, keyOf: async (name) => name === "E2B_API_KEY" ? KEY : undefined });
-const info = (id, epoch, deadline) => ({ ref: { id, name: id }, labels: { "agentrun.run": RUN, "agentrun.epoch": String(epoch) }, deadline });
 
 async function endedRun(store, { browser = false } = {}) {
   await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", ...(browser ? { tools: ["browser"] } : {}), computer: { kind: "desktop", provider: "e2b" } } });
   await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
   const claim = await store.claim(RUN, "runner", { leaseMs: 60_000 });
   await store.runs.update(claim, { state: "stopped", outcome: "stopped" });
-  return claim.epoch;
+  const { startedAt } = await store.runs.get(RUN);
+  const server = await serverIdOf(store);
+  const info = (id, deadline) => ({ ref: { id, name: id }, labels: runLabels(RUN, claim.epoch, server, startedAt), deadline });
+  return { epoch: claim.epoch, startedAt, info };
 }
 
 test("run-end logs cut provider credentials and keep their cleanup outcomes", async (t) => {
   const { store, clock } = await storeOn(t);
-  const epoch = await endedRun(store, { browser: true });
+  const { epoch, startedAt, info } = await endedRun(store, { browser: true });
   const sealKey = randomBytes(32);
   await putSealedKey(store, sealKey, "KERNEL_API_KEY", KEY);
   await putSealedKey(store, sealKey, "BROWSERBASE_API_KEY", KEY);
   await putSealedKey(store, sealKey, "BROWSERBASE_PROJECT_ID", "fixture-project");
   await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, KEY);
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-  await writeKept(store.settings, RUN, { provider: "e2b", id: "kept", name: "kept", kind: "desktop", epoch, until: clock.now + 1000, folder: "archil", disk: DISK });
+  await writeKept(store.settings, RUN, { provider: "e2b", id: "kept", name: "kept", kind: "desktop", epoch, started: startedAt, until: clock.now + 1000, folder: "archil", disk: DISK });
   const archil = archilControlFetch({
     existing: [{ type: "token", identifier: "tok", nickname: `agentrun:${RUN}:${epoch}`, disk: DISK }],
     answer: ({ method, path }) => method === "DELETE" && path === `/api/disks/${DISK}/users/token`
@@ -45,7 +48,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   const computer = {
     id: "e2b",
     capabilities: () => ({}),
-    list: async () => ok(deletes.includes("kept") ? [info("old", epoch)] : [info("kept", epoch), info("old", epoch)]),
+    list: async () => ok(deletes.includes("kept") ? [info("old")] : [info("kept"), info("old")]),
     release: async ({ id }) => {
       deletes.push(id);
       if (id === "kept") return ok(undefined);
@@ -59,7 +62,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
     return {
       id: vendor,
       capabilities: () => ({}),
-      list: async () => ok([info("browser", epoch)]),
+      list: async () => ok([info("browser")]),
       release: async ({ id }) => (browserDeletes.push(id), fail("vendor", `Plane refused for ${KEY}.`)),
     };
   };
@@ -69,7 +72,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   const computerIntervals = { ended: async (provider, id) => void intervalsEnded.push([provider, id]) };
   const cleanupStore = { runs, agents, settings, computerLedger, sealedKeys, computerIntervals };
   const end = runEndComputers({ store: cleanupStore, computers: optionsFor(computer), env: {}, sealKey, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch }, planeVendor, log: (line) => logs.push(line), retryMs: 0 });
-  await end({ runId: RUN, epoch });
+  await end({ runId: RUN, epoch, startedAt });
   assert.deepEqual(deletes, ["kept", "old", "old"], "retry by code despite the messages");
   assert.deepEqual(browserDeletes, ["browser"]);
   assert.deepEqual(intervalsEnded, [["e2b", "kept"]]);
@@ -96,21 +99,21 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
       throw new Error(`Computer factory refused for ${KEY}.`);
     };
     const said = [];
-    await runEndComputers({ store: cleanupStore, computers, log: (line) => said.push(line), timeoutMs })({ runId: RUN, epoch });
+    await runEndComputers({ store: cleanupStore, computers, log: (line) => said.push(line), timeoutMs })({ runId: RUN, epoch, startedAt });
     assert.deepEqual(said, [`run ${RUN} is over, but its computers could not be let go: Computer factory refused for [redacted]. (asked until its bound)`]);
   });
 });
 
 test("janitor log redaction preserves the typed outcome and raw repeat decisions", { timeout: 30_000 }, async (t) => {
   const { store, clock } = await storeOn(t);
-  const epoch = await endedRun(store);
+  const { info } = await endedRun(store);
   let failure = fail("unreachable", `Delete refused for ${KEY}.`);
   let attempts = 0;
   let released;
   const provider = {
     id: "e2b",
     capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 60_000 }),
-    list: async () => ok([info("late", epoch, new Date(clock.now - 1))]),
+    list: async () => ok([info("late", new Date(clock.now - 1))]),
     release: async () => {
       attempts++;
       released?.resolve();

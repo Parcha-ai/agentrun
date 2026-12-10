@@ -324,7 +324,6 @@ packages/serve/src/turn-end.ts	file	harness-app.ts	981a28a1b8bb46fb20074c9011419
 packages/serve/src/workspace/archil-mount-credential.ts	file	src/regions.ts	b28e063bc898db13e8fe4be8979f9e76bcba1c8874b12cc487c6f58ecce0908a
 packages/serve/src/workspace/attached-computers.ts	file	hosted/provider.ts	164e6571904da69235cf48e4d1e9132a9869581a854b26ac474a329af6d358ba
 packages/serve/src/workspace/computer-deps.ts	file	hosted/network.ts	a979a1e675d51b26952025dc26d3b646de8274eef1d85f543758c1bd804c5aa7
-packages/serve/src/workspace/computer-for-claim.ts	file	hosted/provider.ts	784d185cc08ea83ffe47f25a2ca1255d616b8c7a8ff7dc60d3ac1ce0de95e89b
 packages/serve/src/workspace/resolve-computer.ts	file	src/kinds.ts	b6640e2e6144b11ab698959181b876efc5e31dae26c6b433c4c098a6c659aea5
 packages/serve/src/workspace/synced-folder.ts	file	plan/sprint-11-16/c1-design.md	ef7ee148b4157226ffa6ba9dfc7ee4aec69d1510676de58f17067f9996369a4a
 packages/workflow-ui/src/components/NodeDrawer.tsx	file	runner/code-wasm.ts	156b45e975b4a0e97b17b25b4fa7a74946bcaaa61565fd3e16093db7ed33b1d4

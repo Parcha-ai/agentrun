@@ -73,6 +73,13 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   const install = /apt-get install [^\n]*/.exec(runtime)?.[0] ?? "";
   assert.match(install, /--no-install-recommends/, "without recommends");
   for (const pkg of ["tini", "git"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
+  // Node 26 links libatomic: the runtime installs Debian's libatomic1 (a dpkg record, so an image scanner reports it),
+  // copies no libatomic.so.1 from another stage, and fails the build unless the library Node loads is that package's.
+  assert.match(install, /\slibatomic1(\s|$)/, "the runtime installs libatomic1");
+  assert.doesNotMatch(runtime, /libatomic\.so\.1/, "and copies no libatomic.so.1 into it");
+  const apt = [...runtime.matchAll(/^RUN (?:[^\n]*\\\n)*[^\n]*/gm)].map(([run]) => run).find((run) => run.includes("apt-get install")) ?? "";
+  assert.match(apt, /ldd \/usr\/local\/bin\/node[^\n]*libatomic/, "the build finds the libatomic node loads");
+  assert.match(apt, /dpkg -S "\$a" \| grep -q '\^libatomic1:'/, "and fails unless libatomic1 owns it");
   // The RUN that reads git's version, continuation lines included, fails the build below the image's own 2.40.
   const guard = [...runtime.matchAll(/^RUN (?:[^\n]*\\\n)*[^\n]*/gm)].map(([run]) => run).find((run) => run.includes("git --version")) ?? "";
   assert.match(guard, /dpkg --compare-versions "\$v" ge 2\.40\b/, "the build compares the git it installed with 2.40");
