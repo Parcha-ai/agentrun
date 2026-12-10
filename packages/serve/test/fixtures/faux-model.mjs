@@ -196,6 +196,13 @@ function replyTo(context, faux) {
   // With ", then on a retry with this json: <B>", a later message (the output contract's one retry, the server's) is
   // answered with B, its words quoted as "Told: ..."; without it, every message gets the same JSON. "Answer in prose,
   // then on a retry with this json: <B>" answers the first message with no json block at all.
+  // "Save <path>, then answer with this json: <J>" / "Save <path>, then embed it.": a write of <path>, then the answer:
+  // J as its json block, or the file embedded in Markdown (run-artifact.test.mjs: a run's main artifact).
+  const saved = /^Save (\S+), then (?:answer with this json: (.+)|embed it\.)$/.exec(first);
+  if (saved) {
+    if (results === 0) return faux.message(faux.toolCall("write", { path: saved[1], content: "made by the run\n" }), { stopReason: "toolUse" });
+    return faux.message(saved[2] === undefined ? `Here it is.\n\n![The cut](${saved[1]})` : `Here is the answer.\n\n\`\`\`json\n${saved[2]}\n\`\`\``);
+  }
   const [line, ...rest] = first.split("\n");
   const structured = /^Answer (?:with this json: (.+?)|in prose)(?:, then on a retry with this json: (.+))?$/.exec(line ?? "");
   if (structured) {
@@ -384,7 +391,7 @@ function replyTo(context, faux) {
   const followHeld = /^Hold the follow-up until (\S+)\.$/.exec(first);
   if (followHeld) return users.length === 1 ? faux.message("First.") : untilExists(followHeld[1]).then(() => faux.message("Followed."));
   // "Fail once <file> exists.": works until the test makes the file, then the provider refuses the request.
-  const failOnce = /^Fail once (\S+) exists\.$/.exec(first);
+  const failOnce = /^Fail once (.+?) exists\.$/.exec(first);
   if (failOnce && users.length === 1) return untilExists(failOnce[1]).then(() => faux.message("", { stopReason: "error", errorMessage: "the provider refused the request" }));
   // A follow-up whose answer stops at its length (max output tokens): text, no tool call, stopReason "length".
   if (first.includes("Stop the follow-up at its length") && users.length > 1) return faux.message("The follow-up's answer, cut at its length", { stopReason: "length" });

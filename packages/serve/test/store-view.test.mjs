@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { storeOn, T0 } from "./store-helpers.mjs";
+import { ANSWER_IS_REPORT, storeOn, T0 } from "./store-helpers.mjs";
 
 const { viewOverStore, summaryOverStore, momentOverStore, answerOf } =await import("../dist/store-view.js");
 const { raiseCap, approve } = await import("../dist/runs-over-store.js");
@@ -69,7 +69,7 @@ test("a completed run's view reads the whole answer, cost and shape from the sto
     created_at: iso(T0),
     updated_at: iso(T0 + 5_000),
     ended_at: iso(T0 + 5_000),
-    result: { output: null, final_answer: "Booked." },
+    result: { output: null, final_answer: "Booked.", artifact: ANSWER_IS_REPORT },
     error: null,
     review: null,
     pending: null,
@@ -746,7 +746,7 @@ test("an escalated run reads completed with a review, and keeps its answer", asy
 
   const view = await viewOverStore(store, "run-1", deps);
   assert.equal(view.status, "completed");
-  assert.deepEqual(view.result, { output: null, final_answer: "Here is my analysis." });
+  assert.deepEqual(view.result, { output: null, final_answer: "Here is my analysis.", artifact: ANSWER_IS_REPORT });
   assert.deepEqual(view.review, { kind: null, node: null, reason: "Needs review: ambiguous input.", at: iso(T0 + 4_000) });
   assert.deepEqual(view.cost, { usd: 0.1, basis: "estimate", charge_state: null, cap_usd: null });
   assert.equal(view.error, null);

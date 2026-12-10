@@ -104,12 +104,12 @@ const bash = (dir, script, env) => {
 };
 
 // The watchdog's steps in order, a step's `if` on an earlier step's output read as GitHub reads it, against the fake gh.
-// One or two reads of the jobs (WATCH_SECONDS 2: the step counts whole seconds, so 1 can end before its first read);
+// One or two reads of the jobs (WATCH_SECONDS 2 unless a test sets `watch`: the step counts whole seconds, so 1 can end before its first read);
 // QUEUED_LIMIT_SECONDS stays the job's own unless a test sets it.
 const dogSteps = () => release.jobs['pypi-watchdog'].steps;
 const watchStep = () => dogSteps().find(step => /gh api/.test(step.run ?? ''));
 const cancelStep = () => dogSteps().find(step => /gh run cancel/.test(step.run ?? ''));
-const runDog = (jobs, { apiFails = false, limit } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
+const runDog = (jobs, { apiFails = false, limit, watch = 2 } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
   const outputs = {};
   let stdout = '';
   let code = 0;
@@ -121,7 +121,7 @@ const runDog = (jobs, { apiFails = false, limit } = {}) => withFakeGh(jobs, apiF
     }
     const output = join(dir, 'output');
     writeFileSync(output, '');
-    const out = bash(dir, step.run, { ...step.env, GH_REPO: 'Parcha-ai/agentrun', RUN_ID: '42', RUN_ATTEMPT: '1', POLL_SECONDS: '1', WATCH_SECONDS: '2',
+    const out = bash(dir, step.run, { ...step.env, GH_REPO: 'Parcha-ai/agentrun', RUN_ID: '42', RUN_ATTEMPT: '1', POLL_SECONDS: '1', WATCH_SECONDS: String(watch),
       GITHUB_OUTPUT: output, ...(limit === undefined ? {} : { QUEUED_LIMIT_SECONDS: String(limit) }) });
     stdout += out.stdout;
     code = out.status;
@@ -227,8 +227,55 @@ test('a cancel stops pypi alone: while any other job has not finished, the watch
   assert.equal(runDog(without('box', job('box', 'completed', 'failure')), { limit: 0 }).cancelled, '42', 'a job that failed has finished too');
   const { env } = watchStep();
   const waitsForPypi = name => upstream(name).has('pypi');
-  const others = Object.keys(release.jobs).filter(name => name !== 'pypi' && name !== 'pypi-watchdog' && !waitsForPypi(name));
-  assert.deepEqual(String(env.OTHER_JOBS).split(' ').sort(), others.sort(), 'OTHER_JOBS: every job but pypi, the watchdog and the jobs that wait for pypi');
+  const others = Object.keys(release.jobs).filter(name => !['pypi', 'box', 'pypi-watchdog'].includes(name) && !waitsForPypi(name));
+  assert.deepEqual(String(env.OTHER_JOBS).split(' ').sort(), others.sort(), 'OTHER_JOBS: every job but pypi, box (both watched), the watchdog and the jobs that wait for pypi');
+});
+
+// beta.515: box was approved at 15:26:04Z and no runner picked it up for three hours. While queued it held the box-beta-release
+// group, so every later release's box read "pending" behind it. The watchdog watches box too, and counts only the time it has
+// seen box queued: a box an earlier release's group just let go keeps the created_at and started_at it had while pending.
+const boxJob = (status, minutes = 40) => job('box', status, null, { created_at: ago(minutes), started_at: ago(minutes) });
+const withBox = (box, pypi = job('pypi', 'completed', 'success')) => [pypi, box, published(), ...rest().filter(j => j.name !== 'box')];
+test('a box job the watchdog sees queued for its limit cancels the run once npm has published and every other job has finished', () => {
+  // It needs two reads a second apart; a 6-second window leaves a slow runner room, and the cancel ends the step at once.
+  const cancels = runDog(withBox(boxJob('queued')), { limit: 1, watch: 6 });
+  assert.equal(cancels.cancelled, '42', 'box seen queued past the limit, pypi done, npm published, the rest finished: the run is cancelled');
+  assert.equal(cancels.calls, 'workflow run release-retry.yml --ref main -f run_id=42\nrun cancel 42\n', 'release-retry dispatched for this run, then the cancel');
+  assert.match(cancels.stdout, /box: queued, seen queued 0s/, 'its first read starts the count');
+  assert.match(cancels.stdout, /box has been queued for 15 minutes or more, npm has published and every other job has finished; cancelling the run, which stops box alone/);
+  const fresh = runDog(withBox(boxJob('queued', 180)));
+  assert.equal(fresh.cancelled, null, 'created three hours ago but seen queued for seconds: a box just let go by the group is not stuck');
+  assert.match(fresh.stdout, /pypi-watchdog cancelled nothing/);
+});
+
+test('a stuck box never cancels while pypi or another job runs, nor while npm may publish; both stuck cancel together', () => {
+  const keeps = {
+    'pypi is running': withBox(boxJob('queued'), job('pypi', 'in_progress')),
+    'pypi waits for the approval': withBox(boxJob('queued'), job('pypi', 'waiting')),
+    'chart is running': [job('pypi', 'completed', 'success'), boxJob('queued'), published(), ...rest().filter(j => j.name !== 'box' && j.name !== 'chart'), job('chart', 'in_progress')],
+  };
+  for (const [what, jobs] of Object.entries(keeps)) {
+    const out = runDog(jobs, { limit: 0 });
+    assert.equal(out.cancelled, null, `no cancel when ${what}`);
+    assert.match(out.stdout, /box has been queued for 15 minutes, but other jobs have not finished .*no cancel: GitHub cancels the whole run, not one job/, `${what}: it says why`);
+  }
+  const npm = runDog([job('pypi', 'completed', 'success'), boxJob('queued'), npmJob('in_progress'), ...rest().filter(j => j.name !== 'box')], { limit: 0 });
+  assert.equal(npm.cancelled, null);
+  assert.match(npm.stdout, /no cancel while npm may publish/);
+  const both = runDog(withBox(boxJob('queued'), stuck()), { limit: 0 });
+  assert.equal(both.cancelled, '42', 'pypi and box both stuck: one cancel stops both');
+  assert.match(both.stdout, /pypi box has been queued for 15 minutes or more/);
+});
+
+test('a box waiting its turn in the group, or for the approval, is not stuck, and the watchdog keeps reading until box starts', () => {
+  for (const status of ['pending', 'waiting']) {
+    const out = runDog(withBox(boxJob(status)), { limit: 0 });
+    assert.equal(out.cancelled, null, `box ${status}: no cancel`);
+    assert.match(out.stdout, /pypi-watchdog cancelled nothing/, `box ${status}: pypi done is not enough to stop watching`);
+  }
+  const started = runDog(withBox(boxJob('in_progress')));
+  assert.equal(started.cancelled, null);
+  assert.doesNotMatch(started.stdout, /cancelled nothing/, 'done as soon as pypi and box have both started');
 });
 
 // release-retry.yml's step, run by bash against the fake gh, for one completed run.

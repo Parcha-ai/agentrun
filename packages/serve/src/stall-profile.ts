@@ -1,4 +1,4 @@
-// What code held the server's event loop: a `server_stall_profile` line with the busiest functions of a CPU profile taken
+// What code held a process's event loop: a `server_stall_profile` line (a runner's: `runner_stall_profile`, with its name) with the busiest functions of a CPU profile taken
 // while the loop was held. A stall's own line (server.ts, server_loop_stall) names the requests and builds under way, and
 // on a busy server most of those only waited behind the one that held the loop.
 //
@@ -42,7 +42,14 @@ export interface StallProfileWatch {
   readonly afterMs: number;
   readonly forMs: number;
   readonly everyMs: number;
+  /** The line's event: `server_stall_profile` (the default), or a runner's `runner_stall_profile`. */
+  readonly event?: string;
+  /** Fields the line carries before its own, such as the runner's name. */
+  readonly fields?: Readonly<Record<string, string>>;
 }
+
+/** The event a server's profile line has. */
+export const SERVER_STALL_PROFILE = "server_stall_profile";
 
 /** V8's own names for time in no function. */
 const NO_WORK = new Set(["(root)", "(idle)", "(program)"]);
@@ -77,16 +84,17 @@ export function busiest(profile: StallProfile): { busy: number; top: { percent: 
 }
 
 /** The line of a profile that started once the loop was held `heldMs`; undefined for one that saw no work. */
-export function stallProfileLine(profile: StallProfile, heldMs: number): string | undefined {
+export function stallProfileLine(profile: StallProfile, heldMs: number, event = SERVER_STALL_PROFILE, fields: Readonly<Record<string, string>> = {}): string | undefined {
   const { busy, top } = busiest(profile);
   if (!busy) return undefined;
-  return logLine("server_stall_profile", { started_after_ms: Math.round(heldMs), samples: busy, ...Object.fromEntries(top.map(({ percent, path }, at) => [`top${at + 1}`, `${percent}% ${path}`])), level: "warn" });
+  return logLine(event, { ...fields, started_after_ms: Math.round(heldMs), samples: busy, ...Object.fromEntries(top.map(({ percent, path }, at) => [`top${at + 1}`, `${percent}% ${path}`])), level: "warn" });
 }
 
 /** Watches this thread's event loop from a worker, and says a line through `write` for each profile, until stop(). Neither
  *  the worker nor the timer holds the process up. A worker that fails or can't start ends the watch alone, and says so in
- *  one `server_stall_profile_off` line. `workerUrl` is a test's to set. */
-export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js") }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL }): { stop: () => Promise<void> } {
+ *  one `<event>_off` line. `event` and `fields` name the line (a runner's: `runner_stall_profile`, `runner`). `workerUrl` is
+ *  a test's to set. */
+export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js"), event = SERVER_STALL_PROFILE, fields = {} }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL; event?: string; fields?: Readonly<Record<string, string>> }): { stop: () => Promise<void> } {
   const beat = new Int32Array(new SharedArrayBuffer(4));
   const timer = setInterval(() => void Atomics.add(beat, 0, 1), BEAT_MS);
   timer.unref();
@@ -94,7 +102,7 @@ export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, for
   const off = (error: unknown) => {
     clearInterval(timer);
     const { code, name } = error as { code?: unknown; name?: unknown };
-    said(logLine("server_stall_profile_off", { why: String(code ?? name ?? "unknown"), level: "warn" }));
+    said(logLine(`${event}_off`, { ...fields, why: String(code ?? name ?? "unknown"), level: "warn" }));
   };
   const said = (line: string) => {
     try {
@@ -106,7 +114,7 @@ export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, for
   let worker: Worker | undefined;
   try {
     // No process flags and none of its environment: it needs neither, and the environment holds keys.
-    worker = new Worker(workerUrl, { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
+    worker = new Worker(workerUrl, { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs, event, fields } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
     worker.on("message", said);
     worker.on("error", off);
     worker.unref();

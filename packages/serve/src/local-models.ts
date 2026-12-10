@@ -36,9 +36,10 @@ export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWr
  *  tools (`toolsAs`, absent: native). pi-ai 1.8.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
  *  at its worst case, priced from the catalog, before it is sent, and a hold must never price below what can be billed:
- *  the promotion can end before the catalog follows. So the hold takes Particle's list price, and so does the booking:
- *  a request that answers is booked at pi-ai's calculateCost on this same catalog entry, its list price, not at what
- *  OpenRouter bills during the promotion. */
+ *  the promotion can end before the catalog follows. So the hold takes Particle's list price. The booking does not: a
+ *  request that answers is booked at what OpenRouter states it charged in the answer's usage (its usage accounting, the
+ *  model proxy's usageCostOf), during the promotion its promotional price. Only an answer that states no cost is booked
+ *  at this list price, as an estimate. A pi pane's footer shows the booked figure too (runner/pi-pane-extension.ts). */
 export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number }[] = [
   // Particle-1 takes its tools as text: Particle AI, its one provider on OpenRouter, caches no prefix of a request that
   // carries a tools parameter (measured 2026-11-11: such a request renders to a prompt whose token count varies by send,

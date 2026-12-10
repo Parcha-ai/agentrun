@@ -9,6 +9,11 @@ import type { AllowanceRoom, RefusalFigures } from "./types.js";
 export const SPEND_CAP_REACHED = "spend_cap_reached";
 /** What a refusal for room begins with. */
 export const CAP_REFUSAL_CODE = `${SPEND_CAP_REACHED} (out of budget): `;
+/** The end of every cap refusal's words to the client whose request it refused (the model proxy's): the run is out of
+ *  budget, which a client that asks a request again on a provider's passing failure reads as final (pi-ai's
+ *  isRetryableAssistantError: "out of budget" outranks a 503, "timed out" or "connection" in the same text). A stop for good
+ *  (serve's stopRun: a computer that could not start) is refused in its provider's words, which hold those as often as not. */
+export const CAP_FINAL = ` (${SPEND_CAP_REACHED}: the run is out of budget, so this request is not asked again)`;
 /** How many of the refused request's least a run parked at its cap is offered on top of what was taken. */
 export const SUGGESTED_RAISE_FACTOR = 10;
 

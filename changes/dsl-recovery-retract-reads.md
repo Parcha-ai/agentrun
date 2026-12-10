@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-dsl
+kind: feature
+---
+Under recovery, a call the host's `effectOf` declares a read no longer blocks a resume when it is cut. A read that throws or is aborted has its admission retracted from the journal, with a new `effect_retracted` note naming the effect's id, its label and why, and a resume after a process ended mid-read retracts it the same way and runs it again instead of refusing with `FROZEN_EFFECT_UNKNOWN`. The journal gains an optional `retract(id, detail)`, which the memory and file stores implement and the store conformance suite checks: it removes the effect and any map item record's mention of it in one commit, and it refuses a completed effect, so a receipt is never discarded. Only reads the host declared are retracted. Writes, and every call from a host without `effectOf`, are refused at resume until reconciled, as before. A new `RecoveryNote.kind` value can break an exhaustive switch over note kinds, and a journal without `retract` behaves exactly as before.

@@ -58,9 +58,10 @@ test("a claim and a renew that wait for the writer lock run their lease from whe
 test("a claim moves the run's epoch up by one and holds it running until claimed_until", async (t) => {
   const { store, clock } = await storeOn(t);
   await queued(store);
-  assert.deepEqual(await store.runs.get("run-1").then((run) => [run.state, run.epoch, run.runner]), ["queued", 0, null]);
+  const queuedRun = await store.runs.get("run-1");
+  assert.deepEqual([queuedRun.state, queuedRun.epoch, queuedRun.runner], ["queued", 0, null]);
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
-  assert.deepEqual(claim, { runId: "run-1", runner: "runner-a", epoch: 1, until: clock.now + 30_000, from: "queued", turn: 1, attempt: 1, deaths: 0, storeFaults: 0, selfCloses: 0 }, "the run's first turn, its first attempt (run_attempts), no death of its process, store fault or self-closed Session yet");
+  assert.deepEqual(claim, { runId: "run-1", runner: "runner-a", epoch: 1, until: clock.now + 30_000, from: "queued", startedAt: queuedRun.startedAt, turn: 1, attempt: 1, deaths: 0, storeFaults: 0, selfCloses: 0 }, "the claim carries the run's original start and its initial attempt counters");
   const run = await store.runs.get("run-1");
   assert.deepEqual([run.state, run.epoch, run.runner, run.claimedUntil], ["running", 1, "runner-a", clock.now + 30_000]);
   assert.equal(await store.claim("run-1", "runner-b", { leaseMs: 30_000 }), null, "a live claim is not taken");

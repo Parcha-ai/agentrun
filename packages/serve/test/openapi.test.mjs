@@ -14,6 +14,7 @@ import { MCP_PATH } from "../dist/mcp.js";
 import { AUDIENCE, AUDIENCES, BROWSER_ONLY } from "../dist/audience.js";
 import { API_ONLY_ROUTES } from "../dist/api-only.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
+import { NEVER_SHED } from "../dist/load-shed.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { capabilities } from "../dist/index.js";
@@ -163,6 +164,24 @@ test("the contract's operations are as vendored; this server's own are added and
         delete op["x-agentrun-serve-changed"].responses;
         if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
       }
+    }
+    // shed/1: every read but those answered before the credential check (NEVER_SHED) may be 503 unavailable while the
+    // server is behind; without it, the operation is what its other marks say.
+    if (method === "get" && !NEVER_SHED.has(op.operationId)) {
+      assert.ok(op.responses?.["503"], `GET ${path}: 503 where a read may be shed`);
+      if (!original?.responses?.["503"] && op["x-agentrun-serve"] === undefined) assert.equal(op.responses["503"].$ref, "#/components/responses/Unavailable");
+      // A file's read had its 503 before (filecut/1, its cut's deadline), checked with it below.
+      if (original && !original.responses?.["503"] && op.operationId !== "readRunFile") {
+        op = structuredClone(op);
+        delete op.responses["503"];
+        if (op["x-agentrun-serve-changed"]?.responses === "shed/1") {
+          assert.ok(doc.info["x-agentrun-serve"].changed.includes(`GET ${path}`), `${op.operationId} is listed as changed`);
+          delete op["x-agentrun-serve-changed"].responses;
+          if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
+        }
+      }
+    } else if (method === "get" && original) {
+      assert.equal(op.responses?.["503"]?.$ref, original?.responses?.["503"]?.$ref, `GET ${path}: never shed, its 503 as vendored`);
     }
     if (!original) {
       assert.ok(op["x-agentrun-serve"] === true || /^[a-z]+\/\d+$/.test(op["x-agentrun-serve"]), `${method.toUpperCase()} ${path} is this server's own, and marked`);
@@ -622,6 +641,21 @@ test("the decision providers' widening is its own addition, decisions/5 (paralle
   assert.deepEqual(decisions.properties.providers.items.properties.route.enum, ["parallel", "openrouter"]);
   assert.deepEqual(decisions.properties.providers.items.properties.id.enum, ["jev", "parallel", "openrouter"]);
   assert.ok(doc.info["x-agentrun-serve"].fields.includes("Capabilities.workflows.decisions"), "info names it among the marked properties");
+});
+
+test("a capabilities tool row's effect is its own addition, tool-effect/1: read or write, the words an MCP tool's effect uses", async (t) => {
+  const { doc } = await served(t);
+  const row = doc.components.schemas.Capabilities.properties.tools.items;
+  const effect = row.properties.effect;
+  assert.deepEqual(effect?.enum, ["read", "write"]);
+  assert.equal(effect["x-agentrun-serve"], "tool-effect/1", "a client that validates the row strictly refuses a field it does not know, so the field is a new mark");
+  assert.match(effect.description, /running it again with the same input changes nothing outside the run/);
+  assert.ok(row.required.includes("effect"), "every row says it");
+  const caps = await capabilities({});
+  const shape = { $ref: "#/components/schemas/Capabilities" };
+  assert.deepEqual(schemaProblems(doc, shape, caps), []);
+  assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, tools: caps.tools.map((tool) => ({ ...tool, effect: "destructive" })) }), [], "no built-in is destructive");
+  assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, tools: caps.tools.map(({ effect: _, ...tool }) => tool) }), [], "a row without it is refused");
 });
 
 test("a timeline row's usage says where it shows here: a browser call's row carries the charges booked under it, updated in place; the shape stays the contract's", async (t) => {

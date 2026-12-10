@@ -38,6 +38,8 @@ export interface HeldMcpTool {
   readonly arguments?: readonly string[];
   readonly price?: ApprovalPrice;
   readonly effect?: ToolEffect;
+  /** ClaimMcp.annotationsOf: the tool's annotations as the run's pin holds them. */
+  readonly annotations?: Readonly<Record<string, unknown>>;
   call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<{ text: string; isError?: true }>;
 }
 

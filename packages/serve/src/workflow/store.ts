@@ -2,7 +2,8 @@
 // and the admission, completion or parts it goes with land in one commit.
 //   - `agentrun.driver`, one per journal key: its binding, its generation, its revision counter, its state, its notes,
 //     and the ids of its effects that no map item lists;
-//   - `agentrun.effects`, one per effect: admitted before dispatch, completed with its result after;
+//   - `agentrun.effects`, one per effect: admitted before dispatch, completed with its result after, or retired with
+//     its admission when a read is retracted;
 //   - `agentrun.items`, one per map item the driver keeps apart (the keyed layout), replaced whole when it changes, and
 //     listing the ids of the effects admitted in that item;
 //   - `agentrun.states`, one per state the keyed layout references, by its digest, written once.
@@ -159,6 +160,8 @@ async function openDocumentJournal(host: DocumentStoreHost, key: string, bound: 
     return { existing, generation: doc.generation, revision: doc.revision, state: json(doc.state), notes: json(doc.notes) as RecoveryNote[], effects };
   }, context).catch((error) => { held.undo(); throw storeFailure(error); });
   const effects = new Map<string, StoredEffect>(opened.effects.map((effect) => [effect.id, effect]));
+  /** The map item whose record lists an effect, by the effect's id: named at its admission, or by the record read back. */
+  const owners = new Map<string, string>();
   const notes = [...opened.notes];
   let revision = opened.revision;
   let closed = false;
@@ -227,6 +230,7 @@ async function openDocumentJournal(host: DocumentStoreHost, key: string, bound: 
         if (owner === undefined || !parts) doc.effects.push(id);
         doc.state = stored;
       }, parts);
+      if (owner !== undefined && parts) owners.set(id, owner);
       effects.set(id, { id, name, argsHash, status: "unknown", session, result: null, ...(kept ? { intent: kept } : {}), ...(keptArgs !== undefined ? { args: keptArgs } : {}) });
       return "new" as const;
     }),
@@ -249,6 +253,34 @@ async function openDocumentJournal(host: DocumentStoreHost, key: string, bound: 
       await commit(async (_doc, _next, tx) => { (await tx.doc(EffectDoc, effectKey(key, id), null)).calls = value; });
       effects.set(id, { ...effects.get(id)!, ...(Array.isArray(value) ? { calls: value as unknown[] } : {}) });
     }),
+    retract: (id, detail, state = opened.state, parts?: (revision: number) => RecoveryParts) => inOrder(async () => {
+      const known = effects.get(id);
+      if (!known) throw new RecoveryError(`Effect ${id} retracts without an admission`);
+      if (known.status === "completed") throw new RecoveryError(`Effect ${id} is completed: a receipt is never retracted`);
+      const entry = { kind: "effect_retracted" as const, detail: json(detail), at: new Date().toISOString() };
+      const next = json(state);
+      const owner = owners.get(id);
+      const unlisted = (listed: string[]) => listed.filter((other) => other !== id);
+      // The driver's parts are computed while the effect is still admitted: no item they write lists it again.
+      const laid = parts && ((revision: number): RecoveryParts => {
+        const out = parts(revision);
+        return out.items ? { ...out, items: Object.fromEntries(Object.entries(out.items).map(([path, item]) => [path, { ...item, effects: unlisted(item.effects ?? []) }])) } : out;
+      });
+      const done = await commit(async (doc, revision, tx) => {
+        doc.effects = unlisted(doc.effects);
+        if (owner !== undefined) {
+          const item = await tx.doc(ItemDoc, effectKey(key, owner), null);
+          if (item.driver !== "") item.effects = unlisted(item.effects ?? []);
+        }
+        // Its document goes too: an admission of the same id later starts from nothing, no calls or result of this one.
+        await tx.retireDoc(EffectDoc, effectKey(key, id));
+        doc.notes.push({ revision, ...entry });
+        doc.state = next;
+      }, laid);
+      effects.delete(id);
+      owners.delete(id);
+      notes.push({ revision: done.revision, ...entry });
+    }),
     async close() {
       if (closed) return;
       closed = true;
@@ -262,7 +294,10 @@ async function openDocumentJournal(host: DocumentStoreHost, key: string, bound: 
         const item = await tx.doc(ItemDoc, effectKey(key, path), null);
         if (item.driver === "") { found.push(undefined); continue; }
         found.push(json(item) as RecoveryItem);
-        for (const id of (item.effects ?? []) as string[]) if (!effects.has(id)) effects.set(id, storedEffect(id, await tx.doc(EffectDoc, effectKey(key, id), null)));
+        for (const id of (item.effects ?? []) as string[]) {
+          owners.set(id, path);
+          if (!effects.has(id)) effects.set(id, storedEffect(id, await tx.doc(EffectDoc, effectKey(key, id), null)));
+        }
       }
       return found;
     }),

@@ -104,12 +104,13 @@ export const forgetFalCatalog = (): void => kept.clear();
 
 /** One page of fal's catalog for `query`, kept CACHE_MS. A 429 is 424 `upstream_failed` with fal's wait
  *  (`retry_after_ms`); any other failure is 424 too, in words; never an empty list. */
-async function catalogPage(query: { q?: string; category?: string; cursor?: string }, deps: FalCatalogDeps): Promise<FalCatalogPage> {
+async function catalogPage(query: { q?: string; category?: string; cursor?: string; endpoint_id?: string }, deps: FalCatalogDeps): Promise<FalCatalogPage> {
   const now = deps.now ?? Date.now;
   const params = new URLSearchParams({ limit: String(PAGE) });
   if (query.q) params.set("q", query.q);
   if (query.category) params.set("category", query.category);
   if (query.cursor) params.set("cursor", query.cursor);
+  if (query.endpoint_id) params.set("endpoint_id", query.endpoint_id);
   const url = `${FAL_CATALOG}?${params}`;
   const hit = kept.get(url);
   if (hit && now() - hit.at < CACHE_MS) return hit.page;
@@ -124,6 +125,14 @@ async function catalogPage(query: { q?: string; category?: string; cursor?: stri
     const seconds = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
     const wait = Number.isFinite(seconds) && seconds >= 0 ? seconds : 60;
     throw new ApiError("upstream_failed", `fal's model catalog is busy (it limits listings without a key): try again in ${wait} s. Nothing was listed.`, { retry_after_ms: wait * 1000 });
+  }
+  // One endpoint looked up (falCatalogModel) that fal's catalog does not have: fal answers 404, which lists none of it.
+  if (response.status === 404 && query.endpoint_id) {
+    await response.body?.cancel().catch(() => undefined);
+    const none: FalCatalogPage = { models: [] };
+    if (kept.size >= CACHE_MAX) kept.delete(kept.keys().next().value!);
+    kept.set(url, { at: now(), page: none });
+    return none;
   }
   if (!response.ok) throw new ApiError("upstream_failed", `fal's model catalog answered ${response.status}. Nothing was listed.`);
   let raw: string | undefined;
@@ -167,6 +176,13 @@ export async function falCatalogModels(params: URLSearchParams, deps: FalCatalog
   };
 }
 
+/** fal's catalog entry for one endpoint id (fal's `endpoint_id` lookup, kept as a page is), or undefined where fal's catalog
+ *  has none. A catalog that can't be read throws as a page does (424 `upstream_failed`, in words). */
+export async function falCatalogModel(id: string, deps: FalCatalogDeps = {}): Promise<FalCatalogModel | undefined> {
+  const page = await catalogPage({ endpoint_id: id }, deps);
+  return page.models.find((model) => model.id === id);
+}
+
 /** A model the operator prices on the model gateway: its id and the USD of one job (AGENT_FAL_PRICES). */
 export type FalPricedModel = { id: string; price_usd: number };
 /** A model offered on the gateway: one of fal's catalog serve can price (with the operator's price where it names one),
@@ -190,8 +206,8 @@ export function offerOf(model: FalCatalogModel): FalOfferedModel | undefined {
 }
 
 /** How a job on the gateway is priced, and on a server's own fal key. */
-export const GATEWAY_PRICING = `each job is held at fal's list price for its input, read through the model gateway when it runs: a model with no price shown is priced when it runs (by its length from the input that sets it, or by its count where fal bills it per image, megapixel, audio or 1000 characters), and a job whose price can't be worked out is refused unsent; a model with a price shown is held at the operator's price of one job (${FAL_PRICES_ENV}, this server's config)`;
-export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
+export const GATEWAY_PRICING = `each job is held at fal's list price for its input, read through the model gateway when it runs: a model with no price shown is priced when it runs (by its length from the input that sets it, or by its count where fal bills it per image, megapixel, audio or 1000 characters, or at the most its input lets it cost where fal bills it in a unit no input counts exactly), and a job whose price can't be worked out is refused unsent; a model with a price shown is held at the operator's price of one job (${FAL_PRICES_ENV}, this server's config)`;
+export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many, one held at the most its input lets it cost where fal bills it in a unit no input counts exactly (booked at the cost fal reports, up to that); a job whose price can't be worked out is refused unsent`;
 /** Why a server with no route to fal offers nothing. */
 export const NO_ROUTE = `this server reaches fal neither through a model gateway (AGENT_MODEL_BASE_URL) nor on its own fal key (${FAL_KEY_ENV}), so the fal tool makes no job and no model is offered`;
 

@@ -3786,6 +3786,51 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "rollouts",
+      "list"
+    ],
+    "operationId": "listRollouts",
+    "method": "GET",
+    "path": "/rollouts",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: opaque."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many runs (1 to 500, default 500)."
+      },
+      {
+        "name": "agent",
+        "type": "string",
+        "required": false,
+        "description": "Only this agent's pane runs."
+      },
+      {
+        "name": "since",
+        "type": "string",
+        "required": false,
+        "description": "Only the runs started at or after this time, and the ones still going."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the pane runs whose session files can be read"
+  },
+  {
+    "command": [
       "runs",
       "archive"
     ],
@@ -4533,6 +4578,17 @@ export const COMMANDS = [
         "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
       },
       {
+        "name": "expect_mode",
+        "type": "string",
+        "enum": [
+          "steer",
+          "answer",
+          "follow_up"
+        ],
+        "required": false,
+        "description": "The mode (`mode` in the answer) the caller sends this message as: it is written only as that. Read again in the same turn as the message's write, a run that would take it otherwise (it ended, or began waiting on a person, since the caller read it) is 412 `precondition_failed` with `details.reason` `mode_not_expected` and `details.mode` the mode it would take now, and nothing is written. A `steer` is taken by any working run (in the turn in flight, or right after it on a harness that takes no message mid-turn, in the same run). A `steer` or an `answer` is never written as the reopening of a run that ended between that read and its write (the same 412, `details.mode` `follow_up`), and a run that ends with it untaken refuses it rather than open again. A host that bills each turn sends `steer` with a message it holds no turn for, so a run that ended meanwhile is never opened again outside a turn it admitted. The mode is read in the server's write turn, not by the runner: a run whose runner begins waiting on its person after that read and before the row is written may take a `steer` as that wait's answer, as it takes any message then, and still never opens again for it. Beside `trigger_firing` too: a conversation's event sent as a steer never opens a completed run again, read ended or ended before its write. 422 `input_invalid` at `expect_mode` for any other value."
+      },
+      {
         "name": "said",
         "type": "string",
         "required": false,
@@ -4702,6 +4758,41 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Resume a paused workflow run"
+  },
+  {
+    "command": [
+      "runs",
+      "rollouts"
+    ],
+    "operationId": "listRunRollouts",
+    "method": "GET",
+    "path": "/runs/{run_id}/rollouts",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: pieces after it."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many pieces (1 to 500, default 500)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece"
   },
   {
     "command": [

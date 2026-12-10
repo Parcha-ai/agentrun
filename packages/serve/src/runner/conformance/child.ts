@@ -7,12 +7,12 @@
 import { appendFileSync } from "node:fs";
 import type { LoopFactory } from "../loop-contract.js";
 import { startRunner } from "../runner.js";
-import { CONFORMANCE_PROCESS_TIMING, openCaseStore, suiteTools } from "./harness.js";
+import { CONFORMANCE_PROCESS_TIMING, openCaseStore, retryBusy, suiteTools } from "./harness.js";
 import type { ConformanceSubject, KernelHooks, ToolName } from "./subject.js";
 
 // `clockFile`: the case's store clock skew (harness.ts runOut), so this process's store reads the same now as the case's:
 // its claim runs out when the case moves the clock past its until, never by waiting for a real lease.
-const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string };
+const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string; renewEveryMs?: number; pollMs?: number; renewAfterFencedMs?: number; renewAfterFencedWaitMs?: number; busyReviveOnce?: boolean };
 /** The store's URL, read whole from stdin (the harness writes it there and closes it): never on argv or in the environment. */
 const input: Buffer[] = [];
 for await (const chunk of process.stdin) input.push(chunk as Buffer);
@@ -48,6 +48,7 @@ const at = async (point: keyof KernelHooks) => {
 const hooks: KernelHooks = { beforeIntent: () => at("beforeIntent"), beforeResult: () => at("beforeResult") };
 // The store the harness's world opened (its data directory, or its own Postgres schema).
 const store = await openCaseStore({ dataDir: config.dataDir, role: "runner", url: storeUrl ?? "", env: { ...process.env, ...config.storeEnv }, ...(config.clockFile ? { clockFile: config.clockFile } : {}) });
+let busyReviveOnce = config.busyReviveOnce === true;
 // Each journal commit's outcome, by the claim's epoch: one that lands, or one refused and by what (the runner's ClaimLost,
 // or the store's Fenced), so the case can say what a loop that lost its claim tried to write.
 const createLoop = subject.createLoop({ script: [{ call: config.tool }, { say: "done" }], tools, hooks });
@@ -67,10 +68,29 @@ const observedLoop: LoopFactory = (deps) =>
               return result;
             } catch (error) {
               said({ type: "commit-refused", epoch: claim.epoch, name: (error as Error)?.name });
+              if ((error as Error)?.name === "Fenced" && config.renewAfterFencedMs) {
+                const renewed = await retryBusy(async () => {
+                  if (busyReviveOnce) {
+                    busyReviveOnce = false;
+                    return { kind: "busy" as const, runId: claim.runId, epoch: claim.epoch };
+                  }
+                  return (await store.renewMany([claim], { leaseMs: config.renewAfterFencedMs, revive: true }))[0];
+                }, Date.now() + (config.renewAfterFencedWaitMs ?? 0));
+                said({ type: "later-renew", epoch: claim.epoch, kind: renewed?.kind });
+                if (renewed?.kind !== "renewed") throw new Error(`the fixture's later renewal was ${renewed?.kind ?? "missing"}`);
+              }
               throw error;
             }
           };
         },
       }),
   });
-startRunner({ store, createLoop: observedLoop, name: "runner-process", ...CONFORMANCE_PROCESS_TIMING, onEvent: said });
+startRunner({
+  store,
+  createLoop: observedLoop,
+  name: "runner-process",
+  ...CONFORMANCE_PROCESS_TIMING,
+  ...(config.renewEveryMs === undefined ? {} : { renewEveryMs: config.renewEveryMs }),
+  ...(config.pollMs === undefined ? {} : { pollMs: config.pollMs }),
+  onEvent: said,
+});

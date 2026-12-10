@@ -17,7 +17,7 @@ import { WORKSPACE_FOLDERS } from "./workspace/workspace-disk.js";
 const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
 const plain = (segment: string): boolean => segment === segment.normalize("NFC") && !IGNORABLE.test(segment);
 
-/** The folders a list with no `under` walks: what people write. */
+/** The folders a list with no `under` walks, in the order it lists them (each sorted by path): what people write. */
 export const LISTED_BY_DEFAULT = ["desk", "agents"] as const;
 
 /** Why `rel` is not written through the API, or undefined when it may be. */

@@ -63,6 +63,26 @@ read "server CPU, ms per request". It includes what an idle server spends.
 
 `--only "list, working"` sends one route's requests alone (a name from the report; `--only` can be given more than once).
 
+## A server that is behind
+
+`--polled-hold-ms 3000` makes every read of a polled run that the server answers hold its event loop that long before the
+answer goes out, as a slow read would. The polled reads are sent as one person a host serves (`AgentRun-Caller`), so a
+server that bounds each caller's reads bounds them together. The report adds how many reads held the loop and how many
+launches were answered 2xx within 1 s. A 503 is counted as refused, apart from failures.
+
+`--sweep` adds a host's sweep of the working runs: every 5 s, a light list (`view=light`), and after
+a list the server could not answer (a timeout, a 429 or a 5xx), a pass that reads each run on its own only when its last
+read is 60 s old, for at most 10 s. `--sweep-list-refused` counts every list as refused without sending it, so each pass
+takes that path.
+
+`--env NAME:KEY=VALUE` starts arm `NAME`'s server with that variable, so one build can be two arms:
+
+```sh
+node packages/serve/load-test/run.mjs --arm base=/tmp/base/node_modules/@parcha/agentrun-serve \
+  --arm shed=packages/serve --arm shed-off=packages/serve --env shed-off:AGENTRUN_SHED=0 \
+  --polled 3 --polled-every-ms 2400 --polled-hold-ms 3000 --sweep --rounds 2 --seconds 180 --out /tmp/load
+```
+
 ## Reading the report
 
 A route's figures are the median over the rounds of each round's p50 and p95. The rows about the server show the median
