@@ -205,10 +205,23 @@ function writable(path: string): boolean {
   }
 }
 
-/** Under required, the adapter can't be made: the run user could change Codex at `codex` before it runs. Nothing ran,
- *  not even the pin check's --version. */
+/** Under required, what the adapter logs once when it is made on a Codex at `codex` the run user could change: its
+ *  code-mode models are refused, its classic models run as they did. */
 export function replaceableCodexWords(codex: string, why: string): string {
-  return `Codex at ${codex} can't run here: the code-mode host's jail is required, and the run user could change Codex before it runs (${why}). Nothing was run.`;
+  return `Codex at ${codex} runs no code-mode model here: the code-mode host's jail is required, and the run user could change Codex (${why}). Its classic models run.`;
+}
+
+/** A classic model's session on a Codex the run user could change, under required: the wrapper, when it is there, is
+ *  told no jail ("unset"), so it runs nothing; no jail and no host path are named. */
+export function heldBackEnv(codex: string): Record<string, string> {
+  let exe: string;
+  try {
+    exe = realpathSync(codex);
+  } catch {
+    exe = codex;
+  }
+  const at = hostWrapperOf(exe);
+  return at !== undefined && isHostWrapper(at.wrapper) ? { [HOST_JAIL_ENV]: "unset" } : {};
 }
 
 /** A code-mode model's session can't open: the setting or the jail. Nothing ran. */
@@ -219,8 +232,8 @@ export function unjailedHostWords(why: string): string {
 /** What a session of Codex at `codex` (the path it is started by) gets under `jail`: the value the wrapper is told
  *  (when the wrapper is there), or, for a code-mode model under a setting that can't be met, why it is refused. Under
  *  required, Codex, the wrapper, the real host and the jail must each be beyond the run user's reach (replaceableBy).
- *  A classic model's session is never refused here: Codex starts no host for it. (Under required, the adapter refuses a
- *  Codex the run user could change when it is made, before this: adapter.ts.) */
+ *  A classic model's session is never refused here: Codex starts no host for it. (Under required, a Codex the run user
+ *  could change is marked when the adapter is made, and its sessions never reach this: adapter.ts.) */
 export function hostJailFor(codex: string, jail: CodeModeHostJail, codeMode: boolean, uid?: number): { env: Record<string, string>; unjailed: boolean } | { refused: string } {
   let exe: string;
   try {

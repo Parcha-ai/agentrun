@@ -21,7 +21,7 @@ import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentC
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
-import { type CodeModeHostJail, codeModeHostJailOf, hostJailFor, replaceableCodexWords, walkBeyond } from "./host-jail.js";
+import { type CodeModeHostJail, codeModeHostJailOf, heldBackEnv, hostJailFor, replaceableCodexWords, unjailedHostWords, walkBeyond } from "./host-jail.js";
 import { codexTarget, findCodex } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
@@ -180,19 +180,25 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // The code-mode host's jail: read once, as serve's script jail reads its setting; "off" is said once, at the first
   // code-mode session that runs its host unjailed.
   const hostJail = options.codeModeHostJail ?? codeModeHostJailOf();
-  // Under required, a Codex the run user could change is never run, not even for the pin check's --version below: run as
-  // this process, a file swapped after its check would be the run user's code run as the server. Refused here, in
-  // words, whatever the model, before anything runs. Off keeps the check's order as it was.
+  // Under required, a Codex the run user could change runs no code-mode model: its sessions are refused before Codex
+  // starts (hostJailOf). Its classic models still run, and the pin check's --version below still runs it: Codex and
+  // everything it starts run as this process's uid, the run user's (a slot's run makes its adapter in its own process,
+  // serve's codexOf; confine only adds a no_new_privs prefix), so a file the run user swapped runs as the run user, with
+  // nothing it doesn't already have. Off keeps the check as it was.
   let binary = options.binary;
+  let reachable: string | undefined;
   if (!options.standIn && hostJail.mode === "required") {
     // A Codex that isn't there runs nothing either: verifyCodex says it is not installed.
     const found = options.binary ?? findCodex();
     if (found && existsSync(found.path)) {
       const walked = walkBeyond(found.path);
-      if ("why" in walked) throw new Error(`agentrun-harness-codex: ${replaceableCodexWords(found.path, walked.why)}`);
-      // Hashed, run for its version and started by the real path the walk ends at: never a name a link could point
-      // elsewhere by then.
-      binary = { ...found, path: walked.real };
+      if ("why" in walked) {
+        reachable = walked.why;
+        options.log?.(`codex: ${replaceableCodexWords(found.path, walked.why)}`, { codex: found.path });
+      }
+      // Beyond the run user's reach: hashed, run for its version and started by the real path the walk ends at, never a
+      // name a link could point elsewhere by then.
+      else binary = { ...found, path: walked.real };
     }
   }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
@@ -217,6 +223,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   let saidUnjailed = false;
   const hostJailOf = (model: string): Record<string, string> => {
     if (checked === undefined) return {};
+    // A Codex the run user could change (reachable): a code-mode model's session refused, in words, before anything
+    // starts; a classic model's opens, its wrapper (if there) told no jail, so it runs no host if Codex ever started one.
+    if (reachable !== undefined) {
+      if (codexRunsCodeMode(model)) throw new Error(`agentrun-harness-codex: ${unjailedHostWords(`the run user could change Codex: ${reachable}`)}`);
+      return heldBackEnv(checked);
+    }
     const verdict = hostJailFor(checked, hostJail, codexRunsCodeMode(model));
     if ("refused" in verdict) throw new Error(`agentrun-harness-codex: ${verdict.refused}`);
     if (verdict.unjailed && !saidUnjailed) {

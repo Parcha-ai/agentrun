@@ -2913,9 +2913,10 @@ them. None of them goes around the run's tool settings:
   required, a session on a code-mode model opens only when the wrapper and the jail are there, and when the run user
   can't change Codex, the wrapper, the host or the jail (none its own or writable by it, nor any folder or link on the
   way to them, walked link by link; the jail and the host then run by the real paths checked, not their names). A
-  Codex the run user could change isn't run at all, not even for its version check: the adapter is refused when it is
-  made. A run that shares the server's uid fails that, so it can't run Codex with the setting required. With Codex out of
-  reach, a classic model's session still opens. With it off, the host runs as Codex starts it, and the run logs that once.
+  Codex the run user could change runs no code-mode model: each such session is refused before Codex starts. Its
+  classic models still run (Codex runs as the run user, so a swapped one runs nothing the run user can't already). A run
+  that shares the server's uid runs code-mode models only from a root-owned install, baked into the image, not the
+  first-use install under the data. With Codex out of reach, a classic model's session still opens. With it off, the host runs as Codex starts it, and the run logs that once.
 
 A paid call made through `tools_call` or a script is held at its price before it is sent and settled once, as a direct
 call is, so the cap holds it. A run with a desktop or a phone has this same `codemode`, its computer's tools among
