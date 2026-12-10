@@ -8,10 +8,12 @@
 //   - no value it was given is ever printed: the store URL's password, the seal key, a tool key.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { within } from "./runner-support.mjs";
 import { FAUX, printed, scratch } from "./support.mjs";
 import { connectionsLeft, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
@@ -49,6 +51,20 @@ async function listener(t) {
   t.after(close);
   return { port: server.address().port, close };
 }
+
+test("the forwarder closes while a peer keeps its write side open", async (t) => {
+  const forwarder = await listener(t);
+  const peer = connect({ host: "127.0.0.1", port: forwarder.port, allowHalfOpen: true });
+  try {
+    const ended = once(peer, "end");
+    peer.resume();
+    await within(ended, "the forwarder ends its side of the connection");
+    assert.equal(peer.writableEnded, false);
+    await within(forwarder.close(), "the forwarder closes before its peer ends the connection");
+  } finally {
+    peer.destroy();
+  }
+});
 
 /** The row of `name` in the check's stdout: `<state> <name> <why>`. */
 const rowOf = (out, name) => out.split("\n").find((line) => new RegExp(`^\\S+\\s+${name}\\s`).test(line));
