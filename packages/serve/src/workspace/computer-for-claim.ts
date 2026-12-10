@@ -1411,6 +1411,9 @@ async function ownedStart(
   // words go to one runner log line (`claim-delete`, `claim-detach`), its keys cut.
   const abandon = async (error: unknown): Promise<never> => {
     const words = error instanceof Error ? error.message : String(error);
+    // Its cause the error itself, so the provider list's last start reads a provider's raw throw under the new words
+    // (provider-last-start.ts).
+    const over = (again: Error): Error => Object.defineProperty(again, "cause", { value: error, configurable: true, writable: true });
     const whyOf = (site: string) => (failed: unknown): string => {
       if (!isProviderError(failed)) return failed instanceof Error ? failed.message : String(failed);
       providerFailed(failed, { ...context.said, site }, context.tell);
@@ -1418,12 +1421,12 @@ async function ownedStart(
     };
     if (!made) {
       const undone = await detach().then(() => undefined, whyOf("claim-detach"));
-      throw reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true);
+      throw over(reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true));
     }
     const forget = await prepareAgentComputerForget(store, agentId, ref.id, hold.recordWriter()).catch(() => undefined);
     const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch } });
     if (deleted.ok) await forget?.().catch(() => undefined);
-    throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true);
+    throw over(reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true));
   };
   let connected: ComputerConnection;
   try {
@@ -1502,7 +1505,13 @@ export async function computerForClaim(
   const now = deps.now ?? Date.now;
   // Each create's end, kept for the provider list beside its `ready` (provider-last-start.ts); a paired computer's none:
   // it is no provider's computer (no interval either).
-  const startNote = (entry: ProviderEntry, kind: string, signal: AbortSignal | undefined): StartNote => ({ ...(store.settings ? { settings: store.settings } : {}), provider: entry.id, label: entry.label, kind, ...(signal ? { signal } : {}), now, ...(deps.log ? { log: deps.log } : {}) });
+  // When this claim first read each provider's keys (side.keysOf): a start began with them, whenever it is made (a lazy
+  // sandbox at its first call, a lost one made again later), so a key saved since is not undone by it (provider-last-start.ts).
+  const keysReadAt = new Map<string, number>();
+  const startNote = (entry: ProviderEntry, kind: string, signal: AbortSignal | undefined): StartNote => {
+    const keysAt = keysReadAt.get(entry.id);
+    return { ...(store.settings ? { settings: store.settings } : {}), provider: entry.id, label: entry.label, kind, ...(signal ? { signal } : {}), now, ...(keysAt === undefined ? {} : { keysAt }), ...(deps.log ? { log: deps.log } : {}) };
+  };
   /** Where a provider's failure this claim says in serve's words leaves the provider's own: one runner log line each. */
   const tell: ProviderTell = { runId: launch.runId, log: deps.log ?? stderrLog };
   /** Each read of the claim's machine by its provider, numbered in the claim (AttachMarks), whichever computer it reads. */
@@ -1899,8 +1908,14 @@ export async function computerForClaim(
       return undefined;
     }
   };
+  const readKeys = providerKeys(kinds, keyOf);
   const side: ClaimSide = {
-    keysOf: providerKeys(kinds, keyOf),
+    keysOf: async (provider) => {
+      const at = now();
+      const keys = await readKeys(provider);
+      if (!keysReadAt.has(provider)) keysReadAt.set(provider, at);
+      return keys;
+    },
     ...(deps.settings ? { settings: deps.settings } : {}),
     answers: deps.answers ?? (async () => false),
     ...(deps.daemon ? { daemon: deps.daemon } : {}),

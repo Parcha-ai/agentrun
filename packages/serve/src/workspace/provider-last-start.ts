@@ -57,6 +57,9 @@ export type StartNote = {
   readonly kind: string;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
+  /** When the keys the start uses were read (ms): a row cleared after it (keys saved since) is not undone by the start.
+   *  Absent, when the start began. */
+  readonly keysAt?: number;
   readonly log?: (line: string) => void;
 };
 
@@ -94,8 +97,8 @@ const keptAt = (kept: unknown): number | undefined => {
 
 const isCleared = (kept: unknown): boolean => keptAt(kept) !== undefined && (kept as { cleared?: unknown }).cleared === true;
 
-/** `kept` (a start that began at `began`) written under `key` unless the row holds a later end, or was cleared after the
- *  start began: of two starts that end at once the later stays, and one under keys saved since is not kept. */
+/** `kept` (a start under keys read at `began`) written under `key` unless the row holds a later end, or was cleared after
+ *  those keys were read: of two starts that end at once the later stays, and one under keys saved since is not kept. */
 async function keep(settings: NonNullable<StartNote["settings"]>, key: string, kept: LastStart, began: number): Promise<void> {
   for (let tries = 0; tries < KEEP_TRIES; tries++) {
     const was = await settings.get(key);
@@ -113,7 +116,7 @@ async function keep(settings: NonNullable<StartNote["settings"]>, key: string, k
 export async function noteStart<T>(launching: Promise<T>, note: StartNote | undefined): Promise<T> {
   if (!note) return launching;
   const now = note.now ?? Date.now;
-  const began = now();
+  const began = note.keysAt ?? now();
   let kept: LastStart | undefined;
   try {
     const value = await launching;

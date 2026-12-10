@@ -193,6 +193,17 @@ test("a start that began before its keys were saved is not kept after: one that 
   assert.deepEqual(settings.rows.get(key), { at: AT + 30, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key" });
 });
 
+test("a start under keys read before a clear is not kept, though it began after the clear", async () => {
+  const settings = settingsOf();
+  const key = lastStartKey("orgo");
+  settings.rows.set(key, { at: AT + 10, cleared: true });
+  const refused = () => Promise.reject(providerError({ code: "denied", message: "Orgo answered 401" }));
+  await assert.rejects(noteStart(refused(), note(settings, { now: () => AT + 20, keysAt: AT + 5 })));
+  assert.deepEqual(settings.rows.get(key), { at: AT + 10, cleared: true }, "keys read at +5, cleared at +10: not kept");
+  await assert.rejects(noteStart(refused(), note(settings, { now: () => AT + 20, keysAt: AT + 15 })));
+  assert.equal(settings.rows.get(key).ok, false, "keys read after the clear: kept");
+});
+
 test("what a provider's call threw as it is (an SDK's raw throw), marked by byProvider, is kept as the provider's failure, unchanged otherwise", async () => {
   const settings = settingsOf();
   const raw = new TypeError("fetch failed");
