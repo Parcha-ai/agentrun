@@ -175,8 +175,8 @@ test("a shell tool on the runner is let by where the runner's shell is here (she
   // A place alone is asked as no computer.
   assert.deepEqual(await shells(undefined, at("local")), [["definition.tools[2]", "bash_background"]]);
   assert.deepEqual(asked, [{ kind: "none" }, { kind: "none" }]);
-  // A desktop whose provider mounts the folder: its place reads runner, so a shell there would share the folder with the
-  // runner-only tools (browser's downloads): refused as before, not let by this check.
+  // A desktop whose provider mounts the folder: its place reads runner, whose shell tools are the runner's own shell alone:
+  // refused as before, not let by this check.
   assert.deepEqual(await shells({ kind: "desktop", provider: "docker" }, at("computer")), [["definition.tools[1]", "bash"], ["definition.tools[2]", "bash_background"]]);
   // Mode 1, no computer, and a check that asks nothing: no shell at all, in the words it always had.
   for (const shellOf of [at("none"), undefined]) {

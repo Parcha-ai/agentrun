@@ -149,8 +149,8 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   }
   // The sandbox-only tools a run on the runner has a shell for here, where its computer setting ({kind: none} for a place
   // alone) has its shell now (shellOf): bash on Archil's serverless exec in Mode 2 ("local"); none in Mode 1, which has no
-  // shell. A computer that mounts the folder from a runner place (a desktop) is not let here: its shell would share this
-  // server's folder with the runner-only tools, which the runnerOnly check below holds to a sandbox place alone.
+  // shell. A computer that mounts the folder from a runner place (a desktop) is not let here: a runner place's shell tools
+  // are the runner's own shell alone, and a shell in a computer is a sandbox place's.
   const onRunner = revision.kind === "agentic" && shellOf && (place?.mode ?? "runner") === "runner";
   const runnerShell = onRunner && (await shellOf(revision.computer ?? { kind: "none" })) === "local" ? shellTools("local") : new Set<string>();
   /** A shell tool the runner does not run. One that names no place, on a runner with no shell (Mode 1), is there only
@@ -164,14 +164,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     if (noExec !== undefined && !named) return { ...noExecIssue(noExec, asker), host: false, tool };
     if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} runs only in a box, and this agent's place is the runner, which has no shell here: ${noExecWords(noExec)}, and the docker box can't mount Archil. Give it a sandbox computer (a box), or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
     const fresh = newAgentPlace(boxes);
-    if (!named && !runnerShell.size && "reason" in fresh) {
-      // A tool the box refuses (the browser) keeps this agent out of every box, so naming one is no way out: its words
-      // say that it is one tool or the other.
-      const boxless = (revision.tools ?? []).filter((one) => toolOf(one)?.runnerOnly);
-      if (!boxless.length) return { ...noPlaceIssue(boxes), host: false, tool };
-      const them = new Intl.ListFormat("en", { type: "conjunction" }).format(boxless.map((one) => `"${one}"`));
-      return { field, reason: "not_an_option", message: `${tool} runs only in a box, and ${boxless.join(", ")} never ${boxless.length > 1 ? "run" : "runs"} in one, so no place runs this agent with both: remove "${tool}" from definition.tools to keep it on the runner, or remove ${them} and name a box.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
-    }
+    if (!named && !runnerShell.size && "reason" in fresh) return { ...noPlaceIssue(boxes), host: false, tool };
     const where = named ? "this agent's place is the runner" : "this agent names no place, so it runs on the runner";
     const has = runnerShell.size ? `whose shell here runs ${[...runnerShell].join(", ")} alone` : "which has no shell";
     const box = boxAvailability(boxes).find((b) => b.available);
