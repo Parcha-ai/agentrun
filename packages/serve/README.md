@@ -1524,10 +1524,10 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
-An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
-beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
-([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the
-browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
+An agent's computer is not the only way it gets a browser: every agentic run on the runner gets the `browser` tool by
+default, beside its computer, where the server holds a browser key, unless the agent sets `browser` to deny ([the
+browser is on by default](#tools)). An agent whose computer is a browser drives that one. A sandbox agent gets it by
+naming `browser` among its tools. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
 and what it files (its evidence, a screenshot's `save_as`, its downloads) lands in the run's folder, which the sandbox
 holds at `/workspace`, so the agent's shell and file tools read it there.
 
@@ -2778,7 +2778,8 @@ browses spends nothing on it. To turn it off for an agent, set its permission to
 tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`). An agent that names `browser` keeps the
 explicit grant: a save warns where the server has no browser key, and a run is refused (`409`) until it does. A
 workflow's model nodes never get it, and an agent whose computer is a browser drives that browser instead. An agent in
-a box gets it too: the runner opens it beside the box, and what it files lands in the run's folder at `/workspace`.
+a box gets no default: it names `browser` to have it, and the runner then opens it beside the box, and what it files
+lands in the run's folder at `/workspace`.
 
 A call tool that fails on its own (an unreadable PDF, a model's refusal) fails its call node; inside a `map` with
 `onItemFailure: "collect"` it fails that item, and the other items go on. A cancel or the node's deadline still
