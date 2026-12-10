@@ -270,3 +270,32 @@ test(`an answer over ${ANSWER_BODY_MAX} bytes is refused 413, and the script sti
   assert.equal((await answer(server, script.id, { n: 1, ok: true, value: "x".repeat(1000) })).status, 204);
   assert.deepEqual(await script.next(), { t: "end", text: "1000", structured: 1000 });
 });
+
+test("a binding that is a word JavaScript or Python keeps for itself is refused 422 before any script runs, and an ordinary one runs", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  for (const [binding, language] of [["await", "javascript"], ["const", "javascript"], ["yield", "javascript"], ["def", "python"], ["lambda", "python"], ["class", "python"]]) {
+    const refused = await open(server, { code: language === "python" ? "1" : "return 1;", language, binding, calls: [ECHO] });
+    assert.equal(refused.status, 422, `${binding}: ${JSON.stringify(refused.body)}`);
+    assert.deepEqual(refused.body?.error?.fields?.map((field) => field.field), ["binding"], JSON.stringify(refused.body));
+    assert.deepEqual(hosts(), [], `${binding}: no script host was started`);
+  }
+  const script = await open(server, { code: "return typeof computers.echo;", binding: "computers", calls: [ECHO] });
+  assert.deepEqual(await script.next(), { t: "end", text: "function" });
+});
+
+test("an answer's images each fill one {type: \"image\"} entry of its value that has no data; one with more images than such entries is refused 422, the call still waiting", { skip: !LINUX && "a jail is Linux's", timeout: 120_000 }, async (t) => {
+  jailed();
+  const server = await hosted(t);
+  const script = await open(server, { code: "const got = await tools.echo({});\nreturn `${got.shot.type}:${got.shot.data}:${got.shot.mimeType}`;", calls: [ECHO] });
+  assert.equal((await script.next()).n, 1);
+  const pixels = Buffer.from("not really a png").toString("base64");
+  for (const value of [undefined, { said: "no place for it" }, { shot: { type: "image", data: "already-here" } }]) {
+    const lost = await answer(server, script.id, { n: 1, ok: true, ...(value === undefined ? {} : { value }), images: [{ data: pixels, mime_type: "image/png" }] });
+    assert.equal(lost.status, 422, JSON.stringify(lost.body));
+    assert.deepEqual(lost.body?.error?.fields?.map((field) => field.field), ["images"], JSON.stringify(lost.body));
+  }
+  assert.equal((await answer(server, script.id, { n: 1, ok: true, value: { shot: { type: "image" } }, images: [{ data: pixels, mime_type: "image/png" }] })).status, 204);
+  const end = await script.next();
+  assert.deepEqual([end.t, end.text], ["end", `image:${pixels}:image/png`], JSON.stringify(end));
+});
