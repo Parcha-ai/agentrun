@@ -261,8 +261,8 @@ export type ToolEntry = {
   callOnly?: true;
   /** Only an agent whose place is a sandbox may name it: it runs in the box (runnable.ts). */
   sandboxOnly?: true;
-  /** No agent whose place is a sandbox may name it: it writes the run's work/ from this machine by paths a box's command
-   *  could turn through a link (runnable.ts, placeRefusal). */
+  /** No agent whose place is a sandbox may name it (runnable.ts, placeRefusal). No tool is marked so today: the browser
+   *  files the run's work through the run's Workspace, never by a path of this machine, so a sandbox place takes it. */
   runnerOnly?: true;
   /** An agentic run whose definition does not name it gets it anyway, where an explicit grant would run here and its
    *  agent does not deny it (default-tools.ts); one it can't be given is said in the run's record, never a refusal. */
@@ -348,7 +348,8 @@ export const evidenceIn = (work: Workspace) => {
     file: async (label: string, record: { tool: string; facts: Record<string, unknown>; body: string | Uint8Array; ext?: string }) => {
       const facts = JSON.stringify({ label, tool: record.tool, ...record.facts });
       const text = typeof record.body === "string";
-      const counter = await (seq ??= lastEvidence(work).then((n) => ({ n })));
+      // A count that failed (evidence/ a link while it was read) is not kept: the next read counts again.
+      const counter = await (seq ??= lastEvidence(work).then((n) => ({ n }), (error) => { seq = undefined; throw error; }));
       for (let tries = 0; ; tries++) {
         const name = `${String(++counter.n).padStart(4, "0")}-${record.tool}`;
         try {
@@ -547,8 +548,11 @@ const browserTool: ToolEntry = {
   // its definition is saved (runnable.ts), never accepted and then failed at its run.
   nodes: false,
   workspaceOrComputer: true,
-  // It saves files into work/ from this server (its downloads, its evidence), outside any box.
-  runnerOnly: true,
+  // It runs on the runner in every place, a sandbox's included: its vendor's keys stay on the runner (run-secrets.ts
+  // SERVER_ONLY), and every file it writes or reads in the run's work/ (its evidence, a screenshot's save_as, its
+  // downloads, an upload's pick) goes through the run's filed Workspace (evidenceIn, uploadsFrom, downloadsInto, below),
+  // never by a path of this machine: in Mode 1 the run's folder walked from its held handle with no link followed
+  // (workspace/local.ts), which a Docker box binds and so may fill with links; in Mode 2 the computer's own file calls.
   // Every agentic run has it unless its agent denies it (default-tools.ts): sessions open at the first call, so an idle
   // grant costs nothing.
   byDefault: true,
@@ -1104,10 +1108,10 @@ export async function grantedTools(revision: { kind: string; tools?: readonly st
 }
 
 /** Why `tool` does not run in `place`, or undefined where it does: the one place rule a save, a run and a run's default
- *  tools are held to (runnable.ts blockersOf, default-tools.ts). A runner-only tool (the browser) in a sandbox place: it
- *  writes the run's work/ from this server by path, which a command in the box could point elsewhere. */
+ *  tools are held to (runnable.ts blockersOf, default-tools.ts): a runner-only tool in a sandbox place. None is marked
+ *  so today; the browser runs beside a sandbox computer. */
 export const placeRefusal = (tool: string, place: { readonly mode: string } | undefined): string | undefined =>
-  toolOf(tool)?.runnerOnly && place?.mode === "sandbox" ? `${tool} does not run in a sandbox place yet: it saves files into the run's work/ from this server, outside the box, and a command in the box could point those writes elsewhere on this server` : undefined;
+  toolOf(tool)?.runnerOnly && place?.mode === "sandbox" ? `${tool} does not run in a sandbox place: it runs only on this server` : undefined;
 
 /** The table's entry for `name`, or undefined for a name it does not hold. */
 export const toolOf = (name: string): ToolEntry | undefined => (Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined);

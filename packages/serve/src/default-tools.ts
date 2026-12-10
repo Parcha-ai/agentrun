@@ -4,10 +4,13 @@
 // plane browser's keys, the run-end sweep and GET /runs/{id}/browser) takes the run's tools from runTools, never from
 // the definition alone, so they cannot drift. Nothing is written back into a stored definition: an existing agent gets the
 // default on its next run, and one that names the tool keeps the explicit grant's checks (a warning at its save, a 409 at
-// a run where it cannot run).
+// a run where it cannot run). A run's own denies (RunCreate `tool_settings`, run-tool-settings.ts) reach every one of those
+// readers the same way: runRevision lays them over the definition's tool settings, and the start's decision here reads them.
+import { browserPrice } from "./browser-cost.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { onAdapter } from "./harness-table.js";
 import { permissionOf } from "./tool-gate.js";
+import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.js";
 import { adapterBinds } from "./tool-list.js";
 import { isUnavailable, type Pickable, PICKABLE, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { placeRefusal, TOOLS } from "./tools.js";
@@ -36,19 +39,25 @@ function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, p
   if (!(PICKABLE as readonly string[]).includes(tool)) return undefined;
   const { body } = revision;
   const resolved = planeFor(env, { tools: [...(body.tools ?? []), tool], harness, ...(body.model ? { model: body.model } : {}), ...(body.toolSettings ? { overrides: body.toolSettings as ToolSettingsMap } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
-  return isUnavailable(resolved) ? whyUnavailable(resolved) : undefined;
+  if (isUnavailable(resolved)) return whyUnavailable(resolved);
+  // Under a dollar cap, a browser whose session time has no price is refused at its first call, for good, which ends the
+  // run (browser-cost.ts capped): a run that did not ask for it starts without it instead.
+  if (capped && tool === "browser" && resolved !== undefined && browserPrice(resolved, env).usdPerHour === null) return `${resolved}'s session time has no price here, and this run has a dollar cap`;
+  return undefined;
 }
 
 /**
  * The default tools of a run of `revision` started in `place` on this server: `env` (with the keys the run carries) and
  * its tool `settings`. Only an agentic revision gets any: a workflow's model nodes never do (the browser is no node's
  * tool, `nodes: false`). A tool is not a default of a revision that names it (its explicit grant stands), that denies it
- * (its tool settings, or the server's: the way to turn a default off), or whose computer is that tool (an agent whose
+ * (its tool settings, or the server's: the way to turn a default off; or its run's start, `runSettings`, which its record
+ * then says), or whose computer is that tool (an agent whose
  * computer is a browser drives it already). Any other is granted where an explicit grant would run here, and left out,
  * with why, where it would not: never a 409 for a tool its agent did not ask for.
  */
-export function defaultTools(env: NodeJS.ProcessEnv, revision: DefaultOf, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, { capped = false }: { capped?: boolean } = {}): DefaultTools {
-  if (revision.kind !== "agentic") return { granted: [], leftOut: [] };
+export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, { capped = false, runSettings }: { capped?: boolean; /** The run's own denies (RunCreate `tool_settings`): a default one of them names is left out, its record saying so. */ runSettings?: RunToolSettings } = {}): DefaultTools {
+  if (given.kind !== "agentic") return { granted: [], leftOut: [] };
+  const revision = runRevision(given, { ...(runSettings ? { toolSettings: runSettings } : {}) });
   const { body } = revision;
   const named = body.tools ?? [];
   const computerKind = (body.computer as { kind?: unknown } | undefined)?.kind;
@@ -56,7 +65,14 @@ export function defaultTools(env: NodeJS.ProcessEnv, revision: DefaultOf, place:
   const leftOut: LeftOut[] = [];
   for (const tool of BY_DEFAULT) {
     if (named.includes(tool) || computerKind === tool) continue;
-    if (permissionOf(tool, settings, (body.toolSettings ?? {}) as ToolSettingsMap, body.approvals === "never" ? "never" : "ask") === "deny") continue;
+    // Denied by its definition or this server, whatever the run's start says: the way a default is turned off, as before.
+    if (permissionOf(tool, settings, (given.body.toolSettings ?? {}) as ToolSettingsMap, body.approvals === "never" ? "never" : "ask") === "deny") continue;
+    // Else denied by the run's own start, the deciding deny: left out, and its record says so (its launch's
+    // tools_left_out, the browser's read).
+    if (runSettings && Object.hasOwn(runSettings, tool)) {
+      leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its start denied it (tool_settings.${tool})` });
+      continue;
+    }
     const why = leftOutWhy(env, revision, tool, place, settings, capped);
     if (why === undefined) granted.push(tool);
     else leftOut.push({ tool, why: `${tool} is on by default, and this run has none: ${why}` });
@@ -69,10 +85,13 @@ export function defaultTools(env: NodeJS.ProcessEnv, revision: DefaultOf, place:
 export const runTools = (tools: readonly string[] | undefined, launch: { readonly defaultTools?: readonly string[] } | undefined): string[] =>
   [...new Set([...(tools ?? []), ...(launch?.defaultTools ?? []).filter((tool) => BY_DEFAULT.includes(tool))])];
 
-/** `revision` as its run runs it: its body's `tools` the run's (runTools). The same revision where its start gave it no
- *  default; applied twice, the same as once. */
-export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[] } | undefined): R {
-  if (!launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool))) return revision;
-  const body = (revision.body ?? {}) as { tools?: readonly string[] };
-  return { ...revision, body: { ...body, tools: runTools(body.tools, launch) } };
+/** `revision` as its run runs it: its body's `tools` the run's (runTools), and its body's `toolSettings` with the run's
+ *  own denies over them (`launch.toolSettings`, run-tool-settings.ts withRunToolSettings), as if its definition denied
+ *  each. The same revision where its start gave it no default and denied nothing; applied twice, the same as once. */
+export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[]; readonly toolSettings?: RunToolSettings } | undefined): R {
+  const defaults = launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool)) === true;
+  const denies = launch?.toolSettings !== undefined && Object.keys(launch.toolSettings).length > 0;
+  if (!defaults && !denies) return revision;
+  const body = (revision.body ?? {}) as { tools?: readonly string[]; toolSettings?: unknown };
+  return { ...revision, body: { ...body, ...(defaults ? { tools: runTools(body.tools, launch) } : {}), ...(denies ? { toolSettings: withRunToolSettings(body.toolSettings, launch!.toolSettings) } : {}) } };
 }

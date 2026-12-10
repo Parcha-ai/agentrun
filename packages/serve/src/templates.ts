@@ -1530,13 +1530,8 @@ function idleShell(name: string, tools: readonly string[], words: string): strin
  *  template. */
 export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "needs">, here: ShellHere): ComputerPick | { refused: string; fix?: string } | undefined {
   if (!p.computer) return undefined;
-  // A shell that is a sandbox runs the agent in the box, where a runner-only tool (browser) is refused: such a package
-  // cannot take that shell, so its list falls to the next entry, as it does where there is no shell at all.
-  const runnerOnly = (p.tools ?? []).filter((tool) => toolOf(tool)?.runnerOnly);
-  const found = "none" in here ? undefined : here;
-  const clash = found && found.computer.kind === "sandbox" && runnerOnly.length ? `${found.words} runs ${runnerOnly.join(", ")} nowhere` : undefined;
-  const shell = clash ? undefined : found;
-  const lack = "none" in here ? here.none : clash ?? "this server has none";
+  const shell = "none" in here ? undefined : here;
+  const lack = "none" in here ? here.none : "this server has none";
   const fix = ("none" in here ? here.fix : undefined) ?? COMPUTER_FIX;
   // A package that needs programs (its list is [shell] alone) takes a sandbox, whose box each run checks for them: a
   // shell that is no sandbox (Archil's serverless exec runs on the runner, whose programs no run checks) is refused.

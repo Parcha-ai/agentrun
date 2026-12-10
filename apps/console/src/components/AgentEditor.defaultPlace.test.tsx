@@ -15,7 +15,7 @@ afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; });
 const DOCKER = { mode: "sandbox", box: "docker" };
 const boxes = [{ id: "modal", available: false, reason: "fixture: no modal" }, { id: "docker", available: true }];
 const served = (extra: Record<string, unknown>) => placesOf({ places: { modes: ["runner", "sandbox"], boxes, ...extra } });
-const tools = toolOffers([{ name: "read", available: true, harnesses: ["pi", "claude-agent", "codex", "opencode"] }, { name: "write", available: true, harnesses: ["pi", "claude-agent", "codex", "opencode"] }, { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] }, { name: "browser", available: true, runner_only: true, harnesses: ["pi"] }]);
+const tools = toolOffers([{ name: "read", available: true, harnesses: ["pi", "claude-agent", "codex", "opencode"] }, { name: "write", available: true, harnesses: ["pi", "claude-agent", "codex", "opencode"] }, { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] }, { name: "browser", available: true, harnesses: ["pi"] }]);
 const capsWith = (places: ReturnType<typeof placesOf>, offers = tools) => ({ harnesses: [{ id: "pi", available: true }], thinking: ["low"], tools: offers, places });
 
 function mount(places: ReturnType<typeof placesOf>, offers = tools) {
@@ -52,8 +52,8 @@ describe("AgentEditor, a new agent's default place", () => {
     boxed.step(/Tools/);
     expect(boxed.input('input[type="checkbox"][value="bash"]')!.checked).toBe(true);
     expect(boxed.input('input[type="checkbox"][value="read"]')!.checked).toBe(true);
-    // The browser runs only on the runner (the server refuses it in a box): a sandbox default never ticks it.
-    expect(boxed.input('input[type="checkbox"][value="browser"]')!.checked).toBe(false);
+    // The browser runs beside the box (on the server, its files in the run's folder): a sandbox default ticks it too.
+    expect(boxed.input('input[type="checkbox"][value="browser"]')!.checked).toBe(true);
     act(() => root?.unmount());
     document.body.innerHTML = "";
     // The runner as the default (Mode 2, whose runner has a shell): no default_reason, which comes only with null.
@@ -67,20 +67,20 @@ describe("AgentEditor, a new agent's default place", () => {
   it("never overrides the person: the default is sent as served, bash unticked stays off, and a pick of the server is sent", async () => {
     const kept = mount(served({ default_place: DOCKER }));
     kept.fill();
-    expect(await kept.save()).toMatchObject({ place: DOCKER, tools: ["read", "write", "bash"] });
+    expect(await kept.save()).toMatchObject({ place: DOCKER, tools: ["read", "write", "bash", "browser"] });
     act(() => root?.unmount());
     document.body.innerHTML = "";
     const unticked = mount(served({ default_place: DOCKER }));
     unticked.step(/Tools/);
     unticked.click(unticked.input('input[type="checkbox"][value="bash"]'));
     unticked.fill();
-    expect(await unticked.save()).toMatchObject({ place: DOCKER, tools: ["read", "write"] });
+    expect(await unticked.save()).toMatchObject({ place: DOCKER, tools: ["read", "write", "browser"] });
     act(() => root?.unmount());
     document.body.innerHTML = "";
     const runner = mount(served({ default_place: DOCKER }));
     runner.click(runner.input('input[name="place"][value="runner"]'));
     runner.fill();
-    expect(await runner.save()).toMatchObject({ place: { mode: "runner" }, tools: ["read", "write"] });
+    expect(await runner.save()).toMatchObject({ place: { mode: "runner" }, tools: ["read", "write", "browser"] });
   });
 
   // No default place (default_place null: no Docker box, and a runner with no shell): the server refuses a create that
@@ -107,7 +107,7 @@ describe("AgentEditor, a new agent's default place", () => {
 });
 
 describe("AgentEditor, a tool on by default (capabilities' by_default: the browser)", () => {
-  const byDefault = toolOffers([{ name: "read", available: true, harnesses: ["pi"] }, { name: "browser", available: true, runner_only: true, by_default: true, harnesses: ["pi"] }]);
+  const byDefault = toolOffers([{ name: "read", available: true, harnesses: ["pi"] }, { name: "browser", available: true, by_default: true, harnesses: ["pi"] }]);
   const runnerDefault = () => served({ default_place: { mode: "runner" } });
 
   it("unticked, it is saved denied: its agent's runs would get it again otherwise", async () => {

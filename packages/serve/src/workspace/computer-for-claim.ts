@@ -81,6 +81,7 @@ import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
+import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
@@ -110,6 +111,9 @@ export interface ClaimLaunch extends ClaimIdentity {
   /** The claim itself, as the live view's registration fences on it (absent: its run and epoch). */
   readonly claim?: unknown;
   readonly revisionId?: string;
+  /** The run's own denies (RunCreate tool_settings, run-launch.ts toolSettings), read over its revision's tool settings as
+   *  its gate reads them (deniedKind). */
+  readonly toolSettings?: RunToolSettings;
   readonly computer?: ComputerSetting;
   readonly place?: PlaceView;
   /** What the run's computer may reach, as its launch resolved it (run-launch.ts boxAllow): "none" or absent is no
@@ -482,7 +486,8 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
 }
 
 /** The kind of the claim's computer `setting` when every tool it serves the run is set to deny (tool-gate.ts
- *  computerDenied): the revision's grants and tool settings over the server's, as the run's gate reads them. `shell`: where
+ *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
+ *  the run's gate reads them. `shell`: where
  *  the run's shell would be with it. A store with no settings, or settings that do not read, deny nothing. */
 async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
   if (setting.kind === "none" || !store.settings || !launch.revisionId) return undefined;
@@ -490,7 +495,8 @@ async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: 
   if (!revision || revision.kind !== "agentic") return undefined;
   const server = await loadToolSettings({ settings: store.settings }).catch(() => undefined);
   if (!server || server.unreadable) return undefined;
-  return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), computer: setting } }, shell, server);
+  const toolSettings = withRunToolSettings((revision.body as { toolSettings?: unknown }).toolSettings, launch.toolSettings);
+  return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computer: setting } }, shell, server);
 }
 
 /** A phone's platform: what the phone says it is, else its provider's phone configuration's machine kind; android when

@@ -1084,8 +1084,9 @@ command in the background ([background processes](#background-processes)). The p
 revision, so its answers show it. A definition that names its tools keeps exactly those, an empty list included, and
 gets the box only when one of them runs only there (`bash` or a background tool). One whose tools need no shell (`[]`,
 or `read`, `write`, `web_fetch` and the like) is saved with no place and runs on the runner, so its first run starts at
-once instead of waiting on a container. One whose tools name one the box refuses (`browser`, runner-only for now) is
-saved with no place too. A workflow is never given a box.
+once instead of waiting on a container. The browser needs no shell either: `["bash", "browser"]` gets the box, with
+the browser beside it (it runs on the runner, see below), and `["read", "browser"]` runs on the runner. A workflow is
+never given a box.
 
 Where a new agent with no place goes, by mode:
 
@@ -1101,8 +1102,8 @@ Where a new agent with no place goes, by mode:
   apply, or an `agentrun deploy`, of a package that names no `tools` and no `computer` list is refused the same way,
   whatever MCP tools it ticks: it is the agent that gets the box where Docker is here. Its `dry_run` is refused
   alike, with no plan. `default_place` is `null`, and
-  `default_reason` carries those words. A definition with no place that names a shell tool and the browser is refused at
-  the shell tool instead: a box refuses the browser, so no place runs both, and the words say to remove one.
+  `default_reason` carries those words. A definition with no place that names a shell tool and the browser is refused
+  the same way: it is the agent that would get the box.
 - **No Docker, in Mode 2:** not refused. The runner's shell is Archil's serverless exec, so a new agent with no place
   saves for the runner as before, and `default_place` is `{"mode": "runner"}`, no `default_reason`. A background tool
   still runs in a box alone, so naming one with no place is refused at the tool.
@@ -1119,16 +1120,16 @@ before this change with no place and no tools keeps running on the runner: the s
 that names no place and has a shell tool runs; `null` means no default, so a new agent names its place. It is worked out
 again at each run, the same way as at create: an agentic revision with no place and a shell tool runs in the Docker box
 wherever this server has docker now, on the runner in Mode 2, and in Mode 1 with no Docker its run is `409
-agent_not_runnable` in the `name a box` words. A workflow, a revision whose tools need no shell, and one whose tools name
-one the box refuses run on the runner. `default_reason` is there exactly when `default_place` is `null`; a client tells
+agent_not_runnable` in the `name a box` words. A workflow and a revision whose tools need no shell run on the
+runner. `default_reason` is there exactly when `default_place` is `null`; a client tells
 the cases apart by `default_place === null`, never by reading `default_reason`. Docker's own reason is on its entry in
 `boxes`. The console's new-agent form starts on `default_place`, with bash ticked when that place is a sandbox; with
 `null`, it starts on neither the server nor a box, Create waits until one is chosen, and its picker says each box's
 reason, and, with no box set up, that the agent needs one set up or On the server chosen.
 What a person picks or unticks there is what is sent.
 
-A run runs in its revision's place, else where `default_place` says at that run (a workflow, a revision whose tools need
-no shell, and one whose tools name one the box refuses, on the runner). A run request names no place: `POST /agents/{id}/runs`
+A run runs in its revision's place, else where `default_place` says at that run (a workflow and a revision whose tools need
+no shell on the runner). A run request names no place: `POST /agents/{id}/runs`
 with `place` is `422 input_invalid`, as with any field the body does not keep. The run keeps the place it resolved to,
 and `GET /v2/runs/{id}` shows it as `place`. A harness's own tools in the box, when they come, will be an option of
 `sandbox` (such as `native_tools: true`), never a third mode.
@@ -1161,10 +1162,12 @@ says so and names the box's path; `bash`, in the container, can still reach the 
 directories by path (no `/proc/self/fd`, as on macOS), or a box binds nothing, all four run in the container.
 `web_fetch`, `web_search` and monid's endpoints stay on this server, and so do
 the run's loop, its log, its model calls and every key. What the server itself files in `work/` (monid's long answers,
-the browser's evidence) never goes through a link a box's command planted there: each directory is held open on the
-way (`/proc/self/fd`). On a host without it (macOS), where a link swapped in mid-walk could still turn a write, a sandbox run's `work/` gets none of
-these files: monid's long answers say they could not be saved, and the browser's evidence is not filed. `browser` is runner-only for now (`422` in a sandbox place): its downloads
-go through `work/` by path.
+the browser's evidence, a screenshot's `save_as`, its downloads) never goes through a link a box's command planted
+there: each directory is held open on the way (`/proc/self/fd`), and a link anywhere on the way, or at the name itself,
+is refused. On a host without `/proc/self/fd` (macOS) each open refuses a link anywhere in the path
+(`O_NOFOLLOW_ANY`). What `browser_upload` hands a page is read the same way, so a link in `work/` never hands it a
+file of this machine. The browser runs in a sandbox place as on the runner: its sessions are the runner's (the
+vendor's key never enters the box), and the agent's own tools in the box see what it files in `work/`.
 
 - The container binds the run's `work/` alone, read-write, at `/workspace`, where the tools start. Nothing
   else of the data directory enters it. `read`, `write` and `edit` take a path in that directory, relative or absolute,
@@ -1521,9 +1524,11 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
-An agent's computer is not the only way it gets a browser: every agentic run on the runner gets the `browser` tool by
-default, beside its computer, where the server holds a browser key, unless the agent sets `browser` to deny ([the
-browser is on by default](#tools)). An agent whose computer is a browser drives that one.
+An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
+beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
+([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
+and what it files (its evidence, a screenshot's `save_as`, its downloads) lands in the run's folder, which the sandbox
+holds at `/workspace`, so the agent's shell and file tools read it there.
 
 A desktop's and a phone's tools are one set over the computer's groups. With the `ui` group, `computer_observe` returns
 the app window's elements as compact lines (`@e12 button "Save"`), and `computer_act` runs steps on them by ref (press,
@@ -2769,11 +2774,13 @@ and starts without it otherwise, its record saying why (`GET /runs/{run_id}/brow
 never refused for a tool its agent did not ask for. A session opens at the browser's first call, so a run that never
 browses spends nothing on it. To turn it off for an agent, set its permission to deny
 (`"tool_settings": {"browser": {"permission": "deny"}}` in its definition); for every agent, deny it in the server's
-tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`). An agent that names `browser` keeps the
+tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`); for one run, start it with
+`"tool_settings": {"browser": {"permission": "deny"}}` (`POST /agents/{agent_id}/runs` or `POST /runs`, deny only), which
+that run reads as its definition's deny, its record saying why, the stored definition unchanged
+(`capabilities.features.run_tool_denies`). An agent that names `browser` keeps the
 explicit grant: a save warns where the server has no browser key, and a run is refused (`409`) until it does. A
-workflow's model nodes never get it, and an agent whose computer is a browser drives that browser instead. A sandbox
-place does not take the browser yet (`browser` is runner-only), so an agent in a box runs without it and its record says
-so.
+workflow's model nodes never get it, and an agent whose computer is a browser drives that browser instead. An agent in
+a box gets it too: the runner opens it beside the box, and what it files lands in the run's folder at `/workspace`.
 
 A call tool that fails on its own (an unreadable PDF, a model's refusal) fails its call node; inside a `map` with
 `onItemFailure: "collect"` it fails that item, and the other items go on. A cancel or the node's deadline still

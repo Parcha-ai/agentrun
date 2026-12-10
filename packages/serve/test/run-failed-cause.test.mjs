@@ -11,6 +11,8 @@ import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
+/** The model a run here starts on, as its start pins it (provider/model). */
+const MODEL = "faux/faux-1";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A logfmt line's fields: a quoted value holds no quote (print.ts value), so it ends at the next one.
 const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
@@ -48,7 +50,9 @@ test("a run whose model's provider refused it: run_ended says model_error, and i
   assert.equal(line.said, undefined, "the line says no words of the run's");
   assert.equal(error.code, "run_failed");
   assert.match(error.message, /the provider refused the request/, JSON.stringify(error));
-  assert.deepEqual(error.details, { reason: "model_error" }, JSON.stringify(error));
+  // Beside the class, as data: the run's model as its start pinned it; no status, as the provider's words name none in
+  // an envelope of a harness's.
+  assert.deepEqual(error.details, { reason: "model_error", model: MODEL }, JSON.stringify(error));
 });
 
 test("a run whose CLI harness's turn ended on its own error: run_ended says harness_error, and its error the harness's words", { timeout: 90_000 }, async (t) => {
@@ -58,7 +62,15 @@ test("a run whose CLI harness's turn ended on its own error: run_ended says harn
   assert.equal(line.cause, "harness_error", JSON.stringify(line));
   assert.equal(line.said, undefined, "the line says no words of the run's");
   assert.match(error.message, /the harness could not reach its door/, JSON.stringify(error));
-  assert.deepEqual(error.details, { reason: "harness_error" }, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "harness_error", model: MODEL }, JSON.stringify(error));
+});
+
+test("a run whose provider answered a failure's status: its error carries that status and its model as data, beside the words it is served in", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const { error } = await failed(server, lines, "missing", "hi", { harness: "codex", instructions: "Fail with: unexpected status 404 Not Found: the model api error (500) is not deployed" });
+  assert.equal(error.code, "run_failed");
+  assert.deepEqual(error.details, { reason: "harness_error", model: MODEL, status: 404 }, JSON.stringify(error));
 });
 
 test("a run whose own process exited before its loop ended: run_ended says child_exit, and its error the exit code", { timeout: 90_000 }, async (t) => {
