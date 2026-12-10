@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { createComputerRoutes } from "../dist/computers.js";
 import { CapacityRefused } from "../dist/computer-capacity.js";
 import { ownWords, providerError } from "../dist/workspace/provider-error-words.js";
-import { byProvider, clearLastStart, KEEP_WAIT_MS, lastStartKey, lastStartsOf, noteStart } from "../dist/workspace/provider-last-start.js";
+import { byProvider, clearLastStart, KEEP_WAIT_MS, lastStartKey, lastStartsOf, noteStart, readLastStart } from "../dist/workspace/provider-last-start.js";
 import { fakeFactories, KINDS, PROVIDERS, tools } from "./fixtures/computer-kinds.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
@@ -159,7 +159,7 @@ test("keys saved clear any last start; a passing account test clears a key refus
     [{ at: AT, ok: true }, false],
   ]) {
     settings.rows.set(key, kept);
-    await clearLastStart(settings, "orgo", "test", { now });
+    await clearLastStart(settings, "orgo", "test", { now, was: await readLastStart(settings, "orgo") });
     assert.deepEqual(settings.rows.get(key), cleared ? { at: AT + 1, cleared: true } : kept, JSON.stringify(kept));
     settings.rows.set(key, kept);
     await clearLastStart(settings, "orgo", "keys", { now });
@@ -169,11 +169,28 @@ test("keys saved clear any last start; a passing account test clears a key refus
   await clearLastStart(undefined, "orgo", "keys");
 });
 
+test("a passing account test clears only the key refused it read before its keys: one kept while it ran stays", async () => {
+  const settings = settingsOf();
+  const key = lastStartKey("orgo");
+  const before = { at: AT, ok: false, words: "Orgo refused its key. Check the Orgo key in Settings.", class: "key" };
+  settings.rows.set(key, before);
+  const was = await readLastStart(settings, "orgo");
+  // While the test runs, the key is replaced and a start under the new key is refused: its failure replaces the row.
+  const after = { ...before, at: AT + 50 };
+  settings.rows.set(key, after);
+  await clearLastStart(settings, "orgo", "test", { now: () => AT + 60, was });
+  assert.deepEqual(settings.rows.get(key), after, "the new key's refusal, which this test never tried, stays");
+  // Nothing read (no row, or a read that failed): nothing cleared.
+  await clearLastStart(settings, "orgo", "test", { now: () => AT + 60 });
+  assert.deepEqual(settings.rows.get(key), after);
+  assert.equal(await readLastStart({ get: async () => { throw new Error("SQLITE_BUSY: database is locked"); } }, "orgo"), undefined, "a read that fails reads none");
+});
+
 test("a clear that fails is said on the log and throws nothing", async () => {
   const logged = [];
   const broken = { get: async () => ({ at: AT, ok: false, words: "x", class: "key" }), put: async () => { throw new Error("SQLITE_BUSY: database is locked"); }, replaceIf: async () => { throw new Error("SQLITE_BUSY: database is locked"); } };
   await clearLastStart(broken, "orgo", "keys", { log: (line) => logged.push(line) });
-  await clearLastStart(broken, "orgo", "test", { log: (line) => logged.push(line) });
+  await clearLastStart(broken, "orgo", "test", { log: (line) => logged.push(line), was: await readLastStart(broken, "orgo") });
   assert.deepEqual(logged, ["orgo's last start could not be cleared for the provider list: SQLITE_BUSY: database is locked", "orgo's last start could not be cleared for the provider list: SQLITE_BUSY: database is locked"]);
 });
 
@@ -279,6 +296,32 @@ test("through the routes: a saved key clears the provider's last start; a passin
   const overridden = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", env: { E2B_API_KEY: "fake-test-key" } });
   await overridden.saveKeys("e2b", { E2B_API_KEY: "saved" });
   assert.deepEqual(await store.settings.get(key), down);
+});
+
+test("through the routes: a refused key kept while a passing account test runs is not cleared by it", async (t) => {
+  const { store } = await storeOn(t);
+  const { factories } = fakeFactories();
+  let during;
+  const e2b = factories.e2b;
+  // E2B's account read, with what happens on the server while it is out (`during`) run before it answers.
+  factories.e2b = (options) => {
+    const made = e2b(options);
+    return { testConnection: async (...args) => (await during?.(), made.testConnection(...args)) };
+  };
+  const routes = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories, tools, mode: "local" });
+  const key = lastStartKey("e2b");
+  await routes.saveKeys("e2b", { E2B_API_KEY: "good-e" });
+  const before = { at: AT, ok: false, words: "E2B refused its key. Check the E2B key in Settings.", class: "key" };
+  const meanwhile = { ...before, at: AT + 50 };
+  await store.settings.put(key, before);
+  // The key is replaced while the test runs, and a start under the replacement is refused.
+  during = async () => store.settings.put(key, meanwhile);
+  assert.deepEqual(await routes.test("e2b"), { ok: true, detail: "e2b: 2 computers" });
+  assert.deepEqual(await store.settings.get(key), meanwhile, "the replacement's refusal stays");
+  // With nothing kept meanwhile, the refusal the test read is cleared.
+  during = undefined;
+  assert.equal((await routes.test("e2b")).ok, true);
+  assert.equal((await store.settings.get(key))?.cleared, true);
 });
 
 test("through the routes: a clear the store refuses leaves the save and the test answered, said on the log", async (t) => {

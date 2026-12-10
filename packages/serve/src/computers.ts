@@ -21,7 +21,7 @@ import { type KeyEnv, type KeyMeta, keyMetaOf, envValue, keyReader } from "./key
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
 import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { PairedComputerRow, Store } from "./store/index.js";
-import { clearLastStart, lastStartsOf, type LastStartView } from "./workspace/provider-last-start.js";
+import { clearLastStart, lastStartsOf, type LastStartView, readLastStart } from "./workspace/provider-last-start.js";
 import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
 import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
@@ -357,6 +357,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const settings = await settingsNow();
     const apart = runsRefused(provider, await relaysNow(), settings);
     if (apart) return { ok: false, why: apart };
+    // The last start this test answers for, read before its keys: one kept after (a key saved and refused while the test
+    // runs) is the new key's, which this test never tried, and is not cleared by it.
+    const was = await readLastStart(store.settings, providerId);
     const keys = await keysOf(provider);
     const missing = missingKeys(provider, new Set(Object.keys(keys)));
     if (missing.length) return { ok: false, why: keysWhy(provider, missing) };
@@ -364,7 +367,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const cut = (text: string): string => redacted(text, Object.values(keys));
     if (!answer.ok) return { ok: false, why: cut(answer.error.message) };
     // The account read took the key: a last start whose key was refused is cleared.
-    await clearLastStart(store.settings, providerId, "test");
+    await clearLastStart(store.settings, providerId, "test", { was });
     return { ok: true, detail: cut(answer.value.detail) };
   }
 

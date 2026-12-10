@@ -178,25 +178,32 @@ export async function lastStartsOf(settings: Pick<Settings, "all"> | undefined):
   return views;
 }
 
+/** A provider's last start row as it is kept, for an account test to read before it reads its keys (clearLastStart's
+ *  `was`); undefined where none is kept or the read fails. */
+export async function readLastStart(settings: Pick<Settings, "get"> | undefined, provider: string): Promise<unknown> {
+  return await settings?.get(lastStartKey(provider)).catch(() => undefined);
+}
+
 /** A provider's last start cleared, best effort: `why` "keys" (its keys saved: what was kept was another setup's) clears
- *  any; "test" (an account test that passed: its key taken) a key refused alone, only while the row still holds what was
- *  read. A provider not reached may be its machine's connect, which an account read does not reach. The row then holds
- *  when it was cleared (Cleared), so a start that began before is not kept after (keep). A clear that fails is said on
- *  `log` and throws nothing: the save or the test it follows stands. */
+ *  any; "test" (an account test that passed: its key taken) a key refused alone, and only the one the test answers for:
+ *  `was`, the row read before the test read its keys (readLastStart), while the row still holds it. A failure kept while
+ *  the test ran (keys saved and refused since) is no failure the test answers for, and stays. A provider not reached may
+ *  be its machine's connect, which an account read does not reach. The row then holds when it was cleared (Cleared), so a
+ *  start that began before is not kept after (keep). A clear that fails is said on `log` and throws nothing: the save or
+ *  the test it follows stands. */
 export async function clearLastStart(
-  settings: Pick<Settings, "get" | "put" | "replaceIf"> | undefined,
+  settings: Pick<Settings, "put" | "replaceIf"> | undefined,
   provider: string,
   why: "keys" | "test",
-  { now = Date.now, log = console.warn }: { readonly now?: () => number; readonly log?: (line: string) => void } = {},
+  { now = Date.now, log = console.warn, was }: { readonly now?: () => number; readonly log?: (line: string) => void; readonly was?: unknown } = {},
 ): Promise<void> {
   if (!settings) return;
   const key = lastStartKey(provider);
   try {
     const cleared: Cleared = { at: now(), cleared: true };
     if (why === "keys") return await settings.put(key, cleared);
-    const kept = await settings.get(key);
-    const { ok, class: sorted } = (kept ?? {}) as { ok?: unknown; class?: unknown };
-    if (ok === false && sorted === "key") await settings.replaceIf(key, kept, cleared);
+    const { ok, class: sorted } = (was ?? {}) as { ok?: unknown; class?: unknown };
+    if (ok === false && sorted === "key") await settings.replaceIf(key, was, cleared);
   } catch (error) {
     log(`${provider}'s last start could not be cleared for the provider list: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
   }
