@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { compileAskOf } = await import("../dist/runner/learning-end.js");
+const { StoreLaunchMissing } = await import("../dist/store/store.js");
 const CALLER = "token:default";
 
 /** A store with `own` completed runs of agent-1 before run `now`, its definition's compile_after 5. Past the due count
@@ -19,6 +20,8 @@ function storeOf(own) {
     settings: { get: async () => undefined },
     runs: {
       get: async (id) => rows.find((row) => row.id === id),
+      // No run here has a launch row: none denied tools at its start (learn/compile.ts deniedAtStart).
+      launch: async (runId) => { throw new StoreLaunchMissing(runId); },
       list: async ({ state, archived, limit } = {}) => newestFirst.filter((row) => (state === undefined || row.state === state) && (archived === undefined || (row.archivedAt !== null) === archived)).slice(0, limit),
     },
     agents: { revision: async () => ({ body: { learning: { compile_after: 5 } } }) },
