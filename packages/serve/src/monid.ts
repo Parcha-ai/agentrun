@@ -439,18 +439,18 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
   /** When each read inside the last window went or is to go, in order. */
   const sends: number[] = [];
   let heldUntil = 0;
-  const due = (after = 0) => {
-    const now = Date.now();
+  const dueAt = (now: number, after: number) => {
     while (sends.length && sends[0]! <= now - windowMs) sends.shift();
     // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
     return Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
   };
+  const due = (after = 0) => dueAt(Date.now(), after);
   return {
     due,
     async slot(end, sleep, signal, after = 0) {
       for (;;) {
         const now = Date.now();
-        const at = due(after);
+        const at = dueAt(now, after);
         if (at >= end || signal?.aborted) return false;
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;
