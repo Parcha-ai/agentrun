@@ -1626,6 +1626,68 @@ export function inputTokensMaxOf(policy: ProviderPolicy, body: Record<string, un
   }
 }
 
+function readEarlyBooking(
+  status: number | undefined, failedCode: string | undefined, answeredErrorRead: AnsweredErrorRead | undefined,
+  asked: string, policy: Pick<ProviderPolicy, "id">, options: Pick<ModelProxyOptions, "price" | "providerError">,
+  keptBody: () => string, wordsOf: (words: string) => string, say: NonNullable<ModelProxyOptions["log"]>,
+) {
+  let usage: ProxyUsage = { input: 0, output: 0, cacheRead: 0 };
+  let usd: number | null = null;
+  let own = false;
+  let tableUsd: number | null | undefined;
+  let erredIn: string | undefined;
+  if (status === undefined) {
+    // A request refused at connect never left: it costs nothing. Anything else may have reached the provider.
+    if (isConnectCode(failedCode)) {
+      usd = 0;
+      own = true;
+    }
+  } else {
+    // A provider's error answer was not a paid response: it costs nothing. But a gateway's 504 or 524 says only that
+    // the gateway gave up: the provider was still at work, and bills it.
+    // An error answer the host's route said its provider answered (ProviderAnsweredError): an answer that ended in its
+    // error, in its words, at the cost the route read (stated, else its usage at the table's price), else unknown.
+    if (answeredErrorRead !== undefined) {
+      erredIn = wordsOf(providerErrorOf(keptBody()).words ?? "");
+      const read = answeredErrorRead.usage;
+      const counts = read ? [read.input, read.output, read.cacheRead, read.cacheWrite ?? 0] : [];
+      if (read && counts.every((count) => Number.isSafeInteger(count) && count >= 0) && counts.some((count) => count > 0)) {
+        usage = { input: read.input, output: read.output, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
+        try {
+          const priced = options.price?.(asked, usage);
+          usd = typeof priced === "number" && Number.isFinite(priced) ? priced : null;
+        } catch (error) {
+          say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          usd = null;
+        }
+      }
+      const stated = answeredErrorRead.usd;
+      if (typeof stated === "number" && Number.isFinite(stated) && stated > 0) {
+        tableUsd = usd;
+        usd = stated;
+        own = true;
+      }
+    }
+    if (!isGatewayTimeout(status) && answeredErrorRead === undefined) {
+      usd = 0;
+      own = true;
+      // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
+      // An answer that says no words is told too, its words empty: a 401's status alone says the credential was refused.
+      // Its type is cut as its words are: a provider that echoes the credential as its error's code hands the host none.
+      if (options.providerError) {
+        const said = providerErrorOf(keptBody());
+        const type = said.type ? wordsOf(said.type) : "";
+        try {
+          options.providerError({ status, words: said.words ? wordsOf(said.words) : "", ...(type ? { type } : {}) });
+        } catch (error) {
+          say(`model proxy (${policy.id}): providerError threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
+    }
+  }
+  return { usage, usd, own, tableUsd, erredIn };
+}
+
 export async function startModelProxy(options: ModelProxyOptions, key: string): Promise<ModelProxy> {
   const { policy, hooks, model } = options;
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
@@ -2697,56 +2759,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     };
     // An error answer cut part way is still an error answer: its status says it was not paid.
     const seen = answered ?? began;
-    if (!seen) {
-      usage = { input: 0, output: 0, cacheRead: 0 };
-      // A request refused at connect never left: it costs nothing. Anything else may have reached the provider.
-      if (isConnectCode(failedCode)) {
-        usd = 0;
-        own = true;
-      }
-    } else if (!seen.ok) {
-      // A provider's error answer was not a paid response: it costs nothing. But a gateway's 504 or 524 says only that
-      // the gateway gave up: the provider was still at work, and bills it.
-      usage = { input: 0, output: 0, cacheRead: 0 };
-      // An error answer the host's route said its provider answered (ProviderAnsweredError): an answer that ended in its
-      // error, in its words, at the cost the route read (stated, else its usage at the table's price), else unknown.
-      if (answeredErrorRead !== undefined) {
-        erredIn = wordsOf(providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`).words ?? "");
-        const read = answeredErrorRead.usage;
-        const counts = read ? [read.input, read.output, read.cacheRead, read.cacheWrite ?? 0] : [];
-        if (read && counts.every((count) => Number.isSafeInteger(count) && count >= 0) && counts.some((count) => count > 0)) {
-          usage = { input: read.input, output: read.output, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
-          try {
-            const priced = options.price?.(asked, usage);
-            usd = typeof priced === "number" && Number.isFinite(priced) ? priced : null;
-          } catch (error) {
-            say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-            usd = null;
-          }
-        }
-        const stated = answeredErrorRead.usd;
-        if (typeof stated === "number" && Number.isFinite(stated) && stated > 0) {
-          tableUsd = usd;
-          usd = stated;
-          own = true;
-        }
-      }
-      if (!isGatewayTimeout(began?.status ?? 0) && answeredErrorRead === undefined) {
-        usd = 0;
-        own = true;
-        // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
-        // An answer that says no words is told too, its words empty: a 401's status alone says the credential was refused.
-        // Its type is cut as its words are: a provider that echoes the credential as its error's code hands the host none.
-        if (began && options.providerError) {
-          const said = providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`);
-          const type = said.type ? wordsOf(said.type) : "";
-          try {
-            options.providerError({ status: began.status, words: said.words ? wordsOf(said.words) : "", ...(type ? { type } : {}) });
-          } catch (error) {
-            say(`model proxy (${policy.id}): providerError threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-          }
-        }
-      }
+    if (!seen?.ok) {
+      ({ usage, usd, own, tableUsd, erredIn } = readEarlyBooking(
+        seen?.status, failedCode, answeredErrorRead, asked, policy, options,
+        () => length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`, wordsOf, say,
+      ));
     } else {
       let unread = false;
       const kept = length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`;
