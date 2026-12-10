@@ -1315,7 +1315,7 @@ test("an agy pane's run reads working while its turn asks its model and between 
   const { routeOf } = await import("../dist/runner/model-route.js");
   const { server, logged } = await paneRun(t, {
     turnSettleMs: 200,
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
     hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
     hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
   });
@@ -1392,7 +1392,7 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
       storeOpen,
       journalOf,
       turnSettleMs: 5_000,
-      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
+      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
       hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
       hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
     });
