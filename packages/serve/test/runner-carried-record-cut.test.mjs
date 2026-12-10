@@ -81,6 +81,7 @@ function checkSplitCarriedValue(key) {
     const out = [head, tail].map((text) => cut(text));
     // The exact output accounts for both key fragments, even when they share letters with the replacement text.
     assert.deepEqual(out, ["tail of a text ...[redacted]", "[redacted] and the next text"], `split at ${at}`);
+    for (const text of out) assert.equal(cut(text), text);
   }
   // Shorter than FRAGMENT_MIN: left, as a vendor's fixed prefix is text.
   const short = key.slice(0, FRAGMENT_MIN - 1);
@@ -88,9 +89,6 @@ function checkSplitCarriedValue(key) {
   assert.equal(cut(`prefix ${key.slice(0, FRAGMENT_MIN)}`), "prefix [redacted]");
   // Inside a text, a piece of a key is no end: the in-place cut is for whole values.
   assert.equal(cut(`a ${key.slice(0, 20)} b`), `a ${key.slice(0, 20)} b`);
-  // Percent-encoded, as a URL's query splits.
-  const encoded = encodeURIComponent(`${key}/x`).slice(0, 24);
-  assert.match(cut(`?q=${encoded}`), /^\?q=\[redacted\]$/);
   // A second pass changes nothing.
   for (const text of ["tail ...[redacted]", "[redacted] head", "[redacted]"]) assert.equal(cut(text), text);
 }
@@ -101,6 +99,16 @@ test("a value split across two texts has the piece of it at each text's end cut,
 
 test("a split value can share letters with the replacement text", () => {
   checkSplitCarriedValue(madeKey("eda012345678"));
+});
+
+test("a percent-encoded carried fragment is cut at the end of a query value", () => {
+  const key = `${madeKey("0123456789ab")}/suffix`;
+  const fragment = encodeURIComponent(key.slice(0, -3));
+  assert.match(fragment, /%2F/);
+
+  const redact = heldRedactor(secretRedactor([]));
+  redact.carry("run-1", [key]);
+  assert.equal(redact.carried("run-1")(`?q=${fragment}`), "?q=[redacted]");
 });
 
 test("a run whose process lacks a carried name refuses every write of its native journals: nothing is written", async () => {
