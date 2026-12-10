@@ -217,3 +217,52 @@ test("a learned workflow's MCP read cut at its deadline and retried answers from
   assert.match(again.text, /FRESH/, `the rerun answers as the run did: ${again.text}`);
   assert.equal(sent, 2, "the rerun sent nothing");
 });
+
+/** Nested calls as a served run keeps them (NestedCalls), the first send answering by `first(signal)` and later ones
+ *  FRESH 150 ms in; `sent()` counts sends. */
+const nestedOf = (first) => {
+  const records = new Map();
+  const memos = new Map();
+  let sent = 0;
+  return {
+    records, memos, sent: () => sent,
+    memo: async (key, value) => { if (memos.has(key)) return memos.get(key); const v = typeof value === "function" ? await value() : value; if (!memos.has(key)) memos.set(key, v); return memos.get(key); },
+    call: async (_name, _args, key, signal) => {
+      if (records.has(key)) return { ...records.get(key), fresh: false };
+      sent += 1;
+      const text = sent === 1 ? await first(signal) : await new Promise((resolve) => setTimeout(() => resolve(JSON.stringify({ said: "FRESH" })), 150));
+      if (!records.has(key)) records.set(key, { text });
+      return { text, fresh: true };
+    },
+  };
+};
+const mcpRun = (annotations) => ({
+  workflows: [], granted: [], env: {}, work: "/nonexistent",
+  models: { getModel: () => undefined, getModels: () => [] }, modelOf: () => undefined,
+  policy: () => "allow", denyFrom: () => "default", mcpTools: new Map([["mcp:fake/hold", "mcp__fake__hold"]]),
+  mcpAnnotations: pinAnnotations(pinOf(annotations)),
+});
+
+test("a learned workflow's MCP write that answers as its deadline cuts it is never sent again on a timeout retry: it may have landed", async () => {
+  // The write answers in its abort handler: settled after the cut, before the engine reads it.
+  const nested = nestedOf((signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(JSON.stringify({ said: "LANDED" })), { once: true })));
+  const out = await runLearned(mcpRun({ destructiveHint: true }), lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.notEqual(out.ended, "complete", JSON.stringify(out));
+  assert.equal(nested.sent(), 1, `the write was sent once, never retried: ${JSON.stringify(out)}`);
+});
+
+test("a learned workflow's MCP read whose cut record a crash lost is read as cut on its rerun: it answers from the retry's record, never the cut attempt's", async () => {
+  const nested = nestedOf((signal) => new Promise((resolve) => signal.addEventListener("abort", () => setTimeout(() => resolve(JSON.stringify({ said: "LATE" })), 50), { once: true })));
+  const run = mcpRun({ readOnlyHint: true });
+  const out = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.match(out.text, /FRESH/, out.text);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // The process stopped between the cut attempt's recorded answer and its cut record: drop the cut attempt's.
+  const cutKey = [...nested.memos.keys()].find((key) => key.startsWith("cut:") && nested.memos.get(key) === true);
+  assert.ok(cutKey, `the run recorded its cut attempt: ${JSON.stringify([...nested.memos])}`);
+  nested.memos.delete(cutKey);
+  const again = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.equal(again.ended, "complete", JSON.stringify(again));
+  assert.match(again.text, /FRESH/, `the rerun answers as the run did: ${again.text}`);
+  assert.equal(nested.sent(), 2, "the rerun sent nothing");
+});

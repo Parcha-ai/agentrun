@@ -544,10 +544,12 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
       const here = at(key);
       answered(key);
       const answer = await nested.call(name, given, here, own);
-      // An attempt cut before it answered (its deadline, a sibling's failure) is recorded too, whatever it answers late,
-      // so whether it was cut is recorded beside it: a rerun, reading this attempt's record, is cut here again (it waits
-      // for its own deadline or sibling) and goes on as the run did, never from the cut attempt's answer.
-      const wasCut = await nested.memo(`cut:${here}`, own.aborted);
+      // A read's attempt cut before it answered (its deadline, a sibling's failure) is recorded too, whatever it answers
+      // late, so whether it was cut is recorded beside it: a rerun, reading this attempt's record, is cut here again (it
+      // waits for its own deadline or sibling) and goes on as the run did, never from the cut attempt's answer. A recorded
+      // answer with no cut record (the process stopped between the two) is read as cut: the run may already have gone on
+      // from its retry. A write keeps what it answered, cut or not: it may have landed, and the engine never retries it.
+      const wasCut = toolClassOf(tool, run.mcpAnnotations) === "read" && await nested.memo(`cut:${here}`, () => (answer.fresh ? own.aborted : true));
       if (wasCut) {
         if (!own.aborted) await new Promise((resolve) => own.addEventListener("abort", resolve, { once: true }));
         throw own.reason ?? new Error("The operation was aborted");
