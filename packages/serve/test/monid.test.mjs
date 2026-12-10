@@ -633,6 +633,54 @@ test("an async run whose reads hang unanswered is stopped once the first hanging
   assert.deepEqual(reads, ["GET /v1/runs/<run>", "POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"], "one hanging read, then the stop and the read after it");
 });
 
+for (const { name, wallAtAbort, elapsedAtAbort, waits } of [
+  { name: "the wall clock is one millisecond behind the read timer", wallAtAbort: 199, elapsedAtAbort: 200, waits: [1] },
+  { name: "less than a minimum read remains", wallAtAbort: 198, elapsedAtAbort: 198.5, waits: [1, 1.5] },
+]) {
+  test(`a hanging poll uses the unread window when ${name}`, async (t) => {
+    let wall = 1_000_000;
+    let elapsed = 0;
+    let firstRead;
+    let timers = 0;
+    const delay = AbortSignal.timeout.bind(AbortSignal);
+    const slept = [];
+    const reads = [];
+    t.mock.method(Date, "now", () => Math.floor(wall));
+    t.mock.method(performance, "now", () => elapsed);
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      if (ms > 200) return delay(ms);
+      const timer = new AbortController();
+      const first = timers++ === 0;
+      queueMicrotask(() => {
+        wall += first ? wallAtAbort : ms;
+        elapsed += first ? elapsedAtAbort : ms;
+        timer.abort(new DOMException("the read timed out", "TimeoutError"));
+      });
+      return timer.signal;
+    });
+    const ended = await monid({
+      pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000,
+      sleep: async (ms) => {
+        slept.push(ms);
+        assert.ok(slept.length <= 3, "the poll should have reached its unread deadline");
+        wall += ms;
+        elapsed += ms;
+      },
+      fetch: (url, init) => {
+        const path = new URL(url).pathname.replace(/run\d+/, "<run>");
+        if (path.startsWith("/v1/runs/")) {
+          firstRead ??= elapsed;
+          reads.push([`${init.method} ${path}`, elapsed - firstRead]);
+        }
+        return fakeMonid(url, init);
+      },
+    }).run({ provider: "faux", endpoint: "/stuck-hang" });
+    assert.deepEqual(reads, [["GET /v1/runs/<run>", 0], ["POST /v1/runs/<run>/stop", 200], ["GET /v1/runs/<run>", 200]]);
+    assert.deepEqual(slept, waits);
+    assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  });
+}
+
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {
   const charged = async (endpoint, extra = {}, signal) => chargeOf(await monid(extra).run({ provider: "faux", endpoint, input: { body: { name: "Ada" } } }, signal));
   assert.deepEqual(await Promise.all(["/person/enrich", "/tweets", "/missing"].map((endpoint) => charged(endpoint))), [0.003, 0.012, 0], "reported: a micro-dollar charge in dollars, a provider's error at $0");

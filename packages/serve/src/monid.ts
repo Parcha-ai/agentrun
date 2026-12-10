@@ -315,19 +315,24 @@ export function monidClient(options: MonidOptions) {
       // Since when monid's reads of the run have failed (no answer, a 429 or a 5xx), and the last one's status.
       let unreadSince: number | undefined;
       let unread = 0;
+      const unreadLeftAt = (at: number) => unreadSince === undefined ? unreadMs : unreadMs - (at - unreadSince);
+      const tooShortForRead = (left: number) => unreadSince !== undefined && left < MIN_READ_MS;
       for (let record = first.body; ; ) {
         if (TERMINAL.includes(String(record.status))) return outcome(200, record, key);
         if (signal?.aborted) return stop(runId, "was stopped by the caller");
         if (Date.now() >= deadline) return stop(runId, `did not end in ${waitMs / 1000} s`);
-        if (unreadSince !== undefined && Date.now() - unreadSince >= unreadMs) return stop(runId, `could not be read for ${Math.round(unreadMs / 1000)} s (monid's last read: ${unread || "no answer"})`);
-        // What is left of the time the reads may keep failing: a read that hangs counts from when it was sent, so a
-        // sleep and a read are each held to it, and the stop goes UNREAD_MS after the first failing read was sent.
-        const unreadLeft = () => (unreadSince === undefined ? unreadMs : unreadMs - (Date.now() - unreadSince));
-        await sleep(Math.max(0, Math.min(pollMs, deadline - Date.now(), unreadSince === undefined ? pollMs : unreadLeft())), signal);
+        const left = unreadLeftAt(performance.now());
+        if (unreadSince !== undefined && left <= 0) return stop(runId, `could not be read for ${Math.round(unreadMs / 1000)} s (monid's last read: ${unread || "no answer"})`);
+        // Count from the first failed read's send time, on the same clock as the read timer. If another read cannot
+        // fit its minimum, wait for the rest of the unread window without polling.
+        const wait = unreadSince === undefined ? pollMs : tooShortForRead(left) ? left : Math.min(pollMs, left);
+        await sleep(Math.max(0, Math.min(wait, deadline - Date.now())), signal);
         // Past the deadline, or stopped, the stop goes now: a read here would hold it while the paid run goes on.
-        if (signal?.aborted || Date.now() >= deadline || unreadLeft() <= 0) continue;
-        const sent = Date.now();
-        const polled = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, Math.min(requestMs, Math.max(MIN_READ_MS, deadline - sent), Math.max(MIN_READ_MS, unreadLeft())));
+        const wall = Date.now();
+        const sent = performance.now();
+        const remaining = unreadLeftAt(sent);
+        if (signal?.aborted || wall >= deadline || remaining <= 0 || tooShortForRead(remaining)) continue;
+        const polled = await call("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, signal, Math.min(requestMs, Math.max(MIN_READ_MS, deadline - wall), Math.max(MIN_READ_MS, Math.ceil(remaining))));
         // A read is safe to repeat: no answer, a 429 or a 5xx is read again until the deadline; any other refusal ends it.
         if (polled.status === 200) (record = polled.body), (unreadSince = undefined);
         else if (polled.status >= 400 && polled.status < 500 && polled.status !== 429) return { ...failure(polled.status, polled.body), runId };
