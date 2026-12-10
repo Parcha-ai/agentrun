@@ -53,3 +53,15 @@ test("a watch whose worker fails says so once, and the process goes on", { timeo
   await sleep(200);
   assert.equal(lines.length, 1);
 });
+
+test("a runner's watch names its lines for the runner: runner_stall_profile with its name, and its off line the same", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const watch = startStallProfile({ write: (line) => lines.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000, event: "runner_stall_profile", fields: { runner: "pod-1-r1" } });
+  t.after(() => watch.stop());
+  holdsTheLoop(3_000);
+  assert.match((await lineWithin(lines, 20_000)) ?? "no line", /event=runner_stall_profile runner=pod-1-r1 started_after_ms=\d+ samples=\d+ top1="\d+% [^"]*rendersOne stall-profile\.test\.mjs:\d+/);
+  const off = [];
+  const failed = startStallProfile({ write: (line) => off.push(line), workerUrl: new URL("./no-such-worker.mjs", import.meta.url), event: "runner_stall_profile", fields: { runner: "pod-1-r1" } });
+  t.after(() => failed.stop());
+  assert.match((await lineWithin(off, 10_000)) ?? "no line", /event=runner_stall_profile_off runner=pod-1-r1 why=(?:ERR_)?MODULE_NOT_FOUND level=warn$/);
+});
