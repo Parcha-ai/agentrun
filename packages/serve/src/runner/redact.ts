@@ -562,13 +562,14 @@ function rolloutCut(text: string, cut: Redact): string {
  *  across a record's strings (`["abcd", "efgh", "ijkl"]`), which no string holds whole. */
 const LINE_PIECE_MIN = 4;
 
-/** One line of a rollout piece cut with `cut`. A line that is not JSON is cut as the line it is. A JSON line is cut as
- *  one text first, as the whole piece was: a line it changes nothing in is kept byte for byte, and its in-place cut is
- *  kept when it still parses. Where that cut answers the line whole, its strings are cut one by one (cutDeep), then each
+/** One line of a rollout piece cut with `cut`. A line that is not JSON is cut as the line it is. A JSON line is cut as a
+ *  record is (cutDeep: each string, each key and each number, a number by its value too) and read as one text, as the
+ *  piece was: a line neither changes anything in is kept byte for byte. Otherwise its cut record is written, with each
  *  string still left that is a piece of a carried value (as written or percent-encoded, LINE_PIECE_MIN characters or
- *  more), so a value split across a record's strings is cut too; and the line so cut is read as one text again. Should
- *  that read still find a carried value, every string of the record is put as "[redacted]", its keys and shape kept:
- *  the line holds none of the value and is still a JSON record of the same kind. */
+ *  more) cut too, so a value split across a record's strings goes; and that line is read as one text again. Should the
+ *  read still find a carried value, every string of the cut record is put as "[redacted]" (its keys as cutDeep cut them,
+ *  its shape kept), read again, and failing that the line is the JSON string "[redacted]": every line holds none of a
+ *  carried value and still parses. */
 function rolloutLineCut(line: string, cut: Redact): string {
   let record: unknown;
   try {
@@ -576,14 +577,24 @@ function rolloutLineCut(line: string, cut: Redact): string {
   } catch {
     return cut(line);
   }
-  const whole = cut(line);
-  if (whole === line) return line;
-  if (whole !== "[redacted]" && parses(whole)) return whole;
-  const forms = (cut.heldValues?.() ?? []).flatMap((value) => [value, encodeURIComponent(value)]);
+  const deep = cutDeep(record, cut, true);
+  if (JSON.stringify(deep) === JSON.stringify(record) && cut(line) === line) return line;
+  const values = cut.heldValues?.() ?? [];
+  const forms = values.flatMap((value) => [value, encodeURIComponent(value)]);
   const piece = (text: string) => text.length >= LINE_PIECE_MIN && forms.some((form) => form.includes(text));
-  const pieces = JSON.stringify(mapStrings(cutDeep(record, cut, true), (text) => (piece(text) ? "[redacted]" : text)));
-  if (cut(pieces) === pieces) return pieces;
-  return JSON.stringify(mapStrings(record, () => "[redacted]"));
+  const pieces = JSON.stringify(mapStrings(deep, (text) => (piece(text) ? "[redacted]" : text)));
+  if (holdsNone(pieces, values)) return pieces;
+  const blank = JSON.stringify(mapStrings(deep, () => "[redacted]"));
+  return holdsNone(blank, values) ? blank : JSON.stringify("[redacted]");
+}
+
+/** Whether `text` holds none of `values` in any form requestCut finds (cutOf: in place, whole, or in its decodings),
+ *  read without a redactor: a text made from a cut is never one the cut is asked for (run-cut-pool.ts cutOffLoop asks
+ *  for the texts of the write alone, the same whatever its redactors answer). With no values known, none is held. */
+function holdsNone(text: string, values: readonly string[]): boolean {
+  if (!values.length) return true;
+  const needles = heldNeedles(values);
+  return cutOf(text, values, valueMatcher(values), binaryMinOf(shortestForm(needles)), READ_BUDGET) === text;
 }
 
 const parses = (text: string): boolean => {

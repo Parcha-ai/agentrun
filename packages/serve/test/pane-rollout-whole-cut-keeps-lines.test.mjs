@@ -14,6 +14,7 @@ import { test } from "node:test";
 
 const { restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 const { cutCarriedWrites, heldRedactorOf } = await import("../dist/runner/redact.js");
+const { carriedUse, cutOffLoop, INLINE_CUT_CHARS, runCuts } = await import("../dist/runner/run-cut-pool.js");
 
 // A password with characters that percent-encode, so encoding it twice gives a form only the decoding read finds.
 const GRANTED = "zebra lantern/marble+917&copper";
@@ -109,4 +110,59 @@ test("a value split into pieces too short to name alone is still cut: the line's
   assert.ok(record.payload.arguments.parts.every((one) => one === "[redacted]"));
   assert.equal(cutOf()(kept[0]), kept[0], "read as one text, the line holds no carried value");
   assert.equal(JSON.parse(kept[1]).type, "turn_context", "the next line is untouched");
+});
+
+test("a carried value as a key, with the value split into short strings beside it, comes back in neither form", async (t) => {
+  // The short pieces force the last fallback; it is built from the cut record, so the key cutDeep cut stays cut.
+  const parts = GRANTED.match(/.{1,3}/g);
+  const text = lines([{ type: "response_item", payload: { [GRANTED]: true, arguments: { parts } } }]);
+  const [writes] = cutCarriedWrites([[entry(text)]], cutOf());
+  const file = await restored(t, writes);
+  const [line] = file.split("\n").filter(Boolean);
+  JSON.parse(line);
+  assert.ok(!file.includes(GRANTED), "the key holding the value is not restored");
+  for (const part of parts) assert.ok(!line.includes(`"${part}"`), `no piece of the value is left: ${part}`);
+  assert.equal(cutOf()(line), line, "read as one text, the line holds no carried value");
+});
+
+test("a carried all-digit value saved as a JSON number is cut by its value, as a record's number is", async (t) => {
+  const redact = heldRedactorOf([], []);
+  redact.carry("p1", ["00000000123456789"]);
+  const cut = redact.carried("p1");
+  const text = lines([
+    { type: "response_item", payload: { type: "function_call", arguments: { account: 123456789, page: 2 } } },
+    { type: "turn_context", payload: { model: "gpt-x" } },
+  ]);
+  const [writes] = cutCarriedWrites([[entry(text)]], cut);
+  const file = await restored(t, writes);
+  const kept = file.split("\n").filter(Boolean);
+  assert.equal(kept.length, 2);
+  const call = JSON.parse(kept[0]);
+  assert.notEqual(call.payload.arguments.account, 123456789, "the number equal to the carried value is cut");
+  assert.equal(call.payload.arguments.page, 2, "another number is as it was");
+  assert.equal(JSON.parse(kept[1]).type, "turn_context");
+});
+
+test("cut off the event loop, as the fenced journal cuts a long piece, the same lines come out and nothing is refused", async (t) => {
+  // The pool asks for the texts of the write alone: a line made from a cut is read without the redactor, so a piece
+  // that needs the line-level reads is cut in the worker, not refused (RunCutUnserved).
+  const parts = [GRANTED.slice(0, 10), GRANTED.slice(10, 20), GRANTED.slice(20)];
+  const text = lines([
+    { type: "session_meta", payload: { id: "thread-1" } },
+    { type: "response_item", payload: { type: "function_call_output", output: `${"log line\n".repeat(INLINE_CUT_CHARS / 8)}token=${ENCODED}` } },
+    { type: "response_item", payload: { type: "function_call", name: "shell", arguments: { parts } } },
+  ]);
+  assert.ok(text.length > INLINE_CUT_CHARS);
+  const carried = cutOf();
+  const pooled = runCuts.pooled;
+  const [writes] = await cutOffLoop([carriedUse(carried)], ([cut]) => cutCarriedWrites([[entry(text)]], cut));
+  assert.equal(runCuts.pooled, pooled + 1, "cut by the worker");
+  const file = await restored(t, writes);
+  const kept = file.split("\n").filter(Boolean);
+  assert.equal(kept.length, 3);
+  kept.forEach((line) => JSON.parse(line));
+  assert.ok(!file.includes(ENCODED) && !file.includes(GRANTED));
+  for (const part of parts) assert.ok(!file.includes(`"${part}"`), `no piece of the value is left: ${part}`);
+  // The same write cut here, on the loop, comes out the same.
+  assert.deepEqual(writes, cutCarriedWrites([[entry(text)]], carried)[0]);
 });
