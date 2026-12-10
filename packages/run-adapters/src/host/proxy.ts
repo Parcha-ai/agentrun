@@ -1735,6 +1735,96 @@ function bookingEndOf(evidence: {
   return { stopped, ended };
 }
 
+/** Downstream response writes and the timers that pace them and the upstream read. */
+function downstreamOf(res: ServerResponse, stallMs: number, onStall: (reason: Error) => void) {
+  /** Set once the provider sent nothing for `stallMs` and this proxy stopped the request (MODEL_STALLED). */
+  let stalled = false;
+  let stallTimer: NodeJS.Timeout | undefined;
+  /** Set once the client was sent the provider's event stream (a 200 one): a stall after is told as its last event. */
+  let eventStream = false;
+  /** The keepalive's timer (keepAlive), and whether a write is waiting on the client. */
+  let keepaliveTimer: NodeJS.Timeout | undefined;
+  let writing = false;
+  /** Starts the keepalive again: after KEEPALIVE_MS with nothing written to the client of an event stream, it is
+   *  written a keepalive comment, only between two events (eventClose: nothing to close) and never during a write, and
+   *  again each KEEPALIVE_MS on. The timer holds no process open: the proxy's server does while it listens, and a
+   *  closed proxy has no client left to write to. */
+  const keepAlive = (): void => {
+    clearTimeout(keepaliveTimer);
+    if (!eventStream) return;
+    keepaliveTimer = setTimeout(() => {
+      if (res.destroyed || res.writableEnded || stalled) return;
+      if (!writing && eventClose(sentEnd) === "") res.write(KEEPALIVE);
+      keepAlive();
+    }, KEEPALIVE_MS);
+    keepaliveTimer.unref();
+  };
+  /** Whether the bound runs: from the request's leaving to its answer's end, but for each wait on its client. */
+  let stallRuns = false;
+  /** Starts the stall bound again: as the request leaves, as its answer's headers come, and after each piece of the
+   *  answer the client has taken. A wait on a client that reads slowly is the client's, never counted. The timer holds
+   *  no process open: the proxy's server does while it listens, and close() has already stopped every request, so a
+   *  provider that never ends a stopped answer delays its host's exit by nothing. */
+  const waitProvider = (): void => {
+    clearTimeout(stallTimer);
+    stallRuns = true;
+    stallTimer = setTimeout(() => {
+      stalled = true;
+      onStall(new Error(stalledWords(stallMs)));
+    }, stallMs);
+    stallTimer.unref();
+  };
+  /** Stops the bound while the client is written a piece (its wait is its own), or at the answer's end. */
+  const holdStall = (): void => {
+    clearTimeout(stallTimer);
+    stallRuns = false;
+  };
+  /** A host route's word that its provider sent something the route holds back (a translation that sends a thinking
+   *  block whole at its end, or a reply it reads whole): the provider is not silent, so the bound starts again, unless
+   *  it is held for the client. ProviderHeard. */
+  const heard: ProviderHeard = () => {
+    if (stallRuns && !stalled) waitProvider();
+  };
+  /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
+  let sentEnd = "";
+  /** Bytes of the answer queued to the client, excluding keepalives. */
+  let sentBytes = 0;
+
+  const write = async (out: string): Promise<void> => {
+    if (!out || res.destroyed) return;
+    const bytes = Buffer.from(out, "utf8");
+    sentBytes += bytes.byteLength;
+    sentEnd = (sentEnd + out).slice(-4);
+    // A client that reads slowly holds the provider back: nothing more is read until what was written drains.
+    if (!res.write(bytes)) {
+      writing = true;
+      // One wait, and nothing left behind: whichever comes first takes both listeners off.
+      await new Promise<void>((resolve) => {
+        const done = () => { res.off("drain", done); res.off("close", done); resolve(); };
+        res.on("drain", done);
+        res.on("close", done);
+      });
+      writing = false;
+    }
+    keepAlive();
+  };
+
+  return {
+    get stalled() { return stalled; },
+    get sentBytes() { return sentBytes; },
+    eventSuffix: () => eventClose(sentEnd),
+    startKeepAlive: (events: boolean) => {
+      eventStream = events;
+      keepAlive();
+    },
+    stopKeepAlive: () => clearTimeout(keepaliveTimer),
+    holdStall,
+    waitProvider,
+    heard,
+    write,
+  };
+}
+
 export async function startModelProxy(options: ModelProxyOptions, key: string): Promise<ModelProxy> {
   const { policy, hooks, model } = options;
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
@@ -2351,54 +2441,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     }
     const controller = new AbortController();
     inflight.add(controller);
-    /** Set once the provider sent nothing for `stallMs` and this proxy stopped the request (MODEL_STALLED). */
-    let stalled = false;
-    let stallTimer: NodeJS.Timeout | undefined;
-    /** Set once the client was sent the provider's event stream (a 200 one): a stall after is told as its last event. */
+    const downstream = downstreamOf(res, stallMs, (reason) => controller.abort(reason));
     let eventStream = false;
-    /** The keepalive's timer (keepAlive), and whether a write is waiting on the client. */
-    let keepaliveTimer: NodeJS.Timeout | undefined;
-    let writing = false;
-    /** Starts the keepalive again: after KEEPALIVE_MS with nothing written to the client of an event stream, it is
-     *  written a keepalive comment, only between two events (eventClose: nothing to close) and never during a write, and
-     *  again each KEEPALIVE_MS on. The timer holds no process open: the proxy's server does while it listens, and a
-     *  closed proxy has no client left to write to. */
-    const keepAlive = (): void => {
-      clearTimeout(keepaliveTimer);
-      if (!eventStream) return;
-      keepaliveTimer = setTimeout(() => {
-        if (res.destroyed || res.writableEnded || stalled) return;
-        if (!writing && eventClose(sentEnd) === "") res.write(KEEPALIVE);
-        keepAlive();
-      }, KEEPALIVE_MS);
-      keepaliveTimer.unref();
-    };
-    /** Whether the bound runs: from the request's leaving to its answer's end, but for each wait on its client. */
-    let stallRuns = false;
-    /** Starts the stall bound again: as the request leaves, as its answer's headers come, and after each piece of the
-     *  answer the client has taken. A wait on a client that reads slowly is the client's, never counted. The timer holds
-     *  no process open: the proxy's server does while it listens, and close() has already stopped every request, so a
-     *  provider that never ends a stopped answer delays its host's exit by nothing. */
-    const waitProvider = (): void => {
-      clearTimeout(stallTimer);
-      stallRuns = true;
-      stallTimer = setTimeout(() => {
-        stalled = true;
-        controller.abort(new Error(stalledWords(stallMs)));
-      }, stallMs);
-      stallTimer.unref();
-    };
-    /** Stops the bound while the client is written a piece (its wait is its own), or at the answer's end. */
-    const holdStall = (): void => {
-      clearTimeout(stallTimer);
-      stallRuns = false;
-    };
-    /** A host route's word that its provider sent something the route holds back (a translation that sends a thinking
-     *  block whole at its end, or a reply it reads whole): the provider is not silent, so the bound starts again, unless
-     *  it is held for the client. ProviderHeard. */
-    const heard: ProviderHeard = () => {
-      if (stallRuns && !stalled) waitProvider();
-    };
     /** The input the host's route said its provider reported at its answer's start (ProviderInputRead). */
     let routeInput: InputRead | undefined;
     const inputRead: ProviderInputRead = (read) => {
@@ -2409,11 +2453,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const answeredError: ProviderAnsweredError = (read) => {
       answeredErrorRead = read ?? {};
     };
-    /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
-    let sentEnd = "";
-    /** The bytes of the answer the client was sent (and, for one read on after its content-filter stop, read after its
-     *  client left: what the provider streamed). */
-    let sentBytes = 0;
     res.on("close", () => {
       move({ kind: "client-close", at: clock });
       if (finish.filter.kind !== "draining") controller.abort();
@@ -2525,11 +2564,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // From here a paid request may be paid, so every way out below books it exactly once.
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
-      waitProvider();
+      downstream.waitProvider();
       move({ kind: "send", at: clock() });
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, inputRead, answeredError } as RequestInit);
-      waitProvider();
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      downstream.waitProvider();
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut && policy.capCutAnswer) {
@@ -2633,24 +2672,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         (message) => say(`model proxy (${policy.id}): ${message}`),
         echoForms(hostValues.filter((value) => value.length < MIN_ECHO)),
       );
-      const write = async (out: string): Promise<void> => {
-        if (!out || res.destroyed) return;
-        const bytes = Buffer.from(out, "utf8");
-        sentBytes += bytes.byteLength;
-        sentEnd = (sentEnd + out).slice(-4);
-        // A client that reads slowly holds the provider back: nothing more is read until what was written drains.
-        if (!res.write(bytes)) {
-          writing = true;
-          // One wait, and nothing left behind: whichever comes first takes both listeners off.
-          await new Promise<void>((resolve) => {
-            const done = () => { res.off("drain", done); res.off("close", done); resolve(); };
-            res.on("drain", done);
-            res.on("close", done);
-          });
-          writing = false;
-        }
-        keepAlive();
-      };
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
@@ -2660,13 +2681,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         try { policy.unwatched?.(); } catch {}
       }
-      keepAlive();
+      downstream.startKeepAlive(eventStream);
       if (upstream.body) {
         for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
           // A route's own fetch may end its answer on the stall's abort with an event of its own ("aborted"): never
           // passed on, the stall's answer below is the client's.
-          if (stalled) throw controller.signal.reason;
-          holdStall();
+          if (downstream.stalled) throw controller.signal.reason;
+          downstream.holdStall();
           // What the watcher reads of a piece, it reads before the client has the piece.
           const text = decoder.decode(chunk, { stream: true });
           if (watcher) {
@@ -2721,8 +2742,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           if (upstream.ok && wholeBody && length + text.length <= USAGE_WINDOW && text.trimEnd().endsWith("}")) tellStops(tail + text);
           // A client gone after the stop was told is written nothing more: the answer is read on for its usage alone.
           const out = relay.push(text);
-          await write(out);
-          waitProvider();
+          await downstream.write(out);
+          downstream.waitProvider();
           // The usage is at the start, the end, or both: keep those, not the whole answer.
           length += text.length;
           sentOf.push(out);
@@ -2730,29 +2751,29 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           tail += text;
           if (tail.length > 2 * USAGE_WINDOW) tail = tail.slice(-USAGE_WINDOW);
         }
-        if (stalled) throw controller.signal.reason;
-        holdStall();
+        if (downstream.stalled) throw controller.signal.reason;
+        downstream.holdStall();
         // What the relay held at the answer's end: an error event's or an error body's rest, cut.
         const rest = relay.end();
-        await write(rest);
+        await downstream.write(rest);
         sentOf.push(rest);
       }
-      clearTimeout(keepaliveTimer);
+      downstream.stopKeepAlive();
       res.end();
       move({ kind: "finish-read", end: "eof", aborted: controller.signal.aborted });
     } catch (error) {
       const phase = finish.phase;
       const failedCode = phase.kind !== "reading" || !phase.read.reply ? rejectionCode(error) : undefined;
       move({ kind: "finish-read", end: "interrupted", aborted: controller.signal.aborted, failedCode });
-      clearTimeout(keepaliveTimer);
+      downstream.stopKeepAlive();
       say(`model proxy (${policy.id}): the request did not complete`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      if (stalled && finish.delivery.kind === "attached") {
+      if (downstream.stalled && finish.delivery.kind === "attached") {
         // The provider sent nothing for the stall bound: the client is told in words it does not ask again on, at
         // refusedStatus before the answer began, or as the stream's last event after (both APIs' error shapes in one), and
         // a host that ends turns (onFinal) ends this one, its client's next answer request refused until its next turn.
         const words = stalledWords(stallMs);
         if (!res.headersSent) refuse(res, refusedStatus, words, req, MODEL_STALLED);
-        else if (eventStream) res.end(`${eventClose(sentEnd)}${stalledEvent(words)}`);
+        else if (eventStream) res.end(`${downstream.eventSuffix()}${stalledEvent(words)}`);
         else res.destroy();
         if (answering && options.onFinal) {
           stopTold = `stopped after ${Math.round(stallMs / 1000)} s with nothing from the model`;
@@ -2765,8 +2786,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       } else if (!res.headersSent) refuse(res, 502, "the provider did not answer", req);
       else res.destroy();
     } finally {
-      holdStall();
-      clearTimeout(keepaliveTimer);
+      downstream.holdStall();
+      downstream.stopKeepAlive();
       inflight.delete(controller);
       try { watchEnd?.(); } catch {}
     }
@@ -2899,7 +2920,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A response its client stopped and whose cost is unknown says what streamed of it, for the host to count it by.
       // With the reasoning it never streamed, which the provider can have billed too.
       // What it streamed: its content where the policy reads it, never the provider's framing; else the bytes as sent.
-      const streamed = policy.contentBytesOf ? sentOf.bytes("content") : sentBytes;
+      const streamed = policy.contentBytesOf ? sentOf.bytes("content") : downstream.sentBytes;
       const reasonedBytes = sentOf.bytes("reasoning");
       const stated = policy.outputTokensPerSecondMost?.(body);
       const rate = typeof stated === "number" && Number.isFinite(stated) && stated > 0 ? stated : OUTPUT_TOKENS_PER_SECOND_MOST;
