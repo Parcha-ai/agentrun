@@ -58,6 +58,8 @@ test("a runner's watch names its lines for the runner: runner_stall_profile with
   const lines = [];
   const watch = startStallProfile({ write: (line) => lines.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000, event: "runner_stall_profile", fields: { runner: "pod-1-r1" } });
   t.after(() => watch.stop());
+  // The worker up and watching before the loop is held, as in the first test: a hold it starts after is never seen.
+  await sleep(1_000);
   holdsTheLoop(3_000);
   // The naming is what this checks; which frame V8 names (rendersOne, or the test's own function it was inlined into) is
   // the first test's to pin down.
