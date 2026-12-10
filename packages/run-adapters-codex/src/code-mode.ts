@@ -220,7 +220,7 @@ export function codeMode(deps: CodeModeDeps) {
   /** The execs whose script has ended, as the rollout says (completed, failed, or ended by the model's `wait` with
    *  `terminate`): a nested call of one still queued for the session's tool slot is not run (endedScript). */
   const ended = new Set<string>();
-  /** The execs one of whose nested calls has come: the model's words before the script are that call's (callTakesWords). */
+  /** The execs one of whose nested calls has come: the model's words before the script are that call's (callWords). */
   const called = new Set<string>();
   /** The `exec` or `wait` waiting on the code-mode host now (its script, and how long Codex waits before it yields), the
    *  nested calls of a script running now, and the timer on the host's silence (HOST_SILENCE_MS). */
@@ -376,18 +376,20 @@ export function codeMode(deps: CodeModeDeps) {
       const exec = execOf.get(callId);
       return exec !== undefined && exec !== UNWATCHED && ended.has(exec);
     },
-    /** Whether the model's words said so far go with `callId` in the transcript: yes for a call of the model's own and for
-     *  its script's first call, which come after the words that led to them. A script's later call comes whenever the
-     *  script makes it, after words the model said since (beside a `wait` on the script, or its answer), which are not
-     *  the call's: kept as the model's own, they stay its answer when the turn ends on them. A call tied to
-     *  no exec takes them, as before. */
-    callTakesWords(callId: string): boolean {
-      if (!NESTED_CALL.test(callId)) return true;
+    /** Which of the model's words go with `callId` in the transcript: `all` for a call of the model's own; `none` for a
+     *  script's later call, which comes whenever the script makes it, after words
+     *  the model said since (beside a `wait` on the script, or its answer): kept as the model's own, they stay its answer
+     *  when the turn ends on them; and for a script's first call, its exec's id: it takes only the words of the answer that
+     *  carried the script and those before it, never a later answer's, however late the script makes the call. A script's
+     *  call tied to no exec yet (its exec's line not read, the latest answer carrying none) names none: it takes the words
+     *  of the latest answer that carried an exec and earlier ones, as no script comes from a later answer. */
+    callWords(callId: string): "all" | "none" | { exec?: string } {
+      if (!NESTED_CALL.test(callId)) return "all";
       const exec = execOf.get(callId);
-      if (exec === undefined || exec === UNWATCHED) return true;
-      if (called.has(exec)) return false;
+      if (exec === undefined || exec === UNWATCHED) return {};
+      if (called.has(exec)) return "none";
       called.add(exec);
-      return true;
+      return { exec };
     },
     /** The app-server's request handler, with a code-mode host tool call handled before the harness's own. */
     request<R extends { method: string; params?: Record<string, unknown> }>(next: (req: R) => Promise<unknown>) {

@@ -325,6 +325,8 @@ interface ActiveTurn {
   stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
+  /** The answer of the model's each of `said` came in (the model proxy's count, onAnswer). */
+  saidAt: number[];
   /** Earlier words of the model's that no call took, each kept apart from the next (a script's call came between them):
    *  written as the model's own messages before the next entry that takes words (holdSaid, takeSaid). */
   held: string[];
@@ -922,18 +924,41 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             () => {}
           );
       };
-      const saidNow = (t: ActiveTurn) => {
+      /** The model's answers the model proxy has read (onAnswer), the one that carried each code-mode exec, and the one each
+       *  agent message still streaming came in. */
+      let answers = 0;
+      const execAnswer = new Map<string, number>();
+      const itemAnswer = new Map<string, number>();
+      let lastExecAnswer: number | undefined;
+      /** The model's words so far, or with `upTo` only those of that answer and earlier ones (the rest stay said). */
+      const saidNow = (t: ActiveTurn, upTo?: number) => {
+        const of = (at: number | undefined) => upTo === undefined || (at ?? answers) <= upTo;
+        const taken: string[] = [];
+        const kept: string[] = [];
+        const keptAt: number[] = [];
+        t.said.forEach((m, i) => {
+          if (of(t.saidAt[i])) taken.push(m);
+          else {
+            kept.push(m);
+            keptAt.push(t.saidAt[i]!);
+          }
+        });
+        for (const [id, m] of [...t.partial]) {
+          if (!of(itemAnswer.get(id))) continue;
+          taken.push(m);
+          t.partial.delete(id);
+        }
+        t.said = kept;
+        t.saidAt = keptAt;
         // The model sometimes repeats a message verbatim (its commentary, then the same as its answer): say it once.
-        const text = [...t.said, ...t.partial.values()].filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
-        t.said = [];
-        t.partial.clear();
-        return text;
+        return taken.filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
       };
-      /** The model's words for the entry about to be written: the words held apart first go in as its own messages. */
-      const takeSaid = (t: ActiveTurn | undefined) => {
+      /** The model's words for the entry about to be written (with `upTo`, those of that answer and earlier): the words held
+       *  apart first go in as its own messages. */
+      const takeSaid = (t: ActiveTurn | undefined, upTo?: number) => {
         if (!t) return '';
         for (const text of t.held.splice(0)) journal.message({ type: 'message', role: 'assistant', text });
-        return saidNow(t);
+        return saidNow(t, upTo);
       };
       /** The model's words so far, kept apart from what it says next: a script's call that does not take them came between. */
       const holdSaid = (t: ActiveTurn | undefined) => {
@@ -945,6 +970,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The provider cut the turn's answer at its output limit, read by the model proxy before Codex has the stop. Codex
       // takes an incomplete answer as a stream error and asks for it again (each time paid), so the turn is interrupted
       // here, and its outcome is the cut answer's: completed, stopReason "length", the text it said so far kept.
+      // The model's answers as the model proxy reads them: a count, and the one that carried each code-mode exec. The model's
+      // words are told apart by it: a script's first call takes only its exec's answer's words and earlier ones.
+      machine.onAnswer?.((exec) => {
+        if (exec === undefined) answers += 1;
+        else {
+          execAnswer.set(exec, answers);
+          lastExecAnswer = answers;
+        }
+      });
       machine.onCut?.((stop) => {
         const t = active;
         if (!t?.id || t.cut) return;
@@ -1098,6 +1132,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const t = active;
         if (n.method === 'item/agentMessage/delta') {
           if (t && typeof p.delta === 'string') {
+            if (!itemAnswer.has(p.itemId)) itemAnswer.set(p.itemId, answers);
             t.partial.set(p.itemId, (t.partial.get(p.itemId) ?? '') + p.delta);
             ctx.live({ type: 'text', delta: p.delta });
           }
@@ -1107,7 +1142,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'turn/started' && typeof p.turn?.id === 'string') t.id ??= p.turn.id;
         else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') {
           t.partial.delete(p.item.id);
-          if (p.item.text) t.said.push(String(p.item.text));
+          if (p.item.text) {
+            t.said.push(String(p.item.text));
+            t.saidAt.push(itemAnswer.get(p.item.id) ?? answers);
+          }
+          itemAnswer.delete(p.item.id);
         } else if (n.method === 'error' && !p.willRetry) t.error = p.error?.message ?? 'Codex reported an error';
         else if (n.method === 'turn/completed' && (!t.id || p.turn?.id === t.id)) t.done(p.turn ?? {});
       };
@@ -1161,10 +1200,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
             }
             mirror();
-            // A script's later call goes in with none of the model's words (code-mode.ts callTakesWords).
-            const takes = code.callTakesWords(callId);
-            if (!takes) holdSaid(active);
-            const text = takes ? takeSaid(active) : '';
+            // A script's first call takes the words that led to its script, a later call none (code-mode.ts callWords).
+            const words = code.callWords(callId);
+            if (words === 'none') holdSaid(active);
+            const upTo = words === 'all' || words === 'none' ? undefined : words.exec !== undefined ? (execAnswer.get(words.exec) ?? lastExecAnswer) : lastExecAnswer;
+            const text = words === 'none' ? '' : takeSaid(active, upTo);
             journal.message({ type: 'message', role: 'assistant', text, toolCalls: [{ id: callId, name: String(p.tool) }] });
             // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
             // A nested call of a script that ended while the call waited for the tool slot is not run (code-mode.ts endedScript).
@@ -1324,7 +1364,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         let done!: ActiveTurn['done'];
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
-        const t: ActiveTurn = { said: [], held: [], partial: new Map(), done, completed };
+        const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), done, completed };
         active = t;
         const endsBefore = turnEnds;
         const started = await guard(

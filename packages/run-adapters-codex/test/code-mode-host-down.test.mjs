@@ -471,6 +471,21 @@ describe('live', { concurrency: true }, () => {
       assert.ok(last && last.toolCalls.length === 0 && last.text === answer, `the turn's last message is the model's answer, its own: ${JSON.stringify(said.slice(-3))}`);
     });
 
+    // The same, with a script whose first call comes only after the model answered beside its wait: the first call takes
+    // the words of the answer that carried the script, never words of a later answer.
+    test("a script's first call made after the model spoke again takes none of the model's later words", { skip, timeout: 120_000 }, async () => {
+      const script = '// @exec: {"yield_time_ms": 300}\nawait new Promise((r) => setTimeout(r, 1500));\nfor (let i = 0; i < 4; i++) await tools.lookup({ q: `tick${i}` }); text("4");';
+      const answer = 'The answer: four lookups.';
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { yield_time_ms: 30_000, saying: true }, answer });
+      completed(r);
+      const said = await r.said();
+      const took = said.filter((m) => m.toolCalls.length > 0 && m.text.includes(answer));
+      assert.equal(r.ran.length, 4, `the script's calls ran during the wait: ${r.ran.length}`);
+      assert.equal(took.length, 0, `the script's first call took the model's later words: ${JSON.stringify(took)}`);
+      const last = said.at(-1);
+      assert.ok(last && last.toolCalls.length === 0 && last.text === answer, `the turn's last message is the model's answer, its own: ${JSON.stringify(said.slice(-3))}`);
+    });
+
     // A coding agent's script that reads a repository's files through its tools all at once. Codex 0.164.0's host died
     // under a few hundred such calls in flight (from 256: "early eof", exit 0, "closed its stdout"), so every run that
     // wrote one failed; 0.174.0's host runs 3,000.
