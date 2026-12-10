@@ -177,7 +177,8 @@ test("the first bash call starts the sandbox, once, after the model's first requ
   const results = (run.requests.at(-1)?.messages ?? []).flatMap((message) => (Array.isArray(message.content) ? message.content : [])).filter((block) => block.type === "tool_result");
   assert.deepEqual(results.map((block) => block.is_error === true), [false, false], `both calls ran, the second on the same sandbox: ${JSON.stringify(results)}`);
   assert.deepEqual(run.docker.released, ["c1"], "let go at the run's end");
-  assert.equal((await run.served()).error, null);  // The provider list's last start (provider-last-start.ts): the lazy start's create, kept as one that started.
+  assert.equal((await run.served()).error, null);
+  // The provider list's last start (provider-last-start.ts): the lazy start's create, kept as one that started.
   const kept = await run.server.settings.get("computer.last_start.docker");
   assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: true }, JSON.stringify(kept));
 });

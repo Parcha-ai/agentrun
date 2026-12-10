@@ -1655,7 +1655,8 @@ export async function computerForClaim(
     try {
       rebuilt = await buildPinned(entry, provider, pinned.spec, accountOf(entry.id, keys), undefined, signal);
     } catch (error) {
-      throw ownWords(`${entry.label} no longer has the image ${image} built for this spec, and building it again failed: ${error instanceof Error ? error.message : String(error)}`);
+      // Its cause the rebuild's failure, so the provider list's last start keeps the provider's failure (provider-last-start.ts).
+      throw Object.assign(ownWords(`${entry.label} no longer has the image ${image} built for this spec, and building it again failed: ${error instanceof Error ? error.message : String(error)}`), { cause: error });
     }
     return keptStarted(rebuilt);
   };
@@ -1711,22 +1712,26 @@ export async function computerForClaim(
       }
       const call = deps.signal ? { signal: deps.signal } : {};
       const labels = await createLabelsOf(provider);
-      const ahead = await meter?.before(entry.id, figuresOf(spec));
-      const created = await provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) });
-      if (!created.ok) {
-        void ahead?.drop();
-        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
-      }
-      const ref = { id: created.value.id, name: created.value.name };
-      // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
-      const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
-      const figures = figuresOf(spec, created.value.resources);
-      await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
-      meter?.start(entry.id, ref.id, figures, ahead);
-      const ended = () => writes.ended(entry.id, ref.id);
-      const connected = await provider.connect(ref);
-      if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
-      const again = providerComputer(provider, ref, connected.value, ended, tripwire, attaches);
+      // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
+      const { ref, connected, ended, tripwire } = await noteStart((async () => {
+        const ahead = await meter?.before(entry.id, figuresOf(spec));
+        const created = await provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) });
+        if (!created.ok) {
+          void ahead?.drop();
+          throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
+        }
+        const ref = { id: created.value.id, name: created.value.name };
+        // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
+        const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
+        const figures = figuresOf(spec, created.value.resources);
+        await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
+        meter?.start(entry.id, ref.id, figures, ahead);
+        const ended = () => writes.ended(entry.id, ref.id);
+        const connected = await provider.connect(ref);
+        if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
+        return { ref, connected: connected.value, ended, tripwire };
+      })(), startNote(entry, "sandbox", deps.signal));
+      const again = providerComputer(provider, ref, connected, ended, tripwire, attaches);
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);
@@ -2067,7 +2072,8 @@ export async function computerForClaim(
         const owner: ComputerOwner = { agent: launch.agentId!, server: await serverIdOf({ settings: store.settings! }) };
         listedUnder = ownerFilter(owner);
         const { lifetimeMs: _, ...owned } = spec;
-        launched = await ownedLaunch(provider, launch, { ...owned, owner }, {
+        // Found and attached, or made, and connected: the provider's start, kept as its last start (provider-last-start.ts).
+        launched = await noteStart(ownedLaunch(provider, launch, { ...owned, owner }, {
           store: { settings: store.settings!, agents: store.agents, ...(store.runs ? { runs: store.runs } : {}) },
           agentId: launch.agentId!,
           owner,
@@ -2077,7 +2083,7 @@ export async function computerForClaim(
           note: deps.onComputerNote ?? (() => {}),
           tell: { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] },
           said: { provider: entry.label, kind },
-        }, signal);
+        }, signal), startNote(entry, kind, signal));
       } else {
         deps.onStarting?.({ provider: entry.label, kind: kind as Exclude<ComputerSettingKind, "none"> });
         // A fresh computer in place of an earlier claim's: one this claim let go of (its runner lost, a crash, a park's

@@ -1,26 +1,36 @@
 // A computer provider's last start, as the provider list shows it beside `ready` (computers.ts ProviderView.last_start).
 // `ready` says the provider is set up here (its keys, its settings, its daemon); it says nothing of whether a start of
-// it works. Each create a claim makes (computer-for-claim.ts providerLaunch, at the claim or at a lazy sandbox's first
-// call) keeps how it ended, past its tries, in one settings row a provider: when, and on a failure serve's sentence for
-// it (provider-error-words.ts), never a word of the provider's own. A start this server stopped itself (a cancel, the
-// run's stop, a tripwire, a server that can't take its machines' dial) is no start of the provider's and is not kept.
+// it works. Each start a claim asks of a provider (computer-for-claim.ts: providerLaunch at the claim or at a lazy
+// sandbox's first call, the agent's own computer found or made, a lost sandbox made again) keeps how it ended, past its
+// tries, in one settings row a provider: when, and on a failure serve's sentence for it (provider-error-words.ts), never a
+// word of the provider's own. Started means the provider made or gave back a computer and it connected; what serve does
+// with it after (its folder, the run) is not the provider's start. Only a failure the provider answered is kept (a
+// provider error, a refusal for capacity, or serve's words over one, as a failed rebuild of a lost image): a start this
+// server stopped or refused itself (a cancel, the run's stop, a tripwire, its cap, its store, a server that can't take its
+// machines' dial) is no start of the provider's and leaves the row as it was. A key saved, or a passing account test after
+// a failure the test reads (a key refused, a provider not reached), clears it (computers.ts).
 import { CAPACITY_WORDS, CapacityRefused } from "../computer-capacity.js";
 import type { Settings } from "../store/index.js";
-import { isOwnWords, providerErrorWords } from "./provider-error-words.js";
+import { isProviderError, providerErrorWords, type ProviderErrorClass } from "./provider-error-words.js";
 
 /** The settings key a provider's last start is kept under (its registry id): one row a provider, replaced at each end. */
 export const lastStartKey = (provider: string): string => `computer.last_start.${provider}`;
 
-/** A provider's last start as it is kept: when it ended (ms), and on a failure serve's words for it. */
-export type LastStart = { readonly at: number; readonly ok: true } | { readonly at: number; readonly ok: false; readonly words: string };
+const PREFIX = lastStartKey("");
+
+/** How a failed start is sorted: the provider's error class, or a refusal for capacity. */
+export type LastStartClass = ProviderErrorClass | "capacity";
+
+/** A provider's last start as it is kept: when it ended (ms), and on a failure serve's words for it and its class. */
+export type LastStart = { readonly at: number; readonly ok: true } | { readonly at: number; readonly ok: false; readonly words: string; readonly class: LastStartClass };
 
 /** A provider's last start as the provider list shows it: when it ended, whether it started, and why not. */
 export type LastStartView = { readonly at: string; readonly ok: boolean; readonly words: string | null };
 
-/** Where a create's end is kept: the store's settings (absent: nowhere), the provider's registry id and label, the kind
+/** Where a start's end is kept: the store's settings (absent: nowhere), the provider's registry id and label, the kind
  *  it was asked for, the claim's signal (a start it cut is not the provider's), the clock and where a failed write is said. */
 export type StartNote = {
-  readonly settings?: Pick<Settings, "put">;
+  readonly settings?: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">;
   readonly provider: string;
   readonly label: string;
   readonly kind: string;
@@ -29,18 +39,45 @@ export type StartNote = {
   readonly log?: (line: string) => void;
 };
 
-/** How a create's failure is kept, or undefined for one that is no failure of the provider's: a capacity refusal in
- *  serve's capacity words; any other of serve's own words (a stop, a tripwire, a server that can't take the dial) none;
- *  the provider's failure in its class's sentence. */
-function failedWords(error: unknown, note: StartNote): string | undefined {
-  if (error instanceof CapacityRefused) return `${note.label} could not start a ${note.kind} computer: ${CAPACITY_WORDS}.`;
-  if (isOwnWords(error)) return undefined;
-  return providerErrorWords(error, { provider: note.label, kind: note.kind }).words;
+/** How long a start's end waits on its row's write before it answers; the write goes on past it. */
+export const KEEP_WAIT_MS = 2_000;
+
+/** Tries of the row's compare-and-set while another end writes it at once. */
+const KEEP_TRIES = 3;
+
+/** How a start's failure is kept, or undefined for one that is no failure the provider answered: a capacity refusal in
+ *  serve's capacity words; the provider's failure (marked, or the cause of serve's words over it) in its class's
+ *  sentence; anything else none. */
+function failedOf(error: unknown, note: StartNote): { readonly words: string; readonly class: LastStartClass } | undefined {
+  if (error instanceof CapacityRefused) return { words: `${note.label} could not start a ${note.kind} computer: ${CAPACITY_WORDS}.`, class: "capacity" };
+  const cause = (error as { cause?: unknown } | null | undefined)?.cause;
+  const provider = isProviderError(error) ? error : isProviderError(cause) ? cause : undefined;
+  if (provider === undefined) return undefined;
+  const said = providerErrorWords(provider, { provider: note.label, kind: note.kind });
+  return { words: said.words, class: said.class };
 }
 
-/** `launching` (a provider's create, past its tries) as it ends, its end kept under the provider's key first: the value
- *  it answers, or what it throws. A kept end that could not be written is said on `log`, and changes neither. With no
- *  `note` (a create that is no provider's start: a paired computer) nothing is kept. */
+/** When a kept row ended, or undefined for a row that is no last start. */
+const keptAt = (kept: unknown): number | undefined => {
+  const at = (kept as { at?: unknown } | null | undefined)?.at;
+  return typeof kept === "object" && kept !== null && typeof at === "number" && Number.isFinite(at) ? at : undefined;
+};
+
+/** `kept` written under `key` unless the row holds a later end: of two starts that end at once, the later stays. */
+async function keep(settings: NonNullable<StartNote["settings"]>, key: string, kept: LastStart): Promise<void> {
+  for (let tries = 0; tries < KEEP_TRIES; tries++) {
+    const was = await settings.get(key);
+    if ((keptAt(was) ?? Number.NEGATIVE_INFINITY) > kept.at) return;
+    if (was === undefined) {
+      if (JSON.stringify(await settings.putIfAbsent(key, kept)) === JSON.stringify(kept)) return;
+    } else if (await settings.replaceIf(key, was, kept)) return;
+  }
+  throw new Error(`its row changed under each of ${KEEP_TRIES} tries`);
+}
+
+/** `launching` (a provider's start, past its tries) as it ends, its end kept under the provider's key: the value it
+ *  answers, or what it throws. The write is waited on up to KEEP_WAIT_MS; one that fails is said on `log`, and changes
+ *  neither. With no `note` (a start that is no provider's: a paired computer) nothing is kept. */
 export async function noteStart<T>(launching: Promise<T>, note: StartNote | undefined): Promise<T> {
   if (!note) return launching;
   const now = note.now ?? Date.now;
@@ -50,24 +87,56 @@ export async function noteStart<T>(launching: Promise<T>, note: StartNote | unde
     kept = { at: now(), ok: true };
     return value;
   } catch (error) {
-    const words = note.signal?.aborted ? undefined : failedWords(error, note);
-    if (words !== undefined) kept = { at: now(), ok: false, words };
+    const failed = note.signal?.aborted ? undefined : failedOf(error, note);
+    if (failed !== undefined) kept = { at: now(), ok: false, ...failed };
     throw error;
   } finally {
     if (kept && note.settings) {
-      const settings = note.settings;
-      await Promise.resolve().then(() => settings.put(lastStartKey(note.provider), kept)).catch((error: unknown) => (note.log ?? console.warn)(`${note.label}'s last start could not be kept for the provider list: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
+      const [settings, row] = [note.settings, kept];
+      const writing = Promise.resolve()
+        .then(() => keep(settings, lastStartKey(note.provider), row))
+        .catch((error: unknown) => (note.log ?? console.warn)(`${note.label}'s last start could not be kept for the provider list: ${String((error as Error)?.message ?? error).slice(0, 200)}`));
+      let timer: NodeJS.Timeout | undefined;
+      const waited = new Promise<void>((resolve) => (timer = setTimeout(resolve, KEEP_WAIT_MS)).unref?.());
+      await Promise.race([writing, waited]).finally(() => clearTimeout(timer));
     }
   }
 }
 
-/** The provider's last start as the provider list shows it, or null where none is kept, or what is kept is no last start
- *  (a row of another shape, or one that can't be read). */
-export async function lastStartOf(settings: Pick<Settings, "get"> | undefined, provider: string): Promise<LastStartView | null> {
-  if (!settings) return null;
-  const kept = (await settings.get(lastStartKey(provider)).catch(() => undefined)) as { at?: unknown; ok?: unknown; words?: unknown } | null | undefined;
-  if (typeof kept !== "object" || kept === null || typeof kept.at !== "number" || !Number.isFinite(kept.at)) return null;
-  if (kept.ok === true) return { at: new Date(kept.at).toISOString(), ok: true, words: null };
-  if (kept.ok === false && typeof kept.words === "string") return { at: new Date(kept.at).toISOString(), ok: false, words: kept.words };
+/** A kept row as the provider list shows it, or null where it is no last start (a row of another shape). */
+function viewOf(kept: unknown): LastStartView | null {
+  const at = keptAt(kept);
+  if (at === undefined) return null;
+  const { ok, words } = kept as { ok?: unknown; words?: unknown };
+  if (ok === true) return { at: new Date(at).toISOString(), ok: true, words: null };
+  if (ok === false && typeof words === "string") return { at: new Date(at).toISOString(), ok: false, words };
   return null;
+}
+
+/** Each provider's last start as the provider list shows it, by registry id, read in one listing: none where none is
+ *  kept, what is kept is no last start, or the read fails. */
+export async function lastStartsOf(settings: Pick<Settings, "all"> | undefined): Promise<ReadonlyMap<string, LastStartView>> {
+  const views = new Map<string, LastStartView>();
+  if (!settings) return views;
+  const rows = await settings.all({ prefix: PREFIX }).catch(() => []);
+  for (const row of rows) {
+    const view = row.key.startsWith(PREFIX) ? viewOf(row.value) : null;
+    if (view) views.set(row.key.slice(PREFIX.length), view);
+  }
+  return views;
+}
+
+/** The classes of failure a passing account test answers (computer-keys.ts testConnection): its key taken, its provider
+ *  reached. A refusal for capacity, a quota or a machine's failure is not one an account read can say is past. */
+const TEST_CLEARS: ReadonlySet<unknown> = new Set<LastStartClass>(["key", "down"]);
+
+/** A provider's last start cleared: `why` "keys" (its keys saved: the start kept was another setup's) clears any; "test"
+ *  (an account test that passed) a failure of a class it reads, only while the row still holds what was read. */
+export async function clearLastStart(settings: Pick<Settings, "get" | "remove" | "removeIf"> | undefined, provider: string, why: "keys" | "test"): Promise<void> {
+  if (!settings) return;
+  const key = lastStartKey(provider);
+  if (why === "keys") return settings.remove(key);
+  const kept = await settings.get(key);
+  const { ok, class: sorted } = (kept ?? {}) as { ok?: unknown; class?: unknown };
+  if (ok === false && TEST_CLEARS.has(sorted)) await settings.removeIf(key, kept);
 }

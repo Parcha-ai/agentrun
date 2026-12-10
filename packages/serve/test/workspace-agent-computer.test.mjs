@@ -259,6 +259,32 @@ test("two runs that find the same ended holder at once: one takes it over and at
   assert.equal(store.rows.get("agent_computer_hold:agent-1").run, won);
 });
 
+// The provider list's last start (provider-last-start.ts): the agent's own computer is a start of its provider's too,
+// made or attached; one its provider refuses is kept failed in serve's words, and a run refused by the hold keeps nothing.
+test("the agent's own computer's start is kept as its provider's last start: made, attached, refused by its provider; the hold's refusal keeps nothing", async () => {
+  const { store, provider, claim } = await setup();
+  const KEY = "computer.last_start.orgo";
+  const kept = () => {
+    const row = store.rows.get(KEY);
+    return row && { ...row, at: typeof row.at };
+  };
+  const first = await claim("run-1");
+  assert.deepEqual(kept(), { at: "number", ok: true }, "made");
+  store.runs.set("run-1", "running");
+  store.rows.set(KEY, { at: 1, ok: true });
+  await assert.rejects(claim("run-2"), /held by run run-1/);
+  assert.deepEqual(store.rows.get(KEY), { at: 1, ok: true }, "the hold's refusal is serve's own: nothing kept");
+  await first.release();
+  store.runs.set("run-1", "ended");
+  const attach = provider.attach;
+  provider.attach = async () => ({ ok: false, error: { code: "vendor", message: "Orgo answered 402" } });
+  await assert.rejects(claim("run-3"), /out of quota or credit/);
+  assert.deepEqual(kept(), { at: "number", ok: false, words: "Orgo says the account is out of quota or credit. Check the Orgo account's plan and billing, then try again.", class: "quota" });
+  provider.attach = attach;
+  await (await claim("run-4")).release();
+  assert.deepEqual(kept(), { at: "number", ok: true }, "attached");
+});
+
 test("a launch that fails lets go of the hold, so the agent's next run is not refused", async () => {
   const { store, provider, claim } = await setup();
   const create = provider.create;

@@ -21,7 +21,7 @@ import { type KeyEnv, type KeyMeta, keyMetaOf, envValue, keyReader } from "./key
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
 import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { PairedComputerRow, Store } from "./store/index.js";
-import { lastStartOf, type LastStartView } from "./workspace/provider-last-start.js";
+import { clearLastStart, lastStartsOf, type LastStartView } from "./workspace/provider-last-start.js";
 import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
 import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
@@ -60,8 +60,8 @@ export type FolderMode = "local" | "disk";
 
 export interface ComputerRoutesOptions {
   /** The server's one store: its sealed keys, and its settings, where each provider's last start is kept
-   *  (provider-last-start.ts; absent, none is shown). */
-  readonly store: Pick<Store, "sealedKeys"> & { readonly settings?: Pick<Store["settings"], "get"> };
+   *  (provider-last-start.ts; absent, none is shown), and cleared once its keys are saved or its account test passes. */
+  readonly store: Pick<Store, "sealedKeys"> & { readonly settings?: Pick<Store["settings"], "all" | "get" | "remove" | "removeIf"> };
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
   readonly kinds: KindRegistry;
@@ -276,7 +276,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const daemons = new Map(await Promise.all(kinds.PROVIDERS.filter(local).map(async (provider) => [provider.id, await answers(provider.id)] as const)));
     // Each provider's last start beside its `ready`, which says only that it is set up here: a provider whose starts fail
     // is still offered, and says why (provider-last-start.ts).
-    const lastStarts = new Map(await Promise.all(kinds.PROVIDERS.map(async (provider) => [provider.id, await lastStartOf(store.settings, provider.id)] as const)));
+    const lastStarts = await lastStartsOf(store.settings);
     return {
       kinds: COMPUTER_KINDS.map((kind): KindView => {
         const spec = kinds.SETTING_KINDS[kind];
@@ -327,6 +327,8 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
       if (value === null) await removeSealedKey(store, name);
       else await putSealedKey(store, sealKey, name, value as string);
     }
+    // A start kept under the keys before is another setup's: the list shows none until the next start.
+    await clearLastStart(store.settings, providerId, "keys");
     return (await view()).kinds.flatMap((kind) => kind.providers).find((one) => one.id === providerId);
   }
 
@@ -359,7 +361,10 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     if (missing.length) return { ok: false, why: keysWhy(provider, missing) };
     const answer = await testConnection(providerId, { keys, ...(signal ? { signal } : {}) }, factories, settings, keyTable);
     const cut = (text: string): string => redacted(text, Object.values(keys));
-    return answer.ok ? { ok: true, detail: cut(answer.value.detail) } : { ok: false, why: cut(answer.error.message) };
+    if (!answer.ok) return { ok: false, why: cut(answer.error.message) };
+    // The account read answers a key refused or a provider not reached as past: a last start that failed so is cleared.
+    await clearLastStart(store.settings, providerId, "test");
+    return { ok: true, detail: cut(answer.value.detail) };
   }
 
   /** Each picked key of a provider (Orgo's workspace) with the values the vendor's list offers for it, read with its

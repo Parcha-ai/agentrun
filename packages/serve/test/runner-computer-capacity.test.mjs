@@ -110,8 +110,9 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
     assert.doesNotMatch(said, /Total memory|daytona\.io|organization|POST \/api\/sandbox/, "nothing of the vendor's body is served");
   }
   const line = run.logged.find((one) => one.includes(RUN) && one.includes(VENDOR));
-  assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);  // The provider list's last start (provider-last-start.ts): failed, in the server's capacity words, never the vendor's.
-  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: OURS }, JSON.stringify(run.lastStart));
+  assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
+  // The provider list's last start (provider-last-start.ts): failed, in the server's capacity words, never the vendor's.
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: OURS, class: "capacity" }, JSON.stringify(run.lastStart));
 });
 
 // Prod, 12-08: a Daytona start not reached past its tries ended the run run_failed, its stop carried as the cap's refusal
@@ -130,7 +131,8 @@ test("a create whose provider was not reached past its tries fails the run compu
   assert.deepEqual(refused.map((row) => row.summary), [], "the stop refuses no model request in the cap's words");
   assert.doesNotMatch(JSON.stringify(run.served), /daemon is restarting/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the daemon is restarting"));
-  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker couldn't be reached. Try again, or pick another place in Settings." }, JSON.stringify(run.lastStart));
+  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker couldn't be reached. Try again, or pick another place in Settings.", class: "down" }, JSON.stringify(run.lastStart));
 });
 
 // A computer its provider would not start for any other reason (a key refused, a setting it rejects) is a computer that
@@ -149,5 +151,6 @@ test("a create that fails for any other reason fails the run computer_unavailabl
   assert.doesNotMatch(run.served.error.message, /couldn't be reached/);
   assert.doesNotMatch(JSON.stringify(run.served), /the key was refused/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the key was refused"));
-  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker refused its key. Check the Docker key in Settings." }, JSON.stringify(run.lastStart));
+  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker refused its key. Check the Docker key in Settings.", class: "key" }, JSON.stringify(run.lastStart));
 });
