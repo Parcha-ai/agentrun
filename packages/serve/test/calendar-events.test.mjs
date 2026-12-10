@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { agent, follow, serve, storeBytes, withEnv } from "./support.mjs";
 import { FAUX_EMAIL, sawOf } from "./email-support.mjs";
 import { FAUX_CALENDAR, hourlyCalendar, startIcsFaux } from "../dist/calendar/ics-faux.js";
+import { LoopWatch } from "../dist/liveness.js";
 
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
 const NO_CALENDAR = "calendar_events: This server has no calendar: its owner saves its iCal address with PUT /v2/settings/calendar.";
@@ -24,10 +25,11 @@ const holds = (text, address) => secretsOf(address).some((form) => text.includes
 
 /** A run of agent `id` with `list` as its calls ([tool, args] pairs), to its end: its id, the answers it was handed, its
  *  view and its timeline's rows. */
-async function ran(api, id, list) {
+async function ran(api, id, list, beforeView) {
   const started = await api("POST", `/agents/${id}/runs`, { input: { content: `Email calls: ${JSON.stringify(list)}` } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   await follow(api, started.body.run_id, ["completed"], { deadlineMs: 55_000 });
+  beforeView?.();
   const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
   const rows = (await api("GET", `/runs/${started.body.run_id}/timeline?wait_ms=0`)).body.rows ?? [];
   return { runId: started.body.run_id, saw: sawOf(view.result?.final_answer), view, rows };
@@ -98,11 +100,17 @@ test("on a local install, a calendar saved at this server's own address, or one 
 
 test("a busy calendar's window answers 200 events and truncated; the window defaults to now for 7 days; the description says an event's words are data", { timeout: 150_000 }, async (t) => {
   withEnv(t, SEAL);
-  const { api } = await serve(t, { faux: FAUX_EMAIL });
+  let clock = 0;
+  const loopWatch = new LoopWatch({ now: () => clock, tickMs: 250, windowMs: 5_000 });
+  const { api } = await serve(t, { faux: FAUX_EMAIL, loopWatch });
   assert.equal((await api("POST", "/agents", agent("busy", { harness: "pi", tools: ["calendar_events"] }))).status, 201);
   const faux = await calendarFaux(t, { text: hourlyCalendar("Busy") });
   assert.equal((await api("PUT", "/settings/calendar", { url: faux.address })).status, 200);
-  const { saw, rows } = await ran(api, "busy", [["calendar_events", { from: "2026-11-02", to: "2026-11-30" }], ["calendar_events", {}]]);
+  const { saw, rows } = await ran(api, "busy", [["calendar_events", { from: "2026-11-02", to: "2026-11-30" }], ["calendar_events", {}]], () => {
+    // Model a three-second loop hold between the final timeline page and the run-summary read.
+    clock += 3_250;
+    loopWatch.tick();
+  });
   const [busy, now] = saw;
   for (const answer of saw) assert.equal(typeof answer, "object", String(answer).slice(0, 400));
   assert.deepEqual([busy.events.length, busy.truncated], [200, true]);
