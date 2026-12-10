@@ -142,7 +142,7 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
       resolve: (_name, given) => createAdapterLoop(async (claim, run) => {
         const pass = ++specs;
         const spec = await adapterRunSpecFromLaunch(given, run, { ...deps, routeOf: async () => ({ ...route, fetch: (url, init) => fetch(pass, url, init) }) }, claim);
-        return over({ ...spec, gate: undefined, session: { ...spec.session, tools: [...spec.session.tools, readPage] } });
+        return over({ ...spec, gate: undefined, session: { ...spec.session, tools: [...spec.session.tools, readPage] } }, claim);
       }),
     }),
   });
@@ -559,6 +559,7 @@ function holdRequestSpend(t, turn) {
   const entered = Promise.withResolvers();
   const resume = Promise.withResolvers();
   const result = Promise.withResolvers();
+  const bookingFinished = Promise.withResolvers();
   const precedingBooked = Promise.withResolvers();
   const cut = Promise.withResolvers();
   let asks = 0;
@@ -616,7 +617,11 @@ function holdRequestSpend(t, turn) {
               }
             }),
             afterRequest: async (usage, ticket, ended) => {
-              await io.models.afterRequest(usage, ticket, ended);
+              try {
+                await io.models.afterRequest(usage, ticket, ended);
+              } finally {
+                if (ticket?.turn === turn) bookingFinished.resolve();
+              }
               if (ticket?.turn === turn - 1) precedingBooked.resolve();
             },
           },
@@ -627,6 +632,7 @@ function holdRequestSpend(t, turn) {
     precedingBooked: precedingBooked.promise,
     cut: cut.promise,
     result: result.promise,
+    bookingFinished: bookingFinished.promise,
     release: resume.resolve,
   };
 }
@@ -754,6 +760,118 @@ for (const resumeBeforeCut of [true, false]) {
     }
     assert.equal(await held.result, "accepted", "the old port returned a ticket after its proxy closed");
     assert.equal(got.summaries.filter((pass) => pass === 1).length, 0, "the old pass did not send the compaction after its gate sealed");
+  });
+}
+
+for (const sideAnswers of [true, false]) {
+  test(`a faulted pass's late booking leaves the retry's request to its own end (${sideAnswers ? "answered" : "cut"})`, { timeout: 45_000 }, async (t) => {
+    const held = holdRequestSpend(t, 4);
+    const retryOpened = Promise.withResolvers();
+    const sideResponse = Promise.withResolvers();
+    t.after(retryOpened.resolve);
+    t.after(sideResponse.resolve);
+    const epochs = [];
+    const order = [];
+    const sideUsd = 0.25;
+    let faulted = false;
+    let results = 0;
+    let ending = false;
+    let side;
+    let sideBooking;
+    const got = await endedRun(t, {
+      cap: 5, answer: () => Promise.resolve(), waitForCompaction: false, storeOf: held.tapStore, last: { call: "read_page" },
+      beforeLast: () => withinAdmissionTest(held.entered),
+      afterEnd: async () => { await sideBooking; },
+      over: (spec, claim) => {
+        epochs.push(claim.epoch);
+        if (epochs.length === 1) {
+          spec = held.spec(spec);
+          return {
+            ...spec,
+            adapter: {
+              ...spec.adapter,
+              async open(...args) {
+                const session = await spec.adapter.open(...args);
+                const turnEnd = session.turnEnd.bind(session);
+                t.mock.method(session, "turnEnd", async () => {
+                  try { return await turnEnd(); }
+                  finally {
+                    if (faulted) await withinAdmissionTest(retryOpened.promise, "the fault's closed harness to win before the old turn reports");
+                  }
+                });
+                return session;
+              },
+            },
+            hooks: {
+              beforeIntent: async () => {},
+              beforeResult: async () => {
+                if (++results !== 3) return;
+                faulted = true;
+                throw new Error("the old pass faulted before recording its result");
+              },
+            },
+          };
+        }
+        retryOpened.resolve();
+        return {
+          ...shortBound(spec),
+          adapter: {
+            ...spec.adapter,
+            open(session, io) {
+              return spec.adapter.open(session, {
+                ...io,
+                models: {
+                  ...io.models,
+                  async beforeRequest(request) {
+                    const ticket = await io.models.beforeRequest(request);
+                    if (!side && !request.side && request.host === undefined) {
+                      side = await io.models.beforeRequest({ model: MODEL, side: true, inputTokensMax: 100, outputTokensAsked: 1024 });
+                      order.push("side sent");
+                      sideBooking = sideResponse.promise.then(() => io.models.afterRequest(
+                        { input: 100, output: 1, cacheRead: 0, usd: sideUsd }, side, { end: "answered", usd: sideUsd },
+                      ));
+                      sideBooking.catch(() => undefined);
+                      held.release();
+                      await withinAdmissionTest(held.bookingFinished, "the closed proxy to release its old ticket");
+                      order.push("old booking finished");
+                    }
+                    return ticket;
+                  },
+                },
+              });
+            },
+          },
+          lifecycle: {
+            ...spec.lifecycle,
+            beforeRelease: [...(spec.lifecycle?.beforeRelease ?? []), () => { ending = true; }],
+          },
+          hooks: {
+            beforeIntent: async () => {},
+            beforeResult: async () => {},
+            awaitingBookings() {
+              if (!ending) return;
+              if (!order.includes("end waited")) order.push("end waited");
+              if (sideAnswers) sideResponse.resolve();
+            },
+          },
+          endCutRead: async () => { order.push("end cut"); },
+          endCheckout: async () => { sideResponse.resolve(); },
+        };
+      },
+    }).finally(() => { held.release(); sideResponse.resolve(); retryOpened.resolve(); });
+    assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+    assert.deepEqual(epochs, [1, 1], "the fault restarted inside the same claim");
+    assert.equal(got.summaries.includes(1), false, "the first pass never sent its pending compaction");
+    assert.ok(got.requests.length > 3, "the retry sent its foreground request");
+    assert.ok(side, "the retry admitted a separate side request");
+    const parts = bookingOf(got.closedEntries);
+    assert.ok(parts.every(({ turns }) => turns.length === 1), "every request booked once across both passes");
+    const part = parts.find(({ request }) => request?.turn === side.turn);
+    assert.deepEqual(sideAnswers ? part.turns.map(({ usd, cut }) => ({ usd, cut })) : part.turns.map(({ usd, cut, bookedUsd, atMost }) => ({ usd, cut, bookedUsd, atMost })),
+      sideAnswers ? [{ usd: sideUsd, cut: undefined }] : [{ usd: null, cut: true, bookedUsd: part.request.heldUsd, atMost: true }],
+      `the retry's side request followed its own end: ${JSON.stringify(order)}`);
+    assert.deepEqual(order, sideAnswers ? ["side sent", "old booking finished", "end waited"] : ["side sent", "old booking finished", "end waited", "end cut"]);
+    assert.equal(got.view.cost.unpriced, undefined);
   });
 }
 
