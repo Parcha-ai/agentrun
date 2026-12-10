@@ -287,6 +287,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const webEnding = new AbortController();
           const webCalls = new Set<Promise<unknown>>();
           const openPaid = new Map<string, number>();
+          // The session's last sandbox's release while it runs (makeBox): a push waits it out, and so does the claim's end.
+          let boxGoing: Promise<unknown> | undefined;
           const settlePaid = async () => {
             webEnding.abort();
             if (webCalls.size > 0) {
@@ -398,9 +400,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
             // release while it runs: its mount holds the disk till it ends.
             let liveBox: Awaited<ReturnType<typeof claimBox>>["box"] | undefined;
-            let boxGoing: Promise<unknown> | undefined;
             // A sandbox its provider lost is let go (the session's sharedBox), and the next need makes a new one: its commands
             // come from outside the run's tool calls, where the claim starts none in place of a lost one (lostAware).
+            // A person's stop: the session's stop never waits on its sandbox's release (Archil's takes about 30 s). The
+            // run's end is written first, and the claim waits for the release (boxGoing, in the finally below) before its
+            // holds go and it lets the run go: the release ends once, under the claim's holds, as before. Its time is the
+            // computer's interval, ended at the delete's answer whenever that comes; a crash before then leaves the
+            // interval open for the run's end sweep and the janitor, as any lost runner's computer.
             const makeBox = async (lost: (words: string) => void): Promise<CodexBox> => {
               const { box, release } = await claimBox(lost);
               liveBox = box;
@@ -410,7 +416,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (liveBox === box) liveBox = undefined;
                   const going = release();
                   boxGoing = going.catch(() => undefined);
-                  return going;
+                  if (stopped?.kind !== "command") return going;
+                  going.catch((error: unknown) => host.log?.(`pane ${claim.runId}: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+                  return Promise.resolve();
                 },
               };
             };
@@ -924,8 +932,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(KINDS.end, { state: "failed", error: message, cause }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
             return { state: "failed" as const, error: { code: "pane_failed", message, cause } };
           } finally {
-            // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
-            // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the
+            // run's end did not wait on (makeBox), is waited out now. The holds let go in their order (the Archil revoke,
+            // the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            await boxGoing;
             deps.signal.removeEventListener("abort", cut);
             // A claim lost or a runner's stop: the web calls under way stop too. What they leave open, the next claim books
             // cut at its hold as it opens the paid-tools session.
