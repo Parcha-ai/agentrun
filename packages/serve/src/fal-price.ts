@@ -250,7 +250,59 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
   ["google/gemini-omni-flash/v1.2/reference-to-video", "per second of its output at its resolution's rate, for its input tokens at $1.50 per million, and for the \"text and thought output tokens\" it makes, at a rate its model page does not state, so no hold is known to cover them"],
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
+  // OpenRouter's video routers (fal's model pages and OpenAPI, read 2026-12-10; "units" at $1): the job names the model
+  // it routes to, "Charged based on actual token usage" of that model, plus any web searches it makes.
+  ...["openrouter/router/video", "openrouter/router/video/enterprise"].map(
+    (endpoint) => [endpoint, "at the price of the model its `model` field routes to (\"charged based on actual token usage\", its OpenAPI), in fal's generic units: no rate here is that model's, and no field bounds the tokens it reads from the videos it is given or writes"] as const,
+  ),
 ]);
+
+/** The endpoints that are sessions, not jobs, each with why, in words that complete "<endpoint> is ...". None is listed
+ *  (falRateDecided, so falPricedBy and offerOf), none is found by the gateway tool with estimates on or off (falFind),
+ *  and a job naming one is refused by name before anything is read or sent, at an operator's price too (falJob) and on
+ *  every pricer (pricedJob, rateOf). Unlike NO_BOUND's, which fal runs as jobs whose cost nothing bounds, these need a
+ *  session product: fal bills each per second for as long as its session stays open, which the session's own client
+ *  decides. Each read from fal's queue OpenAPI (its x-fal-metadata: websocketUrl and about) and model page, 2026-12-10:
+ *  - Bria background removal realtime, Decart Lucy 2.5, 2.6 and Lucy 2 try-on realtime: a websocket at
+ *    wss://fal.run/<endpoint> that relays WebRTC signaling for a live camera feed ("Signaling relay only; media flows
+ *    peer-to-peer between the browser and Decart").
+ *  - Kotoba streaming STT and STS realtime_voice: speech streamed in "over a WebSocket connection", transcribed or
+ *    translated while it is still streaming.
+ *  - Grok voice realtime: a "Bidirectional proxy for Grok's realtime speech-to-speech agent" over a websocket, up to
+ *    xAI's one-hour session.
+ *  - Vast Eden Live 14B and 5B: its one call is "Start Session", a WebRTC offer (sdp, ice_servers), with no output.
+ *  - HeyGen Video Agent v2 and v3: an agent that decides the video it makes from a prompt, "Billed per second of output
+ *    video ($0.0333/s)"; its input names no length and its OpenAPI states no longest.
+ *  fal's one-shot jobs the same plan grouped with them stay jobs, refused where their price is unknown: Fabric's text
+ *  endpoint (a talking video as long as the speech made of its text), Moondream next detection and FLUX 3 draft-enhance. */
+const HIDDEN: ReadonlyMap<string, string> = new Map([
+  ...["bria/video/background-removal/realtime", "decart/lucy-2-5/realtime", "decart/lucy-2-6/realtime", "decart/lucy2-vton/realtime"].map(
+    (endpoint) => [endpoint, "a realtime session endpoint, not a job: a websocket that relays WebRTC signaling for a live camera feed, billed per second for as long as the session stays open"] as const,
+  ),
+  ...["kotoba-technologies/kotoba-streaming-stt/v1/realtime", "kotoba-technologies/kotoba-sts/v1/realtime_voice"].map(
+    (endpoint) => [endpoint, "a realtime session endpoint, not a job: speech streamed over a websocket and transcribed or translated as it arrives, billed per second for as long as the session stays open"] as const,
+  ),
+  ["xai/grok-voice/realtime", "a realtime session endpoint, not a job: a websocket proxy for xAI's realtime voice agent, billed per second for as long as the session stays open (up to an hour)"],
+  ...["vast/eden-live-14b-video", "vast/eden-live-5b-video"].map(
+    (endpoint) => [endpoint, "a realtime session endpoint, not a job: its call starts a live WebRTC video session (an SDP offer), billed per second for as long as the session stays open"] as const,
+  ),
+  ...["fal-ai/heygen/v2/video-agent", "fal-ai/heygen/v3/video-agent"].map(
+    (endpoint) => [endpoint, "an agent session endpoint, not a job: HeyGen's Video Agent decides how long a video it makes, billed per second of it, and neither its input nor its OpenAPI names a longest"] as const,
+  ),
+]);
+/** Why `endpoint` is a session, not a job (HIDDEN), in words that complete "<endpoint> is ...", or undefined. */
+export const falHidden = (endpoint: string): string | undefined => HIDDEN.get(endpoint);
+
+/** The endpoints whose job a field left out bills to the end of its input media, which serve does not read: with
+ *  estimates on (worstJob's switch), a job that leaves `field` out is priced as if it named `most`, the most its OpenAPI
+ *  lets it name, and booked at that hold. Never the job's input: it is sent as it was made.
+ *  - Sonilo v1.1 video-to-music and video-to-video-music (fal's model pages and OpenAPI, read 2026-12-10): "$0.009 per
+ *    second of output and per sample"; duration, left out, scores "the rest of the video". Its OpenAPI takes a duration
+ *    and a start_offset of at most 600 s each; Sonilo states 360 s as the longest video either takes (its MCP server's
+ *    README, read 2026-12-10). Held at 600 s, the higher. */
+const HELD_AT_LONGEST: ReadonlyMap<string, { field: string; most: number; from: string }> = new Map(
+  ["sonilo/v1.1/video-to-music", "sonilo/v1.1/video-to-video-music"].map((endpoint) => [endpoint, { field: "duration", most: 600, from: "the most its OpenAPI's duration takes (Sonilo states 360 s as its longest video)" }] as const),
+);
 
 /** `input`'s `field`, or `fallback` (its default) when the job leaves it out, if it is one of the values `named`
  *  (compared exactly: the string "false" is not false); else why not, in words. */
@@ -665,7 +717,7 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
  *  (RATE_TIERS), nor of one rate (ONE_RATE), whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
-  if (NO_BOUND.has(endpoint)) return false;
+  if (NO_BOUND.has(endpoint) || HIDDEN.has(endpoint)) return false;
   if (BOUNDED.has(endpoint) || RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
@@ -724,6 +776,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
   for (const endpoint of NO_BOUND.keys()) add(endpoint, "NO_BOUND");
+  for (const endpoint of HIDDEN.keys()) add(endpoint, "HIDDEN");
   for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
     const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
@@ -741,6 +794,8 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
+  const hidden = HIDDEN.get(endpoint);
+  if (hidden) return { unknown: `${endpoint} is ${hidden}` };
   const unbounded = NO_BOUND.get(endpoint);
   if (unbounded) return { unknown: `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost` };
   if (TOKEN_BILLED.has(endpoint)) {
@@ -2450,9 +2505,25 @@ function ratedOf(endpoint: string, price: { unitPrice: number; unit: string }, r
  *  rate by its settings (rateOf), its units from its input (unitsBefore) and, where fal bills its media's length, from that
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
+  // A session (HIDDEN) is no job: refused by name, never priced.
+  const hidden = HIDDEN.get(endpoint);
+  if (hidden) return { job, why: `${endpoint} is ${hidden}` };
   const exact = await exactJob(job, endpoint, price, reads);
+  if (!("why" in exact) || !reads.estimate) return exact;
+  const longest = HELD_AT_LONGEST.get(endpoint);
+  if (longest) return heldAtLongest(exact, endpoint, longest, price, reads);
   // An endpoint whose cost nothing bounds (NO_BOUND) is never held at a worst case: one could miss it by a whole job.
-  return "why" in exact && reads.estimate && !NO_BOUND.has(endpoint) ? worstJob(exact, endpoint, price, reads) : exact;
+  return NO_BOUND.has(endpoint) ? exact : worstJob(exact, endpoint, price, reads);
+}
+
+/** A job exactJob refused (`unpriced`) that leaves out the field `longest` names (HELD_AT_LONGEST), priced as if it
+ *  named its most and booked at that hold (exactJob's bound), its words starting "estimated:"; else the refusal. */
+async function heldAtLongest(unpriced: Unpriced, endpoint: string, longest: { field: string; most: number; from: string }, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
+  const { job } = unpriced;
+  if (!isObject(job.input) || (job.input[longest.field] !== undefined && job.input[longest.field] !== null)) return unpriced;
+  const held = await exactJob({ ...job, input: { ...job.input, [longest.field]: longest.most } }, endpoint, price, reads);
+  if ("why" in held) return { job, why: held.why };
+  return { ...held, job, bounded: true, words: `estimated: ${unpriced.why}, so it is held and booked at ${longest.field} ${longest.most} s, ${longest.from}: ${held.words}` };
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */

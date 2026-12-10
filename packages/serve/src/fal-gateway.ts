@@ -49,7 +49,7 @@ import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { FAL_LENGTH_RULES, type FalLengthRules } from "./fal-length-rule.js";
-import { falEstimating, falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
+import { falEstimating, falHidden, falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -494,6 +494,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (given.model === undefined) return { ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." };
   const idIssue = falModelIdIssue(given.model);
   if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
+  // A session endpoint (fal-price.ts HIDDEN) makes no job, listed, priced by the operator or found: refused by name.
+  const session = falHidden(model);
+  if (session) return { ok: false, model, refused: `refused: ${model} is ${session}. Nothing was sent.` };
   const list = listed(deps.models);
   if (!list.includes(model)) {
     // On the gateway, a model the agent does not list makes a job too where fal's catalog has it as one this server can
@@ -877,6 +880,9 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown
  *  no key and kept as a catalog page is), or why not, in words that complete "<model> is not one of this agent's fal
  *  models, and ...". With `estimate`, any model fal's catalog has: a job its input can't price is held at its worst case, or refused where no schema bounds it. */
 export async function falFind(model: string, signal?: AbortSignal, estimate = false): Promise<{ found: true } | { why: string }> {
+  // A session endpoint (fal-price.ts HIDDEN) is never found, estimates on or off, and no catalog is read for it.
+  const session = falHidden(model);
+  if (session) return { why: `it is ${session}` };
   const { falCatalogModel, offerOf } = await import("./fal-catalog.js");
   let entry: Awaited<ReturnType<typeof falCatalogModel>>;
   try {

@@ -104,9 +104,10 @@ test("the table names every bounded endpoint in its unit and base, for the daily
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
   const { falTable, falRateDecided } = await load();
   const none = falTable().endpoints.filter((entry) => entry.named.includes("NO_BOUND"));
-  // 9 video enhancers (fal-upscale-video.test.mjs), 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs) and Gemini
-  // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs).
-  assert.equal(none.length, 17);
+  // 9 video enhancers (fal-upscale-video.test.mjs), 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs), Gemini
+  // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs) and the 2 OpenRouter video routers
+  // (fal-sessions.test.mjs).
+  assert.equal(none.length, 19);
   for (const entry of none) {
     assert.deepEqual(entry.named, ["NO_BOUND"], entry.endpoint);
     assert.equal(falRateDecided(entry.endpoint), false, entry.endpoint);
