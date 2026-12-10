@@ -38,6 +38,7 @@ const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { putSealedKey } = await import("../dist/server-keys.js");
+const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
@@ -469,8 +470,9 @@ test("the bridge sends the frames that came while a write was on its way in one 
 
 /** A sandbox's computer client whose processes run here (process.* and exec.run as the computer protocol has them).
  *  `releaseWaits`: each release, once begun (counted in `releasing`), ends when that promise does, as a vendor's delete
- *  that takes its time (Archil's, about 30 s). */
-function localSandbox({ releaseWaits } = {}) {
+ *  that takes its time (Archil's, about 30 s). `intervals`: each sandbox's interval written as the claim's provider
+ *  writes it (computer-intervals.ts): opened at its create, ended when its delete answers ok, at the release's end. */
+function localSandbox({ releaseWaits, intervals } = {}) {
   const procs = new Map();
   let next = 0;
   const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
@@ -511,13 +513,15 @@ function localSandbox({ releaseWaits } = {}) {
     // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
     made.lost.push(deps.onLost);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
-    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.releasing += 1; await releaseWaits; made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    const id = `box-${made.count}`;
+    await intervals?.opened("archil", id, RUN, "sandbox", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.releasing += 1; await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -554,7 +558,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   const origin = `http://127.0.0.1:${gw.address().port}`;
   const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
-  const sandbox = localSandbox({ releaseWaits });
+  const sandbox = localSandbox({ releaseWaits, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
   const host = {
     // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
@@ -713,12 +717,13 @@ test("a pane's sandbox found lost is let go, so the session's next need makes a 
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
-test("a person's stop ends a pane's run without waiting on its sandbox's release (Archil's takes about 30 s): the run reads stopped while the release runs on, which ends once, with the claim's holds still held, before the claim lets the run go", { timeout: 120_000 }, async (t) => {
+test("a person's stop ends a pane's run without waiting on its sandbox's release (Archil's takes about 30 s): the run reads stopped while the release runs on; the release ends once, with the claim's holds still held, and ends the sandbox's interval once, after the run's end", { timeout: 120_000 }, async (t) => {
   let finish;
   const releaseWaits = new Promise((resolve) => (finish = resolve));
   t.after(() => finish());
-  const { server, sandbox, logged } = await paneRun(t, { releaseWaits });
+  const { server, sandbox, logged } = await paneRun(t, { releaseWaits, intervals: true });
   const said = () => logged.join("\n");
+  const intervals = () => server.computerIntervals.forRun(RUN);
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
   await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
   await sendCommand(server, RUN, { kind: "stop" });
@@ -729,12 +734,54 @@ test("a person's stop ends a pane's run without waiting on its sandbox's release
   }, `the run reads stopped while its sandbox's release still runs: ${said()}`, 10_000);
   assert.deepEqual([row.outcome, row.summary], ["cancelled", "stopped by a person"]);
   assert.equal(sandbox.made.released, 0, "the release is still running");
+  assert.deepEqual((await intervals()).map((one) => [one.providerId, one.endedAt]), [["box-1", null]], "the sandbox's time runs on, open, until its delete answers");
   finish();
   await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
   assert.equal(sandbox.made.heldAtRelease, true, "the claim's holds (its Archil keys, its signal) were still held when the release ended");
+  const [ended] = await intervals();
+  assert.ok(ended.endedAt !== null && ended.endedAt >= row.endedAt, `the interval ends at the delete's answer, after the run's end: ${JSON.stringify(ended)}`);
+  // The run's end sweep or the janitor deleting it again later finds it gone: an interval ends once.
+  await intervalWrites(server).ended("archil", "box-1");
+  assert.deepEqual((await intervals()).map((one) => [one.providerId, one.endedAt]), [["box-1", ended.endedAt]], "a later end changes nothing");
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.deepEqual([sandbox.made.releasing, sandbox.made.released, sandbox.made.count], [1, 1, 1], "one sandbox, let go once");
   assert.doesNotMatch(said(), /release failed/);
+});
+
+test("a runner gone between a stopped pane's end and its sandbox's release: the run is final with the sandbox's interval open, and the end sweep's or the janitor's delete ends it, once; the release's own answer after it changes nothing", { timeout: 120_000 }, async (t) => {
+  let finish;
+  const releaseWaits = new Promise((resolve) => (finish = resolve));
+  t.after(() => finish());
+  const { server, sandbox, logged } = await paneRun(t, { releaseWaits, intervals: true });
+  const said = () => logged.join("\n");
+  const intervals = async () => (await server.computerIntervals.forRun(RUN)).map((one) => [one.providerId, one.endedAt]);
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the run reads stopped: ${said()}`, 10_000);
+  // What a crash here leaves: a final run, its sandbox's interval open (computer-janitor.test.mjs: a computer the sweep
+  // deleted ends its run's interval at the sweep's time). The sweep's delete answers first.
+  assert.deepEqual(await intervals(), [["box-1", null]]);
+  await intervalWrites(server, undefined, () => 1_234).ended("archil", "box-1");
+  assert.deepEqual(await intervals(), [["box-1", 1_234]], "the sweep's delete ends it");
+  finish();
+  await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
+  assert.deepEqual(await intervals(), [["box-1", 1_234]], "the release's answer after the sweep's ends nothing again");
+});
+
+test("a pane with no stop is unchanged: its park still waits for its sandbox's release before the run reads parked", { timeout: 120_000 }, async (t) => {
+  let finish;
+  const releaseWaits = new Promise((resolve) => (finish = resolve));
+  t.after(() => finish());
+  const { server, sandbox, logged } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100, releaseWaits, intervals: true });
+  const said = () => logged.join("\n");
+  await until(() => sandbox.made.releasing === 1, `the park lets the sandbox go: ${said()}`, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal((await server.runs.get(RUN)).state, "running", "not parked while its release runs");
+  finish();
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `parked once the release ends: ${said()}`);
+  assert.equal(sandbox.made.released, 1);
+  assert.equal((await server.computerIntervals.forRun(RUN))[0].endedAt !== null, true, "its interval ended at the release");
 });
 
 test("a stop closes the session's attached clients as the run ends, with a close frame that says so: a TLS edge in between passes a frame on at once, where it may hold a bare TCP close for seconds", { timeout: 120_000 }, async (t) => {
