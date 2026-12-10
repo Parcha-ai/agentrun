@@ -47,8 +47,9 @@ const OTHER = `fake-test-key-${"other"}-0123456789abcdef`;
 const withHeaders = (server, headers) => (method, path, body) => server.api(method, path, body, headers);
 const PUBLIC = "https://agentrun.example.com";
 /** A refusal's words, the same whether a list or the drop left the harness out: they reach API callers and stored trigger
- *  errors, so they name the harness and never the setting. */
-const notOffered = (harness) => `Harness ${harness} is not offered on this server.`;
+ *  errors, so they name the harness and never the setting, and point to where the harnesses offered are read (a known
+ *  harness that is off answers 409 with no list of its own; an unknown one is 422 with the table's). */
+const notOffered = (harness) => `Harness ${harness} is not offered on this server: GET /capabilities lists the harnesses it offers.`;
 
 /** `answer` is a 409 harness_not_allowed for `harness`, in notOffered's words, naming no setting, list or path. */
 function refused(answer, harness) {
@@ -158,6 +159,12 @@ test("the hosted service's list (pi, claude-agent, codex; spaced and cased as a 
     refused(await api("POST", "/agents", agent(`a-${harness}`, { harness })), harness);
     assert.equal((await api("GET", `/agents/a-${harness}`)).status, 404, `no ${harness} agent saved`);
   }
+  // A harness no build knows is not a harness off here: 422 on definition.harness, listing the ones a definition may name.
+  const unknown = await api("POST", "/agents", agent("a-nonesuch", { harness: "nonesuch" }));
+  assert.equal(unknown.status, 422, JSON.stringify(unknown.body));
+  const issue = unknown.body.error?.fields?.find((one) => one.field === "definition.harness");
+  assert.equal(issue?.reason, "not_an_option", JSON.stringify(unknown.body));
+  assert.match(issue.message, /definition\.harness is one of .*\bpi\b/, issue.message);
   for (const harness of ["pi", "claude-agent", "codex"]) {
     const made = await api("POST", "/agents", agent(`a-${harness}`, { harness }));
     assert.equal(made.status, 201, `${harness}: ${JSON.stringify(made.body)}`);
