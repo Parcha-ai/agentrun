@@ -41,7 +41,7 @@ test("the status survives the claim's errors: providerError, createRefusal and r
 test("through a real provider's create: Daytona answering its create 500 is said as answered, one never answered carries no status", async () => {
   const daytona = (answer) =>
     new DaytonaProvider({
-      apiKey: "daytona_fake_computer_key_0123456789",
+      apiKey: "fake-test-key",
       apiUrl: "https://api.daytona.test/api",
       daemonPath: process.execPath,
       fetch: async (url, init = {}) => {

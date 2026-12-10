@@ -76,7 +76,7 @@ test("a host call that throws an error with a status fails with it, at once, aft
 test("a real Daytona create its API answers 500 for fails with status 500; one never answered has no status", async () => {
 	const daytona = (answer) =>
 		new DaytonaProvider({
-			apiKey: "daytona_fake_computer_key_0123456789",
+			apiKey: "fake-test-key",
 			apiUrl: "https://api.daytona.test/api",
 			daemonPath: DAEMON,
 			fetch: async (url, init = {}) => {
