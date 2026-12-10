@@ -58,6 +58,7 @@ import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { failureOf } from "./failure-of.js";
+import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -293,6 +294,21 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const openPaid = new Map<string, number>();
           // The session's last sandbox's release while it runs (makeBox): a push waits it out, and so does the claim's end.
           let boxGoing: Promise<unknown> | undefined;
+          // The bookings of requests a person stopped part way that wait on OpenRouter's record of what each cost (below,
+          // afterRequest). The run's end waits for them as it does for its paid web requests (PAID_SETTLE_MS), then ends
+          // their asking, so each still waiting is booked at the stop's bound before the run's cost is.
+          // Every booking under way is waited for, so none is left out of the run's cost.
+          const stoppedEnding = new AbortController();
+          const bookings = new Set<Promise<unknown>>();
+          const settleStopped = async () => {
+            if (bookings.size > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([Promise.allSettled([...bookings]), new Promise((resolve) => (timer = setTimeout(resolve, PAID_SETTLE_MS)))]);
+              clearTimeout(timer);
+            }
+            stoppedEnding.abort();
+            await Promise.allSettled([...bookings]);
+          };
           const settlePaid = async () => {
             webEnding.abort();
             if (webCalls.size > 0) {
@@ -714,7 +730,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 admitting = admit.catch(() => undefined);
                 return admit;
               },
-              afterRequest: async (usage, ticket, ended) => {
+              afterRequest: (usage, ticket, ended) => {
+                const booked = bookAfter(usage, ticket, ended);
+                bookings.add(booked);
+                return booked.finally(() => bookings.delete(booked));
+              },
+            };
+            async function bookAfter(...[usage, ticket, ended]: Parameters<ModelProxyHooks["afterRequest"]>): Promise<void> {
                 const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
                 try {
                   // Booked by the one rule every run's requests take (the kernel's bookRequest), at what the cap held for it:
@@ -728,14 +750,32 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   // (`estimated`) or the provider's own figure with the table's kept beside it (`tableUsd`), so the run's
                   // basis says `reported` when every request carried the provider's figure. Never `aggregate`: that is a
                   // native or SDK task's one booking for the whole task, which every reader takes as an estimate.
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  // A request a person stopped part way on a model OpenRouter charges for, whose answer's id came (the proxy's
+                  // `stoppedGeneration`): booked at what OpenRouter's record of it says it cost, which is what was charged.
+                  // OpenRouter stops a provider that supports it at the stop and bills what ran (an Esc during Gemini's
+                  // thinking cost a quarter of the bound; one during GPT's reasoning cost nothing). The record comes later,
+                  // so the booking waits for it (GENERATION_WAIT_MS), the request holding its hold on the cap meanwhile;
+                  // one that never comes, or the run's end first, books the stop's bound as before, never $0. A record
+                  // above the bound is booked as it is: it is what OpenRouter charged, and a cap it passes refuses the
+                  // next request for room. Any other route's stop books the bound.
+                  const generation = booking?.rule === STOPPED_RULE ? usage.stoppedGeneration : undefined;
+                  const key = modelEnv.OPENROUTER_API_KEY;
+                  const reported = generation && key && capModel.chargedBy === "openrouter" && !stoppedEnding.signal.aborted
+                    ? await openRouterGenerationCost({ id: generation, key, waitMs: host.paneTimes?.generationWaitMs ?? GENERATION_WAIT_MS, signal: stoppedEnding.signal })
+                    : undefined;
+                  const tokens = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 };
+                  // OpenRouter's figure, the bound kept beside it as a reported figure keeps the table's (`tableUsd`).
+                  if (reported !== undefined && booking) {
+                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    return;
+                  }
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
                 } finally {
                   flying.delete(at);
                   stoppedPrices.delete(at);
                   clock.work.end(Date.now());
                 }
-              },
-            };
+            }
 
             const live = await claimLiveAt(host, claim.runId);
             const hand = {
@@ -909,6 +949,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               return { state: "interrupted" as const };
             }
             await mirror(true);
+            await settleStopped();
             await settlePaid();
             const patch = { costUsd: spend() };
             if (stopped?.kind === "command") {
@@ -932,6 +973,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stopped?.kind === "command") {
@@ -954,6 +996,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // A claim lost or a runner's stop: the web calls under way stop too. What they leave open, the next claim books
             // cut at its hold as it opens the paid-tools session.
             webEnding.abort();
+            // A stopped request's booking still asking OpenRouter (a claim lost, a runner's stop) is booked at its bound now.
+            stoppedEnding.abort();
             await paneMcp?.close().catch(() => undefined);
             await paidHarness?.close(ctx).catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App

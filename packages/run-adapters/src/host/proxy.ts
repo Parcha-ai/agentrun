@@ -309,6 +309,10 @@ export interface ModelUsageReport extends ProxyUsage {
    *  `reasoningBytesOf`), set with `stoppedHiddenTokens`. The host counts the budget less these, max(0, budget - these),
    *  beside `stoppedAfterBytes`. */
   stoppedReasoningBytes?: number;
+  /** A stopped response's id at OpenRouter (`openRouterGenerationOf`, read from the start of its body, which the proxy
+   *  keeps to read its usage), on an origin whose answers state their cost (`statesUsageCost`): the host may ask
+   *  OpenRouter what the stopped request cost by it. Set only with `stoppedAfterBytes`. */
+  stoppedGeneration?: string;
 }
 
 /** The longest a response's text may run with no event boundary before the reasoning count lets it go (a body that is
@@ -1286,6 +1290,16 @@ export function usageCostOf(text: string): number | undefined {
   const completion = part(details.upstream_inference_completions_cost);
   const upstream = part(details.upstream_inference_cost) ?? (prompt !== undefined && completion !== undefined ? prompt + completion : undefined);
   return upstream === undefined ? undefined : usageFigure(cost + upstream);
+}
+
+/** An OpenRouter generation id (`gen-` and its time and letters), as every answer OpenRouter serves names itself. */
+const GENERATION_ID = /"(?:id|responseId)"\s*:\s*"(gen-[A-Za-z0-9_-]{4,120})"/;
+
+/** The id OpenRouter gave an answer, from the start of its body (`text`): a chat completion's chunks and a Responses
+ *  stream's `response` name it `id`, and serve's translation onto Gemini's API passes it on as `responseId`
+ *  (gemini-chat-fetch.ts). The first one found; undefined when none is there. Only an id of OpenRouter's form is taken. */
+export function openRouterGenerationOf(text: string): string | undefined {
+  return GENERATION_ID.exec(text)?.[1];
 }
 
 /** A provider's error inside a stream it began with a 200: its words, and whether it is a rate limit. */
@@ -2937,11 +2951,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
       }
-      const { stopped, ended } = bookingEndOf({
+      const { stopped: bound, ended } = bookingEndOf({
         seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
         refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
         stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
       });
+      // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start
+      // of its body (kept to read its usage, nothing more): the host may ask OpenRouter what it cost by it.
+      const generation = stoppedByClient && usd === null && costStated ? openRouterGenerationOf(head) : undefined;
+      const stopped = generation ? { ...bound, stoppedGeneration: generation } : bound;
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
       const { reasoning: _reasoning, ...tokens } = usage;
       await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...stopped }, ticket, ended);
