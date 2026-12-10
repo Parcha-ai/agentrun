@@ -3,7 +3,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { env } from "node:process";
-import { type BinaryProbe, checkedOnce, checkedOnceAsync } from "@parcha/agentrun-kernel/host";
+import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, keepPassed } from "@parcha/agentrun-kernel/host";
 import { codexTarget, findCodex } from "./binary.js";
 import { hostWrapperOf } from "./host-jail.js";
 import { CODE_MODE_HOST_SHA256, CODE_MODE_HOST_WRAPPER_SHA256, CODEX_BINARY_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from "./versions.js";
@@ -102,6 +102,40 @@ export async function verifyCodexBinaryAsync(found: { path: string; packageVersi
 }
 
 const passed = (result: { path: string } | Error): boolean => !(result instanceof Error);
+
+/** Whether a pass of a check against `pins` may be handed to another process: only where the binary's sha256 is pinned
+ *  and so is its code-mode host's (not unpinned, which refuses the binary, and not `null`, which leaves the host
+ *  unchecked), each as a digest that is not empty: the check skips the binary's hash for an empty sha256, so a pass
+ *  then would rest on `--version` alone. Elsewhere each process runs the check itself. */
+const vouchable = (pins: CodexPins): boolean =>
+  typeof pins.sha256 === "string" && pins.sha256.length > 0 && typeof pins.hostSha256 === "string" && pins.hostSha256.length > 0;
+
+/** A host's check of Codex at `found` (verifyCodexBinaryAsync: its sha256 and each code-mode host's, then
+ *  `codex --version`) for a process of its own to keep (keepCodexBinaryVouch): the binary's identity under the check's key
+ *  (the kernel's binaryIdentity: path, device, inode, size, change times; the key holds the pins and each code-mode host
+ *  as the file it is, checkKey) when the check passed and the binary and its hosts are the same files after it as
+ *  before. As claude-agent's claudeAgentCliVouch. Undefined where the check failed, a file changed during it, or the pins
+ *  are not vouchable (no binary sha256, or a host unpinned or unchecked): there each process checks Codex itself. */
+export async function codexBinaryVouch(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins()): Promise<string | undefined> {
+  if (!vouchable(pins)) return undefined;
+  const at = located(found, pins);
+  if (at instanceof Error) return undefined;
+  const before = binaryIdentity(at.path, checkKey(at.path, pins));
+  if (before === undefined) return undefined;
+  const result = await verifyCodexBinaryAsync(found, pins);
+  return !(result instanceof Error) && binaryIdentity(at.path, checkKey(at.path, pins)) === before ? before : undefined;
+}
+
+/** A host's codexBinaryVouch of Codex at `found`, kept in this process: verifyCodexBinary and verifyCodexBinaryAsync
+ *  answer its pass at once, with no read and no `--version`, while the binary and each code-mode host are the files the
+ *  host checked (the key is taken again here, from the hosts as they are now). False, and nothing kept, when any of
+ *  them is not that file now, the pass is not one, or the pins are not vouchable: the check then runs here as before. */
+export function keepCodexBinaryVouch(found: { path: string; packageVersion?: string } | undefined, vouch: unknown, pins: CodexPins = codexPins()): boolean {
+  if (!vouchable(pins) || typeof vouch !== "string") return false;
+  const at = located(found, pins);
+  if (at instanceof Error) return false;
+  return keepPassed(at.path, checkKey(at.path, pins), vouch, { path: at.path });
+}
 
 /** The absolute path of `found`, there and of the pinned package's version; or why not. */
 function located(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins): { path: string } | CodexPinMismatch | CodexNotInstalled {
