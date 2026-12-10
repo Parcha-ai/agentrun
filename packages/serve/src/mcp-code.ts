@@ -22,6 +22,7 @@ import { renderDeclarations } from "@earendil-works/pi-codemode";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import { rankDocuments, type ScriptAnswer, type ScriptBinding, runScript, schemaWords, tokenize } from "./runner/meta-tools.js";
 import { ArgumentError, type Context, MCP_TIMING, ownResult, READ, text, type Tool, withKey } from "./mcp-tool.js";
+import { freeScriptPlace, MAX_SCRIPTS, takeScriptPlace } from "./script-places.js";
 import { isObject, type Json } from "./validate.js";
 
 /** The tools' names' prefix, which a call of the API drops. */
@@ -34,9 +35,9 @@ export const COMPUTERS: ScriptBinding = { name: "computers", owner: "the compute
 export const CODE_LANGUAGES = ["js", "python"] as const;
 /** The share of the endpoint's answer time a script has, the rest left for its answer. */
 const CODE_SHARE = 0.9;
-/** The most scripts this server runs at once: each is a VM of up to 256 MB. */
-export const MAX_SCRIPTS = 8;
-let running = 0;
+/** The most scripts this server runs at once, these and a backend's (remote-script.ts) in one count: each is a VM of up
+ *  to 256 MB. */
+export { MAX_SCRIPTS };
 
 /** A tool's call in the API: computers_start is `start`. */
 const callName = (tool: Tool): string => tool.name.slice(PREFIX.length);
@@ -206,8 +207,7 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
         const code = text(args, "code");
         const language = args.language ?? CODE_LANGUAGES[0];
         if (!CODE_LANGUAGES.includes(language as (typeof CODE_LANGUAGES)[number])) throw new ArgumentError("language", "not_an_option", `language is ${CODE_LANGUAGES.join(" or ")}`);
-        if (running >= MAX_SCRIPTS) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once (a script counts until every call it made has ended), and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
-        running += 1;
+        if (!takeScriptPlace()) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once (a script counts until every call it made has ended), and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
         const left: Left = { held: new Map(), pending: new Map(), calling: new Map(), calls: new Set() };
         try {
           const nested = nestedCalls(tools, context, left);
@@ -220,9 +220,7 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
           return codeResult(answer, left);
         } finally {
           // Its answer goes now; its place, once the calls it did not wait on (or its deadline cut) have ended.
-          void Promise.allSettled(left.calls).then(() => {
-            running -= 1;
-          });
+          void Promise.allSettled(left.calls).then(freeScriptPlace);
         }
       },
     },
