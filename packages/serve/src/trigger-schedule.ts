@@ -12,40 +12,49 @@ type Schedule = { kind: "schedule"; cron: string; timezone: string } | { kind: "
 const DATE_TIME = { type: "string", format: "date-time" };
 const cronOf = (source: { cron: string; timezone: string }) => new Cron(source.cron, { timezone: source.timezone, mode: "5-part" });
 
-/** A cron line's five fields, in order: each one's name, what it takes, and a list, a range and a step that croner
- *  reads in that field (a step or a list past the month's 12 or the week's 7 does not). */
+/** A cron line's five fields, in order: each one's name, the numbers it takes, what it takes in words, and a list, a
+ *  range and a step that croner reads in that field (a step or a list past the month's 12 or the week's 7 does not). */
 export const CRON_FIELDS = [
-  ["minute", "0 to 59", ["0,30", "0-29", "*/15"]],
-  ["hour", "0 to 23", ["9,17", "9-17", "*/2"]],
-  ["day-of-month", "1 to 31, L (the last day) or nW (the weekday nearest day n)", ["1,15", "1-15", "*/2"]],
-  ["month", "1 to 12 or JAN to DEC", ["1,7", "1-6", "*/3"]],
-  ["day-of-week", "0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month, k 1 to 5) or nL (its last)", ["1,5", "1-5", "*/2"]],
+  ["minute", [0, 59], "0 to 59", ["0,30", "0-29", "*/15"]],
+  ["hour", [0, 23], "0 to 23", ["9,17", "9-17", "*/2"]],
+  ["day-of-month", [1, 31], "1 to 31, L (the last day) or nW (the weekday nearest day n)", ["1,15", "1-15", "*/2"]],
+  ["month", [1, 12], "1 to 12 or JAN to DEC", ["1,7", "1-6", "*/3"]],
+  ["day-of-week", [0, 7], "0 to 7 (0 and 7 are Sunday) or SUN to SAT, n#k (its kth in the month, k 1 to 5) or nL (its last)", ["1,5", "1-5", "*/2"]],
 ] as const;
 
-const reads = (cron: string, timezone: string) => {
-  try {
-    return cronOf({ cron, timezone }), true;
-  } catch {
-    return false;
-  }
-};
+const said = (error: unknown) => `(the cron library: ${error instanceof Error ? error.message : String(error)})`;
 
-/** Why `line`, a cron line croner refused with `error`, does not read, in this server's words: a count of fields other
- *  than five; else the first field croner refuses with every other field `*`, as the line gave it, and what that field
- *  takes. croner stays the judge of what reads; its message names its class and counts some fields from 0, so it is
- *  shown only where these words name no cause (a zone it refuses, fields that read alone and not together), as the
- *  evidence of why the line was refused. */
-export function cronRefused(line: string, timezone: string, error: unknown): string {
-  const fields = line.trim().split(/\s+/);
-  if (fields.length !== 5) return `${fields.length} ${fields.length === 1 ? "field does" : "fields do"} not read: a cron line is five fields, minute hour day-of-month month day-of-week`;
-  if (reads("* * * * *", timezone)) {
-    for (const [i, [name, takes, [list, range, step]]] of CRON_FIELDS.entries()) {
-      if (!reads(CRON_FIELDS.map((_, j) => (j === i ? fields[i] : "*")).join(" "), timezone)) {
-        return `${name} field, ${JSON.stringify(fields[i])}, does not read: it takes ${takes}, a list (${list}), a range (${range}) or a step (${step})`;
-      }
-    }
+/** What croner says when it refuses `cron` in `timezone`, or undefined when it reads: a zone it cannot use throws only
+ *  when it is asked for a time, so it is asked for one. */
+function refusal(cron: string, timezone: string): unknown {
+  try {
+    cronOf({ cron, timezone }).nextRun(new Date(0));
+    return undefined;
+  } catch (error) {
+    return error ?? "refused";
   }
-  return `fields do not read together: minute hour day-of-month month day-of-week (the cron library: ${error instanceof Error ? error.message : String(error)})`;
+}
+
+/** Why `line`, a cron line croner refused with `error`, does not read, in this server's words: no fields, or a count
+ *  other than five; a zone croner cannot use; else the first field croner refuses with every other field `*`, as the
+ *  line gave it, and what that field takes. croner stays the judge of what reads. Its message names its class and
+ *  counts some fields from 0, so beside a blamed field it is shown only when every number the field gives is in the
+ *  field's range (a reversed range, an empty list entry, a modifier out of its own range), and it is the evidence
+ *  wherever these words name no cause. */
+export function cronRefused(line: string, timezone: string, error: unknown): string {
+  const fields = line.trim() === "" ? [] : line.trim().split(/\s+/);
+  const five = "a cron line is five fields, minute hour day-of-month month day-of-week";
+  if (fields.length === 0) return `fields are missing: ${five}`;
+  if (fields.length !== 5) return `${fields.length} ${fields.length === 1 ? "field does" : "fields do"} not read: ${five}`;
+  const zone = refusal("* * * * *", timezone);
+  if (zone !== undefined) return `zone, ${JSON.stringify(timezone)}, does not read in the cron library ${said(zone)}`;
+  for (const [i, [name, [low, high], takes, [list, range, step]]] of CRON_FIELDS.entries()) {
+    const why = refusal(CRON_FIELDS.map((_, j) => (j === i ? fields[i] : "*")).join(" "), timezone);
+    if (why === undefined) continue;
+    const inRange = (fields[i].match(/\d+/g) ?? []).every((n) => Number(n) >= low && Number(n) <= high);
+    return `${name} field, ${JSON.stringify(fields[i])}, does not read: it takes ${takes}, a list (${list}), a range (${range}) or a step (${step})${inRange ? ` ${said(why)}` : ""}`;
+  }
+  return `fields do not read together: minute hour day-of-month month day-of-week ${said(error)}`;
 }
 
 /** `cron`: the source's Cron, made once by a caller that asks for many times. */
