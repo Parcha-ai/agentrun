@@ -15,13 +15,11 @@ export type RunMessage =
 export async function runWithSteps(input: { question: string }, deps: WorkflowDeps, send: (message: RunMessage) => void): Promise<void> {
   const effectOutputs = new Map<string, unknown>();
   const results = new Map<string, unknown>();
-  const kinds = new Map<string, string>();
 
   const onEvent = (event: WorkflowEvent) => {
     const detail = (event.detail ?? {}) as Record<string, any>;
     switch (event.type) {
       case 'node.start':
-        kinds.set(event.label, detail.kind);
         send({ type: 'step', label: event.label, kind: detail.kind, status: 'running' });
         break;
       case 'judge.answered':
