@@ -18,6 +18,7 @@ import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
+import { graphFinished } from "./run-status.js";
 import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
@@ -269,7 +270,7 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   const revision = await store.agents.revision(facts.revision);
   const workflow = (revision?.body as { workflow?: unknown } | undefined)?.workflow;
   const status = facts.status;
-  const ended = facts.endedAt !== null;
+  const ended = graphFinished(status, facts.endedAt);
   const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   // The run's model-node cost from its rows once it ended (0 before), as the old graph read it from run.rows: a workflow's
   // usage row is its booking's (store-reads/journal.ts bookedUsage), its model nodes', its `llm` calls' and its paid
