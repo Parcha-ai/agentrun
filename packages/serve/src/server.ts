@@ -109,7 +109,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
+import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -8674,10 +8674,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
     // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
-    runOver: async (runId) => {
-      const row = await store.runs.get(runId);
-      return row === undefined ? undefined : row.state === "ended" || row.state === "failed";
-    } };
+    runOver: runOverIn(store.runs) };
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {

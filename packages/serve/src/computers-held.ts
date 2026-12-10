@@ -78,7 +78,7 @@ import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
-import type { Settings } from "./store/index.js";
+import { FINAL_STATES, type Runs, type Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
 import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
 import { workspaceNow } from "./workspace-scope.js";
@@ -1035,6 +1035,13 @@ async function recordSet(deps: ComputersDeps, first: string, had: WalkRecord | u
 async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | undefined): Promise<void> {
   if (had !== undefined) await deps.walks.removeIf(walkKey(first), had);
 }
+
+/** ComputersDeps.runOver over the store's runs, read with no caller's scope: over in a final state (ended, stopped, as a
+ *  cancel leaves it, or failed), undefined for no such run. */
+export const runOverIn = (runs: Pick<Runs, "get">) => async (runId: string): Promise<boolean | undefined> => {
+  const row = await runs.get(runId);
+  return row === undefined ? undefined : FINAL_STATES.includes(row.state);
+};
 
 /** Every walk record written more than twice its start's deadline ago removed: its start is past its deadline, so any
  *  read finds it over from its runs and the clock, a stop or not. Run before each start, so the records left are those
