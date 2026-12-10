@@ -125,6 +125,22 @@ test("the claim: a gateway server's entry is its path on the runner's gateway wi
   assert.deepEqual([bare.credentials.gw.headers, bare.credentials.gw.unopened], [undefined, UNUSABLE.gatewayNone], "a runner with no gateway");
 });
 
+test("the claim: a call that waited (an approval) across a message's new key goes on the new key, read again before the call, even when the claim's fresh() has not run since", async (t) => {
+  const { store, claim } = await gatewayRun(t);
+  const base = "http://127.0.0.1:4000";
+  // The claim's own reader of the run's key: it moves to the launch's key only when its fresh() reads the launch, as a
+  // separate reader of the model's does at a message.
+  let launch = RUN_KEY;
+  let read = RUN_KEY;
+  const step = await mcpClaim({ store, claim, grants: ["mcp:gw/add"], sealKey: KEY, signal: new AbortController().signal, modelGateway: { base, key: () => read, fresh: async () => { read = launch; } } });
+  t.after(() => step.release());
+  assert.equal(step.credentials.gw.headers.authorization, `Bearer ${RUN_KEY}`);
+  // A message hands a new key and the old one is revoked; the model's reader has it, this claim's fresh() has not run.
+  launch = NEXT_KEY;
+  await step.beforeCall("gw", new AbortController().signal);
+  assert.equal(step.credentials.gw.headers.authorization, `Bearer ${NEXT_KEY}`, "the call goes on the message's key, never the revoked one");
+});
+
 test("on the runner, a gateway server is called at its path on the gateway, on loopback with no loopback switch, with the run's own key; no key, refused unsent; a server of another type at the same address is still refused", async (t) => {
   const seen = [];
   const fake = await startFakeMcp({ token: (authorization) => (seen.push(authorization), authorization === `Bearer ${RUN_KEY}`) });

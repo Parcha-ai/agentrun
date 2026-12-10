@@ -604,6 +604,12 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       listMoved = (row !== undefined && (await offApiOnlyMcpOrigins(store, name, row, held)) !== undefined) !== offList.has(name);
       if (released) return;
     }
+    // A gateway server's key is the run's own model key: read again before each call, so a call that waited (an approval)
+    // across a message's new key goes on that key, never on the one the claim opened with, which may be revoked by now.
+    if (stamp.auth === "gateway" && options.modelGateway?.fresh) {
+      await options.modelGateway.fresh();
+      if (released) return;
+    }
     const was = stamps.get(name);
     const changed = !was || gone.has(name) || listMoved || was.url !== stamp.url || was.auth !== stamp.auth || was.changedAt !== stamp.credentialChangedAt
       // A gateway server's key: the run's own model key now, which a message may have replaced since it was opened.

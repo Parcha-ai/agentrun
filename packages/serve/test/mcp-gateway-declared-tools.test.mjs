@@ -86,6 +86,28 @@ test("an agent granted a declared tool saves, and its pin carries the declared s
   assert.equal(ghost.status, 422, JSON.stringify(ghost.body));
 });
 
+test("an agent's save pins a gateway server as it was stored, never from a listing without a key: a gateway that lists to anyone changes no declared schema, and one that is down fails no save", { timeout: 120_000 }, async (t) => {
+  // A gateway that lists to any caller, with its own schemas and a tool the save did not declare.
+  const fake = await startFakeMcp({ path: "/mcp/fal" });
+  t.after(() => fake.close());
+  for (const name of Object.keys(fake.tools)) {
+    fake.tools[`fal-${name}`] = fake.tools[name];
+    delete fake.tools[name];
+  }
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: new URL(fake.url).origin });
+  const { api } = await serve(t, { faux: FAUX_MCP, runner: false, mcpLoopback: false });
+  assert.equal((await api("PUT", PATH, declaredSave([DECLARED_ADD]))).status, 200);
+  const made = await retried(api)("POST", "/agents", agent("open-gw", { tools: ["mcp:fal/add"], tool_settings: { "mcp:fal/add": { permission: "allow" } } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const pin = (await api("GET", "/agents/open-gw")).body.mcp_pin;
+  assert.deepEqual(pin?.fal?.tools?.map((one) => one.name), ["add"], JSON.stringify(pin));
+  assert.deepEqual(pin.fal.tools[0].input_schema, DECLARED_ADD.input_schema, "the declared schema, not the open listing's");
+  assert.deepEqual(fake.log.filter((entry) => entry.method === "tools/list"), [], "no listing at the agent's save");
+  await fake.close();
+  const down = await retried(api)("POST", "/agents", agent("down-gw", { tools: ["mcp:fal/add"], tool_settings: { "mcp:fal/add": { permission: "allow" } } }));
+  assert.equal(down.status, 201, `a gateway that is down fails no save: ${JSON.stringify(down.body)}`);
+});
+
 test("declared tools with headers: the gateway is listed with them, the listing's schemas replace the declared ones, and a declared tool it lacks is dropped", async (t) => {
   const { api, store, fake } = await setup(t);
   const saved = await api("PUT", PATH, listingSave([...ALL_FOUR, tool("ghost")]));

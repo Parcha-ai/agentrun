@@ -292,7 +292,9 @@ export class McpServersOverStore {
    *  or not (mcp-meta.ts), and its owner's prices for those still listed. Undefined when no server of that name is saved.
    *  A server whose credential is not this server's to send (per_run, each run hands its own) or whose access token only a
    *  run refreshes (oauth) and that refuses the listing for its credential is pinned as its owner's last save or refresh
-   *  listed it, with the credential it had then. Any other failure is the ApiError the listing threw, in its words. */
+   *  listed it, with the credential it had then. A gateway server (auth gateway, no credential of its own) is never listed
+   *  here: it is pinned as its last save, refresh or declaration stored it. Any other failure is the ApiError the listing
+   *  threw, in its words. */
   async pinListing(name: string, stop?: AbortSignal): Promise<{ url: string; tools: (McpTool & { grantable?: false; reason?: string })[]; prices: McpPrices; toolkit: string | null } | undefined> {
     const row = await this.store.mcp.server(name);
     if (!row) return undefined;
@@ -307,10 +309,14 @@ export class McpServersOverStore {
       return { url: row.url, tools: listed.tools, prices: pricesListed((row.prices ?? undefined) as McpPrices | undefined, listed.tools), toolkit };
     };
     const send = await this.reached(row.auth, url, stop, { name, row });
+    // A gateway server holds no credential of its own: only a run's key lists it, at a save with headers or a refresh. Its
+    // pin is the tools that save, refresh or declaration stored, never an anonymous listing, which could replace declared
+    // schemas or fail an agent's save on a gateway that is down.
+    if (row.auth === "gateway") return pinned((row.tools as McpTool[]) ?? []);
     try {
       return pinned(unprefixed(await this.listServer(url, await this.withAppToken(row.auth, url, (await this.opened(name, row, "name")).headers, stop), send, stop, await this.perRunComposio(name, row)), prefix).tools);
     } catch (error) {
-      if ((row.auth === "per_run" || row.auth === "oauth" || row.auth === "gateway") && error instanceof ApiError && error.code === "auth_required") return pinned((row.tools as McpTool[]) ?? []);
+      if ((row.auth === "per_run" || row.auth === "oauth") && error instanceof ApiError && error.code === "auth_required") return pinned((row.tools as McpTool[]) ?? []);
       throw error;
     }
   }
