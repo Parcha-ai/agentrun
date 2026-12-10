@@ -547,27 +547,60 @@ function mapRollouts(value: unknown, text: (piece: string) => string): unknown {
   return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapRollouts(one, text)]));
 }
 
-/** A rollout piece's text cut with `cut` line by line, and within a line of JSON string by string (cutDeep), so every
- *  line stays and every JSON line still parses: the session file a later claim restores from the journal
- *  (pane-loop.ts restoreThreads) is one its CLI can resume. Cut whole, a text the carried cut answers as "[redacted]"
- *  (a value in a form only its decoding finds, or decodings past its read budget) lost its lines and its newline, and
- *  the next piece's first line was glued onto it. A line it changes nothing in is kept byte for byte; a line that is
- *  not JSON is cut as the line it is, its newline kept. */
+/** A rollout piece's text cut with `cut` line by line (rolloutLineCut), so every line stays and every JSON line still
+ *  parses: the session file a later claim restores from the journal (pane-loop.ts restoreThreads) is one its CLI can
+ *  resume. Cut whole, a text the carried cut answers as "[redacted]" (a value in a form only its decoding finds, or
+ *  decodings past its read budget) lost its lines and its newline, and the next piece's first line was glued onto it. */
 function rolloutCut(text: string, cut: Redact): string {
   return text
     .split("\n")
-    .map((line) => {
-      if (!line) return line;
-      let record: unknown;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        return cut(line);
-      }
-      const again = JSON.stringify(cutDeep(record, cut, true));
-      return again === JSON.stringify(record) ? line : again;
-    })
+    .map((line) => (line ? rolloutLineCut(line, cut) : line))
     .join("\n");
+}
+
+/** The shortest string of a JSON line rolloutLineCut cuts as a piece of a carried value: one a value was split into
+ *  across a record's strings (`["abcd", "efgh", "ijkl"]`), which no string holds whole. */
+const LINE_PIECE_MIN = 4;
+
+/** One line of a rollout piece cut with `cut`. A line that is not JSON is cut as the line it is. A JSON line is cut as
+ *  one text first, as the whole piece was: a line it changes nothing in is kept byte for byte, and its in-place cut is
+ *  kept when it still parses. Where that cut answers the line whole, its strings are cut one by one (cutDeep), then each
+ *  string still left that is a piece of a carried value (as written or percent-encoded, LINE_PIECE_MIN characters or
+ *  more), so a value split across a record's strings is cut too; and the line so cut is read as one text again. Should
+ *  that read still find a carried value, every string of the record is put as "[redacted]", its keys and shape kept:
+ *  the line holds none of the value and is still a JSON record of the same kind. */
+function rolloutLineCut(line: string, cut: Redact): string {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return cut(line);
+  }
+  const whole = cut(line);
+  if (whole === line) return line;
+  if (whole !== "[redacted]" && parses(whole)) return whole;
+  const forms = (cut.heldValues?.() ?? []).flatMap((value) => [value, encodeURIComponent(value)]);
+  const piece = (text: string) => text.length >= LINE_PIECE_MIN && forms.some((form) => form.includes(text));
+  const pieces = JSON.stringify(mapStrings(cutDeep(record, cut, true), (text) => (piece(text) ? "[redacted]" : text)));
+  if (cut(pieces) === pieces) return pieces;
+  return JSON.stringify(mapStrings(record, () => "[redacted]"));
+}
+
+const parses = (text: string): boolean => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** `value` with each string in it (never a key) put through `text`; every other part as it is. */
+function mapStrings(value: unknown, text: (one: string) => string): unknown {
+  if (typeof value === "string") return text(value);
+  if (Array.isArray(value)) return value.map((one) => mapStrings(one, text));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapStrings(one, text)]));
 }
 
 /** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names

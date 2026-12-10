@@ -72,3 +72,41 @@ test("a line of a rollout piece that is not JSON is cut as a line and keeps its 
   assert.ok(!file.includes(ENCODED));
   assert.equal(JSON.parse(kept[1]).type, "turn_context");
 });
+
+test("a value split across a line's strings is cut too: no piece of it is left, and the line keeps its shape", async (t) => {
+  // Each piece alone is no carried value, and the middle one is neither its head nor its tail: only the line read as one
+  // text finds the value, so the line is cut string by string and each piece of the value with it.
+  const parts = [GRANTED.slice(0, 10), GRANTED.slice(10, 20), GRANTED.slice(20)];
+  const text = lines([
+    { type: "response_item", payload: { type: "function_call", name: "shell", arguments: { parts } } },
+    { type: "turn_context", payload: { model: "gpt-x" } },
+  ]);
+  const [writes] = cutCarriedWrites([[entry(text)]], cutOf());
+  const file = await restored(t, writes);
+  const kept = file.split("\n").filter(Boolean);
+  assert.equal(kept.length, 2);
+  const call = JSON.parse(kept[0]);
+  assert.equal(call.type, "response_item");
+  assert.equal(call.payload.name, "shell", "the record's other strings are as they were");
+  for (const part of parts) assert.ok(!file.includes(part), `no piece of the value is left: ${part}`);
+  assert.equal(cutOf()(kept[0]), kept[0], "read as one text, the line holds no carried value");
+});
+
+test("a value split into pieces too short to name alone is still cut: the line's every string goes, its keys and lines stay", async (t) => {
+  // Three-character pieces are below the piece rule's floor, so only the line read again as one text finds the value:
+  // then every string of the record is put as "[redacted]", and the record keeps its keys and its line.
+  const parts = GRANTED.match(/.{1,3}/g);
+  const text = lines([
+    { type: "response_item", payload: { arguments: { parts } } },
+    { type: "turn_context", payload: { model: "gpt-x" } },
+  ]);
+  const [writes] = cutCarriedWrites([[entry(text)]], cutOf());
+  const file = await restored(t, writes);
+  const kept = file.split("\n").filter(Boolean);
+  assert.equal(kept.length, 2);
+  const record = JSON.parse(kept[0]);
+  assert.deepEqual(Object.keys(record.payload.arguments), ["parts"], "the keys are kept");
+  assert.ok(record.payload.arguments.parts.every((one) => one === "[redacted]"));
+  assert.equal(cutOf()(kept[0]), kept[0], "read as one text, the line holds no carried value");
+  assert.equal(JSON.parse(kept[1]).type, "turn_context", "the next line is untouched");
+});
