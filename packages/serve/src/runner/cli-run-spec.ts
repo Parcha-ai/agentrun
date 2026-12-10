@@ -54,7 +54,7 @@ import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratch
 import { diskRecordings } from "../recordings-disk.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import type { Workspace } from "../workspace/workspace.js";
-import { withoutKindSkill } from "../workspace/kind-skills.js";
+import { BROWSER_SKILL, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -63,7 +63,7 @@ import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
 import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
-import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
+import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
 import { openTierProxies, type TierProxies } from "./adapters/pi.js";
 import type { ModelRoute } from "./model-route.js";
@@ -76,6 +76,7 @@ import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSp
 import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
+import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -559,7 +560,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   for (const redact of [run.redact, cut]) await holdStored(redact, deps.store, deps.sealKey, deps.data);
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
-  const body = (revisionRow.body ?? {}) as RevisionBody;
+  // Its tools are the run's: its definition's and those its start gave it by default (default-tools.ts runTools).
+  const body = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
   // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone
   // (claude-skill-args.ts): a runner apart from its server that can't prove it, and a server that serves others, drop them.
   const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
@@ -718,8 +720,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // stays there. The texts the harness gets are the revision's (a moved project's pinned snapshot's), never the run
   // folder's.
   const skillTexts: Readonly<Record<string, string | Uint8Array>> = agentless ? {} : movedProject
-    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
-    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
+    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
+    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
   const currentSkills = Object.keys(skillTexts);
   // A learning run's seed read as the pi spec reads it (runner/learning-seed.ts): its learned workflows, the ones
   // learned_workflow runs.
@@ -795,7 +797,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const seeded = (served: { readonly section: string | undefined } | undefined) => (start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined);
   const check = movedProject ? undefined : await entry.skillCheck?.();
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
-  const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
+  // The browser's skill is named only where the browser is bound (browserHostTools, below, binds it on the same test).
+  const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
+  const skills = browserListed({ ledger: run.ledger, browserComputer: computer.computer?.kind === "browser" ? computer.computer.browser : undefined }, granted) ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
   const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
   const guidance = effortGuidance(launch.effort);
 
@@ -806,7 +810,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // store's), held by the runner's one redactor and this spec's log cut before anything can echo one. Its model's key goes
   // to the model choice and the adapter's provider (withModelKeys, never enumerable), so a key saved in
   // Settings → Model keys runs the next run with no restart, as one set where AgentRun starts does.
-  const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key): opened at every claim, held by the redactors, read by
   // its model route alone; the CLI's process and its tools never carry it, nor any other model key then.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
@@ -1021,6 +1025,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   let learnedTool: Awaited<ReturnType<typeof learnedWorkflowHostTool>>;
   let webTools: HostTool[] = [];
   let browserTools: HostTool[] = [];
+  /** The browser's prompt text for the session's tool names (browserHostTools `section`): none without the browser. */
+  let browserText: (tools: readonly string[]) => string | undefined = () => undefined;
   let life: ReturnType<typeof hostLifecycle> | undefined;
   // The claim's computers' time booked up to now before the run's end or park is written (compute-cost.ts), so the end's
   // cost holds it: the release that deletes them comes after the end.
@@ -1092,11 +1098,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const liveAt = await claimLiveAt(deps, claim.runId);
       // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
   // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
-  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
+  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
   const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
       gate.askedOn(host);
       webTools = await webHostTools(host, webGranted, ctx);
-      browserTools = await browserHostTools(host, granted, launch.plane, ctx);
+      ({ tools: browserTools, section: browserText } = await browserHostTools(host, granted, launch.plane, ctx));
     }
     if (learns) {
       // A tier the learned workflows name that the host has a model of, routed as pi's are (learnedTierRoutes: the run's
@@ -1130,13 +1136,17 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
    *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read
    *  failed, or the text was purged since). Undefined for a run that does not learn. */
   const given = start && !seedFailed(start) ? servedDigests({ section: seeded(served)?.section, workflows: learnedTool ? workflows : [] }) : undefined;
+  // The web tools and the learned workflow's call nodes run on the claim's keys: their answers pass the runner's one
+  // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
+  const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
+  // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
+  // extension's section, so the system prompt carries it, once.
+  const browserSection = browserText(sessionTools.map((tool) => tool.name));
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
-    // The web tools and the learned workflow's call nodes run on the claim's keys: their answers pass the runner's one
-    // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
-    tools: inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted),
+    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
     // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.

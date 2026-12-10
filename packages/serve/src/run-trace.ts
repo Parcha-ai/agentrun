@@ -3,7 +3,9 @@
 // two served Timeline rows (run-timeline-served.ts, cut by the run's one cut), joined by the call's id, with the charges
 // booked under it; a model request is one answer of pi's as the usage row counts it (timeline answeredRequests), with the
 // tokens, the cost and the times that answer carries; a CLI harness's (Codex's, Claude Agents') is one request its session's
-// model proxy booked, from when it left to when it was booked (bookedRequests). What a record does not keep is said, never
+// model proxy booked, from when it left to when it was booked (bookedRequests). So is each request the host sent beside
+// the harness's own on any harness (a learned workflow's model node, a replay's or an audit shadow's grader): its session's
+// model proxy booked it under its side key's label, as the run's spend. What a record does not keep is said, never
 // made up: a CLI run whose booking keeps no request (a plan's: `model_requests: "not_recorded"`), a workflow's model
 // nodes' requests carry no cost of their own (`"tokens_only"`: the run's cost is its booking's; its decisions' receipts
 // are requests too, each with its own), and a computer's time is its provider's to bill, so no span has it.
@@ -17,6 +19,8 @@ import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { costIsBooked } from "./runner/metrics.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
+import { type LearnedNode, learnedCallEntries } from "./learned-nodes.js";
+import { LEARNED_WORKFLOW_TOOL } from "./learned-workflow.js";
 import type { Store } from "./store/store.js";
 import { answeredRequests, type EntryLike, type TimelineEvent } from "./timeline/index.js";
 
@@ -42,8 +46,13 @@ export type TraceSpan = {
   /** A model request's model, as its answer names it (a decision's, the model its provider answered with, else the
    *  provider); a tool call's tool. */
   name: string;
-  /** The subagent the span ran in, as the Timeline labels it; a workflow decision's node. */
+  /** The subagent the span ran in, as the Timeline labels it; a workflow decision's node. A request the host sent beside
+   *  the harness's own: its learned workflow's model node, where the call's record says which (else `learned_workflow`),
+   *  or what it was for (`grader`: a replay's or an audit shadow's comparison at its end). */
   agent_label: string | null;
+  /** The tier a learned workflow's model node named (`fast`, ...), where the call's record says which node a request was.
+   *  Absent on every other span, and on a node that named none (it ran on the run's own model). */
+  tier?: string;
   started_at: string;
   /** Null while a tool call runs or waits, and for a span whose end the record does not keep (a request with no
    *  duration, a call cut with no result). */
@@ -197,9 +206,11 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
   // A CLI harness's requests, as its session's model proxy booked them: each a span from when it left (its request's
   // record) to when it was booked (its turn's; an older booking kept no time, so its end is not known), with the tokens
   // and the cost booked for it. Its model's own requests alone, as the run's first-request mark counts them: a side call
-  // (a title on the harness's smaller model), a host's request beside the session's, a decision's and a paid tool's
-  // charge are not; one given back or never sent used nothing. One still out has no span until it is booked.
-  const cliRequests = cli ? bookedRequests(entries) : [];
+  // (a title on the harness's smaller model), a decision's and a paid tool's charge are not, and a host's request beside
+  // the session's is a span of its own (below); one given back or never sent used nothing. One still out has no span
+  // until it is booked.
+  const booking = bookedRequests(entries);
+  const cliRequests = cli ? booking.filter((request) => request.host === undefined) : [];
   for (const request of cliRequests) {
     spans.push({
       at: request.at, id: `m:${keyOf(request.conv, `r${request.turn}`)}`, kind: "model", parent_id: null, name: said(request.model), agent_label: null,
@@ -322,12 +333,51 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
       result_size_bytes: status === "waiting" || cutShort || (approval && status === "interrupted") ? null : result?.tool_result_size_bytes ?? null,
     });
   }
+  // The requests the host sent beside the harness's own, on any harness: each one its session's model proxy booked under a
+  // side key of its label (runner.request `host`), as the run's spend. A learned workflow's request (a model node's, an
+  // `llm` call node's) is under the workflow's call it ran in: the one learned_workflow call whose span holds when it
+  // left. It is that call's model node's, with the node's label and tier, where the call's record says which: the call's
+  // requests on its model are as many as its model nodes on that model, and those nodes share one label (a map's items
+  // do). Two nodes of two labels on one model, a node that asked twice, or an `llm` call node beside them leave it the
+  // workflow's, never a guess. Any other request (the grader's) is at the top, by its label.
+  const hostRequests = booking.filter((request) => request.host !== undefined);
+  const learnedNodes = learnedNodesOf(entries);
+  const learnedCalls = spans.filter((span) => span.kind === "tool" && span.tool_use_id !== null && (span.name === LEARNED_WORKFLOW_TOOL || learnedNodes.has(span.tool_use_id)));
+  const callOf = new Map(hostRequests.filter((request) => request.host === LEARNED_WORKFLOW_TOOL).flatMap((request) => {
+    const holding = learnedCalls.filter((span) => span.at <= request.at && (span.ended_at === null || request.at <= Date.parse(span.ended_at)));
+    return holding.length === 1 ? [[request, holding[0]!] as const] : [];
+  }));
+  /** How many of the call's requests were on `model`. */
+  const askedOn = (call: Timed, model: string) => [...callOf].filter(([request, of]) => of === call && request.model === model).length;
+  for (const request of hostRequests) {
+    const parent = callOf.get(request);
+    let label = request.host!;
+    let tier: string | undefined;
+    const on = (parent ? (learnedNodes.get(parent.tool_use_id!) ?? []) : []).filter((node) => node.model === request.model);
+    const labels = new Set(on.map((node) => node.label));
+    if (labels.size === 1 && on.length === askedOn(parent!, request.model)) {
+      label = [...labels][0]!;
+      const tiers = new Set(on.map((node) => node.tier));
+      if (tiers.size === 1) tier = [...tiers][0];
+    }
+    spans.push({
+      at: request.at, id: `m:${keyOf(request.conv, `r${request.turn}`)}`, kind: "model", parent_id: parent?.id ?? null, name: said(request.model), agent_label: said(label),
+      ...(tier === undefined ? {} : { tier: said(tier) }),
+      started_at: iso(request.at)!, ended_at: request.end === undefined ? null : iso(request.end) ?? null, status: request.status,
+      stop_reason: request.status === "failed" ? "error" : request.status === "interrupted" ? "aborted" : null,
+      tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
+      usd: request.cut || request.usd === undefined || request.usd < 0 ? null : noiseOff(request.usd), decision: false,
+      charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
+    });
+  }
+
   // In the order they started; a request before the calls it made at the same instant.
   spans.sort((a, b) => a.at - b.at || (a.kind === b.kind ? 0 : a.kind === "model" ? -1 : 1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const kept = spans.slice(0, TRACE_SPANS_MAX).map(({ at: _at, ...span }) => span);
   // A CLI run whose booking keeps no request (one billed to a plan, whose requests never reach the host, or an older
-  // record) still says so.
-  const recorded = cli ? (cliRequests.length > 0 ? "priced" : "not_recorded") : booked ? "tokens_only" : "priced";
+  // record) still says so. A run its learned workflow served first is one too (its record is the loop's), its requests
+  // the workflow's model nodes', which its booking keeps.
+  const recorded = cli ? (cliRequests.length + hostRequests.length > 0 ? "priced" : "not_recorded") : booked ? "tokens_only" : "priced";
   return { model_requests: recorded, spans: kept, dropped: spans.length - kept.length };
 }
 
@@ -349,22 +399,38 @@ export async function servedRunTrace(deps: ServedTimelineDeps, store: Store, run
   return { run_id: runId, ...traceSpans(rows, entries, { redact: (text) => redacted(text, cut.values), approvals, decisions }) };
 }
 
-type BookedRequest = { conv: number; turn: number; model: string; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
+/** A learned workflow's model nodes (those that name a model) by its call's id, from the record that counts for each call
+ *  (learned-nodes.ts learnedCallEntries). */
+function learnedNodesOf(entries: readonly EntryLike[]): Map<string, LearnedNode[]> {
+  const out = new Map<string, LearnedNode[]>();
+  for (const [call, index] of learnedCallEntries(entries as readonly { kind: string; data?: unknown }[])) {
+    const nodes = obj(entries[index]?.data)?.nodes;
+    out.set(call, (Array.isArray(nodes) ? nodes : []).filter((node): node is LearnedNode => typeof obj(node)?.model === "string" && typeof obj(node)?.label === "string"));
+  }
+  return out;
+}
 
-/** A CLI run's model requests from its booking's records (run-adapters runner.ts: `runner.request` when a request left,
- *  `runner.turn` once it was booked), the session's model's own, booked, in the order they left. Its cost is what the
+type BookedRequest = { conv: number; turn: number; model: string; host?: string; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
+
+/** A run's model requests from its booking's records (run-adapters runner.ts: `runner.request` when a request left,
+ *  `runner.turn` once it was booked), booked, in the order they left: the session's model's own, and each the host sent
+ *  beside them under a side key (`host`, its label: a learned workflow's model node, a grader). Its cost is what the
  *  run was charged for it (`bookedUsd`), else its price; a cut one's is not known (booked at its hold, a bound). */
 function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
-  const sent = new Map<string, { conv: number; turn: number; model: string; at: number }>();
+  const sent = new Map<string, { conv: number; turn: number; model: string; host?: string; at: number }>();
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     const d = obj(entry.data) ?? {};
     const at = typeof d.at === "string" ? Date.parse(d.at) : Number.NaN;
     const turn = count(d.turn);
     if (!Number.isFinite(at) || turn === undefined || typeof d.model !== "string" || d.model.startsWith("decision:")) continue;
-    if (d.paid === true || d.side === true || d.host !== undefined) continue;
+    if (d.paid === true) continue;
+    // A side call of the harness's own (a title on its smaller model) is no request of the run's work; the host's own
+    // (its side key's label) is.
+    const host = typeof d.host === "string" && d.host ? d.host : undefined;
+    if (host === undefined && (d.side === true || d.host !== undefined)) continue;
     const conv = entry.conversationId ?? 0;
-    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, at });
+    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, ...(host === undefined ? {} : { host }), at });
   }
   const booked: BookedRequest[] = [];
   for (const entry of entries) {

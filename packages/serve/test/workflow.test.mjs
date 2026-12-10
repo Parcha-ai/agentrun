@@ -24,7 +24,7 @@ test("a workflow run executes its model node and completes with the workflow's o
   assert.ok(rows.some((r) => r.kind === "tool_use" && r.tool_name === "submit"), "the node's submit call is a row");
   assert.equal(rows.at(-1).kind, "usage");
   const run = (await api("GET", `/runs/${started.run_id}`)).body;
-  assert.deepEqual([run.status, run.kind, run.result, run.review], ["completed", "workflow", { output: { answer: 42 }, final_answer: null }, null], "a run that did not escalate has no review");
+  assert.deepEqual([run.status, run.kind, run.result, run.review], ["completed", "workflow", { output: { answer: 42 }, final_answer: null, artifact: { main: null, embeds: [], problem: null } }, null], "a run that did not escalate has no review");
   const row = storeRun(data, started.run_id);
   assert.deepEqual([row.state, row.kind, row.summary], ["completed", "workflow", "answer"]);
   assert.deepEqual((await api("GET", "/runs?agent=flow")).body.runs.map((r) => [r.kind, r.status]), [["workflow", "completed"]]);

@@ -219,7 +219,7 @@ export type HandedStart = { key: string; admittedAt: number; trigger: RunTrigger
 /** A host's delivery of a message firing the launch hook handed it (Triggers.handedMessage): the firing's key (the
  *  message's id), the trigger's origin, the bound its trigger's messages wait within, and the conversation it is an event
  *  of, all as send and converse would give TriggerDeps.message here. */
-export type HandedMessage = { key: string; from: MessageOrigin; bound: { max: number; reason: string }; conversation?: string };
+export type HandedMessage = { key: string; admittedAt: number; from: MessageOrigin; bound: { max: number; reason: string }; conversation?: string };
 /** The engine's clock and its one timer: Date.now and setTimeout, or a test's. */
 export type TriggerClock = { now(): number; arm(fire: () => void, ms: number): { clear(): void } };
 export type TriggerDeps = {
@@ -1712,14 +1712,15 @@ export class Triggers {
     const conversation = trigger.target.kind === "start_run" && talking ? talkOf(firing.attrs)?.key : undefined;
     const { state } = firing;
     const row = state.kind === "due" && conversation !== undefined ? await this.store.triggers.conversation(triggerId, conversation) : undefined;
+    const admittedAt = this.clock.now();
     const handedTo = state.kind === "awaiting_host_delivery"
-      ? this.clock.now() <= state.startBy ? state.runId : null
+      ? admittedAt <= state.startBy ? state.runId : null
       : state.kind !== "due" ? null : trigger.target.kind === "message_run" ? trigger.target.run_id : row?.opener === null ? row.runId : null;
     const what = `Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}`;
     if (handedTo !== runId) throw notDue("trigger_firing.firing_id", `${what}: a message is delivered for a firing only when the launch hook handed it for run ${runId}, and within ${LAUNCH_HOOK_LATE_START_MS / 60_000} minutes of its host's answer.`);
     let skipped: string | undefined;
     try {
-      skipped = (await deliver({ key, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}) }))?.skipped;
+      skipped = (await deliver({ key, admittedAt, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}) }))?.skipped;
     } catch (error) {
       // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
       if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {

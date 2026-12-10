@@ -121,6 +121,14 @@ export type ExecOptions = {
   readonly env: Readonly<Record<string, string>>;
   /** Bytes for its stdin (default: none, stdin at end of file). */
   readonly stdin?: Uint8Array;
+  /** The stdin holds a secret (a token's header): a Workspace never writes it where another client could read it, and
+   *  refuses the exec (REFUSED) rather than stage it so. Local and computer execs feed stdin through a pipe; an Archil
+   *  exec carries it in its line up to archil-exec.ts INLINE_STDIN_MAX bytes. */
+  readonly secretStdin?: boolean;
+  /** EXPERIMENTAL, an Archil exec alone: more folders of the workspace's disk mounted for this exec, at
+   *  /mnt/archil/<name> (name: lowercase letters, never "work" or "out"; folder: a key from the disk's root), each held
+   *  for the exec as the workspace's own folder is. Any other Workspace refuses an exec that names one. */
+  readonly mounts?: Readonly<Record<string, string>>;
   /** The deadline. At it, the whole process group is killed and `timedOut` is true. */
   readonly timeoutMs: number;
   /** The most bytes kept of stdout, and of stderr, each (default EXEC_OUTPUT_MAX). Past it the rest is read and

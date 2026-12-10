@@ -13,6 +13,7 @@ import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAME
 import { planOf } from "../chatgpt-plan.js";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
+import { ROLLOUT } from "./pane-rollout.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
  *  cuts, for the live ticker alone (live-ticker.ts), which must cut what is not whole text (a value still streaming, whose
@@ -532,6 +533,87 @@ function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown 
   return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapPieces(one, text)]));
 }
 
+/** A pane's mirrored piece of its CLI's session file (pane-rollout.ts ROLLOUT): its text is whole lines of JSONL. */
+const isRollout = (one: unknown): one is { kind: string; data: { text: string } } => {
+  if (one === null || typeof one !== "object" || (one as { kind?: unknown }).kind !== ROLLOUT) return false;
+  return typeof (one as { data?: { text?: unknown } }).data?.text === "string";
+};
+
+/** `value` with each rollout piece's text put through `text` (its data copied); every other part as it is. */
+function mapRollouts(value: unknown, text: (piece: string) => string): unknown {
+  if (isRollout(value)) return { ...value, data: { ...value.data, text: text(value.data.text) } };
+  if (Array.isArray(value)) return value.map((one) => mapRollouts(one, text));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapRollouts(one, text)]));
+}
+
+/** A rollout piece's text cut with `cut` line by line (rolloutLineCut), so every line stays and every JSON line still
+ *  parses: the session file a later claim restores from the journal (pane-loop.ts restoreThreads) is one its CLI can
+ *  resume. Cut whole, a text the carried cut answers as "[redacted]" (a value in a form only its decoding finds, or
+ *  decodings past its read budget) lost its lines and its newline, and the next piece's first line was glued onto it. */
+function rolloutCut(text: string, cut: Redact): string {
+  return text
+    .split("\n")
+    .map((line) => (line ? rolloutLineCut(line, cut) : line))
+    .join("\n");
+}
+
+/** The shortest string of a JSON line rolloutLineCut cuts as a piece of a carried value: one a value was split into
+ *  across a record's strings (`["abcd", "efgh", "ijkl"]`), which no string holds whole. */
+const LINE_PIECE_MIN = 4;
+
+/** One line of a rollout piece cut with `cut`. A line that is not JSON is cut as the line it is. A JSON line is cut as a
+ *  record is (cutDeep: each string, each key and each number, a number by its value too) and read as one text, as the
+ *  piece was: a line neither changes anything in is kept byte for byte. Otherwise its cut record is written, with each
+ *  string still left that is a piece of a carried value (as written or percent-encoded, LINE_PIECE_MIN characters or
+ *  more) cut too, so a value split across a record's strings goes; and that line is read as one text again. Should the
+ *  read still find a carried value, every string of the cut record is put as "[redacted]" (its keys as cutDeep cut them,
+ *  its shape kept), read again, and failing that the line is the JSON string "[redacted]": every line holds none of a
+ *  carried value and still parses. */
+function rolloutLineCut(line: string, cut: Redact): string {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return cut(line);
+  }
+  const deep = cutDeep(record, cut, true);
+  if (JSON.stringify(deep) === JSON.stringify(record) && cut(line) === line) return line;
+  const values = cut.heldValues?.() ?? [];
+  const forms = values.flatMap((value) => [value, encodeURIComponent(value)]);
+  const piece = (text: string) => text.length >= LINE_PIECE_MIN && forms.some((form) => form.includes(text));
+  const pieces = JSON.stringify(mapStrings(deep, (text) => (piece(text) ? "[redacted]" : text)));
+  if (holdsNone(pieces, values)) return pieces;
+  const blank = JSON.stringify(mapStrings(deep, () => "[redacted]"));
+  return holdsNone(blank, values) ? blank : JSON.stringify("[redacted]");
+}
+
+/** Whether `text` holds none of `values` in any form requestCut finds (cutOf: in place, whole, or in its decodings),
+ *  read without a redactor: a text made from a cut is never one the cut is asked for (run-cut-pool.ts cutOffLoop asks
+ *  for the texts of the write alone, the same whatever its redactors answer). With no values known, none is held. */
+function holdsNone(text: string, values: readonly string[]): boolean {
+  if (!values.length) return true;
+  const needles = heldNeedles(values);
+  return cutOf(text, values, valueMatcher(values), binaryMinOf(shortestForm(needles)), READ_BUDGET) === text;
+}
+
+const parses = (text: string): boolean => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** `value` with each string in it (never a key) put through `text`; every other part as it is. */
+function mapStrings(value: unknown, text: (one: string) => string): unknown {
+  if (typeof value === "string") return text(value);
+  if (Array.isArray(value)) return value.map((one) => mapStrings(one, text));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapStrings(one, text)]));
+}
+
 /** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names
  *  too, except that the pieces of each blob in it (a native journal's record over its inline limit, all its pieces in
  *  one commit) are cut as the one record they hold, never piece by piece: their text joined, read as the JSON it is, cut
@@ -541,6 +623,20 @@ function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown 
  *  in the same number of pieces, which no longer join to the name (the read then fails in words that say so) and hold no
  *  carried value. A blob whose pieces are not all in the commit, or whose text is not JSON, is cut piece by piece. */
 export function cutCarriedWrites<T>(given: T, cut: Redact): T {
+  // Each rollout piece is cut line by line (rolloutCut), then left out of the cut below (put as "", which every cut
+  // keeps) and put back in the same order: cut again as one text, it could still be answered whole.
+  const rollouts: string[] = [];
+  const outside = mapRollouts(given, (text) => {
+    rollouts.push(rolloutCut(text, cut));
+    return "";
+  }) as T;
+  if (!rollouts.length) return blobCut(given, cut);
+  let at = 0;
+  return mapRollouts(blobCut(outside, cut), () => rollouts[at++]!) as T;
+}
+
+/** cutCarriedWrites of a commit whose rollout pieces are already cut: its blobs read whole, the rest cut deep. */
+function blobCut<T>(given: T, cut: Redact): T {
   const groups = new Map<string, Map<number, string>>();
   mapPieces(given, (piece) => {
     const layout = `${piece.hash}/${piece.count}`;

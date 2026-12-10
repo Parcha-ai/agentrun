@@ -236,8 +236,8 @@ jobs:
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
           after_pins=" $(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))") "
           # Every package is checked at once, then every package the checks clear but the launcher (`ownVersionPackages`) is uploaded
-          # at once. The next step uploads the launcher once npm serves what it pins, and moves its own tag to it once npm serves it
-          # too; every package published is verified in the step after. npm does not check dependencies at publish, so no other
+          # at once. The next step uploads the launcher under a holding tag (right away when npm accepted every other upload), and
+          # moves its own tag to it once npm serves it and what it pins; every package published is verified in the step after. npm does not check dependencies at publish, so no other
           # package waits for the packages it pins: beta.81 spent 18 of its 20 minutes in those waits, one dependency layer after another.
           # The release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
           # A check that stops (a registry probe that is not an authoritative 404, published bytes that differ, a hosted or dist-tag
@@ -405,14 +405,18 @@ jobs:
       # installable either: beta.151's latest moved at 13:33:12Z, once npm listed every pin, and an install at 13:33:18Z failed with
       # E404 on pi-browser's tarball. And an upload under any tag is installed by its exact version from the moment npm lists it:
       # `npx @parcha/agentrun@0.4.119` failed with ETARGET at 13:31:15Z, the launcher listed under the holding tag before serve was.
-      # So this step uploads the launcher only once npm lists, in both packuments, every release package its install needs (serve,
-      # what serve pins, and so on) and serves each one's tarball, the bytes the release verified (scripts/verify-published.mjs
-      # --pins). It goes up under `release-<run id>`, a tag nobody installs from (never a version or a range, so npm takes it as a
-      # tag), and its own tag (latest, next or superseded, as its check picked) moves to it once npm lists and serves the launcher
-      # too (--pins --self): npm shows a moved tag in about 6 s (scripts/release-tag-move.mjs, beta.136 and beta.137), where
-      # listing the launcher took 2.5 to 4 minutes. A tag moved later carries no README, so npm's page keeps the README of the
-      # last launcher uploaded as latest. Pins npm never serves hold it back, as a refused publish, and it is never uploaded; a
-      # package npm refused above that it does not pin does not. Then it waits until every older release's launcher step has ended
+      # So the launcher goes up under `release-<run id>`, a tag nobody installs from (never a version or a range, so npm takes it as
+      # a tag), and its own tag (latest, next or superseded, as its check picked) moves to it only once npm lists, in both
+      # packuments, the launcher and every release package its install needs (serve, what serve pins, and so on) and serves each
+      # one's tarball, the bytes the release verified (scripts/verify-published.mjs --pins --self): npm shows a moved tag in about
+      # 6 s (scripts/release-tag-move.mjs, beta.136 and beta.137). When npm accepted every upload above, the launcher goes up
+      # at once, beside them, so npm's 1.5 to 4 minutes listing it run inside its 5 to 10 minutes listing serve (beta.498 to
+      # beta.515: serve listed last in every release, the launcher's own listing 1:36 to 5:36 after it). The cost is the window
+      # beta.151 hit: until serve is listed, `npx @parcha/agentrun@<that exact version>` fails with ETARGET; `@parcha/agentrun`
+      # and `@latest` never name it before its tag moves. After a refused upload it still goes up only once npm serves its pins
+      # (--pins), so a pin that never comes leaves no launcher on npm that names it. A tag moved later carries no README, so npm's
+      # page keeps the README of the last launcher uploaded as latest. Pins npm never serves hold its tag back, as a refused
+      # publish; a package npm refused above that it does not pin does not. Then it waits until every older release's launcher step has ended
       # (release-cut.mjs --wait-for-older-launchers): npm lists an upload minutes after accepting it, so only GitHub's steps can say
       # that an older launcher's tag is still to move, and an older launcher's move after this one would move latest back. The
       # holding tag goes once the move is made: nothing installs from it.
@@ -427,12 +431,15 @@ jobs:
           # The wait prints the tag to move: the check's, or superseded in place of latest when a newer release's launcher went out
           # already (a re-run of an older release's publish job, which the wait does not order), then the line saying why, which becomes
           # the launcher's note. Each command that fails stops the move, as a refused publish.
-          # `$2` is the check's action: publish uploads the launcher once its pins are served; move finds it uploaded by an earlier attempt.
+          # `$2` is the check's action: publish uploads the launcher (at once, or after a refused upload once its pins are served); move
+          # finds it uploaded by an earlier attempt.
           launch() {
             local dir=".release/check/$1" out tag spec archive
             spec="$(node -p 'const { name, version } = JSON.parse(require("node:fs").readFileSync(`packages/${process.argv[1]}/package.json`, "utf8")); `${name}@${version}`' "$1")"
             if [ "$2" = publish ]; then
-              node scripts/verify-published.mjs --package "$1" --pins || return
+              if [ -s .release/publish/refused ]; then
+                node scripts/verify-published.mjs --package "$1" --pins || return
+              fi
               archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
               npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$hold" --provenance --registry=https://registry.npmjs.org/ || return
               echo "$1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/uploaded
@@ -766,6 +773,12 @@ jobs:
   # cancel stops. The watch step decides and the next step cancels; release-retry.yml re-runs a cancelled release only
   # when that step ran. In any other state it cancels nothing and keeps reading until its time is up, then says so and
   # exits 0. A pypi job waiting for the approval is not queued. No job waits for this one.
+  # It watches box the same way: a box job no runner picks up (beta.161, and beta.515 for three hours) holds the
+  # box-beta-release group, so every later release's box waits behind it. A box job reads "pending" while an earlier
+  # release's box holds the group, and its created_at and started_at stay where they were, so its time in the queue is the
+  # time this watchdog has seen it "queued", not the API's: a box the group has just let go is not counted as stuck. A cancel
+  # needs pypi and box each finished or stuck, so a cancel for one never stops the other while it runs. The job and step
+  # names stay pypi's: release-retry.yml knows a watchdog's cancel by them.
   pypi-watchdog:
     needs: publish
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
@@ -782,39 +795,48 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke box image image-release chart chart-public
+          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380
         run: |
           start=$(date +%s)
+          box_since=
           while [ $(( $(date +%s) - start )) -lt "$WATCH_SECONDS" ]; do
             jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100") || jobs='{}'
             status=$(jq -r '[.jobs[]? | select(.name == "pypi") | .status][0] // ""' <<<"$jobs") || status=
             queued_for=$(jq -r --arg names "$NPM_JOBS" '($names | split(" ")) as $n | [(.jobs[]? | select(.name == "pypi") | .created_at, .started_at), (.jobs[]? | select(.name | IN($n[])) | .started_at)] | map(select(. != null) | fromdateiso8601) | if length == 0 then "" else now - max | floor end' <<<"$jobs") || queued_for=
+            box=$(jq -r '[.jobs[]? | select(.name == "box") | .status][0] // ""' <<<"$jobs") || box=
+            if [ "$box" = queued ]; then box_since=${box_since:-$(date +%s)}; box_for=$(( $(date +%s) - box_since )); else box_since=; box_for=; fi
             npm=$(jq -r --arg names "$NPM_JOBS" '($names | split(" ")) as $n | [.jobs[]? | select(.name | IN($n[]))] | "\(length == ($n | length) and all(.status == "completed" and .conclusion == "success")) \(map("\(.name)=\(.status)/\(.conclusion // "none")") | join(","))"' <<<"$jobs") || npm='false unreadable'
             npm_done=${npm%% *}
             # A matrix job is listed as "name (its matrix values)". A job not listed yet has not finished.
             others=$(jq -r --arg names "$OTHER_JOBS" '($names | split(" ")) as $n | [.jobs[]?] as $all | def of($w): [$all[] | select(.name == $w or (.name | startswith($w + " (")))]; [$n[] | . as $w | if (of($w) | length) == 0 then "\($w)=not listed" else (of($w)[] | select(.status != "completed") | "\(.name)=\(.status)") end] | "\(length == 0) \(if length == 0 then "all finished" else join(",") end)"' <<<"$jobs") || others='false unreadable'
             others_done=${others%% *}
-            echo "pypi: ${status:-not listed yet}${queued_for:+, queued ${queued_for}s}; npm jobs: ${npm#* }; other jobs: ${others#* }"
-            case "$status" in
-              in_progress|completed) exit 0 ;;
-            esac
-            if [ "$status" = queued ] && [ "${queued_for:-0}" -ge "$QUEUED_LIMIT_SECONDS" ]; then
+            echo "pypi: ${status:-not listed yet}${queued_for:+, queued ${queued_for}s}; box: ${box:-not listed yet}${box_for:+, seen queued ${box_for}s}; npm jobs: ${npm#* }; other jobs: ${others#* }"
+            pypi_stuck=false; box_stuck=false
+            if [ "$status" = queued ] && [ "${queued_for:-0}" -ge "$QUEUED_LIMIT_SECONDS" ]; then pypi_stuck=true; fi
+            if [ "$box" = queued ] && [ "${box_for:-0}" -ge "$QUEUED_LIMIT_SECONDS" ]; then box_stuck=true; fi
+            # A cancel stops whatever still runs, so each watched job must have finished or be stuck; started is not enough.
+            case "$status" in completed) pypi_ok=true ;; *) pypi_ok=$pypi_stuck ;; esac
+            case "$box" in completed) box_ok=true ;; *) box_ok=$box_stuck ;; esac
+            if [ "$pypi_stuck" = false ] && [ "$box_stuck" = false ]; then
+              case "$status/$box" in (in_progress/in_progress|in_progress/completed|completed/in_progress|completed/completed) exit 0 ;; esac
+            else
+              stuck=$( { [ "$pypi_stuck" = false ] || echo pypi; [ "$box_stuck" = false ] || echo box; } | paste -sd ' ' -)
               if [ "$npm_done" = true ]; then
-                if [ "$others_done" = true ]; then
-                  echo "::warning::pypi has been queued for ${queued_for}s, npm has published and every other job has finished; cancelling the run, which stops pypi alone, so release-retry re-runs it"
+                if [ "$others_done" = true ] && [ "$pypi_ok" = true ] && [ "$box_ok" = true ]; then
+                  echo "::warning::$stuck has been queued for 15 minutes or more, npm has published and every other job has finished; cancelling the run, which stops $stuck alone, so release-retry re-runs it"
                   echo cancel=true >> "$GITHUB_OUTPUT"; exit 0
                 fi
-                echo "pypi has been queued for 15 minutes, but other jobs have not finished (${others#* }); no cancel: GitHub cancels the whole run, not one job"
+                echo "$stuck has been queued for 15 minutes, but other jobs have not finished (${others#* }; pypi: ${status:-not listed}; box: ${box:-not listed}); no cancel: GitHub cancels the whole run, not one job"
               else
-                echo "pypi has been queued for 15 minutes, but not every npm job has completed with success; no cancel while npm may publish"
+                echo "$stuck has been queued for 15 minutes, but not every npm job has completed with success; no cancel while npm may publish"
               fi
             fi
             sleep "$POLL_SECONDS"
           done
-          echo "::notice::pypi-watchdog cancelled nothing: pypi did not start while it watched, or a cancel would have stopped more than pypi (last status: ${status:-not listed}; npm jobs: ${npm#* }; other jobs: ${others#* })"
+          echo "::notice::pypi-watchdog cancelled nothing: pypi and box did not both start while it watched, or a cancel would have stopped more than the stuck one (last status: pypi ${status:-not listed}, box ${box:-not listed}; npm jobs: ${npm#* }; other jobs: ${others#* })"
       - name: Cancel the run, pypi alone left in it
         if: steps.watch.outputs.cancel == 'true'
         env:

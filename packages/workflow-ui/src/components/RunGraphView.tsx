@@ -61,10 +61,10 @@ export function RunGraphView({ data, actions = {}, readFile, initial = null, las
   const [now, setNow] = useState(() => Date.now());
   const readAt = useMemo(() => Date.now(), [data]);
   useEffect(() => {
-    if (final || data.run.paused) return;
+    if (final) return;
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [final, data.run.paused]);
+  }, [final]);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <Totals data={data} readAt={readAt} now={now} actions={actions} stale={!final && !!lastRead && now - lastRead > 5000 ? Math.max(1000, now - lastRead) : 0} />

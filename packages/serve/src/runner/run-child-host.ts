@@ -41,6 +41,7 @@ import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
+import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
@@ -114,6 +115,7 @@ import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { runnerAdmit } from "../fetch-budget.js";
+import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, Store } from "../store/store.js";
@@ -1781,10 +1783,15 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
   const paid = handed.paid as PaidBooking;
   const pause = typeof handed.pause === "function" ? (handed.pause as (refusal: Refusal) => Promise<void>) : undefined;
   let judges = false;
-  void Promise.resolve()
+  // Asked once: `judges` reads it as it settles, and `judged` hands it on, so what waits for the cap (the owed time an
+  // earlier claim of the run held: compute-cost.ts bookOwed) waits for this spec rather than for none.
+  const judged = Promise.resolve()
     .then(() => (handed.judged as () => Promise<void>)())
-    .then(() => (judges = true), () => undefined);
-  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges };
+    .then(() => {
+      judges = true;
+    });
+  judged.catch(() => undefined);
+  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges, judged: () => judged };
 }
 
 /** The claim's computers' ledgers for computerForClaim: the runner's own (`own`, runner-ledger.ts), which judges at once
@@ -2050,8 +2057,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const launch = read && launchOnItsDisk(read);
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
         await storedHeld;
-        const revisionRow = await revisionRead;
-        if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
+        const stored = await revisionRead;
+        if (!stored) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
+        // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
+        // plane browser all read them.
+        const revisionRow = runRevision(stored, launch);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.
@@ -2282,6 +2292,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void noteHold(args[0]);
               case "fetchBudget":
                 return (await admitFetch(args[0])) ?? null;
+              case "browserSendDay": {
+                // A browser send's day count (browser-sends.ts): under the run's account and its launch's day limit, as
+                // this runner reads them, never as the process names them. The moment the process weighed it at is taken
+                // only within a minute of this runner's clock (a give-back lands on the day it was counted on); any other
+                // is now.
+                const perDay = read?.browserSends?.per_day;
+                const now = Date.now();
+                const at = typeof args[0] === "number" && Math.abs(args[0] - now) <= 60_000 ? args[0] : now;
+                return perDay === undefined ? "skipped" : runnerSendDay(deps.store, claim.runId, perDay, log, { at, back: args[1] === true });
+              }
               case "keyHeard": {
                 // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
                 // the claim's own run, a known key's and in those fields alone (heardOf), never a row the process names.

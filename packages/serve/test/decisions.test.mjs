@@ -141,7 +141,7 @@ test("capabilities lists the decision providers: jev available where its key is 
   process.env.PARALLEL_API_KEY = PARALLEL_CANARY;
   const parallel = (await (await serve(t)).api("GET", "/capabilities")).body.workflows;
   assert.deepEqual(parallel.decisions.providers.map((p) => [p.id, p.available]), [["jev", false], ["parallel", true], ["openrouter", false]]);
-  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS });
+  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS, closed: true });
   assert.ok(parallel.adapters.includes("runJudge"), "Parallel's key alone runs typed questions");
 });
 
@@ -155,6 +155,13 @@ test("capabilities lists the models a decision node may name: parallel's modes o
   // On the OpenRouter key: jev is ~typesafe/... there, so its TypeSafe names would be refused; parallel's modes are mapped
   // to OpenRouter's own; openrouter's models are the catalog's, which this sync read never asks (see the next tests).
   assert.deepEqual(modelsOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: PARALLEL_MODELS, openrouter: undefined });
+});
+
+test("a provider whose models are the only ones it takes says so (closed): parallel's on either route; jev's and openrouter's are suggestions and say nothing", () => {
+  const closedOf = (env) => Object.fromEntries(decisionsOf(env).map((offer) => [offer.id, offer.closed]));
+  assert.deepEqual(closedOf({}), { jev: undefined, parallel: undefined, openrouter: undefined });
+  assert.deepEqual(closedOf({ TYPESAFE_API_KEY: "t".repeat(20), PARALLEL_API_KEY: "p".repeat(20) }), { jev: undefined, parallel: true, openrouter: undefined });
+  assert.deepEqual(closedOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: true, openrouter: undefined }, "parallel's modes on OpenRouter's route are still the only ones");
 });
 
 test("capabilities lists openrouter's models as OpenRouter's catalog does, read once for the server, and every offer still meets the contract", async (t) => {
@@ -177,6 +184,7 @@ test("capabilities lists openrouter's models as OpenRouter's catalog does, read 
   const openrouter = caps.workflows.decisions.providers[2];
   assert.deepEqual(openrouter.models, FAUX_CATALOG_IDS, JSON.stringify(openrouter));
   assert.deepEqual([openrouter.id, openrouter.available], ["openrouter", true]);
+  assert.equal(openrouter.closed, undefined, "the catalog's models are suggestions: a node may name another");
   assert.equal(await reads(), 1, "one read for the server");
   await api("GET", "/capabilities");
   assert.equal(await reads(), 1, "a later answer reads it again never");

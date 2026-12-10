@@ -55,7 +55,7 @@ const gates = {
 };
 
 const offPilot = {
-  source: new Set(["url-password"]),
+  source: new Set(),
   archive: new Set(["url-password"]),
   console: new Set(["slack-app-token"]),
 };
@@ -66,9 +66,34 @@ for (const [gate, rejects] of Object.entries(gates)) {
   });
 }
 
+test("the source gate rejects URL passwords beyond HTTP", () => {
+  for (const [scheme, password] of [
+    ["postgresql", word(16)],
+    ["redis", word(16)],
+    ["ssh", word(16)],
+    ["mongodb+srv", word(16)],
+    ["postgresql", ["pa", "$", "$", "word"].join("")],
+  ]) {
+    const fixture = [scheme, "://fixture:", password, "@db.example.invalid/example"].join("");
+    assert.equal(gates.source(fixture), true, `${scheme} URL password`);
+  }
+});
+
+test("the source gate rejects a password-only Redis URL", () => {
+  const fixture = ["redis", "://:", word(16), "@cache.example.invalid/0"].join("");
+  assert.equal(gates.source(fixture), true);
+});
+
+test("the source URL gate leaves templates and bracketed hosts", () => {
+  for (const fixture of [
+    ["postgresql", "://${user}:${password}@${host}/example"].join(""),
+    ["wss", "://[::1]:8443;x@host"].join(""),
+  ]) assert.equal(gates.source(fixture), false, fixture);
+});
+
 const pairs = (rows) => Object.fromEntries(rows);
 const mainPatterns = {
-  source: pairs([["aws-access-key", "8e05eed96711085aed2ec343d90f38baf1a65036f639a57c171c3843d947d627"], ["private-key-block", "4419c51291898dbed19dd2199d8f9534676426e86d85fd1ea816d5d6489dde32"], ["github-token", "1346727e53f5a261df702df1f78b1cdb04a2b696e6728919276712696cf981eb"], ["sk-key", "797fb01be4350d88a0192d78294708508a290d7790513daf6ddc04e3ca259548"], ["url-password", "d2f9e298ec7427e80c41f2256f50e69c5d6e6223a1b9b405d56f799e2951e1f7"], ["bearer-token", "a457d4c610b177eede51dec8566b078c5aa359cba822b52ef8ab0ea4ea29e3a9"], ["quoted-credential-assignment", "9591d6c379c6b152ab26a0594abf1cdd2030a56b8fd21308194e0ca5aab8e2d6"]]),
+  source: pairs([["aws-access-key", "8e05eed96711085aed2ec343d90f38baf1a65036f639a57c171c3843d947d627"], ["private-key-block", "4419c51291898dbed19dd2199d8f9534676426e86d85fd1ea816d5d6489dde32"], ["github-token", "1346727e53f5a261df702df1f78b1cdb04a2b696e6728919276712696cf981eb"], ["sk-key", "797fb01be4350d88a0192d78294708508a290d7790513daf6ddc04e3ca259548"], ["url-password", "525c03888351b613ec68f91002482f4331ff93bbdab8591d4b270c5d4e53ffac"], ["bearer-token", "a457d4c610b177eede51dec8566b078c5aa359cba822b52ef8ab0ea4ea29e3a9"], ["quoted-credential-assignment", "9591d6c379c6b152ab26a0594abf1cdd2030a56b8fd21308194e0ca5aab8e2d6"]]),
   archive: pairs([["private-key-block", "4419c51291898dbed19dd2199d8f9534676426e86d85fd1ea816d5d6489dde32"], ["github-token", "1346727e53f5a261df702df1f78b1cdb04a2b696e6728919276712696cf981eb"], ["sk-key", "797fb01be4350d88a0192d78294708508a290d7790513daf6ddc04e3ca259548"], ["url-password", "d2f9e298ec7427e80c41f2256f50e69c5d6e6223a1b9b405d56f799e2951e1f7"], ["quoted-credential-assignment", "f2c9b260e01bf0e4e5941949955a5ce0adee25c126e163f9fe02322c130b6a58"]]),
   console: pairs([["private-key-block", "af745cd37ffe22948259043c8072d4e1a9e81eb7d02290eb35ad5231a3144e87"], ["github-token", "2c8556fa4d64749834c935c1a760789d7472ecf0b39df84f0ec518dc2860392c"], ["sk-key", "61c8da356a99b4418e9015d6c2a9298c2d63c1cb9c693e99b191c314144acb9d"], ["slack-token", "4f5a8ca92d1f1ed9f402e537744132f717cb3708514593edf95553ac6a1b928c"], ["aws-access-key", "8e05eed96711085aed2ec343d90f38baf1a65036f639a57c171c3843d947d627"], ["jwt", "1931d70b520a768652edea45a20a02141e4a653284b16cc1caafd41818d48d9d"], ["url-password", "a7cba644a8078530e5a0127cd451b7398c0f6bb745b431d9cbe5e917f0b4e831"]]),
 };

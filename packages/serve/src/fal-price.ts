@@ -288,6 +288,64 @@ const NANO_BANANA_2: Tiers = {
 const KLING_PRO = kling(0.14, { off: 0.112, on: 0.168, voice: 0.196 }, 0.14);
 const KLING_STANDARD = kling(0.14, { off: 0.084, on: 0.126, voice: 0.154 }, 0.14);
 const FABRIC = byOne("seconds", "resolution", 0.08, new Map([["480p", 0.08], ["720p", 0.15]]));
+/** The unit fal's get_pricing states a token-billed model in: "units" at $1 each, a dollar of the token usage fal bills
+ *  the job, known only after it runs (TOKEN_BILLED). */
+const TOKEN_UNIT = "units";
+/** A model fal bills by its token usage (TOKEN_BILLED): `rates`, fal's USD per token for input (text and images), for
+ *  output text and thinking, and for output images; `imageTokens`, the output tokens of one image at each resolution;
+ *  `thinkingTokens`, the thinking held for one image at each thinking level (null: its default); `inputTokens`, the
+ *  input held for one image beyond its prompt, whose own tokens are held at one per 2 characters. */
+type TokenBilled = {
+  rates: { input: number; output: number; image: number };
+  imageTokens: Readonly<Record<string, number>>;
+  thinkingTokens: Readonly<Record<string, number>>;
+  defaults: { resolution: string; thinking: string };
+  inputTokens: number;
+};
+const perMillion = (usd: number): number => usd / 1e6;
+/** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
+ *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
+ *  Google's rate × 1.1765). An image's output tokens are Google's (its Gemini API pricing page, read 2026-12-09): 1,120
+ *  at 1K, 1,680 at 2K, 3,780 at 4K, 11,340 at 8K. Thinking is not stated per image anywhere, so it is held at a cap per
+ *  level: 2,000 tokens at minimal, 8,000 at medium (the default), 24,000 at high. The input beyond the prompt (its
+ *  instructions and fal's own framing) is held at 4,000 tokens. The quote is the job's hold and its charge: fal states no
+ *  usage per request, so a job is never booked below its quote. */
+const NANO_BANANA_3: TokenBilled = {
+  rates: { input: perMillion(1.764), output: perMillion(8.823), image: perMillion(35.294) },
+  imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340 },
+  thinkingTokens: { minimal: 2000, medium: 8000, high: 24000 },
+  defaults: { resolution: "1K", thinking: "medium" },
+  inputTokens: 4000,
+};
+/** The models fal bills by token usage, each with how one image of it is quoted (tokenQuote). Only the model itself:
+ *  its edit, layer, segment and upsample endpoints bill input images and cutouts that no input counts, and stay refused
+ *  as its family's (TIERED_FAMILIES). */
+const TOKEN_BILLED: ReadonlyMap<string, TokenBilled> = new Map([["google/nano-banana-3", NANO_BANANA_3]]);
+
+/** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, its thinking
+ *  level's cap and its input, each at fal's rate; or why it can't be quoted. A web or image search is billed per search,
+ *  and the searches a job makes can't be counted before it runs; limit_generations false lets its prompt ask for more
+ *  images than num_images, each one billed. */
+function tokenQuote(table: TokenBilled, input: Record<string, unknown>): { usd: number; words: string } | { why: string } {
+  for (const search of ["enable_web_search", "enable_image_search"]) {
+    if (input[search] !== undefined && input[search] !== false) return { why: `its ${search} ${JSON.stringify(input[search])} bills each search it makes, and how many it makes can't be known before it runs: it is priced only with ${search} false or left out` };
+  }
+  if (input.limit_generations !== undefined && input.limit_generations !== true) return { why: `its limit_generations ${JSON.stringify(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
+  const resolution = settingOf(input, "resolution", Object.keys(table.imageTokens), table.defaults.resolution);
+  if ("why" in resolution) return resolution;
+  const level = input.thinking_level === null ? undefined : input.thinking_level;
+  const thinking = settingOf({ thinking_level: level }, "thinking_level", Object.keys(table.thinkingTokens), table.defaults.thinking);
+  if ("why" in thinking) return thinking;
+  const said = [input.prompt, input.system_prompt].filter((text): text is string => typeof text === "string");
+  const characters = said.reduce((sum, text) => sum + text.length, 0);
+  const inputTokens = table.inputTokens + Math.ceil(characters / 2);
+  const imageTokens = table.imageTokens[resolution.value as string]!;
+  const thinkingTokens = table.thinkingTokens[thinking.value as string]!;
+  // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
+  const usd = Math.ceil(Math.round((imageTokens * table.rates.image + thinkingTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
+  return { usd, words: `$${usd} an image: ${imageTokens} image tokens for ${resolution.words}, up to ${thinkingTokens} thinking tokens for ${thinking.words}, and up to ${inputTokens} input tokens` };
+}
+
 const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ...["", "/edit", "/remix", "/reframe", "/replace-background", "/generate-transparent"].map((variant) => [`fal-ai/ideogram/v3${variant}`, IDEOGRAM_V3] as const),
   ...["", "/edit", "/remix"].map((variant) => [`fal-ai/ideogram/character${variant}`, byOne("images", "rendering_speed", 0.05, new Map([["TURBO", 0.1], ["BALANCED", 0.15], ["QUALITY", 0.2]]), "BALANCED")] as const),
@@ -319,7 +377,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  is decided here, so each of its endpoints is refused under a cap. Ideogram v4.5 and v4.6 (billed by quality, and
  *  v4.6 by size) and Nano Banana 2.1 (by resolution), with their edits, likewise: get_pricing states them in "units"
  *  (13:20:43Z), and as families they stay refused whatever unit it states, never held at one flat rate. */
-const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0"];
+const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
  *  4k text-to-video ($0.42 with audio on or off), turbo pro ($0.14) and turbo standard ($0.112), motion-control pro
  *  ($0.168) and standard ($0.126); Ideogram v3 layerize-text ($0.09 an image, the rate get_pricing states too, read
@@ -336,9 +394,10 @@ const ONE_RATE: ReadonlySet<string> = new Set([
   "fal-ai/sync-lipsync/v2/pro",
 ]);
 /** What is decided here, for the test that pins it against fal's catalog: the families billed by their settings, the
- *  endpoints priced by their settings (RATE_TIERS), and those with one rate (ONE_RATE). */
-export function decidedRates(): { families: string[]; tiered: string[]; oneRate: string[] } {
-  return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE] };
+ *  endpoints priced by their settings (RATE_TIERS), those with one rate (ONE_RATE), and those quoted by their token
+ *  usage (TOKEN_BILLED). */
+export function decidedRates(): { families: string[]; tiered: string[]; oneRate: string[]; tokenBilled: string[] } {
+  return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE], tokenBilled: [...TOKEN_BILLED.keys()] };
 }
 
 /** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for an endpoint in a family fal bills
@@ -346,7 +405,7 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
  *  whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
-  if (RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint)) return true;
+  if (RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
 
@@ -375,13 +434,14 @@ export function derivesLength(endpoint: string, unit: string): boolean {
 
 /** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
  *  pricing API: `units`, the get_pricing units it is priced in here (undefined where it is named only to take one rate,
- *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), and `named`, the tables that name it. */
-export type FalTableEntry = { endpoint: string; units?: readonly string[]; base?: number; named: readonly string[] };
+ *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), `named`, the tables that name it, and
+ *  `tokenRates`, a token-billed model's rates in USD per million tokens (TOKEN_BILLED), which fal states on its model page. */
+export type FalTableEntry = { endpoint: string; units?: readonly string[]; base?: number; named: readonly string[]; tokenRates?: { input: number; output: number; image: number } };
 /** Every endpoint this file names, with the units it prices each in; `families`, those billed by their settings
  *  (TIERED_FAMILIES); `countedBefore`, the units any other endpoint is priced in from its input alone (unitsBefore).
  *  Read only: nothing here moves a price or a unit. */
 export function falTable(): { endpoints: FalTableEntry[]; families: string[]; countedBefore: string[] } {
-  const entries = new Map<string, { units?: string[]; base?: number; named: string[] }>();
+  const entries = new Map<string, { units?: string[]; base?: number; named: string[]; tokenRates?: FalTableEntry["tokenRates"] }>();
   const add = (endpoint: string, table: string, units?: readonly string[], base?: number) => {
     const entry = entries.get(endpoint) ?? { named: [] };
     if (units) entry.units = entry.units ? entry.units.filter((unit) => units.includes(unit)) : [...units];
@@ -397,6 +457,11 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   add(COMPOSE, "COMPOSE", length);
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
+  for (const [endpoint, table] of TOKEN_BILLED) {
+    add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
+    const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
+    entries.get(endpoint)!.tokenRates = { input: million(table.rates.input), output: million(table.rates.output), image: million(table.rates.image) };
+  }
   return {
     endpoints: [...entries].map(([endpoint, entry]) => ({ endpoint, ...entry })),
     families: [...TIERED_FAMILIES],
@@ -409,6 +474,9 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
+  if (TOKEN_BILLED.has(endpoint)) {
+    return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
+  }
   const tiers = RATE_TIERS.get(endpoint);
   if (!tiers) {
     const family = TIERED_FAMILIES.find((id) => endpoint === id || endpoint.startsWith(`${id}/`));
@@ -505,6 +573,14 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   const bills = `fal bills ${endpoint} per ${oneOf(unit)}`;
   if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs` };
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
+  const tokens = TOKEN_BILLED.get(endpoint);
+  if (tokens && unit === TOKEN_UNIT) {
+    const count = countOf(input, "images");
+    if (!count) return { unknown: `${bills}, and this job's input does not say how many images as a whole number above 0` };
+    const quote = tokenQuote(tokens, input);
+    if ("why" in quote) return { unknown: `fal bills ${endpoint} by its token usage, and this job ${quote.why}` };
+    return { units: micro(quote.usd * count.n), from: `${plural(count.n, "image")} at ${quote.words}` };
+  }
   // limit_generations holds a job to num_images, and is true by default in each fal OpenAPI read with it (Nano Banana
   // Pro, 2, 2.1 and lite, the Gemini image previews, Ideogram v3 layerize-text, their edits; 2026-11-23 13:13Z); false
   // lets its prompt ask for more, and fal bills each image made, so no count can be read. Only true or none is priced.

@@ -1,5 +1,5 @@
-import { pendingDeliveryFor, startable } from "./trigger-firing-state.js";
-import type { Firing, NewFiring } from "./store.js";
+import { pendingDeliveryFor, startable, undelivered } from "./trigger-firing-state.js";
+import { type Firing, FiringMoved, type MessageFiring, type NewFiring } from "./store.js";
 import type { Tx } from "./sqlite/connection.js";
 
 export const RUN_DELETED = "its run was deleted";
@@ -64,4 +64,22 @@ export async function linkConversation(tx: Tx, triggerId: string, key: string, a
      WHERE trigger_conversations.opener IS NULL OR trigger_conversations.opener = ?`,
     conversation, at, at, triggerId, runId, key,
   );
+}
+
+/** A due event, or a host delivery for the same recipient within its admitted window. */
+export const deliverable = `${undelivered} AND (status = 'due' OR retry_at >= ?)`;
+const DELIVERY_CLEARED = "retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0";
+
+/** A queue-bound delivery skips under the trigger lock, before any command is written. */
+export function skipDelivery(tx: Tx, { triggerId, key }: MessageFiring, reason: string): Promise<void> {
+  return tx.run(`UPDATE trigger_firings SET status = 'skipped', reason = ?, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND key = ?`, reason, triggerId, key);
+}
+
+/** The command and receipt share a transaction. A moved receipt rolls back the command and any reopen. */
+export async function writeDelivery(tx: Tx, { triggerId, key }: MessageFiring, runId: string, admittedAt: number): Promise<void> {
+  const sent = await tx.runCounted(
+    `UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, ${DELIVERY_CLEARED} WHERE trigger_id = ? AND key = ? AND ${deliverable}`,
+    runId, triggerId, key, runId, admittedAt,
+  );
+  if (sent === 0) throw new FiringMoved(triggerId, key);
 }

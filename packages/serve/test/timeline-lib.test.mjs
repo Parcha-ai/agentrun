@@ -549,7 +549,7 @@ test("cost: a paid tool's charge is summed with the requests and shown on a line
   assert.deepEqual(rows.map((r) => [r.kind, r.summary, r.tool_name, r.tool_use_id]), [
     ["final_answer", "a", null, null],
     ["phase", "Tool cost: monid charged $0.0030 for monid:faux/person/enrich", "monid:faux/person/enrich", "c1"],
-    ["usage", "Cost so far: $0.0130 over 1 model request and 1 paid tool call", null, null],
+    ["usage", "Cost so far: $0.0130 over 1 model request and 1 metered tool call", null, null],
   ]);
   assert.deepEqual(rows.at(-1).usage, { usd: 0.013, requests: 1 });
   assert.deepEqual(rows[1].usage, { usd: 0.003, requests: 0 }, "its line carries the charge alone, no request");
@@ -566,7 +566,7 @@ test("cost: a paid tool call marked before it is sent is in flight while the run
   const charged = (usd, call = "c1") => custom(TOOL_COST, { tool: "monid:faux/person/enrich", charged_by: "monid", call, usd });
   assert.deepEqual(timelineOf([a, marked(0.05)]).at(-1).usage, { usd: 0.01, requests: 1 }, "in flight: the sum so far");
   const cut = timelineOf([a, marked(1)], { settled: true }).at(-1);
-  assert.deepEqual([cut.usage, cut.summary], [{ usd: null, requests: 1, so_far_usd: 0.01, unpriced: 1 }, "Cost so far: $0.0100 known, 1 not priced, over 1 model request and 1 paid tool call"], "never 1.01: the hold is no charge; the cut call is a charge with no price");
+  assert.deepEqual([cut.usage, cut.summary], [{ usd: null, requests: 1, so_far_usd: 0.01, unpriced: 1 }, "Cost so far: $0.0100 known, 1 not priced, over 1 model request and 1 metered tool call"], "never 1.01: the hold is no charge; the cut call is a charge with no price");
   assert.deepEqual(timelineOf([a, marked(1), charged(0.003)], { settled: true }).at(-1).usage, { usd: 0.013, requests: 1 }, "settled by its charge");
   assert.deepEqual(timelineOf([marked(0.05)], { settled: true }).at(-1).usage, { usd: null, requests: 0, so_far_usd: 0, unpriced: 1 });
 });

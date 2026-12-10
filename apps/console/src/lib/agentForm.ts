@@ -138,17 +138,18 @@ export function capOf(text: string | undefined): { ok: true; value: number | und
 
 /** One tool the server offers (`GET /v2/capabilities` `tools`): whether it can run here, what it lacks, what it does
  *  (`summary`), and, when the server says, which harnesses run it. */
-export type ToolOffer = { name: string; available: boolean; summary?: string; /** One line for people, served beside the model-facing `summary`; an MCP server's tool has none. */ blurb?: string; missing?: string[]; reason?: string; /** The harnesses that run it here (served on every tool). */ harnesses: string[]; call_only?: true; sandbox_only?: true; nodes?: boolean };
+export type ToolOffer = { name: string; available: boolean; summary?: string; /** One line for people, served beside the model-facing `summary`; an MCP server's tool has none. */ blurb?: string; missing?: string[]; reason?: string; /** The harnesses that run it here (served on every tool). */ harnesses: string[]; call_only?: true; sandbox_only?: true; /** Only an agent whose place is the runner (on the server) names it (capabilities' `runner_only`; no tool today). */ runner_only?: true; /** Every agentic run gets it at its start, named or not, unless its agent denies it (capabilities'
+ *  `by_default`: the browser). */ by_default?: true; nodes?: boolean };
 
 export function toolOffers(raw: unknown): ToolOffer[] {
   return (Array.isArray(raw) ? raw : []).flatMap((t): ToolOffer[] => {
     if (!t || typeof t !== "object" || typeof (t as { name?: unknown }).name !== "string") return [];
     // A host tool over the run's own tools (capabilities' `meta`: tools_search, tools_call, codemode) is no grant: Settings → Tools sets it.
     if ((t as { meta?: unknown }).meta === true) return [];
-    const { name, available, summary, blurb, missing, reason, harnesses, call_only, sandbox_only, nodes } = t as { name: string; available?: boolean; summary?: unknown; blurb?: unknown; missing?: string[]; reason?: unknown; harnesses?: string[]; call_only?: unknown; sandbox_only?: unknown; nodes?: unknown };
+    const { name, available, summary, blurb, missing, reason, harnesses, call_only, sandbox_only, runner_only, by_default, nodes } = t as { name: string; available?: boolean; summary?: unknown; blurb?: unknown; missing?: string[]; reason?: unknown; harnesses?: string[]; call_only?: unknown; sandbox_only?: unknown; runner_only?: unknown; by_default?: unknown; nodes?: unknown };
     return [{
       name, available: available !== false, ...(typeof summary === "string" && summary ? { summary } : {}), ...(typeof blurb === "string" && blurb.trim() ? { blurb: blurb.trim() } : {}), ...(missing?.length ? { missing } : {}), ...(typeof reason === "string" && reason ? { reason } : {}), harnesses: Array.isArray(harnesses) ? harnesses : [],
-      ...(call_only === true ? { call_only: true as const } : {}), ...(sandbox_only === true ? { sandbox_only: true as const } : {}), ...(typeof nodes === "boolean" ? { nodes } : {}),
+      ...(call_only === true ? { call_only: true as const } : {}), ...(sandbox_only === true ? { sandbox_only: true as const } : {}), ...(runner_only === true ? { runner_only: true as const } : {}), ...(by_default === true ? { by_default: true as const } : {}), ...(typeof nodes === "boolean" ? { nodes } : {}),
     }];
   });
 }
@@ -229,12 +230,33 @@ export function runsWhere(agent: Pick<Agent, "kind" | "definition">, places: Pla
   return { place: defaultPlaceOf(workflow, tools, places), byDefault: true };
 }
 
-/** A new agent's tools: on by default, every tool its harness runs here that the server can run now. In a sandbox `place`
- *  (the server's default for a new agent, where it has a box) a sandbox-only one (bash) too, the browser beside it; on the
- *  runner, a sandbox-only one only where the agent's run shell runs it there (`runnerShell`:
- *  computers.ts runnerShellOf, bash on Archil's exec in Mode 2), since in Mode 1 the runner has no shell. */
+/** A new agent's tools: on by default, every tool its harness runs here that the server can run now, the browser among
+ *  them (capabilities' `by_default`: every agentic run gets it where it can, named or not). In a sandbox `place` (the
+ *  server's default for a new agent, where it has a box) a sandbox-only one (bash) too, and never one the server marks
+ *  runner-only (capabilities' `runner_only`, the server's own rule; none today, the browser runs beside a box); on the
+ *  runner, a sandbox-only one only where the agent's run shell runs it there (`runnerShell`: computers.ts runnerShellOf,
+ *  bash on Archil's exec in Mode 2), since in Mode 1 the runner has no shell. */
 export const defaultTools = (harness: string, offers: ToolOffer[], place: Place | undefined, runnerShell: ReadonlySet<string>) =>
-  toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" || !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
+  toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" ? !t.runner_only : !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
+
+/** An agent's tool settings after a tick in its tool list moved from `before` to `after`. A tool on by default (`by_default`:
+ *  the browser) comes back at every run unless the agent denies it, so taking one away is a deny
+ *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny; the tool's other settings stay. `settings`
+ *  itself when nothing of a default tool moved. */
+export function defaultOptOut(before: readonly string[], after: readonly string[], settings: ToolSettings, offers: readonly ToolOffer[]): ToolSettings {
+  let next = settings;
+  for (const { name } of offers.filter((offer) => offer.by_default)) {
+    const was = before.includes(name);
+    const now = after.includes(name);
+    if (was && !now) next = { ...next, [name]: { ...next[name], permission: "deny" } };
+    else if (!was && now && next[name]?.permission === "deny") {
+      const { permission: _deny, ...rest } = next[name]!;
+      const { [name]: _gone, ...others } = next;
+      next = Object.keys(rest).length ? { ...others, [name]: rest } : others;
+    }
+  }
+  return next;
+}
 
 /** The tools that reach the web: a page read (web_fetch) or a search (web_search). The server's capabilities
  *  mark no tool as one, so they are named here. */
