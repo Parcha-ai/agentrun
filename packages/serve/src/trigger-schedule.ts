@@ -12,6 +12,31 @@ type Schedule = { kind: "schedule"; cron: string; timezone: string } | { kind: "
 const DATE_TIME = { type: "string", format: "date-time" };
 const cronOf = (source: { cron: string; timezone: string }) => new Cron(source.cron, { timezone: source.timezone, mode: "5-part" });
 
+/** A cron line's five fields, in order: each one's name and what it takes beside a list, a range or a step. */
+const CRON_FIELDS = [
+  ["minute", "0 to 59"],
+  ["hour", "0 to 23"],
+  ["day-of-month", "1 to 31"],
+  ["month", "1 to 12 or JAN to DEC"],
+  ["day-of-week", "0 to 7 (0 and 7 are Sunday) or SUN to SAT"],
+] as const;
+
+/** Why `line`, a cron line croner refuses, does not read, in this server's words: the first field croner refuses with
+ *  every other field `*`, as the line gave it, and what that field takes. croner stays the judge of what reads; its own
+ *  message names its class and counts some fields from 0, so it is never shown. */
+function cronRefused(line: string, timezone: string): string {
+  const fields = line.trim().split(/\s+/);
+  for (const [i, [name, range]] of CRON_FIELDS.entries()) {
+    const alone = CRON_FIELDS.map((_, j) => (j === i ? fields[i] : "*")).join(" ");
+    try {
+      cronOf({ cron: alone, timezone });
+    } catch {
+      return `${name} field, ${JSON.stringify(fields[i])}, does not read: it takes ${range}, a list (1,15), a range (1-5) or a step (*/15)`;
+    }
+  }
+  return "fields do not read together: minute hour day-of-month month day-of-week";
+}
+
 /** `cron`: the source's Cron, made once by a caller that asks for many times. */
 function nextOf(source: Schedule, after: number, cron?: Cron): number | null {
   if ("cron" in source) return (cron ?? cronOf(source)).nextRun(new Date(after))?.getTime() ?? null;
@@ -63,8 +88,8 @@ export const schedule: TriggerAdapter = {
       try {
         const next = nextOf(source, now);
         if (next === null || !Number.isFinite(next) || Math.abs(next) > 8.64e15) return bad("cron", "invalid", "cron never fires"), undefined;
-      } catch (error) {
-        return bad("cron", "invalid", `cron does not read: ${(error as Error).message}`), undefined;
+      } catch {
+        return bad("cron", "invalid", `cron's ${cronRefused(source.cron, timezone)}`), undefined;
       }
       return source;
     }
@@ -102,8 +127,8 @@ export const schedule: TriggerAdapter = {
     try {
       cronOf({ cron: source.cron, timezone: source.timezone }).nextRun(new Date(0));
       return undefined;
-    } catch (error) {
-      return `the cron line does not read: ${(error as Error).message}`;
+    } catch {
+      return `the cron line's ${cronRefused(source.cron, source.timezone)}`;
     }
   },
 };
