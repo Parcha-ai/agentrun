@@ -248,3 +248,18 @@ test("20,000 visibility-hidden elements of different names closed oldest first a
   assert.ok(seen, "the page's shown text stays");
   assert.ok(ms < 1_000, `dropped in ${Math.round(ms)} ms`);
 });
+
+test("a class hidden at the top level that a rule inside an at-rule may show is in doubt, so its text is kept; one no at-rule names stays left out", async () => {
+  const text = await textOf(page(`
+    <section class="desk-view">Seen media.</section>
+    <section class="deep-view">Seen nested.</section>
+    <section class="gone-view">Gone plain.</section>`, `
+    <style>
+      .desk-view, .deep-view, .gone-view { display: none }
+      @media (min-width: 768px) { .desk-view { display: block } }
+      @supports (display: grid) { @media screen { .deep-view { display: grid } } }
+      @font-face { font-family: x; src: url(x.woff2) }
+    </style>`));
+  for (const seen of ["Seen media.", "Seen nested."]) assert.ok(text.includes(seen), `${seen} in: ${text}`);
+  assert.ok(!text.includes("Gone plain."), text);
+});

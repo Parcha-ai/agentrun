@@ -170,6 +170,24 @@ export function registerStoreConformance(name: string, create: () => RecoverySto
     await journal.close();
   });
 
+  // `retract` is optional: a store without it leaves every effect not completed unknown, and this case holds trivially.
+  it("retract takes back an effect not completed, with its note, in one commit; a completed effect is refused", async (store) => {
+    const first = await store.open(BOUND);
+    if (typeof first.retract !== "function") { await first.close(); return; }
+    await first.admit("e1", "lookup", "args-1", {});
+    await first.admit("e2", "pages", "args-2", {});
+    await first.complete("e1", { value: 1 }, {});
+    await first.retract("e2", { id: "e2", why: "abandoned" });
+    await assert.rejects(first.retract("e1", { id: "e1" }), refused());
+    await assert.rejects(first.retract("e3", { id: "e3" }), refused());
+    assert.equal(first.revision, 4);
+    await first.close();
+    const second = await store.open(BOUND);
+    assert.deepEqual(second.effects().map((effect) => [effect.id, effect.status]), [["e1", "completed"]]);
+    assert.deepEqual(second.notes().map((note) => [note.revision, note.kind, note.detail]), [[4, "effect_retracted", { id: "e2", why: "abandoned" }]]);
+    await second.close();
+  });
+
   it("a journal has one owner: a second open of a live journal is refused, and closing lets the next one in", async (store) => {
     const owner = await store.open(BOUND);
     await owner.save({ by: "owner" });
@@ -246,6 +264,22 @@ export function registerStoreConformance(name: string, create: () => RecoverySto
     assert.deepEqual(await second.items!([ITEM, "/root/steps/0/items/1"]), [{ effects: [], revision: 2 }, undefined]);
     assert.deepEqual([await second.stateOf!("sha-a"), await second.stateOf!("sha-b")], [{ a: 1 }, { b: 2 }]);
     assert.deepEqual(second.state, { n: 2 });
+    await second.close();
+  });
+
+  it("retract with replacement parts that still list the effect leaves no item record listing it", async (store) => {
+    const first = await store.open(BOUND);
+    if (!keeps(first) || typeof first.retract !== "function") { await first.close(); return; }
+    const owned = (ids: string[]) => () => ({ items: { [ITEM]: { effects: ids } } });
+    await first.admit("e1", "lookup", "args-1", { n: 1 }, "run-1", undefined, undefined, owned(["e1"]), ITEM);
+    await first.admit("e2", "pages", "args-2", { n: 2 }, "run-1", undefined, undefined, owned(["e1", "e2"]), ITEM);
+    // The parts a driver computes while e2 is still admitted list it: the retraction must not put it back.
+    await first.retract("e2", { id: "e2", why: "abandoned" }, { n: 3 }, owned(["e1", "e2"]));
+    assert.deepEqual(await first.items!([ITEM]), [{ effects: ["e1"] }]);
+    await first.close();
+    const second = await store.open(BOUND);
+    assert.deepEqual(await second.items!([ITEM]), [{ effects: ["e1"] }]);
+    assert.deepEqual(second.effects().map((effect) => effect.id), ["e1"]);
     await second.close();
   });
 
