@@ -936,15 +936,18 @@ test("the Docker janitor cleans up legacy orphans after their deadline and clock
   const withinSkew = "computer-0000000000d2";
   const foreign = "computer-0000000000d3";
   const malformed = "computer-0000000000d4";
+  const withoutStart = "computer-0000000000d5";
   const fake = fakeDocker(partsOfAll(
     leftoverOf(expired, legacy, oldDeadline),
     leftoverOf(withinSkew, legacy, recentDeadline),
     leftoverOf(foreign, labels("run-mine", 1, ANOTHER_SERVER), oldDeadline),
     leftoverOf(malformed, legacy, "unreadable"),
+    leftoverOf(withoutStart, { ...legacy, "agentrun.run.server": SERVER }, oldDeadline),
   ));
   const result = await sweepServerComputers({ store: store(), computers: computers([{ made: fake.provider }], { DOCKER_KEY: "k" }), now: () => NOW });
   assert.equal(result[0]?.swept.ok, true);
   assert.ok(goneFrom(fake, expired));
+  assert.ok(goneFrom(fake, withoutStart));
   const remaining = [withinSkew, foreign, malformed].map((name) => `${name}-egress`);
   assert.deepEqual(fake.names().sort(), remaining);
   assert.deepEqual(fake.volumeNames().sort(), remaining);

@@ -27,8 +27,8 @@
 // took (a server that stopped partway through a teardown) is the provider's sweepLeftovers', asked for this server's
 // alone (leftoverMine): one whose agentrun.run.server label is this server's and whose agentrun.run label (or its hash) names
 // a run in this store, or whose owner names this server, by the same labels the computers go by. Docker also checks
-// orphaned run parts with no server label or this server's label after their deadline and clock allowance. A part
-// explicitly scoped to another server stays with that server.
+// legacy run parts after their deadline and clock allowance. A part with a server label must name this server and
+// lack a run-start label. Docker still checks that the computer is gone.
 //
 // A desktop or a phone kept at a run's park (computer-kept.ts) goes by its own row, on any provider: each sweep ends one
 // past its time or whose run ended, with the mount credential of a run folder it held on Archil, and the janitor wakes
@@ -289,16 +289,16 @@ type LeftoverContext = Parameters<NonNullable<ComputerProvider["sweepLeftovers"]
  *  this part belongs to: create makes the proxy before the computer. The provider reads the computer after this answer
  *  (Docker's sweepLeftovers), and that read is final: a computer is made only under a held claim, its name is its
  *  claim's (its request, computer-for-claim.ts claimRequestId), so once none holds the run, no create at that claim is
- *  left, and a later claim's computer has another name. For Docker, a part without a matching run can be checked
- *  after its deadline and clock allowance if its server label is absent or names this server. */
+ *  left, and a later claim's computer has another name. Docker can check a legacy part after its deadline and clock
+ *  allowance if it has no server label, or names this server but has no run-start label. */
 async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, ours: Ours, serverId: string | undefined, dockerAt?: number): Promise<boolean> {
   const label = ownerOf(labels);
   if (!label.ok || label.value !== undefined) return label.ok && serverId !== undefined && label.value?.server === serverId;
   const run = await runOf(store, labels, ours);
   if (run !== undefined) return (await store.runs.heldAt(run.id)) === undefined;
   const server = labels[RUN_SERVER_LABEL];
-  return dockerAt !== undefined && (server === undefined || server === serverId) &&
-    pastRunDeadline(labels, Date.parse(labels[DEADLINE_LABEL] ?? ""), dockerAt);
+  if (dockerAt === undefined || (server !== undefined && (labels[RUN_START_LABEL] !== undefined || server !== (await ours())?.serverId))) return false;
+  return pastRunDeadline(labels, Date.parse(labels[DEADLINE_LABEL] ?? ""), dockerAt);
 }
 
 /** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (and any run's computer
