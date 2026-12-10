@@ -219,6 +219,21 @@ test("a Nano Banana 3 job is booked at the usage.cost fal reports, under its hol
   assert.equal(quote.chargeOf(nb3Done({ input_tokens: 20, output_text_tokens: 300, output_image_tokens: 1120, cost: 0.042317 })), 0.042317);
 });
 
+test("a usage.cost is booked in USD as fal reports it, not times get_pricing's unit price", async () => {
+  const { falMeter } = await load();
+  const quote = await falMeter().quote("run_model", nb3, pricing(2, "units"), signal);
+  assert.equal(quote.chargeOf(nb3Done({ cost: 0.042317 })), 0.042317);
+});
+
+test("a bounded job billed per second is booked at its hold, not its output's length at get_pricing's one rate", async () => {
+  const { falMeter } = await load();
+  const job = { endpoint_id: "alibaba/happy-wan/us/prime/reference-to-video", input: { prompt: "a fox", duration: 5 } };
+  const quote = await falMeter().quote("run_model", job, pricing(0.05, "seconds"), signal);
+  assert.equal(quote.holdUsd, 1.4);
+  const done = text({ request_id: "00000000-0000-4000-8000-0000000000b4", status: "completed", result: { video: { url: "https://v3.fal.media/files/v.mp4", duration: 5 } } });
+  assert.equal(quote.chargeOf(done), 1.4, "5 s at 1080p, not 5 s at $0.05");
+});
+
 test("a Nano Banana 3 job whose output reports no cost, or a cost over its hold, is booked at its hold", async () => {
   const { falMeter } = await load();
   const quote = await falMeter().quote("run_model", nb3, pricing(1, "units"), signal);

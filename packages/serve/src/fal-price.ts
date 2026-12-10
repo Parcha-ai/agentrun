@@ -1121,7 +1121,9 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS]
  *  `units`: the units it was priced at (in whole steps for one billed so).
  *  `step`: billed by a length rounded up to that many seconds (BILLING_STEP), its stated length rounded up too. */
 /** `copies`: each input media URL of the job copied to fal's storage, by the URL the job gave, to the copy's (falMeter). */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string> };
+/** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
+ *  its hold. */
+type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true };
 type Unpriced = { job: FalJob; why: string };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
@@ -1169,9 +1171,12 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (!("holdUsd" in quote)) return null;
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   if (after === undefined) return quote.holdUsd;
-  const stated = micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
-  // A cost fal reports is booked as it is, up to the hold: a job is never booked over the maximum it was held at.
-  return quote.unit === TOKEN_UNIT ? Math.min(stated, quote.holdUsd) : stated;
+  // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
+  if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
+  // A bounded job's hold is priced at its settings' own rates, which get_pricing's one rate is not: an output's length
+  // or count at that rate would book it under its price, so it is booked at its hold.
+  if (quote.bounded) return quote.holdUsd;
+  return micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
 }
 
 /** `units` of `unit` (seconds or minutes) rounded up to a whole `step` of seconds, in `unit`. Rounded to the
@@ -1388,7 +1393,7 @@ function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPr
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
   const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
-  return { job, holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6, unitPrice, units: held.units, unit: price.unit, at: price.at, words };
+  return { job, holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6, unitPrice, units: held.units, unit: price.unit, at: price.at, words, bounded: true };
 }
 
 /** One fal job's price (falQuote): `usd` what it is held and charged at, `units` of fal's `unit` it is priced at, and
