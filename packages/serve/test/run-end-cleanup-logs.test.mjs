@@ -72,7 +72,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   const computerIntervals = { ended: async (provider, id) => void intervalsEnded.push([provider, id]) };
   const cleanupStore = { runs, agents, settings, computerLedger, sealedKeys, computerIntervals };
   const end = runEndComputers({ store: cleanupStore, computers: optionsFor(computer), env: {}, sealKey, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch }, planeVendor, log: (line) => logs.push(line), retryMs: 0 });
-  await end({ runId: RUN, epoch });
+  await end({ runId: RUN, epoch, startedAt });
   assert.deepEqual(deletes, ["kept", "old", "old"], "retry by code despite the messages");
   assert.deepEqual(browserDeletes, ["browser"]);
   assert.deepEqual(intervalsEnded, [["e2b", "kept"]]);
@@ -99,7 +99,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
       throw new Error(`Computer factory refused for ${KEY}.`);
     };
     const said = [];
-    await runEndComputers({ store: cleanupStore, computers, log: (line) => said.push(line), timeoutMs })({ runId: RUN, epoch });
+    await runEndComputers({ store: cleanupStore, computers, log: (line) => said.push(line), timeoutMs })({ runId: RUN, epoch, startedAt });
     assert.deepEqual(said, [`run ${RUN} is over, but its computers could not be let go: Computer factory refused for [redacted]. (asked until its bound)`]);
   });
 });

@@ -60,7 +60,7 @@ import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_
 import { providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
+import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
 import { serverIdOf } from "./agent-computer.js";
 import type { ComputerDeps } from "./computer-deps.js";
@@ -180,7 +180,7 @@ export interface RunEndComputersDeps {
 /** The run's end for its computers (RunEndComputersDeps): given the claim that ended the run, every computer of the run
  *  at or below its epoch deleted, a provider that did not answer asked again until the bound. Never throws: a failure
  *  is said in the log. */
-export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly runId: string; readonly epoch: number }) => Promise<void> {
+export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, "runId" | "epoch" | "startedAt">) => Promise<void> {
   const { store, computers, log } = deps;
   /** Each computer let go here ends its interval (computer-intervals.ts), on its provider's ok alone. */
   const writes = intervalWrites(store, log);
@@ -214,13 +214,17 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
    *  (that end moved the run's epoch once past the claim's, run-patch.ts, and only a claim or its release moves it
    *  again), or the run can't be read to tell (the read failed, or found no run). A machine a later claim took back keeps
    *  its maker's label, at or below `epoch`, so only this read keeps the deletes off it. Said once in the log when so. */
-  const endingRunOf = async (runId: string, epoch: number): Promise<EndingRun | undefined> => {
+  const endingRunOf = async (runId: string, epoch: number, startedAt: number): Promise<EndingRun | undefined> => {
     const read = await store.runs.get(runId).then(
       (run) => (run ? { run } : { why: "no such run" }),
       (error: unknown) => ({ why: error instanceof Error ? error.message : String(error) }),
     );
     if ("why" in read) {
       log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or a janitor sweep that can verify they are eligible for recovery`);
+      return undefined;
+    }
+    if (read.run.startedAt !== startedAt) {
+      log(`run ${runId}'s end at claim ${epoch} leaves computers in place because the store now has a different run with that id`);
       return undefined;
     }
     if (read.run.epoch <= epoch + 1) return read.run;
@@ -286,14 +290,17 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       log(`run ${runId} is over, but its browser sessions could not be read: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
     }
   };
-  return async ({ runId, epoch }) => {
-    // The run as this end last read it, where no later claim had taken it: its plane browser sessions go once the
-    // computers' end is done.
-    let read = await endingRunOf(runId, epoch);
+  return async ({ runId, epoch, startedAt }) => {
+    if (startedAt === undefined) {
+      log(`run ${runId}'s end at claim ${epoch} leaves computers for the janitor because the claim has no run start`);
+      return;
+    }
+    // Use the start recorded at the claim. The run may have been replaced while this callback waited.
+    let read = await endingRunOf(runId, epoch, startedAt);
     if (!read) return;
     const seen = (run: EndingRun) => void (read = run);
     try {
-      await endComputers(runId, epoch, read.startedAt, () => (read = undefined), seen);
+      await endComputers(runId, epoch, startedAt, () => (read = undefined), seen);
     } finally {
       if (read) await endPlaneBrowsers(runId, epoch, read);
     }
@@ -319,8 +326,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       log(`run ${runId} is over, but its kept computer's row could not be marked ending (${marked.why}): ${marked.id === undefined ? "no computer of the run is let go here, and the computer janitor's next sweep ends them" : `${marked.id} is left for its row's time, which ends it`}`);
       if (marked.id === undefined) return;
     }
-    const run = await endingRunOf(runId, epoch);
-    if (run?.startedAt !== startedAt) return movedOnNow();
+    const run = await endingRunOf(runId, epoch, startedAt);
+    if (!run) return movedOnNow();
     readRun(run);
     /** The kept machine this end leaves: a later claim's, or one whose row no try marked. */
     const spared = marked.kind === "marked" ? undefined : marked.id;
@@ -388,6 +395,6 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       signal.removeEventListener("abort", stop);
     }
     // Its row, where it reads ended now (this end finished it, or it was ended before): the run's no more.
-    await forgetEnded(store.settings, runId, epoch);
+    await forgetEnded(store.settings, runId, epoch, startedAt);
   }
 }

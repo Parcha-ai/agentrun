@@ -666,7 +666,7 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       await startLines.get(claim.runId);
       const run = await store.runs.get(claim.runId);
-      if (!run || !isFinalRunState(run.state)) return;
+      if (!run || !isFinalRunState(run.state) || (claim.startedAt !== undefined && run.startedAt !== claim.startedAt)) return;
       await runEnded?.(claim).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "run end", message: message(error) }));
       // A failed run's class, as its loop or this runner knew it (internal when neither did, or one a run's process told
       // that is no class).

@@ -311,6 +311,22 @@ test("Mode 2, a resume of a run whose desktop an earlier claim's deny turned off
   assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets nothing more go");
 });
 
+test("a later run leaves the prior run's kept computer available for its own cleanup", async () => {
+  const one = await server({ mode: 2 });
+  assert.equal(await (await one.claim(3)).park(), true);
+  const kept = await readKept(one.store.settings, "run-1");
+  const scope = { startedAt: STARTED + 1 };
+  const off = await one.claim(5, { turnedOff: "desktop" }, scope);
+  assert.equal(off.off, true);
+  assert.deepEqual(deletes(one.account), []);
+  assert.deepEqual(one.mounts.steps, []);
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), kept);
+  const fresh = await one.claim(6, {}, scope);
+  assert.equal(await fresh.park(), false);
+  assert.deepEqual(deletes(one.account), ["c2"]);
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), kept);
+});
+
 test("a claim of a run whose desktop is off, with nothing kept: none is made, nothing deleted or revoked", async () => {
   const one = await server({ mode: 2 });
   const resumed = await one.claim(5, { turnedOff: "desktop", hadComputer: async () => true });
@@ -1779,7 +1795,7 @@ test("a kept Docker sandbox whose runner is gone and whose take-back its provide
   one.store.runs.set("run-1", "completed");
   one.store.runs.end("run-1");
   const runs = { ...one.store.runs, launch: async () => ({ body: null }) };
-  await runEndComputers({ store: { ...one.store, runs }, computers: { kinds: KINDS, providers: {} }, log: () => {}, retryMs: 50 })({ runId: "run-1", epoch: 5 });
+  await runEndComputers({ store: { ...one.store, runs }, computers: { kinds: KINDS, providers: {} }, log: () => {}, retryMs: 50 })({ runId: "run-1", epoch: 5, startedAt: STARTED });
   assert.equal(await one.store.settings.get(key), undefined, "the run's end removed its row");
 });
 
@@ -2350,7 +2366,7 @@ test("a follow-up whose take-back a stopped run's end beat (the end marked the k
     },
   };
   const logged = [];
-  await runEndComputers({ store: { ...one.store, runs }, computers: { kinds: KINDS, providers: {} }, log: (line) => void logged.push(line), retryMs: 50 })({ runId: "run-1", epoch: 4 });
+  await runEndComputers({ store: { ...one.store, runs }, computers: { kinds: KINDS, providers: {} }, log: (line) => void logged.push(line), retryMs: 50 })({ runId: "run-1", epoch: 4, startedAt: STARTED });
   assert.deepEqual(logged, ["run run-1's end at claim 4 lets no computer go: a later claim took the run again and may hold one of them, so they are that claim's to let go"], "the end's second read saw the follow-up's claim");
   assert.deepEqual(await readKept(one.store.settings, "run-1"), { ...atPark, ending: true }, "the end marked the row ending before it");
   reaching.held.release();

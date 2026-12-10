@@ -108,7 +108,7 @@ async function server(t, clock, vendor, computer = { kind: "sandbox", provider: 
     },
     computer: (claim) => claimComputer({ runId: RUN, epoch: claim.epoch, computer }, store, deps),
     end: (claim) => store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: clock.now }),
-    runEnd: (epoch) => runEndComputers({ store, computers, log: (line) => void said.push(line), retryMs: 20, timeoutMs: 2_000 })({ runId: RUN, epoch }),
+    runEnd: runEndComputers({ store, computers, log: (line) => void said.push(line), retryMs: 20, timeoutMs: 2_000 }),
     sweep: () => sweepServerComputers({ store, computers, now: () => clock.now, log: (line) => void said.push(line) }),
   };
 }
@@ -143,7 +143,7 @@ test("two servers' runs of one id on one vendor account, started at the same sto
 
   // A's run ends at that claim: its run's end lets go of A's computers, never B's.
   await a.end(second);
-  await a.runEnd(2);
+  await a.runEnd(second);
   assert.deepEqual(vendor.live(), [madeB.id], `A's run's end let go of A's computers alone: ${JSON.stringify(a.said)}`);
 
   // A's janitor: A's run is over, and B's computer of that run id is B's to end until its deadline.
@@ -252,7 +252,10 @@ test("a run made again under a freed id: the old run's computer left at a later 
   clock.now += 2_000;
   const third = await a.claim();
   await a.end(third);
-  await a.runEnd(third.epoch);
+  assert.equal(third.startedAt, clock.now - 4_000, "the claim carries the run's start from the store");
+  await a.runEnd({ ...third, startedAt: T0 });
+  assert.deepEqual(vendor.live(), [madeOld.id, madeTwo.id].sort(), "the callback for the earlier run leaves the new run's computer");
+  await a.runEnd(third);
   assert.deepEqual(vendor.live(), [madeOld.id], `the run's end let go of its own computers alone: ${JSON.stringify(a.said)}`);
   assert.deepEqual(a.said.filter((line) => /could not be let go/.test(line)), [], "and said no failure");
   for (const answer of [one, two]) await answer.release().catch(() => {});
@@ -287,7 +290,7 @@ test("a run made again under a freed id: the old run's computer left at the new 
   clock.now += 2_000;
   const third = await a.claim();
   await a.end(third);
-  await a.runEnd(third.epoch);
+  await a.runEnd(third);
   assert.deepEqual(vendor.live(), [madeOld.id], `the run's end let go of its own computers alone: ${JSON.stringify(a.said)}`);
   for (const answer of [one, two]) await answer.release().catch(() => {});
 });
@@ -305,7 +308,7 @@ test("a replacement run's takeover leaves the earlier run's higher-epoch compute
   const leaked = vendor.made.at(-1);
   vendor.failing.releases = true;
   await a.end(claim);
-  await a.runEnd(3).catch(() => {});
+  await a.runEnd(claim).catch(() => {});
   vendor.failing.releases = false;
   await a.store.runs.remove(RUN);
   assert.ok(vendor.live().includes(leaked.id), "the old run's epoch-3 computer runs on");
@@ -327,7 +330,7 @@ test("a replacement run's takeover leaves the earlier run's higher-epoch compute
   assert.equal(direct.ok, true, `the claim's releaseOlder at epoch 2, by run, server and start: ${direct.ok ? "" : direct.error.message}`);
   // The new run ends at epoch 2 (releaseOlder at 3): the deleted run's epoch-3 computer is never taken as this run's own.
   await a.end(second);
-  await a.runEnd(2);
+  await a.runEnd(second);
   assert.equal(fenced, undefined, `the new run's takeover is refused by the deleted run's computer: ${fenced?.message}`);
   assert.deepEqual(vendor.live(), [leaked.id], `the new run's end let go of its own alone, and left the leaked one: ${JSON.stringify(a.said)}`);
 });
@@ -426,7 +429,7 @@ test("two servers' runs of one id whose agent's computer is a browser: each sess
 
   // B's run ends at that claim: its end lets go of B's sessions alone.
   await b.end(second);
-  await b.runEnd(2);
+  await b.runEnd(second);
   assert.deepEqual(vendor.live(), [sessionA, "bs-earlier"].sort(), `B's run's end let go of B's own sessions alone: ${JSON.stringify(b.said)}`);
   assert.deepEqual(b.said.filter((line) => /could not be let go/.test(line)), [], "and said no failure");
   for (const answer of [a1, b1, b2]) await answer.release().catch(() => {});

@@ -282,6 +282,8 @@ export async function keepKept(settings: Pick<KeptSettings, "get" | "putIfAbsent
       continue;
     }
     const other = keptOf(was);
+    // An earlier run's live row still owns its cleanup. Leave it for its keeper or the janitor.
+    if (other && !other.ended && other.started !== kept.started) return undefined;
     if (other && !other.ended && (other.ending === true || other.taking !== undefined || (await elsewhere(other)))) {
       if (!other.ending) await settings.replaceIf(key, was, rowOf(other, "ending"), claim);
       return undefined;
@@ -467,11 +469,11 @@ export async function finishedKept(settings: Pick<KeptSettings, "replaceIf">, ru
  *  resume of this run is left to read it and say why its computer is new; removed, a follow-up that queues the run again
  *  reads no keep and never says that lapse. A row that reads ending (a delete not done or not proven), none, and a later
  *  claim's keep are left. True when removed; false when left, or when the read or the remove failed. Never throws. */
-export async function forgetEnded(settings: Pick<KeptSettings, "get" | "removeIf">, runId: string, epoch: number): Promise<boolean> {
+export async function forgetEnded(settings: Pick<KeptSettings, "get" | "removeIf">, runId: string, epoch: number, startedAt: number): Promise<boolean> {
   try {
     const was = await settings.get(keptKeyOf(runId));
     const kept = keptOf(was);
-    if (kept?.ended !== true || kept.epoch > epoch) return false;
+    if (kept?.ended !== true || kept.epoch > epoch || kept.started !== startedAt) return false;
     return await settings.removeIf(keptKeyOf(runId), was);
   } catch {
     return false;

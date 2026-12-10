@@ -151,7 +151,7 @@ test("server-scoped run end leaves the other store's live computer on a shared a
   const { account, configured, run, here, there } = sharedAccount("daytona", 1, { lifetime: "vendor" });
   assert.equal((await there.runs.get(run)).state, "running");
   const log = [];
-  await runEndComputers({ store: here, computers: configured, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5 })({ runId: run, epoch: 1 });
+  await runEndComputers({ store: here, computers: configured, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5 })({ runId: run, epoch: 1, startedAt: START });
   assert.deepEqual(account.released, [["local", "delete"]], log.join("\n"));
   assert.deepEqual(account.computers.map((one) => one.name), ["foreign", "legacy"]);
 });
@@ -648,7 +648,7 @@ for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep reco
     store: { ...deps.store, runs: { ...deps.store.runs, launch: async () => ({ body: {} }) }, agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "daytona" } } }) } },
     computers: { ...deps.computers, launch() {}, launches: () => false },
     log: (line) => log.push(line), retryMs: 1,
-  })({ runId: "run-mine", epoch: 1 });
+  })({ runId: "run-mine", epoch: 1, startedAt: START });
   assert.equal(attempts, 3, "the claim release and both run-end attempts failed");
   assert.match(log.join("\n"), /its computers could not be let go/);
   assert.deepEqual(daytona.released, []);

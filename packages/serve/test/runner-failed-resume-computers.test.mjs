@@ -294,7 +294,7 @@ test("a stopped run's end on another runner deletes a dial machine kept by a liv
   const logged = [];
   const computers = { kinds: KINDS, providers: { docker: () => run.docker.provider() } };
   // Another runner's claim (epoch 3) ended the run (a person's stop, so the run is final): its end lets go of both.
-  await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: 3 });
+  await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
   assert.deepEqual(run.docker.left(), [], "the stopped run's machine kept by runner-a is deleted with the earlier claim's");
   assert.deepEqual(logged, [`run ${RUN} is over: let go of the computers an earlier claim left on docker, c1, c2`]);
   assert.equal(await readKept(run.server.settings, RUN), undefined, "the run's end marked the row ended once its delete took the machine, and then removed it: the run is over");
@@ -321,7 +321,7 @@ test("a stopped run's end marks its kept row ending before it deletes the machin
       const provider = listed(...args);
       return { ...provider, release: async (...rest) => ((atDelete ??= await readKept(run.server.settings, RUN)), provider.release(...rest)) };
     };
-    await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3 });
+    await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
     run.docker.provider = listed;
     assert.deepEqual(atDelete, { ...kept, ending: true }, `the run is final: ${JSON.stringify(row)} reads ending before the delete, so no claim takes its machine back`);
     assert.equal(await readKept(run.server.settings, RUN), undefined, "and ended once the delete took it, then removed with the run's end");
@@ -336,7 +336,7 @@ test("a stopped run that a follow-up queues again within the keep's time keeps t
   run.docker.held.set("c2", { ref: { id: "c2", name: "c2" }, labels: run.labelsOf(2) });
   await run.server.settings.put(keptKeyOf(RUN), kept);
   // A person's stop: the claim at epoch 3 ends the run, and its end deletes the kept machine.
-  await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3 });
+  await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
   assert.deepEqual(run.docker.left(), [], "the stop's end deleted the kept machine");
   const afterStop = await readKept(run.server.settings, RUN);
   // The follow-up's claim (epoch 4) made c3 and parks it within the old keep's time: the park's write.
@@ -349,7 +349,7 @@ test("a stopped run that a follow-up queues again within the keep's time keeps t
   // ending for runner-a's end at its time, which deletes it.
   const pinned = { ...kept, id: "c8", name: "c8", runner: "runner-a", incarnation: "inc-a" };
   await run.server.settings.put(keptKeyOf(RUN), pinned);
-  await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 5 });
+  await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 5, startedAt: run.startedAt });
   assert.deepEqual(await readKept(run.server.settings, RUN), { ...pinned, ending: true }, "a machine this end did not delete keeps its row ending");
 });
 
@@ -373,7 +373,7 @@ test("a stopped run's end writes its kept row ending, then ended once the delete
     get: (target, name) => (name === "replaceIf" || name === "removeIf" ? watched(name) : typeof target[name] === "function" ? target[name].bind(target) : target[name]),
   });
   const store = new Proxy(run.server, { get: (target, name) => (name === "settings" ? settings : typeof target[name] === "function" ? target[name].bind(target) : target[name]) });
-  await runEndComputers({ store, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3 });
+  await runEndComputers({ store, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
   assert.deepEqual(rows, [
     { row: { ...kept, ending: true }, machine: true },
     { row: { ...kept, ended: true }, machine: false },
@@ -423,7 +423,7 @@ test("a run's end whose delete takes the kept machine but not another marks the 
     await run.server.settings.put(keptKeyOf(RUN), kept);
     const logged = [];
     // A person's stop: the claim at epoch 3 ends the run; a delete that keeps failing is asked again until the bound.
-    await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50, timeoutMs: 600 })({ runId: RUN, epoch: 3 });
+    await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50, timeoutMs: 600 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
     assert.deepEqual(run.docker.left(), left, `${words}: the machines left`);
     assert.equal(logged.some((line) => line.includes("could not be let go")), failed, `${words}: a delete that never went through is said: ${JSON.stringify(logged)}`);
     assert.equal(await readKept(run.server.settings, RUN), undefined, `${words}: the kept row ended once its own machine was gone, whatever came of the other delete, and the run's end removed it`);
@@ -444,7 +444,7 @@ test("a run's end whose mark comes late leaves a later claim's keep as that clai
     run.docker.held.clear();
     run.docker.held.set(row.id, { ref: { id: row.id, name: row.id }, labels: run.labelsOf(row.epoch) });
     await run.server.settings.put(keptKeyOf(RUN), row);
-    await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3 });
+    await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
     assert.deepEqual(await readKept(run.server.settings, RUN), row, `the later claim's keep reads as it wrote it: ${JSON.stringify(row)}`);
     assert.deepEqual(run.docker.left(), [`${row.id}@${row.epoch}`], "and its machine is left");
   }
@@ -473,7 +473,7 @@ test("a run's end whose kept-row mark the store fails tries it again, and delete
     await run.server.settings.put(keptKeyOf(RUN), kept);
     fails = failing;
     const logged = [];
-    await runEndComputers({ store, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: 3 });
+    await runEndComputers({ store, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
     fails = 0;
     if (then === "taken") {
       assert.deepEqual(run.docker.left(), [], "the mark, tried again, landed, and then the kept machine is deleted with the rest");
@@ -507,7 +507,7 @@ test("a stopped run's end that deletes a machine kept on Archil removes the park
     await run.server.settings.put(keptKeyOf(RUN), kept);
     const logged = [];
     // A person's stop: the claim at epoch 3 ends the run, and its end deletes the kept machine.
-    await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50, env: {}, sealKey: SEAL_KEY, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } })({ runId: RUN, epoch: 3 });
+    await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50, env: {}, sealKey: SEAL_KEY, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } })({ runId: RUN, epoch: 3, startedAt: run.startedAt });
     assert.deepEqual(run.docker.left(), [], `refuse ${refuse}: the kept machine is deleted`);
     if (!refuse) {
       assert.deepEqual(nicknames(), ["agentrun:run-1:3", "agentrun:run-2:2"], "the park's credential and an earlier one's removed with the machine, not left for their 24-hour ttl; the ending claim's and another run's stand");
@@ -554,7 +554,7 @@ test("a stopped run's end that comes after a follow-up's claim took the kept mac
   const taking = await takeKept(run.server.settings, RUN, kept, later.epoch, later);
   assert.ok(taking && (await keptTaken(run.server.settings, RUN, taking)), "the follow-up's claim holds the kept machine, and its row is gone");
   const logged = [];
-  await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: stop.epoch });
+  await runEndComputers({ store: run.server, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: stop.epoch, startedAt: run.startedAt });
   assert.deepEqual(run.docker.left(), [`${machine.id}@${first.epoch}`], "the machine the follow-up's claim holds survives the stop's end");
   const reached = await docker.connect(machine);
   assert.equal(reached.ok, true, "the follow-up's turn still reaches it");
@@ -615,7 +615,7 @@ test("a stopped run's end whose read of the run fails, or finds no run, lets not
     });
     const store = new Proxy(run.server, { get: (target, name) => (name === "runs" ? runs : bound(target)(name)) });
     const logged = [];
-    await runEndComputers({ store, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: stop.epoch });
+    await runEndComputers({ store, computers, log: (line) => logged.push(line), retryMs: 50 })({ runId: RUN, epoch: stop.epoch, startedAt: run.startedAt });
     if (follow === "between") {
       assert.equal(tookBetween, true, `${words}: the follow-up's claim took the kept machine back between the end's two reads`);
     } else {
@@ -650,7 +650,7 @@ test("a run whose keep lapsed and that then completed: its end removes the ended
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   await docker.create({ labels: run.labelsOf(resume.epoch), mount: { path: folder } });
   await run.server.runs.update(resume, { state: "ended" });
-  await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: resume.epoch });
+  await runEndComputers({ store: run.server, computers, log: () => {}, retryMs: 50 })({ runId: RUN, epoch: resume.epoch, startedAt: run.startedAt });
   assert.deepEqual(run.docker.left(), [], "the resume's machine let go at the run's end");
   assert.equal(await readKept(run.server.settings, RUN), undefined, "the lapsed keep's row ends with its run");
   // A follow-up: the run queued again and claimed. Its claim reads no keep, so it says nothing of the lapse.

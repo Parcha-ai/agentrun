@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { AttachHub, MemoryMachineTokens, releaseOlder, runHash, runHashOf } from "../dist/index.js";
+import { AttachHub, MemoryMachineTokens, releaseOlder, runHash, runHashOf, runLabels } from "../dist/index.js";
 import { boxImageRef, boxRecipeHash } from "../dist/box-image.js";
 import { codeOfError } from "../dist/hosted/process.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
@@ -1008,6 +1008,21 @@ test("a create that fails after Render made the sandbox terminates it, in the cr
 		assert.equal(render.sandboxes.get(SBX).record.status, "terminated", `${status}: a sandbox create made is never left running`);
 		assert.deepEqual(render.runs(), [], "agentrun-dial was never started");
 	}
+});
+
+test("a failed Render create releases the scoped sandbox when the response has no id", async () => {
+	const render = fakeRender();
+	const fetch = async (url, init) => {
+		const response = await render.fetch(url, init);
+		return init?.method === "POST" && new URL(url).pathname === "/v1/sandboxes"
+			? json(503, { message: "the create response was interrupted" })
+			: response;
+	};
+	const made = provider({ ...render, fetch }, { dial: dialServer(), daemonPath: fileURLToPath(import.meta.url) });
+	const labels = runLabels("run-1", 3, "0123456789ab", 1_764_547_200_000);
+	const result = await made.create({ image: BUILD, lifetimeMs: 600_000, network: "none", labels }, { requestId: "fixture-scoped-create" });
+	assert.equal(result.ok, false);
+	assert.equal(render.sandboxes.get(SBX).record.status, "terminated");
 });
 
 test("check holds a size to Render's plans and an image to a Render build: Render's base image has no agentrun-dial", () => {

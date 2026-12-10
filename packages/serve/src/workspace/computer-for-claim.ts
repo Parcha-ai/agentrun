@@ -1588,6 +1588,7 @@ export async function computerForClaim(
    *  the setting's and its time is not over (reattach), else left to the launch's releaseOlderClaims. A read that fails
    *  is none. A run's first claim follows no park. */
   let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => undefined) : undefined;
+  if (kept?.started !== launch.startedAt) kept = undefined;
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
   let lapsed = false;
   /** The kept computer was pinned to another runner, gone by this claim, and this claim could not reach it: the new one
@@ -1942,9 +1943,6 @@ export async function computerForClaim(
       const record = kept;
       kept = undefined;
       if (!record || !store.settings) return undefined;
-      // Kept by another run of this id (one deleted with its agent, whose id was given again; a row with no start is from
-      // before runs' computers carried one): never this run's to take, its end is its row's.
-      if (record.started !== launch.startedAt) return undefined;
       if (persistent || paired.some((row) => row.id === entry.id) || (deps.launch && (deps.launches?.(entry.id) ?? true)) || record.provider !== entry.id || record.kind !== kind || record.folder !== folder) return undefined;
       // Kept pinned to another runner (or another process of this runner's name): the claim rule let this claim have the
       // run only once that runner was gone, or no longer claiming. Taken off its row, it is tried here all the same (a

@@ -3109,8 +3109,9 @@ function nameAsk(host: MachineHost, spec: ComputerSpec): Record<string, string> 
 	const run = spec.labels?.[RUN_LABEL];
 	const epoch = spec.labels?.[EPOCH_LABEL];
 	const server = spec.labels?.[RUN_SERVER_LABEL];
+	const start = spec.labels?.[RUN_START_LABEL];
 	return host.facts.labels?.named && typeof run === "string" && typeof epoch === "string"
-		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) }
+		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) }
 		: undefined;
 }
 
