@@ -12,13 +12,15 @@ async function pair(t) {
 }
 
 test('a source I/O receipt is reserved only for its exact process repository; another process sees an unresolved owner', async t => {
-  const { store, other } = await pair(t), { sourceIORepository } = await api();
+  const { store, other } = await pair(t), { sourceIOPrefix, sourceIORepository } = await api();
   const operation = 'auxiliary:reserved-run';
   const owner = sourceIORepository(store, { instanceId: 'fixture-owner' });
   const observer = sourceIORepository(other, { instanceId: 'fixture-observer' });
 
   assert.deepEqual(await owner.state('agent-1', operation), { kind: 'settled' });
   const receipt = await owner.reserve('agent-1', 'placement', operation);
+  const [row] = await other.settings.all({ prefix: sourceIOPrefix('agent-1') });
+  assert.equal(row.value.instance, 'fixture-owner');
   assert.deepEqual(await owner.state('agent-1', operation), { kind: 'reserved' });
   await assert.rejects(owner.requireIdle('agent-1'), /source.*write|source.*operation/i);
   assert.deepEqual(await observer.state('agent-1', operation), { kind: 'unresolved' },
@@ -61,13 +63,6 @@ test('a legacy v1 source I/O receipt has an unresolved owner even when its insta
   assert.deepEqual(await store.settings.get(key), row);
 });
 
-const deleteHost = store => ({
-  store,
-  refuse: agentId => store.agents.archive(agentId, true),
-  waitMs: 10,
-  pollMs: 1,
-});
-
 test('external delete and purge both refuse reserved and unresolved source writes', async t => {
   const { store } = await pair(t), { beginSourceIO, sourceIOPrefix, withSourceIO } = await api();
   const { deleteExternalAgent, purgeAgent } = await import('../dist/agent-delete.js');
@@ -78,8 +73,15 @@ test('external delete and purge both refuse reserved and unresolved source write
   const uncertain = new Error('fixture uncertain write');
   await assert.rejects(withSourceIO(store, 'agent-unresolved', 'snapshot', async () => { throw uncertain; }), actual => actual === uncertain);
 
+  const cleanup = new Error('deletion reached learning cleanup');
+  const host = {
+    store,
+    refuse: agentId => store.agents.archive(agentId, true),
+    deleteLearning: async () => { throw cleanup; },
+    waitMs: 10,
+    pollMs: 1,
+  };
   for (const agentId of ['agent-reserved', 'agent-unresolved']) {
-    const host = deleteHost(store);
     const prefix = sourceIOPrefix(agentId);
     const rows = await store.settings.all({ prefix });
     assert.equal(rows.length, 1);
@@ -90,6 +92,9 @@ test('external delete and purge both refuse reserved and unresolved source write
     }
   }
   await reserved.settled();
+  for (const remove of [deleteExternalAgent, purgeAgent]) {
+    await assert.rejects(remove(host, 'agent-reserved'), error => error === cleanup);
+  }
 });
 
 test('a reserved auxiliary operation has one durable writer across handles, with no timed takeover', async t => {
