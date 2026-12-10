@@ -1,7 +1,8 @@
-// FramePack on fal (image-to-video, F1 and first-last-frame) bills per second of the video it makes, $0.0333 at 480p
-// and 1.5 times that at 720p (fal's model pages and OpenAPI, read 2026-12-10). Its length follows num_frames, made in
-// sections of 36 frames plus a first frame, at 30 fps: a job is held at num_frames rounded up to whole sections, plus
-// one frame, in whole seconds, and booked at that hold. FILM, RIFE and DWPose bill per compute second, which no input
+// FramePack on fal (image-to-video, F1 and first-last-frame) bills per second of the video it makes, $0.0333 at 480p;
+// "720p generations cost 1.5x more than 480p generations" is held at the higher reading, 2.5 times (fal's model pages
+// and OpenAPI, read 2026-12-10). Its length follows num_frames, made in sections of 36 frames plus a first frame: a job
+// is held at num_frames rounded up to whole sections, plus one frame, at 30 fps (16 fps for first-last-frame, whose page
+// sample plays at 16), in whole seconds, and booked at that hold. FILM, RIFE and DWPose bill per compute second, which no input
 // bounds, and stay refused. get_pricing is faked; no live fal call.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -21,16 +22,18 @@ const ends = { ...ask, end_image_url: IMAGE };
 const held = [
   // num_frames 180 (its default): 5 sections of 36 and a first frame, 181 frames, 6.03 s at 30 fps: held at 7 s.
   ["fal-ai/framepack", ask, 7, 0.2331],
-  // 900 frames, its most: 25 sections, 901 frames, 30.03 s: 31 s, at 720p's $0.04995.
-  ["fal-ai/framepack", { ...ask, num_frames: 900, resolution: "720p" }, 31, 1.54845],
+  // 900 frames, its most: 25 sections, 901 frames, 30.03 s: 31 s, at 720p's $0.08325.
+  ["fal-ai/framepack", { ...ask, num_frames: 900, resolution: "720p" }, 31, 2.58075],
   // 30 frames, its least: one section, 37 frames, 1.23 s: 2 s.
   ["fal-ai/framepack/f1", { ...ask, num_frames: 30 }, 2, 0.0666],
   // 200 frames: 6 sections (5.56 rounded up), 217 frames, 7.23 s: 8 s.
   ["fal-ai/framepack/f1", { ...ask, num_frames: 200, resolution: "480p" }, 8, 0.2664],
-  // num_frames 240 (its default): 7 sections, 253 frames, 8.43 s: 9 s.
-  ["fal-ai/framepack/flf2v", ends, 9, 0.2997],
-  // 1800 frames, its most: 50 sections, 1801 frames, 60.03 s: 61 s.
-  ["fal-ai/framepack/flf2v", { ...ends, num_frames: 1800 }, 61, 2.0313],
+  // num_frames 240 (its default): 7 sections, 253 frames, 15.81 s at 16 fps: 16 s.
+  ["fal-ai/framepack/flf2v", ends, 16, 0.5328],
+  // 1800 frames, its most: 50 sections, 1801 frames, 112.56 s at 16 fps: 113 s.
+  ["fal-ai/framepack/flf2v", { ...ends, num_frames: 1800 }, 113, 3.7629],
+  // At 720p: 113 s at $0.08325.
+  ["fal-ai/framepack/flf2v", { ...ends, num_frames: 1800, resolution: "720p" }, 113, 9.40725],
 ];
 
 for (const [endpoint, input, seconds, usd] of held) {

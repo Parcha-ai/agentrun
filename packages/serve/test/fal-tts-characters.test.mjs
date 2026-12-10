@@ -2,7 +2,9 @@
 // page (read 2026-12-10), not read from a `text` field every endpoint is assumed to have. Kokoro and MiniMax Speech
 // 2.6/2.8 speak a `prompt`, Async a `transcript`, F5-TTS a `gen_text`, Gemini TTS a prompt or a dialogue's turns with
 // their style; a field that steers the speech (an instruction, a reference transcript, the text around it) is counted
-// too, and MiniMax counts a CJK character as two. get_pricing is faked; no live fal call.
+// too, and MiniMax counts a CJK character as two. No page states how a part of 1000 is billed, so a count is held in
+// whole thousands, rounded up. An endpoint billed per 1000 characters that the table does not name is refused.
+// get_pricing is faked; no live fal call.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -56,9 +58,10 @@ for (const [endpoint, input, unitPrice, characters] of priced) {
     assert.equal(falPricedBy(endpoint), "count");
     const quote = await falQuote(endpoint, input, per1000(unitPrice));
     assert.ok("usd" in quote, quote.unpriceable);
-    near(quote.units, characters / 1000, quote.words);
-    near(quote.usd, Math.round(unitPrice * characters * 1e3) / 1e6, quote.words);
-    assert.match(quote.words, new RegExp(`the ${characters} characters`));
+    const thousands = Math.ceil(characters / 1000);
+    assert.equal(quote.units, thousands, quote.words);
+    near(quote.usd, Math.round(unitPrice * thousands * 1e6) / 1e6, quote.words);
+    assert.match(quote.words, new RegExp(`the ${characters} characters of .*, held in whole thousands`));
   });
 }
 
@@ -67,9 +70,10 @@ test("the meter holds a Kokoro job by its prompt and books it at that hold", asy
   const ask = async (tool, args) => ({ structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit: "1000 characters", unit_price: 0.02, currency: "USD" }] } });
   const metered = await falMeter().quote("run_model", { endpoint_id: "fal-ai/kokoro/french", input: { prompt: a(2500), voice: "ff_siwis" } }, ask, signal);
   assert.equal(metered.unpriceable, undefined, metered.unpriceable);
-  assert.equal(metered.holdUsd, 0.05);
+  // 2500 characters: 3 thousands begun, at $0.02.
+  assert.equal(metered.holdUsd, 0.06);
   const done = { content: [{ type: "text", text: JSON.stringify({ request_id: "00000000-0000-4000-8000-0000000000e1", status: "completed", result: { audio: { url: "https://v3.fal.media/files/o.wav" } } }) }] };
-  assert.equal(metered.chargeOf(done), 0.05);
+  assert.equal(metered.chargeOf(done), 0.06);
 });
 
 test("a job whose billed text is missing or not text is refused, never priced at the characters of another field", async () => {
@@ -96,6 +100,30 @@ test("a job whose billed text is missing or not text is refused, never priced at
   }
 });
 
+test("an endpoint billed per 1000 characters that the table does not name is refused, never counted from its `text`", async () => {
+  const { falQuote, unitsBefore } = await load();
+  const quote = await falQuote("fal-ai/some-new-tts", { text: a(100) }, per1000(0.05));
+  assert.match(quote.unpriceable ?? "", /no counted field named for this endpoint/);
+  assert.match(unitsBefore("fal-ai/some-new-tts", "1000 characters", { inputs: [{ text: a(10) }] }).unknown ?? "", /no counted field named/);
+});
+
+// fal's catalog's endpoints billed per 1000 characters (read 2026-12-10): the 24 that priced from their `text` before
+// the table, and the 19 it names a field for.
+const ALREADY = ["alibaba/qwen-audio-3-tts", "alibaba/qwen-audio-3.1-tts/plus", "bytedance/seed-tts/v3", "elevenlabs/tts/eleven-v4", "elevenlabs/tts/eleven-v4-turbo", "fal-ai/bytedance/seed-speech/tts/v2", "fal-ai/chatterbox/text-to-speech", "fal-ai/chatterbox/text-to-speech/multilingual", "fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "fal-ai/elevenlabs/tts/eleven-v3", "fal-ai/elevenlabs/tts/multilingual-v2", "fal-ai/elevenlabs/tts/turbo-v2.5", "fal-ai/inworld-tts", "fal-ai/minimax/preview/speech-2.5-hd", "fal-ai/minimax/preview/speech-2.5-turbo", "fal-ai/minimax/speech-02-hd", "fal-ai/minimax/speech-02-turbo", "fal-ai/orpheus-tts", "fal-ai/qwen-3-tts/text-to-speech/0.6b", "fal-ai/qwen-3-tts/text-to-speech/1.7b", "fal-ai/qwen-3-tts/voice-design/1.7b", "heygen/heygen-voice", "heygen/heygen-voice/turbo", "xai/tts/v1"];
+const NAMED_NOW = [...KOKORO, ...MINIMAX, ...GEMINI_38, "fal-ai/gemini-3.1-flash-tts", "async/tts-pro/v1.0", "fal-ai/f5-tts", "resemble-ai/chatterboxhd/text-to-speech"];
+
+test("every catalog endpoint billed per 1000 characters is named, so none that priced before is refused now", async () => {
+  const { falQuote } = await load();
+  assert.equal(ALREADY.length, 24);
+  assert.equal(NAMED_NOW.length, 19);
+  for (const endpoint of ALREADY) {
+    const input = endpoint === "fal-ai/elevenlabs/text-to-dialogue/eleven-v3" ? { inputs: [{ text: a(1200), voice: "Aria" }] } : { text: a(1200) };
+    const quote = await falQuote(endpoint, input, per1000(0.1));
+    assert.ok("usd" in quote, `${endpoint}: ${quote.unpriceable}`);
+    assert.equal(quote.units, 2, endpoint);
+  }
+});
+
 test("Kotoba TTS, billed per 1000 UTF-8 bytes over a websocket with no input schema, stays refused", async () => {
   const { falQuote } = await load();
   const quote = await falQuote("kotoba-technologies/kotoba-tts/v2/tts/ws", { text: a(10) }, { unit: "1000 UTF-8 bytes", unitPrice: 0.015 });
@@ -105,7 +133,7 @@ test("Kotoba TTS, billed per 1000 UTF-8 bytes over a websocket with no input sch
 test("falTable names every endpoint whose billed text is named, in 1000 characters", async () => {
   const { falTable } = await load();
   const named = new Map(falTable().endpoints.map((entry) => [entry.endpoint, entry]));
-  for (const endpoint of [...KOKORO, ...MINIMAX, ...GEMINI_38, "fal-ai/gemini-3.1-flash-tts", "async/tts-pro/v1.0", "fal-ai/f5-tts", "resemble-ai/chatterboxhd/text-to-speech", "fal-ai/elevenlabs/tts/eleven-v3"]) {
+  for (const endpoint of [...ALREADY, ...NAMED_NOW]) {
     assert.deepEqual(named.get(endpoint)?.units, ["1000 characters"], endpoint);
     assert.ok(named.get(endpoint)?.named.includes("SPOKEN_TEXT"), endpoint);
   }

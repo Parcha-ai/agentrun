@@ -72,10 +72,12 @@ test("megapixels are each image's width by height, rounded up to a whole megapix
   assert.ok("unknown" in mp({ image_size: { width: -1, height: 100 } }));
 });
 
-test("1000 characters are the characters of the input's text, a dialogue's lines summed", async () => {
+test("1000 characters are the characters of the input's text, a dialogue's lines summed, in whole thousands begun", async () => {
   const { unitsBefore } = await load();
-  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(250), voice: "Aria" }).units, 0.25, "250 characters");
-  near(unitsBefore("fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "1000 characters", { inputs: [{ text: "a".repeat(100), voice: "Aria" }, { text: "b".repeat(400), voice: "Bill" }] }).units, 0.5, "100 and 400");
+  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(250), voice: "Aria" }).units, 1, "250 characters");
+  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(1000), voice: "Aria" }).units, 1, "1000 characters");
+  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(1001), voice: "Aria" }).units, 2, "1001 characters");
+  near(unitsBefore("fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "1000 characters", { inputs: [{ text: "a".repeat(100), voice: "Aria" }, { text: "b".repeat(1400), voice: "Bill" }] }).units, 2, "100 and 1400");
   assert.ok("unknown" in unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { voice: "Aria" }), "no text");
   assert.ok("unknown" in unitsBefore("fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "1000 characters", { inputs: [{ voice: "Aria" }] }), "a line with no text");
 });
@@ -511,7 +513,7 @@ test("fal's unit is read with the whitespace around it taken off: \"1000 charact
   // The quote route takes the unit as its caller read it from fal, untrimmed.
   const quote = await falQuote(endpoint, { text: "x".repeat(2500) }, { unit: "1000 characters ", unitPrice: 0.06 });
   assert.equal(quote.unit, "1000 characters");
-  near(quote.usd, 0.15, "2500 characters at $0.06 per 1000");
+  near(quote.usd, 0.18, "2500 characters, 3 thousands begun at $0.06");
 });
 
 test("a media read sends AgentRun's User-Agent", async () => {

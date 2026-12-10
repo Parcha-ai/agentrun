@@ -2002,22 +2002,22 @@ const INPUT_IMAGE_SIZED: ReadonlyArray<readonly [string, Bound]> = [
   ["fal-ai/flux-2-pro/outpaint", flux2(0.015, outpainted(2048, ["expand_left", "expand_right", "expand_top", "expand_bottom"]), { first: 0.03, field: "image_url" })],
 ];
 
-/** FramePack's frames a second: its sampler saves every video at 30 fps (the FramePack demos, demo_gradio.py and
- *  demo_gradio_f1.py: `save_bcthw_as_mp4(..., fps=30)`), and fal's own sample output for its default 180 frames is 181
- *  frames at 30 fps, 6.03 s (https://fal.ai/models/fal-ai/framepack, read 2026-12-10). */
-const FRAMEPACK_FPS = 30;
 /** The frames one FramePack section adds: a latent window of 9, 4 frames a latent. A job of num_frames makes
  *  round(num_frames / 36) sections (at least one) and a first frame, 36 × sections + 1 frames (the demos above). */
 const FRAMEPACK_SECTION = 36;
 /** FramePack, F1 and first-last-frame on fal (fal's model pages and OpenAPI, read 2026-12-10): "$0.0333 per second of
- *  generated video" at 480p, its default; its OpenAPI's resolution: "720p generations cost 1.5x more than 480p
- *  generations", $0.04995. num_frames, 30 to `most` (900; 1800 for first-last-frame; `fallback` its default), sets the
- *  length: held at num_frames rounded up to whole sections, plus the first frame, at 30 fps (FRAMEPACK_FPS), in whole
- *  seconds rounded up (the page states no rounding, so a part second is held as a whole one). Rounding the sections up,
- *  not to the nearest, holds at least the frames the sampler makes. Its output states no length (a video file only), so
- *  a job is booked at its hold. */
-function framePack(most: number, fallback: number): Bound {
-  const rates: Readonly<Record<string, number>> = { "480p": 0.0333, "720p": 0.04995 };
+ *  generated video" at 480p, its default. Its OpenAPI's resolution: "720p generations cost 1.5x more than 480p
+ *  generations", which reads as 1.5 times or as 2.5 times: held at the higher, $0.08325, until a page states the rate.
+ *  num_frames, 30 to `most` (900; 1800 for first-last-frame; `fallback` its default), sets the length: held at
+ *  num_frames rounded up to whole sections, plus the first frame, at `fps`, in whole seconds rounded up (the page states
+ *  no rounding, so a part second is held as a whole one). Rounding the sections up, not to the nearest, holds at least
+ *  the frames the sampler makes. Its output states no length (a video file only), so a job is booked at its hold.
+ *  `fps`: 30 for FramePack and F1, whose sampler saves every video at 30 fps (the FramePack demos, demo_gradio.py and
+ *  demo_gradio_f1.py: `save_bcthw_as_mp4(..., fps=30)`), as fal's sample output for their default 180 frames plays
+ *  (181 frames at 30 fps, 6.03 s; https://fal.ai/models/fal-ai/framepack). First-last-frame's page sample plays at
+ *  16 fps (81 frames, 5.06 s; https://fal.ai/models/fal-ai/framepack/flf2v), so it is held at 16, the longer. */
+function framePack(most: number, fallback: number, fps: number): Bound {
+  const rates: Readonly<Record<string, number>> = { "480p": 0.0333, "720p": 0.08325 };
   return {
     unit: "seconds",
     base: rates["480p"]!,
@@ -2028,9 +2028,9 @@ function framePack(most: number, fallback: number): Bound {
       const asked = given ?? fallback;
       if (!Number.isInteger(asked) || (asked as number) < 30 || (asked as number) > most) return { why: `names num_frames ${jsonOf(given)}, not a whole number from 30 to ${most}` };
       const frames = Math.ceil((asked as number) / FRAMEPACK_SECTION) * FRAMEPACK_SECTION + 1;
-      const seconds = wholeSeconds(frames / FRAMEPACK_FPS);
+      const seconds = wholeSeconds(frames / fps);
       const which = `num_frames ${asked}${given === undefined || given === null ? ", its default" : ""}`;
-      return { units: seconds, rate: rates[resolution.value as string]!, words: `${resolution.words}, ${which}: up to ${frames} frames (whole sections of ${FRAMEPACK_SECTION} and a first frame) at ${FRAMEPACK_FPS} fps, held as ${seconds} s` };
+      return { units: seconds, rate: rates[resolution.value as string]!, words: `${resolution.words}, ${which}: up to ${frames} frames (whole sections of ${FRAMEPACK_SECTION} and a first frame) at ${fps} fps, held as ${seconds} s` };
     },
   };
 }
@@ -2063,9 +2063,9 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
   ["fal-ai/vidu/reference-to-video", viduVideo(8)],
   ["fal-ai/vidu/template-to-video", VIDU_TEMPLATE],
-  ["fal-ai/framepack", framePack(900, 180)],
-  ["fal-ai/framepack/f1", framePack(900, 180)],
-  ["fal-ai/framepack/flf2v", framePack(1800, 240)],
+  ["fal-ai/framepack", framePack(900, 180, 30)],
+  ["fal-ai/framepack/f1", framePack(900, 180, 30)],
+  ["fal-ai/framepack/flf2v", framePack(1800, 240, 16)],
   // The rate tables. Among them, each model page and OpenAPI read 2026-12-10:
   //  - FLUX 3 and 3.1 video (3.1's fast too: $0.10, $0.20, $0.26 and $0.39 a second at 720p, 1080p, 1440p and 4K; its
   //    reference-to-video $0.11, $0.21, $0.28, $0.42), LTX 2.5 text- and image-to-video, and ElevenLabs sound effects v2
@@ -2113,17 +2113,16 @@ type SpokenText = {
   wide?: true;
 };
 /** A CJK character, held as two where a text-to-speech provider bills it so (SpokenText.wide). */
-const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿＀-￯]/gu;
+const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]/gu;
 const spokenText = (fields: readonly string[], more: Omit<SpokenText, "fields" | "says"> & { says?: readonly string[] } = {}): SpokenText => ({ fields, says: more.says ?? [fields[0]!], ...more });
-/** What serve counts for an endpoint no entry of SPOKEN_TEXT names: its `text`, or each of its `inputs`' text (a
- *  dialogue's lines). */
-const ANY_TEXT = spokenText(["text"], { lists: [{ field: "inputs", texts: ["text"], must: "text", item: "line" }], says: ["text", "inputs"] });
 /** Each endpoint fal bills per 1000 characters, with the text it is billed by, from its OpenAPI and model page (each read
  *  2026-12-10). The pages state a rate "per 1000 characters" (Async's: "billed by the length of the input text") and
  *  name no field: a field that is spoken, or that steers the speech and is sent to the model with it (an instruction,
  *  a style, a reference transcript, the text around it, a speaker's alias), is counted, so a provider that bills it
- *  too is covered. No page states a whole 1000 billed per job begun; ElevenLabs' (eleven-v3) bills a 500-character
- *  paragraph $0.05, half of its $0.10, so a count is held as it is, in thousandths.
+ *  too is covered. No page states how a part of 1000 is billed (ElevenLabs' eleven-v3 page bills a 500-character
+ *  paragraph $0.05, half its $0.10; the others state the rate alone), so a job is held in whole thousands begun: a
+ *  short job may be held at up to one unit over, never under. An endpoint billed per 1000 characters that is not named
+ *  here is refused: which of its fields fal counts is not known until its schema and page are read.
  *  - Kokoro (9 languages): `prompt`, the only text (American English's defaults to "", which speaks nothing).
  *  - MiniMax Speech 2.6 and 2.8 (HD, Turbo): `prompt`, up to 10,000 characters, its pause markers (<#0.5#>) and
  *    interjections counted as written; MiniMax Speech 02 and preview 2.5: `text`. fal's pages do not say how a CJK
@@ -2292,9 +2291,12 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     return { units: (given as number) * times.n, from: `${count.field} ${given}${also}` };
   }
   if (unit === "1000 characters") {
-    const characters = spokenCharacters(SPOKEN_TEXT.get(endpoint) ?? ANY_TEXT, input);
+    const spoken = SPOKEN_TEXT.get(endpoint);
+    if (!spoken) return { unknown: `${bills}, and no counted field named for this endpoint: which of its fields fal counts is not decided here` };
+    const characters = spokenCharacters(spoken, input);
     if ("why" in characters) return { unknown: `${bills}, and this job ${characters.why}` };
-    return { units: characters.n / 1000, from: characters.from };
+    // Whole thousands begun: no page states how a part of 1000 is billed (SPOKEN_TEXT).
+    return { units: Math.ceil(characters.n / 1000), from: `${characters.from}, held in whole thousands` };
   }
   if (unit === "seconds" || unit === "minutes") {
     const per = unit === "minutes" ? 60 : 1;

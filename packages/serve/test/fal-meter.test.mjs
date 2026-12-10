@@ -207,8 +207,8 @@ test("flux/schnell is booked per megapixel, each image rounded up to a whole one
 test("a voiceover is booked per 1000 characters of its text", async (t) => {
   const run = await setup(t, { run: (args) => reply(args, { result: { audio: { url: "https://v3.fal.media/o.mp3", content_type: "audio/mpeg", file_size: 367848 }, timestamps: null } }) });
   await run.call("run_model", { endpoint_id: TTS, input: { text: "a".repeat(1500), voice: "Aria", stability: 0.4 } });
-  near(run.spent(), 0.15, "1500 characters at $0.10 per 1000");
-  assert.equal(run.admits[0].basis, `fal's price for ${TTS}: $0.1 per 1000 characters × 1.5 (the 1500 characters of its text), from get_pricing at 2026-11-20T12:00:00.000Z`);
+  near(run.spent(), 0.2, "1500 characters, 2 thousands begun at $0.10");
+  assert.equal(run.admits[0].basis, `fal's price for ${TTS}: $0.1 per 1000 characters × 2 (the 1500 characters of its text, held in whole thousands), from get_pricing at 2026-11-20T12:00:00.000Z`);
 });
 
 test("a job is held and booked at the rate its settings are billed at: get_pricing's rate times the model page's ratio, a default included", async (t) => {
