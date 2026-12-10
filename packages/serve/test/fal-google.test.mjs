@@ -1,0 +1,124 @@
+// Google's fal models: Nano Banana 2.1 (and its edit) and Nano Banana 3's svg-layering bill by their token usage at
+// $1 a unit, the same per-token rates as Nano Banana 3 (each one's fal model page, read 2026-12-10), and report fal's
+// list-price cost of the request in their output (usage.cost, their fal OpenAPI, read 2026-12-10). Each job is held at
+// the most its input lets it use and booked at the cost fal reports, up to that hold. get_pricing is faked; no live fal
+// call.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const load = () => import("../dist/fal-price.js");
+const NB21 = "google/nano-banana-2.1";
+const SVG = "google/nano-banana-3/svg-layering";
+const PRICE = { unit: "units", unitPrice: 1 };
+const A = "https://v3.fal.media/files/a.png";
+const B = "https://v3.fal.media/files/b.png";
+// fal's rates, USD per token: input $1.764/M, output text and thinking $8.823/M, output images $35.294/M.
+const perImage = ({ image, thinking, input }) => Math.ceil(Math.round((image * 35.294 + thinking * 8.823 + input * 1.764) * 1e3) / 1e3) / 1e6;
+// An input image, held at Google's most for one (2,240 tokens), at the input rate.
+const inputs = (images) => Math.ceil(Math.round(images * 2240 * 1.764 * 1e3) / 1e3) / 1e6;
+// Nano Banana 2.1's edit counts every input image once per output image (each output is its own generation).
+const edit = (outputs, tokens, images) => Math.round((perImage(tokens) + inputs(images)) * outputs * 1e6) / 1e6;
+// One request making one output, its output held at `image` tokens at the image rate.
+const once = ({ image, thinking, input }, images) => Math.ceil(Math.round((image * 35.294 + thinking * 8.823 + (input + images * 2240) * 1.764) * 1e3) / 1e3) / 1e6;
+
+const text = (body) => ({ content: [{ type: "text", text: JSON.stringify(body) }] });
+const signal = new AbortController().signal;
+const pricing = (unitPrice, unit) => async (tool, args) => {
+  assert.equal(tool, "get_pricing");
+  return { structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit, unit_price: unitPrice, currency: "USD" }] } };
+};
+const done = (result) => text({ request_id: "00000000-0000-4000-8000-0000000000c1", status: "completed", result });
+
+const tokenPriced = [
+  // Nano Banana 2.1: its resolution's image tokens (1K by default; 1K, 2K or 4K), its thinking level's cap (medium by
+  // default) and its input, per image, at Nano Banana 3's rates.
+  [NB21, { prompt: "" }, perImage({ image: 1120, thinking: 8000, input: 4000 })],
+  [NB21, { prompt: "", resolution: "2K" }, perImage({ image: 1680, thinking: 8000, input: 4000 })],
+  [NB21, { prompt: "", resolution: "4K", thinking_level: "high" }, perImage({ image: 3780, thinking: 24000, input: 4000 })],
+  [NB21, { prompt: "", thinking_level: "minimal", num_images: 3 }, Math.round(perImage({ image: 1120, thinking: 2000, input: 4000 }) * 3 * 1e6) / 1e6],
+  [NB21, { prompt: "x".repeat(1000), system_prompt: "y".repeat(200) }, perImage({ image: 1120, thinking: 8000, input: 4600 })],
+  // Its edit: each output image is its own generation, its every input image counted again for each one.
+  [`${NB21}/edit`, { prompt: "", image_urls: [A, B] }, edit(1, { image: 1120, thinking: 8000, input: 4000 }, 2)],
+  [`${NB21}/edit`, { prompt: "", image_urls: [A, B], num_images: 4, resolution: "4K" }, edit(4, { image: 3780, thinking: 8000, input: 4000 }, 2)],
+  [`${NB21}/edit`, { prompt: "", image_urls: [A], video_url: null, pdf_url: null }, edit(1, { image: 1120, thinking: 8000, input: 4000 }, 1)],
+  // svg-layering: one request whose SVG no input bounds, held at the model's whole output limit (65,536 tokens) at the
+  // image rate, with its thinking level's cap and its input on top.
+  [SVG, { prompt: "a poster" }, once({ image: 65536, thinking: 8000, input: 4004 }, 0)],
+  [SVG, { prompt: "", thinking_level: "high", resolution: "8K", image_urls: [A, B] }, once({ image: 65536, thinking: 24000, input: 4000 }, 2)],
+];
+
+test("each Nano Banana 2.1 and svg-layering job is quoted from its input at fal's token rates, in units", async () => {
+  const { falQuote, falRateDecided, falPricedBy, rateOf } = await load();
+  for (const [endpoint, input, usd] of tokenPriced) {
+    const label = `${endpoint} ${JSON.stringify(input)}`;
+    assert.equal(falRateDecided(endpoint), true, endpoint);
+    assert.equal(falPricedBy(endpoint), "count", endpoint);
+    assert.deepEqual(rateOf(endpoint, "units", input), { ratio: 1, perUnitUsd: 0, words: [] }, label);
+    const quote = await falQuote(endpoint, input, PRICE);
+    assert.ok("usd" in quote, `${label}: ${quote.unpriceable}`);
+    assert.equal(quote.usd, usd, label);
+    assert.equal(quote.unit, "units", label);
+  }
+});
+
+test("a quote says what it holds", async () => {
+  const { unitsBefore } = await load();
+  const two = unitsBefore(`${NB21}/edit`, "units", { prompt: "", image_urls: [A, B], num_images: 2 });
+  assert.match(two.from, /^2 images at \$[\d.]+ an image: 1120 image tokens for resolution "1K", its default/);
+  assert.match(two.from, /and 2 input images at up to 2240 tokens each, for each image$/);
+  const svg = unitsBefore(SVG, "units", { prompt: "" });
+  assert.match(svg.from, /^1 layered SVG in one request at resolution "1K", its default, thinking_level "medium", its default: up to 65536 output tokens \(the model's output limit, at the image rate\)/);
+});
+
+test("a Nano Banana 2.1 or svg-layering job its input can't bound is refused, never guessed", async () => {
+  const { falQuote } = await load();
+  for (const [endpoint, input, words] of [
+    [NB21, { prompt: "x", resolution: "8K" }, /names no rate for resolution "8K"/],
+    [NB21, { prompt: "x", num_images: 0 }, /num_images/],
+    [NB21, { prompt: "x", enable_web_search: true }, /enable_web_search true bills each search/],
+    [NB21, { prompt: "x", limit_generations: false }, /limit_generations false/],
+    [NB21, { prompt: "x", thinking_level: "max" }, /names no rate for thinking_level "max"/],
+    [`${NB21}/edit`, { prompt: "x", image_urls: [A], video_url: "https://v3.fal.media/files/v.mp4" }, /its video_url.*can't be counted before it runs/],
+    [`${NB21}/edit`, { prompt: "x", pdf_url: "https://v3.fal.media/files/d.pdf" }, /its pdf_url.*can't be counted before it runs/],
+    [`${NB21}/edit`, { prompt: "x", image_urls: A }, /image_urls is not a list of URLs/],
+    [SVG, { prompt: "x", resolution: "16K" }, /names no rate for resolution "16K"/],
+    [SVG, { prompt: "x", image_urls: "https://v3.fal.media/files/a.png" }, /image_urls is not a list of URLs/],
+  ]) {
+    const quote = await falQuote(endpoint, input, PRICE);
+    const label = `${endpoint} ${JSON.stringify(input)}`;
+    assert.ok("unpriceable" in quote, label);
+    assert.match(quote.unpriceable, /by its token usage, and this job/, label);
+    assert.match(quote.unpriceable, words, label);
+  }
+});
+
+test("a Nano Banana 2.1 or svg-layering job is booked at the usage.cost fal reports, up to its hold", async () => {
+  const { falMeter } = await load();
+  for (const [endpoint, input, result] of [
+    [NB21, { prompt: "a fox" }, { images: [{ url: A }], description: "" }],
+    [`${NB21}/edit`, { prompt: "a fox", image_urls: [A] }, { images: [{ url: A }], description: "" }],
+    [SVG, { prompt: "a poster" }, { svg: { url: "https://v3.fal.media/files/a.svg" } }],
+  ]) {
+    const quote = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(1, "units"), signal);
+    assert.ok(quote.holdUsd > 0.05, `${endpoint} held at ${quote.holdUsd}`);
+    const usage = { input_tokens: 30, output_text_tokens: 200, output_image_tokens: 1120, cost: 0.0413468 };
+    assert.equal(quote.chargeOf(done({ ...result, usage })), 0.041347, `${endpoint}: fal's cost`);
+    assert.equal(quote.chargeOf(done(result)), quote.holdUsd, `${endpoint}: no usage, the hold`);
+    assert.equal(quote.chargeOf(done({ ...result, usage: { ...usage, cost: quote.holdUsd + 1 } })), quote.holdUsd, `${endpoint}: never over the hold`);
+  }
+});
+
+test("the weekly check holds them in units at $1, with Nano Banana 3's token rates", async () => {
+  const { falTable } = await load();
+  for (const endpoint of [NB21, `${NB21}/edit`, SVG]) {
+    assert.deepEqual(falTable().endpoints.find((one) => one.endpoint === endpoint), { endpoint, units: ["units"], base: 1, named: ["TOKEN_BILLED"], tokenRates: { input: 1.764, output: 8.823, image: 35.294 } }, endpoint);
+  }
+});
+
+test("Nano Banana 2.1's other variants and video-to-image stay refused as their family's", async () => {
+  const { falRateDecided, rateOf } = await load();
+  for (const [endpoint, family] of [[`${NB21}/fast`, NB21], ["google/nano-banana-3/video-to-image", "google/nano-banana-3"]]) {
+    assert.equal(falRateDecided(endpoint), false, endpoint);
+    assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` });
+  }
+});

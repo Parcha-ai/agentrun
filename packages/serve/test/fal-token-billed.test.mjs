@@ -70,7 +70,7 @@ test("it is quoted only in units at get_pricing's own rate; its family's endpoin
   assert.ok("unknown" in rateOf(NB3, "images", { prompt: "x" }));
   assert.equal(falRateDecided(NB3), true);
   assert.equal(falPricedBy(NB3), "count");
-  for (const endpoint of [`${NB3}/svg-layering`, `${NB3}/video-to-image`]) {
+  for (const endpoint of [`${NB3}/video-to-image`]) {
     assert.equal(falRateDecided(endpoint), false, endpoint);
     assert.ok("unknown" in rateOf(endpoint, "units", { prompt: "x" }), endpoint);
   }

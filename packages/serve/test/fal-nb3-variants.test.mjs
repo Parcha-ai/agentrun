@@ -1,7 +1,7 @@
 // Nano Banana 3's other endpoints (fal's catalog, 2026-12-09) bill by the same token usage as the model, at the same
 // rates (each one's model page, read 2026-12-10). Five are quoted from their input: edit, upsample, segment (with its
-// objects named), layer-decomposition and dense-perception. svg-layering (an SVG of any length) and video-to-image (a
-// video of any length) stay refused.
+// objects named), layer-decomposition and dense-perception; svg-layering (an SVG of any length) is held at the model's
+// output limit (fal-google.test.mjs). video-to-image (a video of any length) stays refused.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -97,9 +97,9 @@ test("a job whose billed usage its input can't bound is refused, never guessed",
   }
 });
 
-test("svg-layering and video-to-image stay refused as their family's", async () => {
+test("video-to-image stays refused as its family's", async () => {
   const { falQuote, falRateDecided, rateOf } = await load();
-  for (const variant of ["/svg-layering", "/video-to-image"]) {
+  for (const variant of ["/video-to-image"]) {
     const endpoint = `${NB3}${variant}`;
     assert.equal(falRateDecided(endpoint), false, endpoint);
     assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${NB3} by its settings and ${endpoint} has no rate decided here` });
@@ -110,9 +110,10 @@ test("svg-layering and video-to-image stay refused as their family's", async () 
 test("the daily check holds each priced endpoint in units at $1, with the model's token rates", async () => {
   const { falTable, decidedRates } = await load();
   const rates = { input: 1.764, output: 8.823, image: 35.294 };
-  for (const variant of ["", "/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception"]) {
+  const variants = ["", "/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception", "/svg-layering"];
+  for (const variant of variants) {
     const endpoint = `${NB3}${variant}`;
     assert.deepEqual(falTable().endpoints.find((one) => one.endpoint === endpoint), { endpoint, units: ["units"], base: 1, named: ["TOKEN_BILLED"], tokenRates: rates }, endpoint);
   }
-  assert.deepEqual(decidedRates().tokenBilled, [NB3, ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception"].map((variant) => `${NB3}${variant}`)]);
+  assert.deepEqual(decidedRates().tokenBilled.filter((endpoint) => endpoint === NB3 || endpoint.startsWith(`${NB3}/`)), variants.map((variant) => `${NB3}${variant}`));
 });
