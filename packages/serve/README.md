@@ -1108,8 +1108,9 @@ Where a new agent with no place goes, by mode:
   still runs in a box alone, so naming one with no place is refused at the tool.
 - **Mode 2 on an Archil region with no serverless exec (`gcp-us-central1`), Docker or not: bash needs a box.** The
   runner has no shell there and Docker's box can't mount Archil, so a new agent with a shell tool and no computer is
-  refused at `definition.computer`, "bash needs a box (a sandbox computer): …", and `default_place` is `null` with
-  those words in `default_reason` ([where `bash` runs](#computers)).
+  refused at `definition.computer`, "Agents without a computer have no shell on this server. Give the agent a sandbox
+  computer to use bash: …", and `default_place` is `null` with those words in `default_reason` ([where `bash`
+  runs](#computers)). What an agent's owner or its run is told never names the region; the start banner does.
 
 A definition that names its place, the runner included, a workflow, and one whose tools need no shell save as before in
 every mode, and so does a package that names its tools (`tools: []` included) or its computer list. An agent saved
@@ -2074,9 +2075,9 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
   exec above; `gcp-us-central1` has none, so in Mode 2 there a run with no computer that mounts its folder has no shell,
   as in Mode 1, and Docker's box can't mount Archil. Give the agent a sandbox computer, or leave `bash` out of its
   tools. A new agent with `bash` (or another shell tool) and no computer is refused at its save or its `agentrun
-  deploy`, `422 input_invalid` at `definition.computer`: "bash needs a box (a sandbox computer): this server's Archil
-  region gcp-us-central1 has no serverless exec, …". One that names the runner (or computer kind `none`) is refused at
-  the tool: "bash runs only in a box, …". An agent saved with `bash` and no computer before is refused at each run,
+  deploy`, `422 input_invalid` at `definition.computer`: "Agents without a computer have no shell on this server. Give
+  the agent a sandbox computer to use bash: …". One that names the runner (or computer kind `none`) is refused at the
+  tool: "bash needs a computer, and this agent runs without one: …". An agent saved with `bash` and no computer before is refused at each run,
   `409 agent_not_runnable`, in the first words, and no run starts. `capabilities.places.default_place` is `null` there, with
   those words in `default_reason`, and `bash` shows unavailable.
 

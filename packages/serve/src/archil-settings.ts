@@ -172,6 +172,10 @@ export async function providerSettingsNow(given: Readonly<Record<string, string 
  *  (noExecRegionOf), in the words each refusal and note of it starts from. */
 export const noExecWords = (region: string): string => `this server's Archil region ${region} has no serverless exec`;
 
+/** What an agent's owner, or its run, is told for the same thing: what it means for the agent, with no word of the
+ *  infrastructure behind it (the region is the operator's, said in the start banner by noExecWords). */
+export const NO_SHELL_WORDS = "agents without a computer have no shell on this server";
+
 /** Whether the server is in Mode 2 (the Archil settings are set, in `env` or saved). */
 export async function inArchilMode(store: { settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<boolean> {
   return (await loadArchilSettings(store, env)) !== undefined;

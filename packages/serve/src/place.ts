@@ -21,7 +21,7 @@
 // serverless exec there is no default at all: the runner has no shell and Docker's box can't mount Archil, so a new
 // agent with a shell tool names a sandbox computer (noExecIssue), Docker answering or not.
 import { SHELL_TOOLS } from "@parcha/agentrun-kernel/kernel";
-import { noExecWords } from "./archil-settings.js";
+import { NO_SHELL_WORDS, noExecWords } from "./archil-settings.js";
 import { BOX_IDS, BOXES_ENV, type BoxOffer, DEFAULT_BOX } from "./place-offers.js";
 import { type InputIssue, sentence } from "./errors.js";
 
@@ -36,8 +36,8 @@ export type RunnerShell = boolean | { readonly noExec: string };
  *  list of `shell` and `none` (templates.ts), adds `computer: [shell]`, which its apply makes a sandbox computer
  *  (pickComputer). */
 const NO_EXEC_FIX = {
-  definition: "Give the agent a sandbox computer (a box): set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.",
-  package: "Add computer: [shell] to agent.md, and its apply gives the agent a sandbox computer (a box) that mounts Archil, from a sandbox provider in Settings → Computers; or leave bash out of its tools.",
+  definition: "Give the agent a sandbox computer to use bash: set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.",
+  package: "Add computer: [shell] to agent.md, and its apply gives the agent a sandbox computer to use bash, from a sandbox provider in Settings → Computers; or leave bash out of its tools.",
 } as const;
 
 /** Who is refused: a definition (POST /agents, a definition edit, a deploy), or a template package's apply or plan. */
@@ -49,9 +49,12 @@ export type NoExecAsker = keyof typeof NO_EXEC_FIX;
 export const noExecIssue = (region: string, asker: NoExecAsker = "definition"): InputIssue => ({
   field: asker === "package" ? "computer" : "definition.computer",
   reason: "missing",
-  message: `bash needs a box (a sandbox computer): ${noExecWords(region)}, so a run with no computer has no shell, and the docker box can't mount Archil. ${NO_EXEC_FIX[asker]}`,
+  message: `${upper(NO_SHELL_WORDS)}. ${NO_EXEC_FIX[asker]}`,
   fix: NO_EXEC_FIX[asker],
 });
+
+/** `words` with its first letter a capital, to open a sentence. */
+const upper = (words: string): string => `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
 
 export const PLACE_MODES = ["runner", "sandbox"] as const;
 export type PlaceMode = (typeof PLACE_MODES)[number];

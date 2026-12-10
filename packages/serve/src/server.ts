@@ -306,7 +306,7 @@ import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, noExecRegionOf, noExecWords, runDiskKept, runDiskKey } from "./archil-settings.js";
+import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, runDiskKey } from "./archil-settings.js";
 import { learningWorkKey } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals, settingsComputerRoute } from "./computers.js";
@@ -1292,7 +1292,7 @@ export function forCaller<T extends { learning: LearningCaps }>(caps: T, ownerSe
  *  (switchedOnBy reads them from `env`, as the CLI sets them). */
 function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: HarnessCapability[], learning: LearningMode, { needs, priced, learning_model }: ModelState, toolSettings: ToolSettingsMap, boxes: readonly BoxOffer[], refused: Readonly<Record<string, string>> = {}, runner: RunnerShell = false, isolation: "uid" | "process" = "process", switched: SwitchedOn = switchedOnBy(env)) {
   const runnerShell = runner === true ? shellTools("local") : new Set<string>();
-  const noBox = typeof runner === "object" ? `${noExecWords(runner.noExec)}, so a run with no computer has no shell, and the docker box can't mount Archil: give the agent a sandbox computer (a box), or leave bash out of its tools` : noBoxReason(boxes, enabledBoxes(env));
+  const noBox = typeof runner === "object" ? `${NO_SHELL_WORDS}: give the agent a sandbox computer to use bash, or leave bash out of its tools` : noBoxReason(boxes, enabledBoxes(env));
   const models = { ...modelSource(env), ready: needs === null, needs, priced };
   // Both limits apply: the cap on the count, and the memory each run reserves (host.ts).
   const memory = hostMemory();
@@ -2619,7 +2619,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const computer = { kind: "sandbox", provider: entry.id };
         if ((await shellOf(computer)) === "computer" && "ok" in (await computerReady(computer))) return { computer, tools: [...shellTools("computer")], words: `the ${entry.id} sandbox` };
       }
-      return { none: `this server has no shell to give an agent now: ${noExecWords(noExec)}, the docker box can't mount Archil, and no sandbox that mounts it is set up`, fix: "Give the agent a sandbox computer (a box) to run bash, or leave bash out of its tools." };
+      return { none: `this server has no shell to give an agent now: ${NO_SHELL_WORDS}, and no sandbox computer is set up`, fix: "Give the agent a sandbox computer to use bash, or leave bash out of its tools." };
     }
     const fresh = newAgentPlace(boxOffers);
     let why = "why" in fresh ? fresh.why : "it is not set up";

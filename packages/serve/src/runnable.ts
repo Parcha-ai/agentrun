@@ -12,7 +12,7 @@ import { capShortOf } from "./cap-short.js";
 import { chooseModel } from "./model.js";
 import { llmTiers, MODEL_NODES, type ModelNeeds, type ModelRef, nodeTiers, type Tier, unpricedModels, workflowNodes } from "./model.js";
 import type { BoxOffer } from "./place-offers.js";
-import { noExecWords } from "./archil-settings.js";
+import { NO_SHELL_WORDS } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
 import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
@@ -162,7 +162,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     // On a Mode 2 region with no exec the runner has no shell and Docker's box can't mount Archil: a sandbox computer is
     // the one way to run the tool. With no place named, in the words its save is refused in (noExecIssue).
     if (noExec !== undefined && !named) return { ...noExecIssue(noExec, asker), host: false, tool };
-    if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} runs only in a box, and this agent's place is the runner, which has no shell here: ${noExecWords(noExec)}, and the docker box can't mount Archil. Give it a sandbox computer (a box), or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
+    if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} needs a computer, and this agent runs without one: ${NO_SHELL_WORDS}. Give it a sandbox computer to use ${tool}, or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
     const fresh = newAgentPlace(boxes);
     if (!named && !runnerShell.size && "reason" in fresh) {
       // A tool the box refuses (the browser) keeps this agent out of every box, so naming one is no way out: its words
