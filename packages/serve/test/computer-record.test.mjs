@@ -48,13 +48,17 @@ const DISK_FULL = "process.stdin.once(\"data\", () => { process.stderr.write(\"a
 
 /** The computer's screen, as provider.watch gives it: each watch's handlers and signal, a frame shown to the newest one
  *  (answering how many acks it got back right away), and each watch's close. */
-function screen() {
+function screen(beforeClose) {
   const watches = [];
   let seq = 0;
   const watch = async (handlers, options) => {
     const one = { handlers, signal: options.signal, closed: false };
     watches.push(one);
-    return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close: async () => void (one.closed = true) } };
+    const close = async () => {
+      await beforeClose?.();
+      one.closed = true;
+    };
+    return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close } };
   };
   const show = (frame) => {
     let acks = 0;
@@ -75,12 +79,16 @@ async function until(check, what, ms = 5_000) {
 }
 
 /** A recording of `kind` into a fresh recordings folder, its timeline's lines and operator's lines kept. */
-function recording({ ffmpeg, kind = "desktop", limits, folder, keep } = {}) {
-  const tv = screen();
+function recording({ ffmpeg, kind = "desktop", limits, folder, keep, onSay, beforeClose } = {}) {
+  const tv = screen(beforeClose);
   const lines = [];
   const logged = [];
   const at = folder ?? join(scratch(), "recordings");
-  const recorder = startRecording({ watch: tv.watch, folder: at, tag: "c1", kind, say: (words) => void lines.push(words), ffmpeg, ...(limits ? { limits } : {}), ...(keep ? { keep } : {}), log: (line) => void logged.push(line) });
+  const say = (words) => {
+    lines.push(words);
+    onSay?.(words);
+  };
+  const recorder = startRecording({ watch: tv.watch, folder: at, tag: "c1", kind, say, ffmpeg, ...(limits ? { limits } : {}), ...(keep ? { keep } : {}), log: (line) => void logged.push(line) });
   recorders.push(recorder);
   return { tv, lines, logged, folder: at, recorder };
 }
@@ -356,6 +364,75 @@ test("the recording says when its screen watch stops answering and cannot reopen
   await until(() => recorder.facts().ended, "the watch ended");
   assert.deepEqual(lines, ["The recording of the desktop stopped: its screen stopped answering."]);
   await recorder.stop("ended");
+});
+
+test("a stop from the gone notice keeps the first reason", async () => {
+  let joined;
+  let reasonDuringStop;
+  const { tv, recorder, lines } = recording({ onSay: () => {
+    joined = recorder.stop("released");
+    reasonDuringStop = recorder.facts().ended;
+  } });
+  await new Promise(setImmediate);
+
+  tv.watches[0].handlers.ended({ code: "gone", message: "no computer c1" });
+  assert.ok(joined, "the notice called stop");
+  await joined;
+  await recorder.stop("ended");
+
+  assert.deepEqual(lines, ["The recording of the desktop stopped: the computer is gone."]);
+  assert.equal(recorder.facts().ended, "the computer is gone");
+  assert.equal(reasonDuringStop, "the computer is gone");
+});
+
+test("a stop from the abort listener joins the same watch close", async () => {
+  const closing = Promise.withResolvers();
+  let closes = 0;
+  const { tv, recorder } = recording({ beforeClose: () => { closes += 1; return closing.promise; } });
+  await new Promise(setImmediate);
+  const watch = tv.watches[0];
+  const done = [];
+  let joined;
+  watch.signal.addEventListener("abort", () => {
+    joined = recorder.stop("ended").then(() => done.push("joined"));
+  }, { once: true });
+
+  const first = recorder.stop("released").then(() => done.push("first"));
+  try {
+    assert.ok(joined, "the abort listener called stop");
+    await new Promise(setImmediate);
+    assert.equal(closes, 1);
+    assert.deepEqual([...done], [], "both stops wait for watch close");
+  } finally {
+    closing.resolve();
+    await Promise.all([first, joined]);
+  }
+
+  assert.equal(watch.closed, true);
+  assert.deepEqual(done.sort(), ["first", "joined"]);
+});
+
+test("a watch opened after stop is closed and late frames are still acked", async () => {
+  const opening = Promise.withResolvers();
+  let closed = false;
+  let handlers;
+  const recorder = startRecording({
+    folder: join(scratch(), "recordings"),
+    tag: "c1",
+    kind: "desktop",
+    say: () => {},
+    watch: (into) => { handlers = into; return opening.promise; },
+  });
+  recorders.push(recorder);
+  await recorder.stop("released");
+
+  let acked = false;
+  handlers.frame(frame("jpeg", [1]), () => { acked = true; });
+  opening.resolve({ ok: true, value: { close: async () => { closed = true; } } });
+  await new Promise(setImmediate);
+  assert.equal(acked, true);
+  assert.deepEqual(recorder.facts().files, []);
+  assert.equal(closed, true);
 });
 
 test("playback: real frames through this machine's ffmpeg make an H.264 file ffprobe reads, frames and a duration, one per image format", async (t) => {
