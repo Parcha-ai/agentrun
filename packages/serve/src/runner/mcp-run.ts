@@ -37,6 +37,7 @@ import type { Store } from "../store/index.js";
 import { mcpNameOf } from "../tool-names.js";
 import { UNUSABLE, unconnectedWords } from "../mcp-probe.js";
 import { type ApprovalPrice, mcpToolName, permissionKeys, pinnedEffect, type ToolEffect } from "../tool-gate.js";
+import { pinAnnotations } from "../learn/replay-calls.js";
 import type { Claim } from "./loop-contract.js";
 import { mcpClaim, type McpClaimOptions, type McpClaimStep } from "./mcp-claim.js";
 import { registryListing } from "../mcp-pin-first.js";
@@ -151,6 +152,10 @@ export interface ClaimMcp {
   /** A pinned tool's effect (`mcp:<server>/<tool>`), by its annotations as the pin holds them (tool-gate.ts toolEffect):
    *  what the gate's "allow reads" and a destructive call's card read; never a later listing. Undefined for any other. */
   effectOf(name: string): ToolEffect | undefined;
+  /** A pinned tool's annotations as the run's pin holds them (`{}` for one listed with none), by its catalog name: what a
+   *  learned workflow's call node is classed read or write by (learn/replay-calls.ts toolClassOf); never a later listing.
+   *  Undefined for any other tool, and on a claim from before it (every MCP node a write there). */
+  annotationsOf?(name: string): Readonly<Record<string, unknown>> | undefined;
   /** The claim step's credentials opened again on the same pin (an expired OAuth token refreshed, a per_run one a
    *  message handed), then the claim confirmed: before a resumed loop's next model request. Answers the servers still
    *  handed no credential, as `unconnected` reads at the claim. */
@@ -356,6 +361,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       return meterNamed(pinned.url, pinned.meter) && falBills(parsed!.tool) ? "priced by usage" : "not metered";
     },
     effectOf: (name) => pinnedEffect(pin, name),
+    annotationsOf: pinAnnotations(pin),
     fresh: async () => {
       await step.fresh();
       return unconnectedNow();
@@ -382,6 +388,7 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
       const declared = mcp.argumentsOf(catalog);
       const price = mcp.priceOf(catalog);
       const effect = mcp.effectOf(catalog);
+      const annotations = mcp.annotationsOf?.(catalog);
       return {
         name: tool.name,
         description: tool.description,
@@ -390,6 +397,7 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
         ...(declared ? { arguments: [...declared] } : {}),
         ...(price !== undefined ? { price } : {}),
         ...(effect !== undefined ? { effect } : {}),
+        ...(annotations !== undefined ? { annotations } : {}),
         call: async (args, context) => {
           try {
             const checked = check ? await check({ catalog, args: args ?? {}, ...(context.callId ? { callId: context.callId } : {}) }) : undefined;
@@ -433,6 +441,7 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
     schemaOf: (name) => byCatalog.get(name)?.inputSchema,
     priceOf: (name) => byCatalog.get(name)?.price,
     effectOf: (name) => byCatalog.get(name)?.effect,
+    annotationsOf: (name) => byCatalog.get(name)?.annotations,
     fresh: () => held.fresh(),
     // A runner from before settleOpen holds none: nothing is left open there.
     settleOpen: () => held.settleOpen?.() ?? Promise.resolve(),
