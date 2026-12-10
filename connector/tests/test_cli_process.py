@@ -112,6 +112,7 @@ class Peer:
         self.truncated_response = None
         self.bad_status_line = False
         self.identity_status = 200
+        self.identity = {"user_id": "test", "workspace_ids": ["personal:test"]}
         self.retry_after = "120"
         self.telemetry_available = True
         self.telemetry_capabilities = {
@@ -219,7 +220,7 @@ class Peer:
                 return self.identity_status, {"detail": {"message": "SECRET remote error"}}
             if self.redirect_to:
                 return 302, {"SECRET": "do not print upstream payload"}
-            return 200, {"user_id": "test", "workspace_ids": ["personal:test"]}
+            return 200, self.identity
         if path.endswith("/connectors") and method == "POST":
             if self.connector is not None:
                 if self.registration_body["operation_id"] == body["operation_id"] and self.registration_body != body:
@@ -1967,6 +1968,32 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(connected.returncode, 0, connected.stdout + connected.stderr)
         self.assertEqual(len(peer.connector["selections"]), 1)
         self.assertFalse(peer.connector["selections"][0]["include_future_sessions"])
+
+    def test_connect_without_a_workspace_takes_the_saved_one_else_the_identitys_default_else_asks(self):
+        # A credential listed in two workspaces must not make connect ask when the destination names a default, and a
+        # machine that connected before must go back to the workspace it used there.
+        peer = self.peer()
+        credential = self.credential(peer.origin)
+        peer.identity = {"user_id": "test", "workspace_ids": ["personal:test", "shared:test"]}
+        arguments = ("connect", "--origin", peer.origin, "--credential-file", credential, "--no-start")
+        asked = self.cli(*arguments, input="shared:test\ny\n1\ny\n")
+        self.assertEqual(asked.returncode, 0, asked.stdout + asked.stderr)
+        self.assertIn("Destination workspace ID", asked.stdout)
+        self.assertEqual(peer.connector["workspace_id"], "shared:test")
+        self.assertEqual(self.cli("disconnect", "--origin", peer.origin, "--credential-file", credential).returncode, 0)
+
+        peer.identity = {**peer.identity, "default_workspace_id": "personal:test"}
+        saved = self.cli(*arguments, input="y\n1\ny\n")
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        self.assertNotIn("Destination workspace ID", saved.stdout)
+        self.assertEqual(peer.registration_body["workspace_id"], "shared:test")
+
+        self.state_dir = self.home / "another-machine"
+        peer.connector = None
+        defaulted = self.cli(*arguments, input="y\n1\ny\n")
+        self.assertEqual(defaulted.returncode, 0, defaulted.stdout + defaulted.stderr)
+        self.assertNotIn("Destination workspace ID", defaulted.stdout)
+        self.assertEqual(peer.registration_body["workspace_id"], "personal:test")
 
     def test_lost_enrollment_response_reuses_operation_only_for_identical_approved_request(self):
         # Recovery must handle changed consent after an ambiguous enrollment response.
