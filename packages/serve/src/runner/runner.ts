@@ -481,6 +481,8 @@ interface Fence {
   revives: number;
   /** A final write sent to the store whose reply has not arrived. */
   finalCommit?: Promise<unknown>;
+  /** A renewal was refused while the final write's reply was pending. */
+  renewalFenced?: true;
 }
 
 /** The first store fault a claim's journal (fenced) threw, as store/fault.ts judges it: the store's own error, seen where it
@@ -973,6 +975,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  with it: a renew goes out at once (revive) before the claim is given up. */
   const deadlineFired = (held: Held, at: number) => {
     const lateMs = Math.max(0, clock.now() - at);
+    if (held.fence.renewalFenced) return loseClaim(held, "fenced");
     if (lateMs <= lateMarginMs || held.fence.lost || held.ending || killed) return loseClaim(held, "not-renewed", lateMs);
     void revive(held, lateMs);
   };
@@ -1068,7 +1071,7 @@ export function startRunner(options: RunnerOptions): Runner {
     if (killed) return;
     beat();
     // A claim a late deadline is renewing (revive) waits for that renew's answer.
-    const due = [...runs.values()].filter((held) => !held.renewing && !held.fence.lost && !held.fence.reviving && !held.landed);
+    const due = [...runs.values()].filter((held) => !held.renewing && !held.fence.lost && !held.fence.reviving && !held.fence.renewalFenced && !held.landed);
     const ends = [...endOnly].filter((only) => !only.renewing && !only.landed);
     if (due.length === 0 && ends.length === 0) return;
     for (const one of [...due, ...ends]) one.renewing = true;
@@ -1091,9 +1094,11 @@ export function startRunner(options: RunnerOptions): Runner {
             // The store can renew after the final commit lands but before it replies to that commit.
             // Let the commit confirm its own end first. The claim's existing expiry still applies.
             const finalCommit = held.fence.finalCommit;
-            const lose = () => loseClaim(held, "fenced");
-            if (finalCommit) void finalCommit.then(lose, lose);
-            else lose();
+            if (finalCommit) {
+              held.fence.renewalFenced = true;
+              const lose = () => loseClaim(held, "fenced");
+              void finalCommit.then(lose, lose);
+            } else loseClaim(held, "fenced");
             break;
           }
           case "busy": break;
