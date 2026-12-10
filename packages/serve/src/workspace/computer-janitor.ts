@@ -289,16 +289,16 @@ type LeftoverContext = Parameters<NonNullable<ComputerProvider["sweepLeftovers"]
  *  this part belongs to: create makes the proxy before the computer. The provider reads the computer after this answer
  *  (Docker's sweepLeftovers), and that read is final: a computer is made only under a held claim, its name is its
  *  claim's (its request, computer-for-claim.ts claimRequestId), so once none holds the run, no create at that claim is
- *  left, and a later claim's computer has another name. Docker can check a legacy part after its deadline and clock
+ *  left, and a later claim's computer has another name. The provider can check a legacy part after its deadline and clock
  *  allowance if it has no server label, or names this server but has no run-start label. */
-async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, ours: Ours, serverId: string | undefined, dockerAt?: number): Promise<boolean> {
+async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, ours: Ours, serverId: string | undefined, at: number): Promise<boolean> {
   const label = ownerOf(labels);
   if (!label.ok || label.value !== undefined) return label.ok && serverId !== undefined && label.value?.server === serverId;
   const run = await runOf(store, labels, ours);
   if (run !== undefined) return (await store.runs.heldAt(run.id)) === undefined;
   const server = labels[RUN_SERVER_LABEL];
-  if (dockerAt === undefined || (server !== undefined && (labels[RUN_START_LABEL] !== undefined || server !== (await ours())?.serverId))) return false;
-  return pastRunDeadline(labels, Date.parse(labels[DEADLINE_LABEL] ?? ""), dockerAt);
+  if (server !== undefined && (labels[RUN_START_LABEL] !== undefined || server !== (await ours())?.serverId)) return false;
+  return pastRunDeadline(labels, Date.parse(labels[DEADLINE_LABEL] ?? ""), at);
 }
 
 /** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (and any run's computer
@@ -352,7 +352,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     attach: (target, context) => provider.attach(target, context),
     network: (ref, policy, context) => provider.network(ref, policy, context),
     connect: (ref) => provider.connect(ref),
-    ...(leftovers === undefined ? {} : { sweepLeftovers: (context: LeftoverContext) => leftovers({ ...context, mine: (labels) => leftoverMine(store, labels, ours, ownerServer, provider.id === "docker" ? at : undefined) }) }),
+    ...(leftovers === undefined ? {} : { sweepLeftovers: (context: LeftoverContext) => leftovers({ ...context, mine: (labels) => leftoverMine(store, labels, ours, ownerServer, at) }) }),
     async release(ref, how, context) {
       const why = how === "delete" ? unread.get(ref.id) : undefined;
       if (why !== undefined) return fail("refused", `its run's kept row could not be read (${why}), so it was left`);
