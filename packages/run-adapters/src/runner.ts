@@ -616,6 +616,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let carry: SessionRecord[] = [];
   const pending = new Map<number, { host?: string; started: boolean; withdrawal?: Promise<void> }>();
   let writingRequest = false;
+  // A refused append can have an unknown outcome. A later success is no proof of what that write stored.
   let uncertainRequest = false;
   const write = async (records: SessionRecord[], covers: (record: SessionRecord) => boolean = () => false) => {
     const taken = carry;
@@ -1045,8 +1046,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     requestReady: (turn) => { pending.delete(turn); },
     withdrawRequest,
     async withdrawPending() {
+      const unconfirmed = writingRequest || uncertainRequest;
       await Promise.all([...pending.keys()].map(withdrawRequest));
-      return !writingRequest && !uncertainRequest;
+      return !unconfirmed && pending.size === 0;
     },
     turns: () => turns,
     spentUsd: () => spentUsd,

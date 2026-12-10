@@ -2946,7 +2946,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The rule before a side effect for every paid model request, on the path every adapter's requests take: the
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
         // makes that record and everything before it durable first (each send, a retry's included).
-        const startedRequests = new Set<number>();
+        const startMarks = new Map<number, Promise<unknown>>();
         const booking = await modelPortFor(writer, {
           key: spec.session.key,
           label: spec.session.label,
@@ -2988,19 +2988,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 const on = harness;
                 const conversation = root ?? (await on.root(context));
                 if (admissionClosed) return;
-                await on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_STARTED, data: {} as unknown as JsonValue }), context);
-                startedRequests.add(event.turn);
+                const starting = on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_STARTED, data: {} as unknown as JsonValue }), context);
+                startMarks.set(event.turn, starting);
+                await starting;
               }
               await deps.flush();
             }
-            const started = event.type === "request_end" && startedRequests.delete(event.turn);
+            const starting = event.type === "request_end" ? startMarks.get(event.turn) : undefined;
+            if (event.type === "request_end") startMarks.delete(event.turn);
             // Its end, when the request did not answer at a price: the stream ended with no answer or none priced (a stop cut
             // it), which reads cut and unknown once the run's answer entries are counted; or it never left (a stop landed as it was marked), which withdraws the mark (`unsent`), at no cost.
             if (event.type === "request_end" && event.ended && (event.ended.end !== "answered" || event.ended.usd === null) && spec.record !== "loop" && event.host === undefined && event.label === spec.session.label && harness && gate && !gate.sealed) {
               const on = harness;
-              const conversation = root ?? (await on.root(context));
               const unsent = event.ended.end === "nothing" && event.ended.label === "never_left";
-              if (unsent && !started) return;
+              if (unsent && !(await starting?.then(() => true, () => false))) return;
+              const conversation = root ?? (await on.root(context));
               // One on a free model (`free`: booked a known $0) is no cost unknown: its mark says so, and the usage row counts
               // it at $0, never cut.
               // One cut with no answer and booked at its hold (bookCut's CUT_AT_HOLD) is that figure, the most it can have
@@ -3286,7 +3288,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (askCut.armed && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
             admissionsPending += 1;
             let taken: typeof carried;
-            let ticket: Awaited<ReturnType<typeof port.beforeRequest>>;
+            let ticket: Awaited<ReturnType<typeof port.beforeRequest>> = undefined;
+            let issued = false;
             try {
               // A command row since the MCP credentials were made fresh: made fresh again before this request.
               if (mcpStale && mcp) {
@@ -3297,6 +3300,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // The request holds its note until it ends. A refusal or a dropped note gives it back.
               taken = (request as { noted?: boolean }).noted === true && carried?.turn === undefined ? carried : undefined;
               ticket = await port.beforeRequest(request);
+              // Park waits for an issued ticket, including one still reading the wrap-up's spend.
+              unbooked += 1;
+              issued = true;
               if (taken && carried === taken) {
                 if (ticket && !(ticket as { noteDropped?: true }).noteDropped) taken.turn = ticket.turn;
                 else carried = undefined;
@@ -3312,56 +3318,57 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 capNote.restUsd = null;
                 console.warn(`[runner] the run's other sessions' spend was not read; no wrap-up until it is: ${said(error)}`);
               }
-              if (admissionClosed) {
-                if (ticket) await booking.withdrawRequest(ticket.turn);
-                throw admissionClosed;
+              if (admissionClosed) throw admissionClosed;
+              // Register after the last check. The synchronous work below can still throw before a ticket is returned.
+              // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
+              // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
+              // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
+              if (ticket && trace && request.paid === undefined) {
+                const model = requestModel(request.model, request.route, { ...(specNow?.trace ? { trace: specNow.trace } : {}), priced: (asked) => specNow?.runCap.modelOf(asked)?.id, redact: deps.redact });
+                chats.set(ticket.turn, trace.request(model, request.route));
               }
-              unbooked += 1;
+              // The conversation that asked, as its client named it (pi's, one of several asking at once): whose answer reads
+              // this request's booking (bookedCost).
+              const conversation = (request as { conversation?: string }).conversation;
+              if (ticket && conversation !== undefined) askedIn.set(ticket.turn, conversation);
+              // The harness's own side call (a title request on its smaller model): never a typical cost of its main requests.
+              if (ticket && (request as { side?: boolean }).side) notOwn.add(ticket.turn);
+              // The session's own requests, read off the request as it is admitted, where a side call or the host's is known
+              // (never off the booking's start event, which comes before notOwn has a side one); its first is a point, as its
+              // booking lets it leave.
+              if (ticket && !request.side && request.host === undefined && request.paid === undefined && !request.unanswered) {
+                ownTurns.add(ticket.turn);
+                if (firstRequestAt === undefined) {
+                  firstRequestAt = stepNow();
+                  markOnce("loop.model.request", firstRequestAt);
+                  // Its runner's claim reserve lets go of the run now (memory-pressure.ts claimReserve).
+                  try {
+                    deps.modelAsked?.();
+                  } catch {
+                    // A runner that could not be told reserves until its minute is out.
+                  }
+                }
+                if (resultAt !== undefined) {
+                  markOnce("loop.tool.result", resultAt);
+                  resultAt = undefined;
+                }
+              }
               if (ticket) {
                 booking.requestReady(ticket.turn);
                 openTurns.add(ticket.turn);
               }
+              return ticket;
             } catch (error) {
               if (taken && carried === taken) carried = undefined;
+              if (issued) {
+                if (ticket) await booking.withdrawRequest(ticket.turn).catch(() => undefined);
+                finishedBooking();
+              }
               throw error;
             } finally {
               admissionsPending -= 1;
               if (admissionsPending === 0) admissionsDrained?.();
             }
-            // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
-            // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
-            // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
-            if (ticket && trace && request.paid === undefined) {
-              const model = requestModel(request.model, request.route, { ...(specNow?.trace ? { trace: specNow.trace } : {}), priced: (asked) => specNow?.runCap.modelOf(asked)?.id, redact: deps.redact });
-              chats.set(ticket.turn, trace.request(model, request.route));
-            }
-            // The conversation that asked, as its client named it (pi's, one of several asking at once): whose answer reads
-            // this request's booking (bookedCost).
-            const conversation = (request as { conversation?: string }).conversation;
-            if (ticket && conversation !== undefined) askedIn.set(ticket.turn, conversation);
-            // The harness's own side call (a title request on its smaller model): never a typical cost of its main requests.
-            if (ticket && (request as { side?: boolean }).side) notOwn.add(ticket.turn);
-            // The session's own requests, read off the request as it is admitted, where a side call or the host's is known
-            // (never off the booking's start event, which comes before notOwn has a side one); its first is a point, as its
-            // booking lets it leave.
-            if (ticket && !request.side && request.host === undefined && request.paid === undefined && !request.unanswered) {
-              ownTurns.add(ticket.turn);
-              if (firstRequestAt === undefined) {
-                firstRequestAt = stepNow();
-                markOnce("loop.model.request", firstRequestAt);
-                // Its runner's claim reserve lets go of the run now (memory-pressure.ts claimReserve).
-                try {
-                  deps.modelAsked?.();
-                } catch {
-                  // A runner that could not be told reserves until its minute is out.
-                }
-              }
-              if (resultAt !== undefined) {
-                markOnce("loop.tool.result", resultAt);
-                resultAt = undefined;
-              }
-            }
-            return ticket;
           },
           afterRequest: async (usage, ticket, ended) => {
             // The note this request carried: told once the model answered it, else given back. Settled before anything here
@@ -3398,9 +3405,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             } finally {
               bookingsWriting = Math.max(0, bookingsWriting - 1);
               if (row) await row();
-              unbooked = Math.max(0, unbooked - 1);
               if (bookingsWriting === 0) for (const wake of writtenAll.splice(0)) wake();
-              if (unbooked === 0) for (const wake of bookedAll.splice(0)) wake();
+              finishedBooking();
             }
           },
           ...(port.responded ? { responded: port.responded.bind(port) } : {}),
@@ -5267,6 +5273,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       throw error;
     }
     await parkedAt;
+  }
+
+  function finishedBooking(): void {
+    unbooked = Math.max(0, unbooked - 1);
+    if (unbooked === 0) for (const wake of bookedAll.splice(0)) wake();
   }
 
   /** Waits, at most CLOSE_MS, until every paid request the session admitted is booked: a person's stop is booked at what

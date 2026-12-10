@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-serve
+packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
 kind: fix
 ---
 
