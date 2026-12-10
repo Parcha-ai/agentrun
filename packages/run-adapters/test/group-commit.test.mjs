@@ -215,7 +215,6 @@ for (const [mode, name] of [
   ['live', 'a checkpoint commits apart from ordinary appends queued behind the writer'],
   ['owner', 'owner abort drops checkpoint history held behind the writer'],
   ['expired', 'an expired checkpoint writes no history after the writer unblocks'],
-  ['fenced', 'a new writer fences a close checkpoint'],
 ]) {
   test(name, async (t) => {
     const sessions = memorySessionStore();
@@ -239,8 +238,7 @@ for (const [mode, name] of [
     const closed = new Error('closed');
     drive.halt(closed);
     const journal = new NativeJournal(drive, { inlineMaxBytes: 16 });
-    const start = Date.now();
-    const checkpoint = { signal: new AbortController().signal, deadline: start + 3_000 };
+    const checkpoint = { signal: new AbortController().signal, deadline: Date.now() + 3_000 };
     const tail = 'OpenCode history written once';
     journal.append('history', tail, { checkpoint });
     const flushed = Promise.allSettled([journal.flush()]);
@@ -248,16 +246,14 @@ for (const [mode, name] of [
     if (mode === 'owner') owner.abort(new Error('owner fenced'));
     if (mode === 'expired') t.mock.method(Date, 'now', () => checkpoint.deadline);
     release.resolve();
-    if (mode === 'fenced') await sessions.open('s');
     await first;
-    if (mode === 'fenced') await assert.rejects(next, { name: 'Restart' });
-    else await next;
+    await next;
     const [result] = await flushed;
     if (mode !== 'live') {
       assert.equal(result.status, 'rejected');
       assert.match(String(result.reason), mode === 'expired' ? /checkpoint expired/ : /fenced/);
-      assert.deepEqual((await raw.read()).map((row) => row.kind), (mode === 'fenced' ? [] : ['kernel.submission', 'kernel.submission']));
-      if (mode !== 'fenced') assert.deepEqual(commits, [['kernel.submission'], ['kernel.submission']]);
+      assert.deepEqual((await raw.read()).map((row) => row.kind), ['kernel.submission', 'kernel.submission']);
+      assert.deepEqual(commits, [['kernel.submission'], ['kernel.submission']]);
       return;
     }
     assert.deepEqual(result, { status: 'fulfilled', value: undefined });
@@ -266,3 +262,16 @@ for (const [mode, name] of [
     await assert.rejects(drive.effect('tool:late', { name: 'tool.late', replay: 'safe', input: null }, async () => assert.fail('closed tool ran')), closed);
   });
 }
+
+test('a new writer fences a close checkpoint', async () => {
+  const sessions = memorySessionStore();
+  const writer = await sessions.open('s');
+  const owner = new AbortController();
+  const drive = await openDrive({ writer, signal: owner.signal });
+  const current = await sessions.open('s');
+  drive.halt(new Error('closed'));
+  const journal = new NativeJournal(drive);
+  journal.append('history', 'checkpoint', { checkpoint: { signal: owner.signal, deadline: Date.now() + 3_000 } });
+  await assert.rejects(journal.flush(), { name: 'Restart' });
+  assert.deepEqual(await current.read(), []);
+});
