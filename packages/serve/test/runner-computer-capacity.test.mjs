@@ -116,9 +116,9 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
 // Prod, 12-08: a Daytona start not reached past its tries ended the run run_failed, its stop carried as the cap's refusal
 // for good (paid-calls.ts stopRun). It is a computer that could not be had: computer_unavailable, retryable, reason
 // unreached, and never the cap's end, which a caller (Grep) settles as a cap stop.
-test("a create whose provider was not reached past its tries fails the run computer_unavailable, retryable, reason unreached, never as the cap's stop; the provider's words on the server's log alone", { timeout: 120_000 }, async (t) => {
+test("a create whose provider answered its server's error past its tries fails the run computer_unavailable, retryable, reason unreached, in words that say it answered, never as the cap's stop; the provider's words on the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting" });
-  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.", retryable: true, details: { reason: "unreached" } }, JSON.stringify(run.served.error));
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker answered with an error on its side. Try again, or pick another place in Settings.", retryable: true, details: { reason: "unreached" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");
   assert.notEqual(run.served.error.code, "spend_cap_reached");
   assert.equal(run.served.error.limit, undefined, "no cap limit named");

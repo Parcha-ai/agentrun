@@ -32,11 +32,22 @@ export type ProviderAt = { readonly provider: string; readonly kind: string; rea
 /** A failure sorted and said: its class, and serve's sentence for it. */
 export type ProviderSaid = { readonly class: ProviderErrorClass; readonly words: string };
 
-/** The one fixed sentence per class, in serve's voice: what happened, then what the person can do. */
+/** How class down's sentence ends after the provider's name: the provider was not reached (no answer in its bound, a socket
+ *  not opened, a gateway's 502, 503 or 504), or it answered and said its own server failed (downAnswered). Both are tried
+ *  again and both end the same way; only what happened differs, so a person isn't told a provider that answered "500"
+ *  couldn't be reached. A run whose computer can't be had is stopped in these words, as its model turn's error, and pi
+ *  tries a turn again when that error reads as a provider's passing failure (pi-ai isRetryableAssistantError: "server
+ *  error", "internal error", "temporarily", a bare 500 or 503, ...): words like those would keep the stopped run waiting
+ *  on pi's retries, so none of the sentences here holds them (provider-answered-5xx.test.mjs checks each). */
+export const DOWN_UNREACHED = " couldn't be reached. Try again, or pick another place in Settings.";
+export const DOWN_ANSWERED = " answered with an error on its side. Try again, or pick another place in Settings.";
+
+/** The one fixed sentence per class, in serve's voice: what happened, then what the person can do. Class down has two
+ *  (DOWN_UNREACHED, DOWN_ANSWERED); its WORDS entry is the not-reached one. */
 const WORDS: Readonly<Record<ProviderErrorClass, (provider: string, kind: string) => string>> = {
   key: (provider) => `${provider} refused its key. Check the ${provider} key in Settings.`,
   quota: (provider) => `${provider} says the account is out of quota or credit. Check the ${provider} account's plan and billing, then try again.`,
-  down: (provider) => `${provider} couldn't be reached. Try again, or pick another place in Settings.`,
+  down: (provider) => `${provider}${DOWN_UNREACHED}`,
   machine: (provider, kind) => `${provider} refused the ${kind}, or no longer has it. Try again, and a new one starts.`,
   // This server's, not the provider's, so the site's lead names the provider and this names it no more. Serve can't say
   // which fix this install needs (a checkout builds it, an installed package is reinstalled): the provider's words on the
@@ -121,7 +132,30 @@ export function providerErrorClass(error: unknown): ProviderErrorClass {
  *  the provider's own. */
 export function providerErrorWords(error: unknown, at: Pick<ProviderAt, "provider" | "kind">): ProviderSaid {
   const sorted = providerErrorClass(error);
+  if (sorted === "down" && downAnswered(error)) return { class: sorted, words: `${at.provider}${DOWN_ANSWERED}` };
   return { class: sorted, words: WORDS[sorted](at.provider, at.kind) };
+}
+
+/** A 5xx a provider's own server answers with: 500, 501 and 505 to 599. A gateway's 502, 503 and 504 say the provider
+ *  behind it was not reached. */
+const answeredStatus = (status: number): boolean => status >= 500 && status <= 599 && (status < 502 || status > 504);
+
+/** The words of a provider's answered 5xx, where its structure carries no status. */
+const ANSWERED_TEXT = /\b(?:internal server error|50[01]|5(?:0[5-9]|[1-9]\d))\b/i;
+/** Words that say the provider was not reached, which outrank any number in the same text. */
+const UNREACHED_TEXT = /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|timed out|unreachable|service unavailable|bad gateway|gateway timeout|cannot connect|not running|did not answer|didn't answer)\b/i;
+
+/** Whether a failure sorted down was answered by the provider's own server with a 5xx (answeredStatus), not left
+ *  unanswered: never one whose code says it (a bound passed, a vendor not reached, a socket not opened); else the status
+ *  it carries; else its words, where they name such a 5xx and nothing that says not reached. */
+function downAnswered(error: unknown): boolean {
+  const code = fieldOf(error, "code");
+  if (typeof code === "string" && Object.hasOwn(CODE_CLASS, code)) return false;
+  for (const status of [fieldOf(error, "status"), fieldOf(error, "statusCode"), fieldOf(fieldOf(error, "response"), "status")]) {
+    if (typeof status === "number" && status >= 500 && status <= 599) return answeredStatus(status);
+  }
+  const text = providerText(error);
+  return ANSWERED_TEXT.test(text) && !UNREACHED_TEXT.test(text);
 }
 
 /** The provider's own words with known credentials and secret shapes cut. */
