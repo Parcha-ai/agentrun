@@ -20,6 +20,7 @@ import { promoteChecked } from "./learned-workflow-seed-support.mjs";
 import { agent, call, clientOwnerSession, follow, serve, whenFree, withEnv } from "./support.mjs";
 import { stores } from "./runner-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
+import { LoopWatch } from "../dist/liveness.js";
 
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
@@ -37,7 +38,7 @@ const answer = (res, status, body) => res.writeHead(status, json).end(JSON.strin
 
 /** A server with a launch hook whose host answers each tool check with `host(sent)` ({ status, body }), on the faux calls
  *  model (or `faux`) with the fake MCP server saved as `fake`: `add` read-only, `note` and `mail` writes, all allowed. */
-async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = false }) {
+async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = false, loopWatch }) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const secret = mintSecret();
   const hook = await hookServer(t, (res, sent) => {
@@ -45,7 +46,7 @@ async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = fa
     answer(res, status, body);
   });
   // `split`: each run in a process of its own, as the runner subcommand runs them (run-child-host.ts).
-  const server = await serve(t, { faux, accounts, openSetup: accounts, launchHook: { url: hook.url, secret }, ...(split ? { childRuns: {} } : {}) });
+  const server = await serve(t, { faux, accounts, openSetup: accounts, loopWatch, launchHook: { url: hook.url, secret }, ...(split ? { childRuns: {} } : {}) });
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
@@ -72,8 +73,9 @@ async function started(api, id, calls, toolQuotas, { labels, extra = {} } = {}) 
 }
 
 /** The run once it waits on a person or has ended: its read, and what the model was handed for each call. */
-async function settled(api, runId) {
-  await follow(api, runId, ["input_required", "completed", "failed"], { deadlineMs: 60_000 });
+async function settled(api, runId, beforeRead) {
+  const { last } = await follow(api, runId, ["input_required", "completed", "failed"], { deadlineMs: 60_000 });
+  beforeRead?.(last);
   const view = (await api("GET", `/runs/${runId}`)).body;
   const final = view.result?.final_answer ?? "";
   return { view, saw: final.startsWith("Saw: ") ? JSON.parse(final.slice(5)) : undefined };
@@ -200,10 +202,17 @@ test("a server with no launch hook refuses check at the start (422 under tool_qu
 });
 
 test("check: a call's attachment is put to the host as its name, type and size, by the schema the run's pin holds: one whose base64 is past the 256 KiB a check takes is checked and allowed, and sent whole", { timeout: 120_000 }, async (t) => {
-  const { api, mailed, hook } = await served(t, { faux: FAUX_ATTACHMENT, host: () => ({ status: 200, body: { verdict: "allow" } }) });
+  let clock = 0;
+  const loopWatch = new LoopWatch({ now: () => clock, tickMs: 250, windowMs: 5_000 });
+  const { api, mailed, hook } = await served(t, { faux: FAUX_ATTACHMENT, loopWatch, host: () => ({ status: 200, body: { verdict: "allow" } }) });
   const quota = { tools: ["mcp:fake/mail"], most: 5, check: true };
   const runId = await started(api, "attached", [], [quota], { extra: { tools: ["mcp:fake/mail"] } });
-  const { view, saw } = await settled(api, runId);
+  const { view, saw } = await settled(api, runId, (last) => {
+    assert.deepEqual([last.status, last.final], ["completed", true]);
+    // Model a three-second loop hold after the final timeline and before reading the run summary.
+    clock += 3_250;
+    loopWatch.tick();
+  });
   assert.equal(view.status, "completed", JSON.stringify(view.error));
   assert.deepEqual(saw, ["mailed"], "the call ran on the host's allow");
   assert.equal(hook.got.length, 1, "the call was put to the host, not refused as too large");
