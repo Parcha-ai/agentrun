@@ -165,6 +165,10 @@ type Part = {
   stderr: string;
 };
 
+type RecordingState =
+  | { readonly kind: "running" }
+  | { readonly kind: "stopping" | "stopped"; readonly reason: string | undefined; readonly drain: Promise<void> };
+
 /** Starts recording the computer's screen (see the top of this file). It never throws: whatever goes wrong ends the
  *  recording with a line on the timeline. */
 export function startRecording(input: RecordInput): Recording {
@@ -200,9 +204,7 @@ export function startRecording(input: RecordInput): Recording {
   const keeps: Promise<void>[] = [];
   /** Watches ended in a row with no frame between. */
   let misses = 0;
-  /** Set once the recording ends: why, in words, or "" when it was stopped. */
-  let over: string | undefined;
-  let finished: Promise<void> | undefined;
+  let state: RecordingState = { kind: "running" };
 
   /** Whether ffmpeg took the bytes. */
   const write = (into: Part, bytes: Uint8Array): Promise<boolean> => new Promise((resolve) => {
@@ -330,11 +332,11 @@ export function startRecording(input: RecordInput): Recording {
       await endPart(before, last && last.format === before.format ? last.bytes : undefined);
       keepPart(before);
     }
-    if (over !== undefined) return;
+    if (state.kind !== "running") return;
     const opened = await openPart(frame, before);
     if (!opened) return;
     // Stopped while it opened: its file ends at once.
-    if (over !== undefined) {
+    if (state.kind !== "running") {
       await endPart(opened);
       return keepPart(opened);
     }
@@ -356,7 +358,7 @@ export function startRecording(input: RecordInput): Recording {
 
   /** The frame waiting goes to ffmpeg, when ffmpeg is free and the frame rate's bound allows. */
   const pump = (): void => {
-    if (over !== undefined || busy || !slot) return;
+    if (state.kind !== "running" || busy || !slot) return;
     const wait = wroteAt + gap - Date.now();
     if (wait > 0) {
       pacer ??= setTimeout(() => {
@@ -377,7 +379,7 @@ export function startRecording(input: RecordInput): Recording {
   const onFrame = (next: ScreenFrame, ack: () => void): void => {
     // Acked at once: the watch never waits on the encoder.
     ack();
-    if (over !== undefined) return;
+    if (state.kind !== "running") return;
     misses = 0;
     if (slot) {
       if (busy) dropped += 1;
@@ -389,7 +391,7 @@ export function startRecording(input: RecordInput): Recording {
 
   const lost = (error: { readonly code: string; readonly message: string }): void => {
     watch = undefined;
-    if (over !== undefined) return;
+    if (state.kind !== "running") return;
     log(`the ${input.kind}'s screen watch for its recording ended: ${error.code}: ${error.message}`);
     if (error.code !== "gone" && misses < limits.rewatches) {
       misses += 1;
@@ -400,23 +402,22 @@ export function startRecording(input: RecordInput): Recording {
   };
 
   const open = async (): Promise<void> => {
-    if (over !== undefined) return;
+    if (state.kind !== "running") return;
     const started = await input.watch({ frame: onFrame, ended: lost }, { signal: abort.signal }).catch((error: unknown) => ({ ok: false as const, error: { code: "unreachable", message: (error as Error)?.message ?? String(error) } }));
     if (!started.ok) return lost(started.error);
-    if (over !== undefined) return void (await started.value.close().catch(() => undefined));
+    if (state.kind !== "running") return void (await started.value.close().catch(() => undefined));
     watch = started.value;
   };
 
   const checker = setInterval(() => {
-    if (over !== undefined || firstAt === undefined) return;
+    if (state.kind !== "running" || firstAt === undefined) return;
     if (Date.now() - firstAt >= limits.maxMs) return void finish(`it reached its cap of ${lengthWords(limits.maxMs)}`);
-    if (part) void runBytes().then((bytes) => (bytes >= limits.maxBytes && over === undefined ? finish(`it reached its cap of ${sizeWords(limits.maxBytes)}`) : undefined));
+    if (part) void runBytes().then((bytes) => (bytes >= limits.maxBytes && state.kind === "running" ? finish(`it reached its cap of ${sizeWords(limits.maxBytes)}`) : undefined));
   }, limits.checkMs);
   checker.unref();
 
-  /** The end of the recording, once: `why` in words when it ended by itself (said on the timeline), else stopped. */
-  const finish = (why?: string): Promise<void> => (finished ??= (async () => {
-    over = why ?? "";
+  const drainRecording = async (why: string | undefined, parked: boolean): Promise<void> => {
+    if (parked && files.length > 0) say(`The recording of ${what} pauses while the run is parked: it goes on in a new file when the run resumes.`);
     clearInterval(checker);
     if (pacer) clearTimeout(pacer);
     abort.abort();
@@ -441,19 +442,34 @@ export function startRecording(input: RecordInput): Recording {
     last = undefined;
     await closing;
     if (files.length) log(`recorded ${what}'s screen into ${files.join(", ")}: ${written} frames written, ${dropped} dropped while ffmpeg was busy, ${thinned} thinned to ${limits.fps} a second`);
-  })());
+  };
+
+  /** Publish the drain before a notice or a watch callback can call stop again. */
+  const finish = (reason?: string, parked = false): Promise<void> => {
+    if (state.kind !== "running") return state.drain;
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const drain = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+    state = { kind: "stopping", reason, drain };
+    void drainRecording(reason, parked).finally(() => {
+      state = { kind: "stopped", reason, drain };
+    }).then(resolve, reject);
+    return drain;
+  };
 
   void open();
   return {
     async stop(why) {
-      if (over === undefined && why === "parked" && files.length > 0) say(`The recording of ${what} pauses while the run is parked: it goes on in a new file when the run resumes.`);
-      await finish().catch(() => undefined);
+      await finish(undefined, why === "parked").catch(() => undefined);
     },
     // The files kept after the stop: each keepPart is called before the stop's end, so every one is in `keeps` by then.
     kept: async () => {
-      await finished?.catch(() => undefined);
+      await (state.kind === "running" ? undefined : state.drain.catch(() => undefined));
       await Promise.all(keeps);
     },
-    facts: () => ({ files: [...files], written, dropped, thinned, ...(over ? { ended: over } : {}) }),
+    facts: () => {
+      const ended = state.kind === "running" ? undefined : state.reason;
+      return { files: [...files], written, dropped, thinned, ...(ended ? { ended } : {}) };
+    },
   };
 }

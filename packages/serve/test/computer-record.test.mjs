@@ -308,7 +308,11 @@ test("a watch that ends is opened again; one whose computer is gone ends the rec
 
 test("a stop from the gone notice keeps the first reason", async () => {
   let joined;
-  const { tv, recorder, lines } = recording({ onSay: () => { joined = recorder.stop("released"); } });
+  let reasonDuringStop;
+  const { tv, recorder, lines } = recording({ onSay: () => {
+    joined = recorder.stop("released");
+    reasonDuringStop = recorder.facts().ended;
+  } });
   await new Promise(setImmediate);
 
   tv.watches[0].handlers.ended({ code: "gone", message: "no computer c1" });
@@ -318,6 +322,7 @@ test("a stop from the gone notice keeps the first reason", async () => {
 
   assert.deepEqual(lines, ["The recording of the desktop stopped: the computer is gone."]);
   assert.equal(recorder.facts().ended, "the computer is gone");
+  assert.equal(reasonDuringStop, "the computer is gone");
 });
 
 test("a stop from the abort listener joins the same watch close", async () => {
@@ -345,6 +350,29 @@ test("a stop from the abort listener joins the same watch close", async () => {
 
   assert.equal(watch.closed, true);
   assert.deepEqual(done.sort(), ["first", "joined"]);
+});
+
+test("a watch opened after stop is closed and late frames are still acked", async () => {
+  const opening = Promise.withResolvers();
+  let closed = false;
+  let handlers;
+  const recorder = startRecording({
+    folder: join(scratch(), "recordings"),
+    tag: "c1",
+    kind: "desktop",
+    say: () => {},
+    watch: (into) => { handlers = into; return opening.promise; },
+  });
+  recorders.push(recorder);
+  await recorder.stop("released");
+
+  let acked = false;
+  handlers.frame(frame("jpeg", [1]), () => { acked = true; });
+  opening.resolve({ ok: true, value: { close: async () => { closed = true; } } });
+  await new Promise(setImmediate);
+  assert.equal(acked, true);
+  assert.deepEqual(recorder.facts().files, []);
+  assert.equal(closed, true);
 });
 
 test("playback: real frames through this machine's ffmpeg make an H.264 file ffprobe reads, frames and a duration, one per image format", async (t) => {
