@@ -12,7 +12,7 @@ import type { ConformanceSubject, KernelHooks, ToolName } from "./subject.js";
 
 // `clockFile`: the case's store clock skew (harness.ts runOut), so this process's store reads the same now as the case's:
 // its claim runs out when the case moves the clock past its until, never by waiting for a real lease.
-const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string };
+const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string; renewEveryMs?: number; pollMs?: number; renewAfterFencedMs?: number };
 /** The store's URL, read whole from stdin (the harness writes it there and closes it): never on argv or in the environment. */
 const input: Buffer[] = [];
 for await (const chunk of process.stdin) input.push(chunk as Buffer);
@@ -67,10 +67,23 @@ const observedLoop: LoopFactory = (deps) =>
               return result;
             } catch (error) {
               said({ type: "commit-refused", epoch: claim.epoch, name: (error as Error)?.name });
+              if ((error as Error)?.name === "Fenced" && config.renewAfterFencedMs) {
+                const [renewed] = await store.renewMany([claim], { leaseMs: config.renewAfterFencedMs, revive: true });
+                said({ type: "later-renew", epoch: claim.epoch, kind: renewed?.kind });
+                if (renewed?.kind !== "renewed") throw new Error(`the fixture's later renewal was ${renewed?.kind ?? "missing"}`);
+              }
               throw error;
             }
           };
         },
       }),
   });
-startRunner({ store, createLoop: observedLoop, name: "runner-process", ...CONFORMANCE_PROCESS_TIMING, onEvent: said });
+startRunner({
+  store,
+  createLoop: observedLoop,
+  name: "runner-process",
+  ...CONFORMANCE_PROCESS_TIMING,
+  ...(config.renewEveryMs === undefined ? {} : { renewEveryMs: config.renewEveryMs }),
+  ...(config.pollMs === undefined ? {} : { pollMs: config.pollMs }),
+  onEvent: said,
+});
