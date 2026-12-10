@@ -158,7 +158,8 @@ describe("a paired Linux box's synced folder against computerd in a user namespa
     const claim = (disk, epoch) => {
       runs.epoch = epoch;
       const store = {
-        runs: { get: async (id) => ({ id, state: "running", epoch: runs.epoch, runner: "runner-1" }) },
+        // Runs.workspace: the run's own, else its agent's; neither is in one here.
+        runs: { get: async (id) => ({ id, state: "running", epoch: runs.epoch, runner: "runner-1" }), workspace: async () => null },
         agents: { revision: async () => undefined },
         sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] },
         computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
