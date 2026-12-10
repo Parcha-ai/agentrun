@@ -62,6 +62,36 @@ async function booked(t, fetch, store = memorySessionStore()) {
 }
 const later = async (store) => (await modelPortFor(await store.open('chat:b'), { key: 'chat:b', beforeRequest: () => ({ holdUsd: HOLD }) })).spentUsd();
 
+test('withdrawPending cannot confirm completion while a request write is in flight', async () => {
+  const store = memorySessionStore();
+  const writer = await store.open('chat:ending');
+  const writing = Promise.withResolvers();
+  const confirmed = Promise.withResolvers();
+  const stopped = new Error('the run is ending');
+  let closed = false;
+  const booking = await modelPortFor(writer, {
+    key: writer.key,
+    deferRequestReady: true,
+    stopped: () => closed ? stopped : undefined,
+    append(records) {
+      const saved = writer.append(records);
+      if (!records.some(({ kind }) => kind === RUNNER_RECORDS.request)) return saved;
+      void saved.then(writing.resolve, writing.reject);
+      return confirmed.promise;
+    },
+  });
+  const admission = assert.rejects(booking.models.beforeRequest({ model: 'm' }), stopped);
+  await writing.promise;
+  closed = true;
+  confirmed.resolve();
+  const complete = await booking.withdrawPending();
+  await admission;
+  assert.equal(complete, false, 'the request write was unconfirmed when withdrawal began');
+  assert.deepEqual((await writer.read()).filter(({ kind }) => kind === RUNNER_RECORDS.turn).map(({ data }) => data), [
+    { turn: 1, usd: 0, unsent: true },
+  ]);
+});
+
 test("a gateway's 504 or 524 books the hold: the provider was still at work when the gateway gave up, and bills it; a later process reads the same", async (t) => {
   for (const status of [504, 524]) {
     const { booking, store } = await booked(t, async () => new Response('upstream timed out', { status }));
