@@ -133,12 +133,20 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   /** A file read through one reader: what one read tool call opens. On a remote disk each Workspace call is a round
    *  trip, and pi's read looks at a file several times (its type, then its text, each in ranges), so the reader keeps
    *  what it has: its first info() is the stat it was opened with, and a file of at most WHOLE_READ_BYTES is read whole
-   *  at its first read and its ranges cut from that. Any later info() is a fresh stat and drops the kept bytes, so pi's
+   *  at its first read (one read bounded at that size, keep) and its ranges cut from that. Any later info() is a fresh stat and drops the kept bytes, so pi's
    *  re-read of a file that changed while it was read (read.ts: one retry) reads it anew. */
   const reader = (rel: string, abs: string, opened: Stat): BinaryReader => {
     let first: Stat | undefined = opened;
     let kept: Uint8Array | undefined;
     let size = opened.size;
+    /** The file whole into `kept`, by one read bounded at WHOLE_READ_BYTES + 1: a file that grew past the bound since
+     *  its stat (replaced by a bigger one) is read in ranges, as any file over the bound is, never fetched whole. */
+    const keep = async (): Promise<void> => {
+      if (kept !== undefined || size > WHOLE_READ_BYTES) return;
+      const bytes = await workspace.read(rel, { offset: 0, length: WHOLE_READ_BYTES + 1 });
+      if (bytes.length > WHOLE_READ_BYTES) size = bytes.length;
+      else kept = bytes;
+    };
     return {
     info: async () => {
       try {
@@ -157,7 +165,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     },
     read: async (offset, length) => {
       try {
-        if (kept === undefined && size <= WHOLE_READ_BYTES) kept = await workspace.read(rel);
+        await keep();
         if (kept !== undefined) return ok(kept.subarray(Math.min(offset, kept.length), Math.min(offset + length, kept.length)));
         return ok(await workspace.read(rel, { offset, length }));
       } catch (error) {
@@ -167,7 +175,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     scanLines: async ({ startLine, endLine }) => {
       try {
         const scanner = new LineScanner(startLine, endLine);
-        if (kept === undefined && size <= WHOLE_READ_BYTES) kept = await workspace.read(rel);
+        await keep();
         for (let offset = 0; ;) {
           const chunk = kept !== undefined ? kept.subarray(Math.min(offset, kept.length), Math.min(offset + SCAN_CHUNK, kept.length)) : await workspace.read(rel, { offset, length: SCAN_CHUNK });
           if (chunk.length === 0) break;
