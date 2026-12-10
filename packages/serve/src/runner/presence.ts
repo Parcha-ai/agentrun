@@ -247,9 +247,9 @@ export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, 
  *  A cut's version is the newest release its main commit carries, plus one, and never one not newer than what is out
  *  (scripts/release-cut.mjs, release-version.mjs), so once the change is on main at most one release without it can still
  *  be tagged: the cut already running then. The floor is therefore at least two past the newest release tag when the
- *  change lands; set with room past v0.1.0-beta.561, the newest when it was written. If the newest tag is past the floor
- *  less two when it lands, the floor moves to that tag plus two. */
-export const RUN_TOOL_DENIES_FLOOR = "0.1.0-beta.580";
+ *  change lands. Now that it has shipped, the floor is the first release tag that carries it: v0.1.0-beta.573 (the change's
+ *  commit is not in v0.1.0-beta.572). A floor above that only made runners of 573 and later wait as if earlier. */
+export const RUN_TOOL_DENIES_FLOOR = "0.1.0-beta.573";
 
 /** Whether a runner whose row says `version` knows a run's `tool_settings` (RUN_TOOL_DENIES_FLOOR), by knowsLearn's rule. */
 export function knowsRunToolDenies(version: string | null, server: string = RUNNER_VERSION): boolean {
