@@ -383,6 +383,14 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, ...["edit", "read", "write"].map((tool) => `mcp__${SANDBOX_MCP}__${tool}`)].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
   assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
+  const proxyEnv = "ANTHROPIC_BASE_URL=";
+  const proxy = new URL(environ.find((entry) => entry.startsWith(proxyEnv)).slice(proxyEnv.length));
+  assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(proxy.hostname));
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch(new URL("/", proxy));
+    assert.equal(response.status, 401);
+    await response.text();
+  }
   // Nothing the pinned CLI sends in its terminal UI is refused by the run's proxy (a side request's beta among them): a
   // refusal there never reaches the fake model above, so it is read from the session's log.
   assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
