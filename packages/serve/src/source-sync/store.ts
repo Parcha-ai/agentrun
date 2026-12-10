@@ -24,6 +24,7 @@ export const sourceLocalKey = (agentId: string): string => localPrefix + agentId
 export const readLocal = (settings: Settings, agentId: string) => settings.get(sourceLocalKey(agentId)) as Promise<LocalRecord | undefined>;
 export const readLocalRows = (settings: Settings) => settings.all({ prefix: localPrefix }) as Promise<(SettingRow & { value: LocalRecord })[]>;
 export const insertLocal = (settings: Settings, agentId: string, row: LocalRecord) => settings.putIfAbsent(sourceLocalKey(agentId), row) as Promise<LocalRecord>;
+// Revoke passes three CAS arguments. Reauthorization passes a claim placeholder and the original guards.
 export const replaceLocal = (settings: Settings, agentId: string, before: LocalRecord, after: LocalRecord, guards?: readonly SettingsGuard[]) =>
   guards === undefined ? settings.replaceIf(sourceLocalKey(agentId), before, after)
     : settings.replaceIf(sourceLocalKey(agentId), before, after, undefined, guards);
