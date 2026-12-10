@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { appendFile, stat, utimes } from "node:fs/promises";
 import { test } from "node:test";
 import { READERS, readSession } from "../dist/index.js";
-import { anthropicUsage, claudeAnswer, claudeFile, claudeUser, jsonl, parseHome, tempHome, writeJsonl } from "./fixtures.mjs";
+import { anthropicUsage, at, claudeAnswer, claudeFile, claudeUser, codexAnswer, codexContext, codexFile, codexMeta, codexTokens, codexUser, jsonl, openaiUsage, parseHome, tempHome, writeJsonl } from "./fixtures.mjs";
 
 const claude = READERS["claude-code"];
 const STRIDE = 7;
@@ -187,6 +187,38 @@ test("an unterminated answer with no copy first counts when its newline arrives"
   assert.deepEqual(usage(await parseHome(dir, { ...options, state })), [[SESSION, 0, 0, 0]]);
   await appendFile(file, "\n");
   assert.deepEqual(usage(await parseHome(dir, { ...options, state })), [[SESSION, 1, 10, 7]]);
+});
+
+test("a Codex fork counts its sealed copy while its parent's usage record is unsealed", async (t) => {
+  const dir = await tempHome(t);
+  const parent = "019b76da-a800-7000-8000-00000000000a";
+  const fork = "019b76da-a800-7000-8000-00000000000b";
+  const rollout = (id) => codexFile(dir, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
+  const turn = [codexContext(1), codexUser("Example."), codexAnswer("Answer.")];
+  const tokens = openaiUsage(10, 0, 7);
+  const counted = codexTokens(tokens, tokens);
+  const file = await writeJsonl(rollout(parent), [codexMeta(parent), ...turn]);
+  await appendFile(file, JSON.stringify(counted));
+  const opened = codexMeta(fork);
+  const child = await writeJsonl(rollout(fork), [
+    { ...opened, timestamp: at(10), payload: { ...opened.payload, forked_from_id: parent } },
+    ...[...turn, counted].map((record) => ({ ...record, timestamp: at(11) })),
+    codexUser("Another.", 12),
+  ]);
+  await utimes(file, 1000, 1000);
+  await utimes(child, 2000, 2000);
+  const state = {};
+  const opts = { sources: ["codex"], catalog: false };
+  const output = (rows) => [parent, fork].map((id) => rows.find((row) => row.id === id)?.tokens.output ?? 0);
+
+  const direct = await readSession(file, "codex");
+  assert.equal(direct.turns.at(-1).usage.output, 7, "a direct read still previews its final record");
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [0, 7]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, threads: 2 })), [0, 7]);
+  await appendFile(file, "\n");
+  await utimes(file, 1000, 1000);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [7, 0]);
+  assert.deepEqual(output(await parseHome(dir, opts)), [7, 0]);
 });
 
 test("a read with dropsCursor: the same sessions, no copy of its state", async (t) => {
