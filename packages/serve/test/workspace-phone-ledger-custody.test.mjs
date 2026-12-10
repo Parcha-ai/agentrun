@@ -224,6 +224,13 @@ test("ordinary phone create and release keep the compute ledger and interval tot
   await clock.sleep(100_000);
   assert.equal((await reader.release(ref, "delete")).ok, true);
   await meter.stopAll();
+  assert.deepEqual(
+    fake.requests().filter((one) => one.method === "POST" || one.method === "DELETE").map((one) => [one.method, one.path, one.headers["idempotency-key"], one.body]),
+    [
+      ["POST", "/sessions", request, { platform: "android", kind: "emulator", timeout_seconds: 300 }],
+      ["DELETE", `/sessions/${ref.id}`, undefined, undefined],
+    ],
+  );
 
   const hold1 = "compute:daytona#hold-1";
   const hold2 = "compute:daytona#hold-2";

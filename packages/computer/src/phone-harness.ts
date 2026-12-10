@@ -193,7 +193,7 @@ function ledgerRow(entry: PhoneLedgerEntry): PhoneLedgerRow {
 }
 
 type PhoneLedgerChange =
-	| { readonly kind: "claim-request"; readonly entry: PhoneLedgerEntry }
+	| { readonly kind: "claim-request" | "claim-release"; readonly entry: PhoneLedgerEntry }
 	| { readonly kind: "claim-session" | "record-session"; readonly pending: PhoneLedgerEntry; readonly entry: PhoneLedgerEntry }
 	| { readonly kind: "refresh-session" | "mark-released"; readonly was: PhoneLedgerEntry; readonly entry: PhoneLedgerEntry }
 	| { readonly kind: "forget"; readonly id: string; readonly was?: PhoneLedgerEntry };
@@ -219,6 +219,7 @@ function guardedLedger(ledger: PhoneLedger) {
 		move: guard("written", async (change: PhoneLedgerChange): Promise<boolean | void> => {
 			switch (change.kind) {
 				case "claim-request":
+				case "claim-release":
 					return ledger.claim(change.entry);
 				case "claim-session":
 				case "record-session":
@@ -735,6 +736,18 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		return ok(undefined);
 	}
 
+	/** A POST can answer after list expired its key. Claim cleanup only while nobody owns the still-live session. */
+	async #endUnrecorded(entry: PhoneLedgerEntry): Promise<Result<void>> {
+		const read = await this.#session(entry.id);
+		if (!read.ok) return read.error.code === "gone" ? ok(undefined) : read;
+		if (read.value.id !== entry.id) return vendorFail("phone-harness", `the service answered for a different phone while cleaning up ${entry.id}`);
+		if (read.value.state !== "ready" && read.value.state !== "provisioning") return ok(undefined);
+		const claimed = await this.#ledger.move({ kind: "claim-release", entry: { ...entry, released: new Date(this.#now()).toISOString() } });
+		if (!claimed) return ok(undefined);
+		this.#requests.end(entry.name);
+		return this.#end(entry.id);
+	}
+
 	/**
 	 * Forgets a phone the service ended: its request is spent first, so a retry of it is refused exists (endedWords),
 	 * never a second POST /sessions, and then its entry goes.
@@ -936,10 +949,9 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		if (first === undefined || !first.ok) return vendorFail("phone-harness","POST /sessions answered no session");
 		const id = first.value.id;
 		/** A ledger write about the phone, or the phone ended in words: a phone its ledger cannot record would bill unseen. */
-		const record = async (write: () => void | Promise<void>): Promise<Result<void>> => {
+		const record = async <T>(write: () => T | Promise<T>): Promise<Result<T>> => {
 			try {
-				await write();
-				return ok(undefined);
+				return ok(await write());
 			} catch (error) {
 				// Ended at once, by the API alone: the ledger has just failed.
 				const ended = await this.#api("DELETE", `/sessions/${encodeURIComponent(id)}`);
@@ -947,21 +959,21 @@ export class PhoneHarnessProvider implements ComputerProvider {
 				return vendorFail("phone-harness",`${error instanceof Error ? error.message : String(error)}; ${after}`);
 			}
 		};
-		let spent = false;
 		const named = await record(async () => {
-			await this.#ledger.move({
-				kind: "record-session",
-				pending: claimed,
-				entry: { id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: this.#deadlineOf(first.value, from + runLifetimeMs(spec)) },
-			});
-			if (this.#ledger.atomic) {
-				const current = await this.#ledger.get(id);
-				spent = current === undefined || current.released !== undefined;
-			}
+			const entry = { id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: this.#deadlineOf(first.value, from + runLifetimeMs(spec)) };
+			const recorded = await this.#ledger.move({ kind: "record-session", pending: claimed, entry });
 			this.#claimed.delete(requestKey);
+			return { entry, recorded };
 		});
 		if (!named.ok) return named;
-		if (spent) return fail("exists", endedWords(name));
+		if (this.#ledger.atomic) {
+			const current = await this.#ledger.get(id);
+			if (current === undefined && named.value.recorded === false) {
+				const ended = await this.#endUnrecorded(named.value.entry);
+				if (!ended.ok) return ended;
+			}
+			if (current === undefined || current.released !== undefined) return fail("exists", endedWords(name));
+		}
 		const ended = async (code: ComputerErrorCode, words: string) => {
 			// A phone create gave up on: its request is spent, as one released.
 			this.#requests.end(name);
