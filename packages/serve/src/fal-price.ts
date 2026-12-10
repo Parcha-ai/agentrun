@@ -629,13 +629,12 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ["veed/fabric-1.0/text", FABRIC],
   ["veed/fabric-1.0/fast", byOne("seconds", "resolution", 0.1, new Map([["480p", 0.1], ["720p", 0.2]]))],
 ]);
-/** The families fal bills by their settings: an endpoint is in one when it is the family's id or under it. Ideogram v4's
- *  pages (read 2026-11-23 13:13Z) bill by rendering_speed and megapixels, and get_pricing (13:20:43Z) states most of
- *  them in "units", which no input counts, and its tiling and tiling LoRA $0.04 and $0.045 an image: none of its rates
- *  is decided here, so each of its endpoints is refused under a cap. Ideogram v4.5 and v4.6 (billed by quality, and
- *  v4.6 by size), with their edits, likewise: get_pricing states them in "units" (13:20:43Z), and as families they stay
- *  refused whatever unit it states, never held at one flat rate. Nano Banana 2.1 and its edit are quoted by their token
- *  usage (TOKEN_BILLED); any other endpoint of that family stays refused. */
+/** The families fal bills by their settings: an endpoint is in one when it is the family's id or under it. Ideogram v4
+ *  (by rendering_speed and megapixels), v4.5 (by quality) and v4.6 (by quality and size), which get_pricing states in
+ *  "units": their text-to-image, fast, instant, LoRA and image-to-image endpoints and the edits are priced from their
+ *  pages' rates (BOUNDED, read 2026-12-10); v4's tiling, tiling LoRA and trainer, and any endpoint fal adds to them, stay
+ *  refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
+ *  of that family stays refused. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
  *  motion-control pro
@@ -872,8 +871,10 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 ]);
 
 /** A job held at the most it can cost, from its input alone: `units` of fal's unit at `rate` USD each (the rate fal's
- *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. */
-type Held = { units: number; rate: number; words: string } | { why: string };
+ *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. `book`: for a job held at
+ *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
+ *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). */
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
  *  input field of the audio whose length sets the job's (a talking head's voice, the track a video is made to), read
@@ -920,6 +921,137 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
+
+/** `usd` held in fal's unit at `base` USD each, rounded up to the millionth of a unit so the hold is never a hair under. */
+const heldIn = (usd: number, base: number, words: string, book?: (output: unknown) => number | undefined): Held => ({
+  units: Math.ceil(Math.round((usd / base) * 1e9) / 1e3) / 1e6,
+  rate: base,
+  words,
+  ...(book ? { book } : {}),
+});
+/** How many images a job asks for: num_images, a whole number from 1 to `max`, 1 when left out. */
+function imagesUpTo(input: Record<string, unknown>, max: number): Counted {
+  const given = input.num_images;
+  if (given === undefined || given === null) return { n: 1, from: "1 image, its default" };
+  return Number.isInteger(given) && (given as number) >= 1 && (given as number) <= max ? { n: given as number, from: plural(given as number, "image") } : { why: `asks for num_images ${JSON.stringify(given)}, not a whole number from 1 to ${max}` };
+}
+/** The width and height of an image_size: one of fal's presets (SIZES), or a whole width and height from 1 to `side`
+ *  pixels (its OpenAPI's ImageSize); else why not. */
+function sizeOf(size: unknown, side: number): { pixels: readonly [number, number]; words: string } | { why: string } {
+  if (typeof size === "string" && Object.hasOwn(SIZES, size)) return { pixels: SIZES[size]!, words: `image_size ${size}` };
+  if (isObject(size) && [size.width, size.height].every((one) => Number.isInteger(one) && (one as number) >= 1 && (one as number) <= side)) {
+    return { pixels: [size.width as number, size.height as number], words: `image_size ${size.width}x${size.height}` };
+  }
+  return { why: `names image_size ${JSON.stringify(size)}, neither a preset (${Object.keys(SIZES).join(", ")}) nor a whole width and height from 1 to ${side} pixels` };
+}
+/** The sizes a completed job's output states for its images, each a width and height; none when it states no image,
+ *  or one without both. */
+function outputSizes(output: unknown): (readonly [number, number])[] | undefined {
+  const images = isObject(output) && Array.isArray(output.images) && output.images.length ? output.images : undefined;
+  if (!images?.every((image) => isObject(image) && positive(image.width) && positive(image.height))) return undefined;
+  return images.map((image) => [image.width as number, image.height as number] as const);
+}
+
+/** Ideogram v4 (fal's model pages and OpenAPI, read 2026-12-10): billed per megapixel of output at the rate its page
+ *  states for each rendering_speed (`perMegapixel`; BALANCED by default), or at one rate (`perMegapixel` a number:
+ *  instant, which takes no rendering_speed). fal's pricing API states it in "units" at `base` USD each. Each page's
+ *  example prices a 2048 x 2048 image at 4 megapixels (fal's megapixel, MEGAPIXEL), and a megapixel begun is held whole.
+ *  Its acceleration and LoRAs change no rate the page names. A job is held at its image_size (square_hd, 1024x1024,
+ *  by default; a width and height up to 14142 pixels a side, its OpenAPI's ImageSize) times num_images (1 to 4).
+ *  `auto`: image-to-image, whose image_size "auto" (its default) matches the input image, "capped at ~25MP, up to
+ *  8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x 8192 (64 megapixels) an
+ *  image and booked at the megapixels its output's images state, up to that hold (at the hold when they state none). */
+const IDEOGRAM_V4_SIDE = 14142;
+const IDEOGRAM_V4_AUTO_SIDE = 8192;
+function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false): Bound {
+  return {
+    unit: "units",
+    base,
+    of: (input) => {
+      let rate: number;
+      let speed = "";
+      if (typeof perMegapixel === "number") rate = perMegapixel;
+      else {
+        const setting = settingOf(input, "rendering_speed", Object.keys(perMegapixel), "BALANCED");
+        if ("why" in setting) return { why: `has a rate ${setting.why}` };
+        rate = perMegapixel[setting.value as keyof typeof perMegapixel];
+        speed = `, ${setting.words}`;
+      }
+      const count = imagesUpTo(input, 4);
+      if ("why" in count) return count;
+      const size = input.image_size ?? (auto ? "auto" : "square_hd");
+      const left = input.image_size === undefined ? ", its default" : "";
+      if (auto && size === "auto") {
+        const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
+        const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
+        return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
+      }
+      const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
+      if ("why" in sized) return sized;
+      const each = megapixels(sized.pixels[0], sized.pixels[1]);
+      return heldIn(rate * each * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left}), ${count.from}`);
+    },
+  };
+}
+const IDEOGRAM_V4 = { TURBO: 0.0075, BALANCED: 0.015, QUALITY: 0.025 };
+const IDEOGRAM_V4_LORA = { TURBO: 0.01125, BALANCED: 0.0225, QUALITY: 0.0375 };
+
+/** Ideogram v4.5 and its edit (fal's model pages and OpenAPI, read 2026-12-10): billed per image at the rate its page
+ *  states for each quality (`rates`; medium by default), "The image size does not change the price", times num_images
+ *  (1 to 8). fal's pricing API states it in "units" at $0.001 each. */
+const byQuality = (rates: Readonly<Record<string, number>>): Bound => ({
+  unit: "units",
+  base: 0.001,
+  of: (input) => {
+    const quality = settingOf(input, "quality", Object.keys(rates), "medium");
+    if ("why" in quality) return { why: `has a rate ${quality.why}` };
+    const count = imagesUpTo(input, 8);
+    if ("why" in count) return count;
+    const rate = rates[quality.value as string]!;
+    return heldIn(rate * count.n, 0.001, `$${rate} an image at ${quality.words}, ${count.from}`);
+  },
+});
+
+/** The most pixels Ideogram v4.6 bills at its 2K rate: "The 2K tier covers up to 4,194,304 pixels". */
+const IDEOGRAM_2K = 4_194_304;
+/** Ideogram v4.6 and its edit (fal's model pages and OpenAPI, read 2026-12-10): billed per image at the rate its page
+ *  states for each quality (medium by default), at 2K or below (`at2K`, up to IDEOGRAM_2K pixels) or above (`above`),
+ *  times num_images (1 to 8). "very low is limited to 2K": it is held at 2K, and a size it names over 2K is refused (fal
+ *  refuses it too). fal's pricing API states it in "units" at $0.001 each. An image_size preset is fal's standard size
+ *  (its OpenAPI), each under 2K; a width and height is held at the tier its area falls in. image_size "auto" (its
+ *  default) is held above 2K: on text to image it lets the model pick "a size of about 2K", which bounds nothing, and on
+ *  the edit it keeps the source image's geometry, of any size. On the edit (`edit`) only an unmasked regular edit takes a
+ *  size of its own (its OpenAPI), and a localized edit keeps the source's resolution: a masked or high-precision edit is
+ *  held above 2K whatever size it names. fal's output states no image sizes, so a job is booked at its hold. */
+function ideogramV46(at2K: Readonly<Record<string, number>>, above: Readonly<Record<string, number>>, edit: boolean): Bound {
+  return {
+    unit: "units",
+    base: 0.001,
+    of: (input) => {
+      const quality = settingOf(input, "quality", Object.keys(at2K), "medium");
+      if ("why" in quality) return { why: `has a rate ${quality.why}` };
+      const count = imagesUpTo(input, 8);
+      if ("why" in count) return count;
+      const size = input.image_size ?? "auto";
+      // Why the size it is billed at is not one it names, when it is not.
+      let notOwn: string | undefined;
+      if (edit) {
+        const precision = settingOf(input, "edit_precision", ["regular", "high"], "regular");
+        if ("why" in precision) return { why: `has a size ${precision.why}` };
+        if (precision.value !== "regular") notOwn = `a high-precision edit (${precision.words}) keeps the source image's size`;
+        else if (named(input.mask_url)) notOwn = "a masked edit keeps the source image's size";
+      }
+      if (!notOwn && size === "auto") notOwn = `image_size "auto"${input.image_size === undefined ? ", its default" : ""}: ${edit ? "the source image's size" : "a size the model picks"}`;
+      const sized = notOwn ? undefined : sizeOf(size, IDEOGRAM_V4_SIDE);
+      if (sized && "why" in sized) return sized;
+      const pixels = sized ? sized.pixels[0] * sized.pixels[1] : undefined;
+      if (quality.value === "very_low" && pixels !== undefined && pixels > IDEOGRAM_2K) return { why: `names ${sized!.words}, ${pixels} pixels, over 2K (${IDEOGRAM_2K} pixels), and quality "very_low" renders at most 2K` };
+      const at = quality.value === "very_low" || (pixels !== undefined && pixels <= IDEOGRAM_2K) ? "2K or below" : "above 2K";
+      const rate = (at === "above 2K" ? above : at2K)[quality.value as string]!;
+      return heldIn(rate * count.n, 0.001, `$${rate} an image at ${quality.words}, ${at} (${sized ? `${sized.words}, ${pixels} pixels` : notOwn}), ${count.from}`);
+    },
+  };
+}
 /** A bound's most USD, in words, or why it has none. */
 type Dollars = { usd: number; words: string } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
@@ -1060,7 +1192,7 @@ const tableBound = (table: RateTable): Bound => ({
   base: table.base,
   of: (input) => {
     const held = tableHeld(table, input);
-    return "why" in held ? held : { units: Math.ceil(Math.round((held.usd / table.base) * 1e9) / 1e3) / 1e6, rate: table.base, words: held.words };
+    return "why" in held ? held : heldIn(held.usd, table.base, held.words);
   },
 });
 
@@ -1117,8 +1249,6 @@ const atFrameRate = (bound: Bound): Bound => ({
  *  does the models priced from their rate tables: each is bounded in USD at its model page's rates and held as that many
  *  units of $1 (`base` 1), scaled up only where get_pricing states more than $1 a unit. */
 const UNIT_USD = 1;
-/** `usd` as a bound in units of UNIT_USD, rounded up so the hold is never a hair under. */
-const inUnits = (usd: number, words: string): Held => ({ units: Math.ceil(Math.round((usd / UNIT_USD) * 1e9) / 1e3) / 1e6, rate: UNIT_USD, words });
 /** `seconds` in whole seconds, rounded up: rounded to the microsecond first, so a length a float leaves a hair over a
  *  whole second is that second. */
 const wholeSeconds = (seconds: number): number => Math.ceil(Math.round(seconds * 1e6) / 1e6);
@@ -1150,7 +1280,7 @@ const spoken = (rates: Readonly<Record<string, number>>, fallback: string, scrip
     if (!heard || "unread" in heard) return { why: heard?.unread ?? "names an audio_url whose length was not read" };
     const rate = rates[resolution.value as string]!;
     const seconds = wholeSeconds(heard.seconds);
-    return inUnits(rate * seconds, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
+    return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
   },
 });
 const AVATAR_6 = { "1080p": 0.1, "2k": 0.145 };
@@ -1169,7 +1299,7 @@ const lipsynced = (longest: number): Bound => ({
   base: UNIT_USD,
   of: () => {
     const seconds = Math.ceil(longest / 5) * 5;
-    return inUnits(0.014 * seconds, `$0.014 a second of input video × ${seconds} s, the longest video_url its OpenAPI takes, as its length is not read`);
+    return heldIn(0.014 * seconds, UNIT_USD, `$0.014 a second of input video × ${seconds} s, the longest video_url its OpenAPI takes, as its length is not read`);
   },
 });
 
@@ -1195,7 +1325,7 @@ const SUBTITLES: Bound = {
     const [upTo1080p, above] = [120 * perMinute(1), 60 * perMinute(2)];
     const most = Math.max(upTo1080p, above);
     const longest = upTo1080p >= above ? "120 minutes, the longest video its page takes at up to 1080p" : "60 minutes, the longest video its page takes above 1080p";
-    return inUnits(most, `$${micro(most)} for ${longest}: preset ${jsonOf(input.preset)} at ${tier}×${translated ? `, translation_language ${jsonOf(input.translation_language)} at $0.20 a minute` : ""}, as the video's length and resolution are not read`);
+    return heldIn(most, UNIT_USD, `$${micro(most)} for ${longest}: preset ${jsonOf(input.preset)} at ${tier}×${translated ? `, translation_language ${jsonOf(input.translation_language)} at $0.20 a minute` : ""}, as the video's length and resolution are not read`);
   },
 };
 
@@ -1221,7 +1351,7 @@ function byMediaLength(base: number, at: (input: Record<string, unknown>) => Med
         : read === undefined
           ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${length && "unread" in length ? length.unread : `names no ${heard}`}`
           : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, in whole seconds`;
-      return { units: Math.ceil(Math.round(((rate.rate * seconds) / base) * 1e9) / 1e3) / 1e6, rate: base, words: `$${rate.rate} a second for ${rate.words} × ${seconds} s, ${how}` };
+      return heldIn(rate.rate * seconds, base, `$${rate.rate} a second for ${rate.words} × ${seconds} s, ${how}`);
     },
   };
 }
@@ -1251,6 +1381,18 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
+  // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's
+  // rates. v4's tiling, tiling LoRA and trainer stay refused as the family's (TIERED_FAMILIES).
+  ["ideogram/v4", ideogramV4(0.01, IDEOGRAM_V4)],
+  ["ideogram/v4/fast", ideogramV4(0.007, { TURBO: 0.00525, BALANCED: 0.0105, QUALITY: 0.0175 })],
+  ["ideogram/v4/instant", ideogramV4(0.005, 0.0075)],
+  ["ideogram/v4/lora", ideogramV4(0.015, IDEOGRAM_V4_LORA)],
+  ["ideogram/v4/image-to-image", ideogramV4(0.01, IDEOGRAM_V4, true)],
+  ["ideogram/v4/image-to-image/lora", ideogramV4(0.015, IDEOGRAM_V4_LORA, true)],
+  ["ideogram/v4.5", byQuality({ low: 0.03, medium: 0.06, high: 0.1 })],
+  ["ideogram/v4.5/edit", byQuality({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 })],
+  ["ideogram/v4.6", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.1 }, { low: 0.06, medium: 0.12, high: 0.2 }, false)],
+  ["ideogram/v4.6/edit", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 }, { low: 0.06, medium: 0.2, high: 0.6 }, true)],
   ...RATE_TABLES.map((table) => [table.id, table.id === LTX13 ? atFrameRate(tableBound(table)) : tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
   ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
@@ -1463,8 +1605,9 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS]
  *  `step`: billed by a length rounded up to that many seconds (BILLING_STEP), its stated length rounded up too. */
 /** `copies`: each input media URL of the job copied to fal's storage, by the URL the job gave, to the copy's (falMeter). */
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
- *  its hold. */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true };
+ *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
+ *  (Held's book), booked up to its hold when fal reports no cost. */
+type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
 type Unpriced = { job: FalJob; why: string };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
@@ -1511,7 +1654,11 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (!("holdUsd" in quote)) return null;
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
-  if (after === undefined) return quote.holdUsd;
+  if (after === undefined) {
+    // A job held at the most a size it left to the model can be: booked at the sizes its output states, up to the hold.
+    const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
+    return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
+  }
   // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
   if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
   // A bounded job's hold is priced at its settings' own rates, which get_pricing's one rate is not: an output's length
@@ -1874,7 +2021,20 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
   const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
-  return { job, holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6, unitPrice, units: held.units, unit: price.unit, at: price.at, words, bounded: true, ...(copies ? { copies } : {}) };
+  const { book } = held;
+  return {
+    job,
+    holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6,
+    unitPrice,
+    units: held.units,
+    unit: price.unit,
+    at: price.at,
+    words,
+    bounded: true,
+    ...(copies ? { copies } : {}),
+    // Its output's sizes at the same rates, scaled up as the hold is.
+    ...(book ? { book: (output: unknown) => { const usd = book(output); return usd === undefined ? undefined : usd * scale; } } : {}),
+  };
 }
 
 /** One fal job's price (falQuote): `usd` what it is held and charged at, `units` of fal's `unit` it is priced at, and

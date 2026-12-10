@@ -87,13 +87,14 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  // The rate tables, 15 Seedance endpoints, smart-resize (a hand bound, per image), 10 talking heads, lip-syncs and subtitles (fal-avatar.test.mjs), and 3 LTX 2.5
-  // and H3 Max endpoints billed by their media's length (fal-ltx-minimax.test.mjs).
-  assert.equal(bounded.length, 317);
+  // The rate tables, 15 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 10 talking heads, lip-syncs
+  // and subtitles (fal-avatar.test.mjs), and 3 LTX 2.5 and H3 Max endpoints billed by their media's length
+  // (fal-ltx-minimax.test.mjs).
+  assert.equal(bounded.length, 327);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
-  assert.equal(decidedRates().bounded.length, 317);
+  assert.equal(decidedRates().bounded.length, 327);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
@@ -121,7 +122,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 3 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 10 + 3 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);
