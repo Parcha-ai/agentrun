@@ -181,7 +181,8 @@ function planSeconds(input: Record<string, unknown>): { seconds: number; from: s
  *  its input is the only media to bill; sync-lipsync v2 bills "per minute of video", held at the longest it is given.
  *  Each settles at the length its output states, if it states one, and none is priced from a length its input names.
  *  Another endpoint billed by length, not in NAMED_LENGTH, bills its output's (LatentSync's video, infinitalk's, a
- *  merge, an upscale), which no input states: it is unpriceable, but for the talking heads (TALKING_HEADS). */
+ *  merge, an upscale), which no input states: it is unpriceable, but for the talking heads (TALKING_HEADS, and those
+ *  BOUNDED by their audio's length). */
 const BY_INPUT_MEDIA: ReadonlySet<string> = new Set(["fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/audio-isolation", "fal-ai/elevenlabs/speech-to-text", "fal-ai/sync-lipsync/v2"]);
 /** The input's audio_url and video_url. */
 const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, input.video_url].filter((url): url is string => typeof url === "string" && url !== "");
@@ -855,8 +856,11 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
  *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. */
 type Held = { units: number; rate: number; words: string } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
- *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. */
-type Bound = { unit: string; base: number; of: (input: Record<string, unknown>) => Held };
+ *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
+ *  input field of the audio whose length sets the job's (a talking head's voice), read before the job as long as it
+ *  plays (as BY_INPUT_MEDIA's media is: on fal's own media, or copied there) and given to `of` in seconds; a job that
+ *  names none is given none. */
+type Bound = { unit: string; base: number; of: (input: Record<string, unknown>, heard?: number) => Held; heard?: string };
 
 /** The short side, in pixels, of each resolution Seedance names. */
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
@@ -1068,6 +1072,90 @@ const smartResize: Bound = {
   },
 };
 
+/** fal's pricing API states the talking heads, lip-syncs and subtitles below in a bare "units" (read 2026-12-10), as it
+ *  does the models priced from their rate tables: each is bounded in USD at its model page's rates and held as that many
+ *  units of $1 (`base` 1), scaled up only where get_pricing states more than $1 a unit. */
+const UNIT_USD = 1;
+/** `usd` as a bound in units of UNIT_USD, rounded up so the hold is never a hair under. */
+const inUnits = (usd: number, words: string): Held => ({ units: Math.ceil(Math.round((usd / UNIT_USD) * 1e9) / 1e3) / 1e6, rate: UNIT_USD, words });
+/** `seconds` in whole seconds, rounded up: rounded to the microsecond first, so a length a float leaves a hair over a
+ *  whole second is that second. */
+const wholeSeconds = (seconds: number): number => Math.ceil(Math.round(seconds * 1e6) / 1e6);
+
+/** A talking head fal bills per second of the video it makes, which runs as long as the audio at its audio_url (`heard`,
+ *  read as it plays), at the rate its model page states for its resolution (`rates`, `fallback` its default), in whole
+ *  seconds rounded up. `script`: the endpoint can speak a text prompt in a stock voice instead, whose length follows the
+ *  speech it makes, which no input bounds (the prompt has no maximum length in its OpenAPI): such a job is refused. From
+ *  fal's model pages and OpenAPI (read 2026-12-10):
+ *  - HeyGen Avatar 6 (identity-, image- and ref-video-to-video): "Billing is calculated per second of video generated,
+ *    at $0.10 per second for 1080p and $0.145 per second for 2K. Video length follows the input speech audio" (or, on
+ *    identity-to-video, the input audio or, for a text script, the generated speech; with an audio_url, "prompt and
+ *    voice are ignored"). Its resolution is 1080p (the default) or 2k. Avatar 6 Turbo: $0.05 and $0.0875. The page states
+ *    no rounding, so a part second is held as a whole one.
+ *  - Creatify Aurora: "$0.07 per video second for 480p, $0.14 per video second for 720p generation. Video seconds will be
+ *    rounded upwards"; 720p is the default. Its video is an image speaking or singing the audio at its audio_url, the
+ *    only input with a length, so it is held at that audio's length. */
+const spoken = (rates: Readonly<Record<string, number>>, fallback: string, script = false): Bound => ({
+  unit: TOKEN_UNIT,
+  base: UNIT_USD,
+  heard: "audio_url",
+  of: (input, heard) => {
+    const resolution = settingOf(input, "resolution", Object.keys(rates), fallback);
+    if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+    if (heard === undefined) {
+      return { why: script ? "names no audio_url: a prompt spoken in a stock voice makes a video as long as the speech it makes, which no input bounds (the prompt has no maximum length in fal's OpenAPI), so it is priced only with an audio_url, whose length sets the video's" : "names no audio_url, whose length sets the video's" };
+    }
+    const rate = rates[resolution.value as string]!;
+    const seconds = wholeSeconds(heard);
+    return inUnits(rate * seconds, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
+  },
+});
+const AVATAR_6 = { "1080p": 0.1, "2k": 0.145 };
+const AVATAR_6_TURBO = { "1080p": 0.05, "2k": 0.0875 };
+
+/** Kling's lip-syncs, billed by the length of the video at their video_url, which no read can time (an mp4's length is
+ *  only its header's), so a job is held at the longest video their OpenAPI takes (`longest`): fal's model pages (read
+ *  2026-12-10) price both "$0.014 per input video seconds, rolling up to closest 5 second increment". The page's readme
+ *  reads that as $0.014 per 5-second increment; the price block's reading, $0.014 a second, is the higher, and is held.
+ *  OpenAPI (read 2026-12-10): audio-to-video's video_url takes "2–10s"; text-to-video's "2-60s" ("If validation fails,
+ *  an error is returned"). text-to-video's speech follows its text, at most 120 characters (maxLength) at voice_speed
+ *  0.8 or more, well under its longest video in either of its languages; audio-to-video takes audio up to 60 s, which
+ *  fal does not bill (it bills the input video). */
+const lipsynced = (longest: number): Bound => ({
+  unit: TOKEN_UNIT,
+  base: UNIT_USD,
+  of: () => {
+    const seconds = Math.ceil(longest / 5) * 5;
+    return inUnits(0.014 * seconds, `$0.014 a second of input video × ${seconds} s, the longest video_url its OpenAPI takes, as its length is not read`);
+  },
+});
+
+/** VEED's subtitles' preset tiers (its OpenAPI, read 2026-12-10): a dynamic preset is billed at 2×, a basic one at 1×. */
+const SUBTITLE_TIERS: ReadonlyMap<unknown, number> = new Map([
+  ...["glass", "whisper", "glide2", "fusion", "glide", "terminal", "handwritten", "backdrop", "backdrop2"].map((preset) => [preset, 2] as const),
+  ...["simple", "plain", "beans", "corpo", "boo", "shadeplay", "casper", "capri", "lowkey", "vinta", "diego", "ali", "slay", "kitty", "hustle", "karl", "sprout", "flex", "mint", "rizz", "vegas"].map((preset) => [preset, 1] as const),
+]);
+/** VEED's subtitles (veed/subtitles), fal's model page (read 2026-12-10): "$0.10 per minute of input video, with a 2x
+ *  multiplier for resolutions above 1080p and a 2x multiplier for dynamic styling. Setting a translation_language adds a
+ *  flat +$0.20 / minute surcharge on top. Minimum charge: 1 minute", and "Max Video Duration: ≤1080p → 2 hours; >1080p →
+ *  1 hour". The video's length and resolution are not read (an mp4's are only its header's), so a job is held at the
+ *  dearer of the longest video at each: 120 minutes at 1×, or 60 at 2×, at its preset's tier (preset is required), plus
+ *  the translation surcharge for each of those minutes when it names a translation_language. */
+const SUBTITLES: Bound = {
+  unit: TOKEN_UNIT,
+  base: UNIT_USD,
+  of: (input) => {
+    const tier = SUBTITLE_TIERS.get(input.preset);
+    if (tier === undefined) return { why: input.preset === undefined ? "names no preset, which sets its rate and has no default" : `names preset ${jsonOf(input.preset)}, which fal's model page names no tier for` };
+    const translated = named(input.translation_language);
+    const perMinute = (resolution: number) => 0.1 * resolution * tier + (translated ? 0.2 : 0);
+    const [upTo1080p, above] = [120 * perMinute(1), 60 * perMinute(2)];
+    const most = Math.max(upTo1080p, above);
+    const longest = upTo1080p >= above ? "120 minutes, the longest video its page takes at up to 1080p" : "60 minutes, the longest video its page takes above 1080p";
+    return inUnits(most, `$${micro(most)} for ${longest}: preset ${jsonOf(input.preset)} at ${tier}×${translated ? `, translation_language ${jsonOf(input.translation_language)} at $0.20 a minute` : ""}, as the video's length and resolution are not read`);
+  },
+};
+
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
 export const BOUNDED_BY = "the most its input lets it cost";
@@ -1081,6 +1169,14 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   ...RATE_TABLES.map((table) => [table.id, tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
+  ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
+  ["heygen/avatar-6/identity-to-video", spoken(AVATAR_6, "1080p", true)],
+  ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/turbo/${path}`, spoken(AVATAR_6_TURBO, "1080p")] as const),
+  ["heygen/avatar-6/turbo/identity-to-video", spoken(AVATAR_6_TURBO, "1080p", true)],
+  ["fal-ai/creatify/aurora", spoken({ "480p": 0.07, "720p": 0.14 }, "720p")],
+  ["fal-ai/kling-video/lipsync/audio-to-video", lipsynced(10)],
+  ["fal-ai/kling-video/lipsync/text-to-video", lipsynced(60)],
+  ["veed/subtitles", SUBTITLES],
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
@@ -1620,7 +1716,7 @@ async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: numb
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
 async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   const bound = BOUNDED.get(endpoint);
-  if (bound) return boundedJob(job, endpoint, bound, price);
+  if (bound) return boundedJob(job, endpoint, bound, price, reads);
   // The rate its settings are billed at, before any media is read for a job that can't be priced.
   const rate = rateOf(endpoint, price.unit, job.input);
   if ("unknown" in rate) return { job, why: rate.unknown };
@@ -1655,17 +1751,35 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
 
 /** One job of a bounded endpoint (BOUNDED), held at its bound: its units at the rate its model page states for its
  *  settings, scaled up by as much as get_pricing's rate has risen past the one its bound was decided at (never down), so
- *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter). */
-function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }): Priced | Unpriced {
+ *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter).
+ *  A bound that needs its audio's length (`heard`) reads it through `reads` as a job billed by its input media's is read:
+ *  on fal's own media (onlyFalMedia), or copied there, the call leaving naming the copy. Its settings are checked first
+ *  (its bound at 0 s), so a job they leave unpriceable reads and copies nothing. */
+async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   if (price.unit !== bound.unit) return { job, why: `get_pricing states ${endpoint} per ${oneOf(price.unit)}, and its bound was decided per ${oneOf(bound.unit)}` };
   if (!isObject(job.input)) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job has no input to bound them from` };
-  const held = bound.of(job.input);
-  if ("why" in held) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${held.why}` };
+  const refused = (why: string): Unpriced => ({ job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${why}` });
+  const url = bound.heard ? job.input[bound.heard] : undefined;
+  let heard: number | undefined;
+  let copies: ReadonlyMap<string, string> | undefined;
+  if (bound.heard && typeof url === "string" && url !== "") {
+    const settings = bound.of(job.input, 0);
+    if ("why" in settings) return refused(settings.why);
+    if (reads.onlyFalMedia && onFalMedia(url) === undefined) return refused(`names ${bound.heard} ${url.slice(0, 200)}, whose length sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times`);
+    // The length it plays (voiceSeconds), never one its header states: whoever sends the job made the file.
+    const read = await reads.played([url]);
+    if ("unread" in read) return refused(`names ${bound.heard} ${read.unread.slice(0, 200)}, whose length sets the job's, and the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)`);
+    if ("uncopied" in read) return refused(`names ${bound.heard} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured`);
+    heard = read.seconds;
+    if (read.copies.size) copies = read.copies;
+  }
+  const held = bound.of(job.input, heard);
+  if ("why" in held) return refused(held.why);
   const scale = Math.max(1, price.unitPrice / bound.base);
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
   const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
-  return { job, holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6, unitPrice, units: held.units, unit: price.unit, at: price.at, words, bounded: true };
+  return { job, holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6, unitPrice, units: held.units, unit: price.unit, at: price.at, words, bounded: true, ...(copies ? { copies } : {}) };
 }
 
 /** One fal job's price (falQuote): `usd` what it is held and charged at, `units` of fal's `unit` it is priced at, and
