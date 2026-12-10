@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { Duplex } from "node:stream";
 import { boxImageRef, boxRecipeHash } from "./box-image.js";
 import type { ProviderSecrets } from "./descriptor.js";
-import { AGENT37, AGENT37_BASE_TEMPLATE } from "./descriptors/agent37.js";
+import { AGENT37, AGENT37_BASE_TEMPLATE, AGENT37_SIZE_TYPES } from "./descriptors/agent37.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { boundOf, codeOfError, orThrow } from "./hosted/process.js";
@@ -119,13 +119,6 @@ const INSTANCE_ID = /^[a-z0-9]{10}$/;
 /** A template name (cli.js:18), with an optional @<version> pin (docs: templates, pin a template version). */
 const TEMPLATE = /^[a-z][a-z0-9-]{1,62}(@[A-Za-z0-9._-]{1,64})?$/;
 const DAY_MS = 24 * 60 * 60_000;
-/** The instance shapes Agent37 makes, cpu and memory in GB (docs: instance-sizing): 4 vCPU is every type's ceiling. */
-const SHAPES: ReadonlyArray<{ cpu: number; memory: number }> = [
-	{ cpu: 2, memory: 4 },
-	{ cpu: 4, memory: 8 },
-	{ cpu: 4, memory: 16 },
-	{ cpu: 4, memory: 32 },
-];
 const MAX_CPUS = 4;
 /**
  * metadata's cap, serialized (docs: instances/edit, "up to 4 KB serialized"): check() holds the names and values to it,
@@ -305,11 +298,11 @@ function machineOf(instance: Agent37Instance): Machine {
 }
 
 /** The shape a request's cpus and memoryMb ask for, or undefined when they ask for none of Agent37's. */
-function shapeOf(cpus: number | undefined, memoryMb: number | undefined): { cpu: number; memory: number } | undefined {
-	return SHAPES.find((shape) => (cpus === undefined || shape.cpu === cpus) && (memoryMb === undefined || shape.memory * 1024 === memoryMb));
+function shapeOf(cpus: number | undefined, memoryMb: number | undefined) {
+	return AGENT37_SIZE_TYPES.find((shape) => (cpus === undefined || shape.cpus === cpus) && (memoryMb === undefined || shape.memoryGb * 1024 === memoryMb));
 }
 
-const SHAPE_WORDS = SHAPES.map(({ cpu, memory }) => `${cpu} CPUs with ${memory * 1024} MiB`).join(", ");
+const SHAPE_WORDS = AGENT37_SIZE_TYPES.map(({ cpus, memoryGb }) => `${cpus} CPUs with ${memoryGb * 1024} MiB`).join(", ");
 
 /**
  * A WebSocket's binary stream as a Duplex for ssh2: what the socket gives is read, a write is one binary frame, and a
@@ -568,7 +561,7 @@ class Agent37Host implements MachineHost {
 		if (cpus !== undefined && (!isWhole(cpus) || cpus > MAX_CPUS)) {
 			refusals.push({ field: "cpus", message: `an Agent37 instance has at most ${MAX_CPUS} CPUs, and Agent37 gives 4 for a larger ask without saying so: ask for 2 or 4` });
 		} else if ((cpus !== undefined || memoryMb !== undefined) && shapeOf(cpus, memoryMb) === undefined) {
-			refusals.push({ field: cpus !== undefined && !SHAPES.some((shape) => shape.cpu === cpus) ? "cpus" : "memoryMb", message: `an Agent37 instance is one of its shapes: ${SHAPE_WORDS}` });
+			refusals.push({ field: cpus !== undefined && !AGENT37_SIZE_TYPES.some((shape) => shape.cpus === cpus) ? "cpus" : "memoryMb", message: `an Agent37 instance is one of its shapes: ${SHAPE_WORDS}` });
 		}
 		return refusals;
 	}
@@ -585,6 +578,8 @@ class Agent37Host implements MachineHost {
 		const bytes = Buffer.byteLength(JSON.stringify(req.labels));
 		if (bytes > METADATA_MAX_BYTES) throw new HostError("invalid", `Agent37 holds an instance's metadata to ${METADATA_MAX_BYTES} bytes as JSON, and this one's would be ${bytes}: give shorter labels`);
 		const shape = req.cpus !== undefined || req.memoryMb !== undefined ? shapeOf(req.cpus, req.memoryMb) : undefined;
+		// The size picker supplies both fields for a preset. A direct partial request still uses its template's disk.
+		const disk = req.cpus !== undefined && req.memoryMb !== undefined ? shape?.diskGb : undefined;
 		const end = Date.now() + ctx.timeoutMs;
 		await this.#keyReady(ctx);
 		ctx = { ...ctx, timeoutMs: Math.max(1, end - Date.now()) };
@@ -595,7 +590,7 @@ class Agent37Host implements MachineHost {
 				template: req.image,
 				type: this.#declared.type,
 				region: this.#declared.region,
-				...(shape === undefined ? {} : { resources: { cpu: shape.cpu, memory: shape.memory } }),
+				...(shape === undefined ? {} : { resources: { cpu: shape.cpus, memory: shape.memoryGb, ...(disk === undefined ? {} : { disk }) } }),
 				name: req.name,
 				metadata: req.labels,
 				network: req.egress ? "allow-all" : "deny-all",
