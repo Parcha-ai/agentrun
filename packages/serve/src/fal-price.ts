@@ -252,6 +252,7 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["google/gemini-omni-flash/v1.2/reference-to-video", "per second of its output at its resolution's rate, for its input tokens at $1.50 per million, and for the \"text and thought output tokens\" it makes, at a rate its model page does not state, so no hold is known to cover them"],
   ...["openai/gpt-image-2", "openai/gpt-image-2/edit"].map((endpoint) => [endpoint, "by its token usage, and its reasoning, billed as text output at $10 per 1M tokens, has no limit: its model page (read 2026-12-10) says it thinks \"for variable amounts of time depending on the complexity of the prompt\", and neither that page, its OpenAPI nor OpenAI's model page states a most"] as const),
   ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, "by its token usage, \"reported text output, including reasoning\" among it at $10 per 1M tokens (its model page, read 2026-12-10), and no reasoning_effort caps that reasoning: neither the page, its OpenAPI nor OpenAI's model page states a most"] as const)),
+  ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/edit`, "by its token usage, and each of its reference images (image_urls, which it needs, up to 16) as image input at $8 per 1M tokens: its model page (read 2026-12-10) gives only \"about $0.012\" for a 3840x2160 one, and neither it, its OpenAPI nor OpenAI's image docs state how an input image is resized or the most tokens it takes"] as const),
   // Image models fal states in "units" whose output follows an input image's size, which is not read here (their model
   // pages and OpenAPI, read 2026-12-10).
   ...["adjust/image", "denoise/image", "restore/image", "sharpen/image", "upscale/image/creative", "upscale/image/generative", "upscale/image/precision"].map(
@@ -1324,19 +1325,18 @@ function promptTokens(input: Record<string, unknown>, field: string): Counted {
 /** A request whose total the provider rounds "up to the closest hundredth of a cent": held $0.0001 over its tokens. */
 const ROUNDING_USD = 0.0001;
 
-/** GPT Image 2.5 Flare and Sunburst, text to image and edit (fal's model pages and OpenAPI, read 2026-12-10), in "units"
+/** GPT Image 2.5 Flare and Sunburst, text to image (fal's model pages and OpenAPI, read 2026-12-10), in "units"
  *  of $1: billed by token usage, "Image tokens (per 1M): $8.00 input ... $30.00 output", text input $5.00, "rounded up to
  *  the closest hundredth of a cent ($0.0001)". The page's table states one image's output cost at six sizes and each
  *  quality (high by default; "With quality: auto the model picks the quality, so the cost can reach the max column"),
  *  and "Your total cost per request is the table price plus" its prompt text, "each extra image when num_images is above
- *  1", partial images when streaming (no endpoint here streams), and on the edit "each reference image ... at $8.00 per
- *  1M tokens ... added once per reference": "about $0.008" at 1024x1024 or smaller, "about $0.012" at 3840x2160. A size
- *  is generated at its width and height rounded down to multiples of 16 ("1920x1080 ... is generated as 1920x1072"); one
- *  the table names is held at its row. Any other, and "auto" (the model picks, or on the edit, its default, follows its
- *  input images), is held at 2880x2880, the largest square its sizes allow (at most 3840 a side and 8,294,400 pixels),
+ *  1", and partial images when streaming (no endpoint here streams). Its edits bill reference images whose tokens no
+ *  page bounds: refused (NO_BOUND). A size is generated at its width and height rounded down to multiples of 16
+ *  ("1920x1080 ... is generated as 1920x1072"); one the table names is held at its row. Any other, and "auto" (the
+ *  model picks), is held at 2880x2880, the largest square its sizes allow (at most 3840 a side and 8,294,400 pixels),
  *  whose row GPT Image 2.6's page states: square sizes take the most tokens, and 2.5's image tokens are 2.6's at high
- *  and above and fewer at low and medium. Each reference image (and its mask) is held at 2,000 image input tokens
- *  ($0.016), over the page's dearest, and the prompt at promptTokens. Its output reports no usage: booked at its hold. */
+ *  and above and fewer at low and medium. Its prompt is held at promptTokens. Its output reports no usage: booked at
+ *  its hold. */
 const GPT_IMAGE_QUALITY = ["low", "medium", "high", "xhigh", "max"];
 const GPT_IMAGE_25: Readonly<Record<string, readonly number[]>> = {
   "1024x768": [0.00402, 0.00903, 0.03612, 0.0642, 0.14445],
@@ -1348,40 +1348,30 @@ const GPT_IMAGE_25: Readonly<Record<string, readonly number[]>> = {
 };
 const GPT_IMAGE_LARGEST = [0.08304, 0.14682, 0.1779, 0.31626, 0.71157];
 const GPT_IMAGE_SIDE = 3840;
-const GPT_IMAGE_REFERENCE_USD = 0.016;
-function gptImage25(edit: boolean): Bound {
-  return byDollars(TOKEN_UNIT, 1, (input) => {
-    const quality = settingOf(input, "quality", ["auto", ...GPT_IMAGE_QUALITY], "high");
-    if ("why" in quality) return { why: `has a rate ${quality.why}` };
-    const column = GPT_IMAGE_QUALITY.indexOf(quality.value === "auto" ? "max" : (quality.value as string));
-    const count = imagesUpTo(input, 10);
-    if ("why" in count) return count;
-    const prompt = promptTokens(input, "prompt");
-    if ("why" in prompt) return prompt;
-    const size = input.image_size ?? (edit ? "auto" : "landscape_4_3");
-    const left = input.image_size === undefined ? ", its default" : "";
-    let row: readonly number[] | undefined;
-    let at: string;
-    if (size === "auto") at = `image_size "auto"${left} (${edit ? "its input images'" : "the model's pick"})`;
-    else {
-      const sized = sizeOf(size, GPT_IMAGE_SIDE);
-      if ("why" in sized) return sized;
-      const [width, height] = sized.pixels.map((side) => Math.floor(side / 16) * 16);
-      row = GPT_IMAGE_25[`${width}x${height}`];
-      at = `${sized.words}${left}${row ? `, generated at ${width}x${height}` : ", a size its table does not name"}`;
-    }
-    let references = 0;
-    if (edit) {
-      const urls = urlsOf(input, "image_urls");
-      if (!Array.isArray(urls) || urls.length > 16) return { why: "names image_urls that are not a list of at most 16 URLs" };
-      references = urls.length + (named(input.mask_url) ? 1 : 0);
-    }
-    const image = (row ?? GPT_IMAGE_LARGEST)[column]!;
-    const usd = image * count.n + references * GPT_IMAGE_REFERENCE_USD + prompt.n * 5e-6 + ROUNDING_USD;
-    const refs = references ? `, ${plural(references, "reference image")} at $${GPT_IMAGE_REFERENCE_USD}` : "";
-    return { usd, words: `$${image} an image at ${quality.words} (its column ${GPT_IMAGE_QUALITY[column]}), ${at}${row ? "" : ", held at 2880x2880"}, ${count.from}${refs}, up to ${prompt.n} prompt tokens (${prompt.from}) at $5 per 1M, and $${ROUNDING_USD} for its rounding` };
-  });
-}
+const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
+  const quality = settingOf(input, "quality", ["auto", ...GPT_IMAGE_QUALITY], "high");
+  if ("why" in quality) return { why: `has a rate ${quality.why}` };
+  const column = GPT_IMAGE_QUALITY.indexOf(quality.value === "auto" ? "max" : (quality.value as string));
+  const count = imagesUpTo(input, 10);
+  if ("why" in count) return count;
+  const prompt = promptTokens(input, "prompt");
+  if ("why" in prompt) return prompt;
+  const size = input.image_size ?? "landscape_4_3";
+  const left = input.image_size === undefined ? ", its default" : "";
+  let row: readonly number[] | undefined;
+  let at: string;
+  if (size === "auto") at = `image_size "auto" (the model's pick)`;
+  else {
+    const sized = sizeOf(size, GPT_IMAGE_SIDE);
+    if ("why" in sized) return sized;
+    const [width, height] = sized.pixels.map((side) => Math.floor(side / 16) * 16);
+    row = GPT_IMAGE_25[`${width}x${height}`];
+    at = `${sized.words}${left}${row ? `, generated at ${width}x${height}` : ", a size its table does not name"}`;
+  }
+  const image = (row ?? GPT_IMAGE_LARGEST)[column]!;
+  const usd = image * count.n + prompt.n * 5e-6 + ROUNDING_USD;
+  return { usd, words: `$${image} an image at ${quality.words} (its column ${GPT_IMAGE_QUALITY[column]}), ${at}${row ? "" : ", held at 2880x2880"}, ${count.from}, up to ${prompt.n} prompt tokens (${prompt.from}) at $5 per 1M, and $${ROUNDING_USD} for its rounding` };
+});
 
 /** MAI Image 2.7 and its Flash, text to image (fal's model pages and OpenAPI, read 2026-12-10), in "units" of $1:
  *  billed by token usage, "$5 per million text input tokens and $34 per million image output tokens" (Flash: $1.75 and
@@ -2294,7 +2284,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["alibaba/happy-horse/video-edit", HAPPY_HORSE_EDIT],
   ...INPUT_IMAGE_SIZED,
   ...AUDIO_LENGTH,
-  ...["flare", "sunburst"].flatMap((tier) => [[`openai/gpt-image-2.5/${tier}/text-to-image`, gptImage25(false)], [`openai/gpt-image-2.5/${tier}/edit`, gptImage25(true)]] as const),
+  ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/text-to-image`, GPT_IMAGE_25_TEXT] as const),
   ["microsoft/mai-image-2.7/text-to-image", maiImage({ text: 5, image: 34 })],
   ["microsoft/mai-image-2.7/flash/text-to-image", maiImage({ text: 1.75, image: 10 })],
   ["fal-ai/moondream3-preview/segment", MOONDREAM3_SEGMENT],

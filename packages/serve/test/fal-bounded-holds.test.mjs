@@ -92,16 +92,16 @@ test("the table names every bounded endpoint in its unit and base, for the daily
   // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs), H3 Max and H3 Max Turbo reference-to-video
   // (fal-auto-duration.test.mjs), and 50 billed per megapixel or processed megapixel of an output sized from their
   // input image (fal-input-image-size.test.mjs), and 12 billed by the length of an audio they are given
-  // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs), and 11 image models fal states in its
-  // generic units: Ideogram v4 tiling's 2, GPT Image 2.5's 4, MAI Image 2.7's 2, Moondream 3 segment, Bria upscale
+  // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs), and 9 image models fal states in its
+  // generic units: Ideogram v4 tiling's 2, GPT Image 2.5's 2 text-to-image, MAI Image 2.7's 2, Moondream 3 segment, Bria upscale
   // exact and Kandinsky image-sr (fal-unit-images.test.mjs).
-  assert.equal(bounded.length, 420);
+  assert.equal(bounded.length, 418);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images", "megapixels", "processed megapixels"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
   assert.equal(bounded.find((entry) => entry.endpoint === "fal-ai/recast-pro").base, 0.05);
   assert.equal(bounded.find((entry) => entry.endpoint === "alibaba/happy-horse/video-edit").base, 0.14);
-  assert.equal(decidedRates().bounded.length, 420);
+  assert.equal(decidedRates().bounded.length, 418);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
@@ -109,10 +109,11 @@ test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, an
   const none = falTable().endpoints.filter((entry) => entry.named.includes("NO_BOUND"));
   // 9 video enhancers (fal-upscale-video.test.mjs), 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs), Gemini
   // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs), the 2 OpenRouter video routers
-  // (fal-sessions.test.mjs), FILM, RIFE and DWPose, billed per compute second (fal-framepack.test.mjs), and 20 image
-  // models: GPT Image 2's 2, GPT Image 2.6's 4 and MiniMax H3 Image's 4, billed by tokens no input caps, Topaz's 8 and
-  // MAI Image 2.7's 2 edits, billed by an input image's size (fal-unit-images.test.mjs).
-  assert.equal(none.length, 42);
+  // (fal-sessions.test.mjs), FILM, RIFE and DWPose, billed per compute second (fal-framepack.test.mjs), and 22 image
+  // models: GPT Image 2's 2, GPT Image 2.6's 4 and MiniMax H3 Image's 4, billed by tokens no input caps, GPT Image 2.5's
+  // 2 edits, by reference-image tokens no page bounds, Topaz's 8 and MAI Image 2.7's 2 edits, billed by an input image's
+  // size (fal-unit-images.test.mjs).
+  assert.equal(none.length, 44);
   for (const entry of none) {
     assert.deepEqual(entry.named, ["NO_BOUND"], entry.endpoint);
     assert.equal(falRateDecided(entry.endpoint), false, entry.endpoint);
@@ -133,7 +134,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 11 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 9 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);

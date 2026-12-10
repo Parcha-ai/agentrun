@@ -24,7 +24,7 @@ const PRICE = {
   "google/nano-banana-lite/edit": { unit: "units", unitPrice: 1 },
   "google/nano-banana-3/segment": { unit: "units", unitPrice: 1 },
   "fal-ai/moondream3-preview/segment": { unit: "units", unitPrice: 1 },
-  ...Object.fromEntries(["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.5/${tier}/${path}`, { unit: "units", unitPrice: 1 }]))),
+  ...Object.fromEntries(["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/text-to-image`, { unit: "units", unitPrice: 1 }])),
   "microsoft/mai-image-2.7/text-to-image": { unit: "units", unitPrice: 1 },
   "microsoft/mai-image-2.7/flash/text-to-image": { unit: "units", unitPrice: 1 },
   "bria/upscale/image/exact": { unit: "units", unitPrice: 0.08 },
@@ -86,11 +86,6 @@ const priced = [
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "a fox", image_size: "portrait_4_3" }, usd(0.1779 + gptText(5))],
   // A prompt is held at its UTF-8 bytes: "日本の狐" is 12.
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "日本の狐" }, usd(0.03612 + gptText(12))],
-  // The edit: its size "auto" (its default) follows its input images, held at 2880x2880; each reference image (and its
-  // mask) held at 2,000 image input tokens at $8 per 1M, over the page's "about $0.012" for 3840x2160.
-  ["openai/gpt-image-2.5/flare/edit", { prompt: "a fox", image_urls: [A] }, usd(0.1779 + 0.016 + gptText(5))],
-  ["openai/gpt-image-2.5/sunburst/edit", { prompt: "a fox", image_urls: [A, A], mask_url: A, image_size: "landscape_4_3", quality: "low" }, usd(0.00402 + 3 * 0.016 + gptText(5))],
-  ["openai/gpt-image-2.5/sunburst/edit", { prompt: "a fox", image_urls: Array(16).fill(A), quality: "max", num_images: 10 }, usd(0.71157 * 10 + 16 * 0.016 + gptText(5))],
   // MAI Image 2.7 text to image: one image, held at 4,096 image tokens.
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot" }, usd(mai(34, 5, 8))],
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot", image_size: { width: 768, height: 768 }, resolution: "2K" }, usd(mai(34, 5, 8))],
@@ -215,7 +210,6 @@ const refused = [
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "a fox", num_images: 11 }, /num_images 11/],
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: "a fox", image_size: { width: 0, height: 1024 } }, /image_size/],
   ["openai/gpt-image-2.5/flare/text-to-image", { prompt: 7 }, /prompt/],
-  ["openai/gpt-image-2.5/flare/edit", { prompt: "a fox", image_urls: Array(17).fill(A) }, /image_urls/],
   ["microsoft/mai-image-2.7/text-to-image", { prompt: "a teapot", resolution: "4K" }, /resolution "4K"/],
 ];
 for (const [endpoint, input, why] of refused) {
@@ -241,6 +235,9 @@ const unbounded = [
   ["openai/gpt-image-2", /reasoning/],
   ["openai/gpt-image-2/edit", /reasoning/],
   ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, /reasoning/])),
+  // GPT Image 2.5's edits need reference images (image_urls), each billed by its image input tokens: neither fal's
+  // pages nor OpenAI's image docs state how an input image is resized or how many tokens it takes at its largest.
+  ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/edit`, /reference image/]),
   // MiniMax H3 Image: tokens an image takes are stated nowhere, and its prompt expansion's text tokens nothing caps.
   ...["text-to-image", "edit", "highspeed/text-to-image", "highspeed/edit"].map((path) => [`minimax/h3-image/${path}`, /image tokens/]),
   // Topaz's image models bill their output's megapixels, its input image's size (times upscale_factor), which nothing
