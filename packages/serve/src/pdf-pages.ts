@@ -151,7 +151,7 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
       const scale = size.width >= size.height ? `${MAX_PAGE_PX}:-2` : `-2:${MAX_PAGE_PX}`;
       const scaled = join(scratch, `scaled${ext === ".png" ? ".png" : ".jpg"}`);
       await run("ffmpeg", ["-v", "error", "-y", "-i", file, "-vf", `scale=${scale}`, "-frames:v", "1", scaled], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
-        throw new Error(`pdf_pages: ${name} is ${size.width}x${size.height}, over ${MAX_PAGE_PX} px on a side, and ffmpeg did not scale it: ${hostless(error, located, scratch)}`);
+        throw error.name === "AbortError" ? error : new Error(`pdf_pages: ${name} is ${size.width}x${size.height}, over ${MAX_PAGE_PX} px on a side, and ffmpeg did not scale it: ${hostless(error, located, scratch)}`);
       });
       page = new Uint8Array(await readFile(scaled));
     }
@@ -179,8 +179,9 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   const pages: PdfPages["pages"] = [];
   for (const { f, page } of pngs) {
     const drawn = await readFile(join(out, f));
-    // A call cut (its deadline, a sibling's failure, the run's stop) writes no more pages: a read abandoned or retried
-    // never goes on drawing into work/ beside its retry.
+    // A call cut (its deadline, a sibling's failure, the run's stop) stops before its next page: a read abandoned or
+    // retried never goes on drawing into work/ beside its retry. A page whose write was under way still lands, and the
+    // pages written stay; a retry draws the same pages, at the same paths, over them.
     signal?.throwIfAborted();
     await where.work.write(`pages/${stem}/${used}/${page}.png`, drawn);
     pages.push({ page, image: `pages/${stem}/${used}/${page}.png` });
