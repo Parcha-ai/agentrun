@@ -1102,6 +1102,63 @@ function ideogramV46(at2K: Readonly<Record<string, number>>, above: Readonly<Rec
     },
   };
 }
+/** Gemini Omni Flash (google/gemini-omni-flash, its edit, image-to-video and reference-to-video), fal's model pages read
+ *  2026-12-10: "Billing is based on total token consumption", input tokens $1.875 per million and output tokens $21.875
+ *  (the text-to-video page names one rate, $21.875, for "tokens"; its input is held at the input rate its other pages
+ *  state), "for 720p video". Their OpenAPI (read 2026-12-10) names no resolution, so each makes 720p, and its output
+ *  reports no usage. Google's model page for it (read 2026-12-10): output video billed at 5,792 tokens a second at
+ *  720p; an output token limit of 65,536 (text and thinking: a 15 s video's own tokens are more) and an input token limit
+ *  of 131,072. A job is held and booked at its video's seconds at 5,792 tokens each, text and thinking up to the output
+ *  limit, both at the output rate, and its input up to the input limit at the input rate: what it sends (a prompt,
+ *  images, a video) is never counted. `seconds`, its video's length: its duration (3 to 10, 8 by default), or the edit's,
+ *  as long as the video it is given, which Google edits up to 15 s. */
+function omniFlash(seconds: (input: Record<string, unknown>) => Counted): Bound {
+  return byDollars(TOKEN_UNIT, 1, (input) => {
+    const length = seconds(input);
+    if ("why" in length) return length;
+    const video = length.n * 5792;
+    const usd = Math.ceil(Math.round(((video + 65536) * 21.875 + 131072 * 1.875) * 1e3) / 1e3) / 1e6;
+    return { usd, words: `$${usd}: ${video} video tokens (${length.from}, 5792 a second at 720p) and up to 65536 text and thinking tokens at $21.875 per million, and up to 131072 input tokens at $1.875 per million` };
+  });
+}
+const omniDuration = (input: Record<string, unknown>): Counted => {
+  const duration = boundedOf(input, "duration", 3, 10, 8);
+  return "why" in duration ? { why: `asks for duration ${JSON.stringify(input.duration)}, not a whole number of seconds from 3 to 10` } : duration;
+};
+/** A video-to-video job billed per second of a video it is given, whose length is not read here: held at the most
+ *  seconds its source can be (`most`, its schema's) at the rate its model page states for its resolution (`rates`,
+ *  `fallback` by default), in fal's units of `unitUsd`. `perSecond` says what each second is. */
+function sourceSeconds(unitUsd: number, rates: Readonly<Record<string, number>>, fallback: string, most: number, perSecond: string): Bound {
+  return byDollars(TOKEN_UNIT, unitUsd, (input) => {
+    const resolution = settingOf(input, "resolution", Object.keys(rates), fallback);
+    if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+    const rate = rates[resolution.value as string]!;
+    const usd = micro(rate * most);
+    return { usd, words: `$${usd}: ${most} s at most at $${rate} a second (${perSecond}, ${resolution.words})` };
+  });
+}
+/** Recast Pro (fal-ai/recast-pro), its model page read 2026-12-10: "$0.12 per second of video at 480p, $0.24 at 720p
+ *  and $0.48 at 1080p", its OpenAPI's source video "5 to 45 seconds long", 720p by default; get_pricing states it in
+ *  units of $0.05 (its model page's billing, read 2026-12-10). Its output states no length. Held and booked at 45 s. */
+const RECAST_PRO = sourceSeconds(0.05, { "480p": 0.12, "720p": 0.24, "1080p": 0.48 }, "720p", 45, "a source video of up to 45 s");
+/** Happy Horse video-edit (alibaba/happy-horse/video-edit), its model page read 2026-12-10: "$0.14 per input second and
+ *  $0.14 per output second" at 720p, "$0.56/second" at 1080p (its description's table states half that, by the output
+ *  alone: the higher is held), an input of 3 to 60 s and an output "capped at 15 seconds"; 1080p by default (its
+ *  OpenAPI); get_pricing states it in units of $0.14. Held and booked at 60 input and 15 output seconds: 75 seconds at
+ *  half the per-second rate. */
+const HAPPY_HORSE_EDIT = sourceSeconds(0.14, { "720p": 0.14, "1080p": 0.28 }, "1080p", 75, "up to 60 s of input and 15 s of output");
+/** A bound whose most a job costs is in USD (`usd`), held as that many units of fal's `unit` at `base` USD each, rounded
+ *  up (heldIn): the rate tables' and the bounds fal's pricing API states in units of a price. */
+function byDollars(unit: string, base: number, usd: (input: Record<string, unknown>) => Dollars): Bound {
+  return {
+    unit,
+    base,
+    of: (input) => {
+      const most = usd(input);
+      return "why" in most ? most : heldIn(most.usd, base, most.words);
+    },
+  };
+}
 /** A bound's most USD, in words, or why it has none. */
 type Dollars = { usd: number; words: string } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
@@ -1237,14 +1294,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}` };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
-const tableBound = (table: RateTable): Bound => ({
-  unit: table.unit,
-  base: table.base,
-  of: (input) => {
-    const held = tableHeld(table, input);
-    return "why" in held ? held : heldIn(held.usd, table.base, held.words);
-  },
-});
+const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
 
 /** fal's smart-resize (its model page and OpenAPI, read 2026-12-10; billing unit "images" at $0.15): "$0.15 per output
  *  image (charged double for 4K outputs), plus a $0.05 minimum vision analysis fee per request", and
@@ -1460,6 +1510,10 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["lightricks/ltx-2.5/audio-to-video/fast", ltxAudioToVideo(0.13, 20)],
   ["lightricks/ltx-2.5/audio-to-video/pro", ltxAudioToVideo(0.17, 10)],
   ["minimax/h3-max/relight", H3_RELIGHT],
+  ...["", "/image-to-video", "/reference-to-video"].map((path) => [`google/gemini-omni-flash${path}`, omniFlash(omniDuration)] as const),
+  ["google/gemini-omni-flash/edit", omniFlash(() => ({ n: 15, from: "as long as its video_url, up to 15 s" }))],
+  ["fal-ai/recast-pro", RECAST_PRO],
+  ["alibaba/happy-horse/video-edit", HAPPY_HORSE_EDIT],
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length

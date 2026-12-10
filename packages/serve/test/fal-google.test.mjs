@@ -150,3 +150,45 @@ test("Nano Banana 2.1's other variants and video-to-image stay refused as their 
     assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` });
   }
 });
+
+// Gemini Omni Flash (v1, fal's model pages read 2026-12-10) bills by its token usage at $1 a unit: input tokens $1.875
+// per million, output tokens $21.875. Its output reports no usage, so a job is held and booked at its bound: its video's
+// seconds at 5,792 output tokens a second (720p, the only resolution its endpoints make; Google's Gemini Omni Flash
+// model page, read 2026-12-10), text and thinking up to the model's output token limit (65,536), and its input up to the
+// model's input token limit (131,072).
+const OMNI = "google/gemini-omni-flash";
+const omni = (seconds) => Math.ceil(Math.round(((seconds * 5792 + 65536) * 21.875 + 131072 * 1.875) * 1e3) / 1e3) / 1e6;
+
+test("a Gemini Omni Flash job is held at the most its duration lets it use, in units at $1, and booked at that hold", async () => {
+  const { falQuote, falRateDecided, falPricedBy, BOUNDED_BY, falMeter } = await load();
+  for (const [endpoint, input, usd] of [
+    [OMNI, { prompt: "a fox" }, omni(8)],
+    [OMNI, { prompt: "a fox", duration: 3, aspect_ratio: "9:16" }, omni(3)],
+    [OMNI, { prompt: "a fox", duration: 10 }, omni(10)],
+    [`${OMNI}/image-to-video`, { prompt: "a fox", image_url: A, duration: 5 }, omni(5)],
+    [`${OMNI}/reference-to-video`, { prompt: "a fox", image_urls: [A, B] }, omni(8)],
+    // The edit makes a video as long as the one it is given, which Google edits up to 15 s.
+    [`${OMNI}/edit`, { prompt: "make it snow", video_url: "https://v3.fal.media/files/v.mp4" }, omni(15)],
+  ]) {
+    const label = `${endpoint} ${JSON.stringify(input)}`;
+    assert.equal(falRateDecided(endpoint), true, endpoint);
+    assert.deepEqual(falPricedBy(endpoint), { length: BOUNDED_BY }, endpoint);
+    const quote = await falQuote(endpoint, input, PRICE);
+    assert.ok("usd" in quote, `${label}: ${quote.unpriceable}`);
+    assert.equal(quote.usd, usd, label);
+    const meter = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(1, "units"), signal);
+    assert.equal(meter.holdUsd, usd, label);
+    assert.equal(meter.chargeOf(done({ video: { url: "https://v3.fal.media/files/o.mp4" } })), usd, `${label}: no usage reported, booked at its hold`);
+  }
+  assert.equal(omni(8), 2.69296);
+  assert.equal(omni(15), 3.57986);
+});
+
+test("a Gemini Omni Flash job with a duration its schema does not allow, or priced in another unit, is refused", async () => {
+  const { falQuote } = await load();
+  for (const duration of [2, 11, 7.5, "8"]) {
+    const quote = await falQuote(OMNI, { prompt: "a fox", duration }, PRICE);
+    assert.match(quote.unpriceable ?? "", /asks for duration .*, not a whole number of seconds from 3 to 10$/, String(duration));
+  }
+  assert.match((await falQuote(OMNI, { prompt: "a fox" }, { unit: "seconds", unitPrice: 0.1 })).unpriceable ?? "", /its bound was decided per unit/);
+});
