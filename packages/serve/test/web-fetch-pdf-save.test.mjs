@@ -31,9 +31,13 @@ test("web_fetch of a PDF, by its type or by its bytes under a text type, names w
     assert.equal(page.refused_code, "pdf", text);
     assert.equal(text.split("\n").at(-1), SAVE_PDF);
   }
-  const saved = JSON.parse((await tool("web_save").call({ url: "https://docs.example/report.pdf", path: "report.pdf" }, { callId: "save" })).text);
-  assert.equal(saved.ok, true, JSON.stringify(saved));
-  assert.equal(readFileSync(join(work, saved.path), "utf8"), PDF, "the PDF's bytes, whole");
+  // Each saved as its line says, the one its host labels text included.
+  for (const [url, path] of [["https://docs.example/report.pdf", "report.pdf"], ["https://docs.example/mislabelled", "mislabelled.pdf"]]) {
+    const saved = JSON.parse((await tool("web_save").call({ url, path }, { callId: `save-${path}` })).text);
+    assert.equal(saved.ok, true, `${url}: ${JSON.stringify(saved)}`);
+    assert.equal(saved.content_type, "application/pdf", `${url}: ${JSON.stringify(saved)}`);
+    assert.equal(readFileSync(join(work, saved.path), "utf8"), PDF, `${url}: the PDF's bytes, whole`);
+  }
 });
 
 test("without web_save granted, the PDF's refusal names no tool the run doesn't have", async (t) => {
