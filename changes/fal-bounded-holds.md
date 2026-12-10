@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+serve holds a fal job that fal bills in a unit no input counts exactly at a bounded maximum read from its input, and books it at the cost fal reports for it, never over that maximum, or at the maximum when fal reports none. A job with no bound is still refused unsent. First on this rule: Seedance 2.0 (fast, mini and US) and 2.5 (flash and US), 15 endpoints billed per 1,000 tokens of output video. Each is held at its model page's rate for its resolution, for its duration as named (the longest its OpenAPI allows for "auto": 15 s on 2.0, 30 s on 2.5), and a frame no larger than its resolution's short side squared times 21/9. fal reports no usage for Seedance, so each job is booked at that hold. A Seedance job with input videos or in draft mode stays refused, as does 2.5's draft/complete. Nano Banana 3 jobs, whose output reports fal's list-price cost (usage.cost), are now booked at that cost on fal's MCP route and on a server's own fal key, up to their hold, instead of at the hold. A quote (POST /v2/fal/quote) is still the hold.
