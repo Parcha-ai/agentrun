@@ -5,6 +5,7 @@
 // journal. The live halves (a run's open browser viewer, the timeline's live stream) read the runner's live state through
 // the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
 import { tookBuild } from "./kept-answers.js";
+import { graphFinished } from "@parcha/agentrun-dsl/graph";
 import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
@@ -18,7 +19,6 @@ import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
-import { graphFinished } from "./run-status.js";
 import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";

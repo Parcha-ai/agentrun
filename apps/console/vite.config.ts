@@ -33,7 +33,6 @@ const workers = wanted === "" ? undefined : Number(wanted);
 const alias = {
   // The workflow views, from @parcha/agentrun-workflow-ui's sources (before "@", which would take the path too).
   "@/workflow-ui": fileURLToPath(new URL("../../packages/workflow-ui/src", import.meta.url)),
-  "@parcha/agentrun-client": fileURLToPath(new URL("../../packages/client/src", import.meta.url)),
   "@dsl": fileURLToPath(new URL("../../packages/dsl/src", import.meta.url)),
   // The timeline library's tool names, pi-browser's tool list and serve's tool-name grammar, from their sources (each
   // imports nothing of Node; tool-names.ts imports nothing at all, as serve's test/tool-names.test.mjs holds it). The
