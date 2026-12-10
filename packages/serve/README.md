@@ -4315,8 +4315,10 @@ route with no token. Its view carries that address as `hook_url`, at the server'
 with, so a sender uses any of its libraries: `webhook-id` (1 to 255 printable ASCII characters, no space), `webhook-timestamp` (Unix seconds, within 5 minutes of this
 server's clock either way) and `webhook-signature: v1,<base64 HMAC-SHA256 of "{id}.{timestamp}.{body}">` under the
 secret's bytes (several, space-separated, and any one may match). The signature is checked on the raw body, as sent and whatever its content type, before
-anything else. A bad signature, a stale timestamp, an unknown trigger, one that is off and one that is not a webhook's all
-answer the same `401`, so no trigger id can be found by asking; a body past 256 KiB is `413`.
+anything else. A bad signature, a stale timestamp, an unknown trigger, one that is off signed by any secret but its own, and
+one that is not a webhook's all answer the same `401`, so no trigger id can be found by asking; a body past 256 KiB is `413`.
+A request signed by the secret of a trigger that is off answers `409 trigger_off`, which says how to turn it on, and fires
+nothing: only a sender that holds the secret learns that the trigger is off.
 
 The secret, `whsec_` and 32 random bytes in base64, is made with the trigger and shown in the `201` once; no `GET`
 shows it. It is kept sealed under `AGENTRUN_SEAL_KEY` in the server's store, with each trigger source's other sealed settings.

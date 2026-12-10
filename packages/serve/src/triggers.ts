@@ -635,6 +635,14 @@ export class Triggers {
     return trigger !== undefined && (kind === undefined || trigger.source.kind === kind) && this.adapter(trigger.source)?.delivery === "push" && trigger.enabled && (takes === undefined || takes(trigger.source.kind, trigger.target.kind)) ? trigger.source : undefined;
   }
 
+  /** The source of trigger `id` when it is a trigger of a pushed source that is off, and `takes` (as hookSource's) takes
+   *  it: what the hook checks a request to it against, so one signed by its own secret is told it is off (push-handler.ts). */
+  async offHookSource(id: string, takes?: (source: string, target: string) => boolean): Promise<Source | undefined> {
+    const row = await this.store.triggers.get(id);
+    const trigger = row && asTrigger(row);
+    return trigger !== undefined && this.adapter(trigger.source)?.delivery === "push" && !trigger.enabled && (takes === undefined || takes(trigger.source.kind, trigger.target.kind)) ? trigger.source : undefined;
+  }
+
   /** The triggers of the pushed source `kind` that are on and listen on `scope` (its adapter's scopeOf): the ones an
    *  event there fires. */
   async scoped(kind: string, scope: string): Promise<string[]> {
