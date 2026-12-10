@@ -674,6 +674,7 @@ const RUN_TRACE = {
           input_preview: { type: ["string", "null"], description: "A tool call's arguments, as its Timeline row shows them." },
           result_preview: { type: ["string", "null"], description: "A tool call's output's head, as its Timeline row shows it." },
           result_size_bytes: { type: ["integer", "null"], description: "The size of a tool call's whole output." },
+          billable_units: { type: ["number", "null"], minimum: 0, description: "On a call of the built-in `fal` tool alone: the units fal billed its job, as fal's answer to the job's result read stated them (`X-Fal-Billable-Units`) and the tool's answer carried them (its `billable_units`, beside its `request_id`). Null where fal stated none (a model that reports no units) or none that reads as a number, and on a call with no answer yet. Absent on every other span. A record of fal's own figure: `usd` is what the run was charged, never worked out from this." },
         },
       },
     },

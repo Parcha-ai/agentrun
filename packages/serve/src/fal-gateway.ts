@@ -72,6 +72,10 @@ export const FAL_QUEUE_PATH = "/fal-queue";
 export const FAL_PRICING_PATH = "/fal-pricing";
 /** The header a model gateway's answer states what it charged the key for the request in, in USD (LiteLLM's). */
 export const FAL_COST_HEADER = "x-litellm-response-cost";
+/** The header fal states the units it billed a request in (its "billable units"), set by the model's app on its answer
+ *  and replayed on the queue's result read: read there, on the gateway (which passes it on) and direct. A record of fal's
+ *  own figure only: no price and no booking reads it. */
+export const FAL_BILLABLE_UNITS_HEADER = "x-fal-billable-units";
 /** fal's own queue, which a server with no model gateway reaches on its own fal key (FAL_KEY_ENV). */
 export const FAL_QUEUE_DIRECT = "https://queue.fal.run";
 /** fal's pricing API: an endpoint's unit price and unit, the answer fal's MCP server's get_pricing gives. It reads a price
@@ -112,14 +116,15 @@ const URL_SHOWN_MAX = 1_000;
 const WORDS_SHOWN_MAX = 500;
 const TYPE_SHOWN_MAX = 100;
 
-/** What one call answers. */
+/** What one call answers. `billable_units`: the units fal billed the job, as its result's answer stated them
+ *  (FAL_BILLABLE_UNITS_HEADER); null where it stated none or none that reads. On an error, only where the result was read. */
 /** One output in the run's folder. `kept`: an earlier collection of the same job saved it there, and it is kept as is. */
 export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
 export type FalAnswer =
-  | { ok: true; model: string; request_id: string; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
+  | { ok: true; model: string; request_id: string; billable_units: number | null; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
   | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string }
   | { ok: false; model: string; request_id?: string; refused: string }
-  | { ok: false; model: string; request_id?: string; error: string };
+  | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string };
 
 /** How a server reaches fal (falRouteOf): through its model gateway on each run's own model key, or, with no gateway,
  *  straight to fal's queue on the server's own fal key. */
@@ -391,7 +396,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -402,6 +407,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   });
   const callId = callIdOf(response);
   const cost = costOf(response);
+  const billableUnits = billableUnitsOf(response);
   let read: { text: string; over?: true };
   try {
     read = await boundedText(response);
@@ -410,7 +416,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
     // the gateway took and charged is booked at that charge, never at a guess.
     throw new AnswerCut(error, response.status, cost);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }) };
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits };
 }
 
 /** An answer whose status and headers arrived and whose body was cut (a dropped connection, a timeout mid-body): its
@@ -428,6 +434,15 @@ function costOf(response: Response): number | undefined {
   if (!said || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(said)) return undefined;
   const usd = Number(said);
   return Number.isFinite(usd) && usd >= 0 ? usd : undefined;
+}
+
+/** The units fal says it billed for the request (FAL_BILLABLE_UNITS_HEADER): a plain decimal number, 0 or more and finite,
+ *  as costOf reads a cost. Anything else (none, empty, a word, a sign, past what a number holds) is null. */
+function billableUnitsOf(response: Response): number | null {
+  const said = response.headers.get(FAL_BILLABLE_UNITS_HEADER)?.trim();
+  if (!said || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(said)) return null;
+  const units = Number(said);
+  return Number.isFinite(units) && units >= 0 ? units : null;
 }
 
 /** fal's unit prices read through each gateway (liveQuote), by gateway and endpoint, each kept PRICE_TTL_MS: fal's price
@@ -664,19 +679,21 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       return { ok: false, model, request_id: id, error: `stopped while it waited: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
     }
   }
-  let answered: { status: number; text: string; over?: true };
+  let answered: { status: number; text: string; over?: true; billableUnits: number | null };
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
     return { ok: false, model, request_id: id, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
   }
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
-  if (answered.over) return { ok: false, model, request_id: id, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
+  // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
+  const billable_units = answered.billableUnits;
+  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {
     result = JSON.parse(answered.text);
   } catch {
-    return { ok: false, model, request_id: id, error: `its result is not JSON.${charged}` };
+    return { ok: false, model, request_id: id, billable_units, error: `its result is not JSON.${charged}` };
   }
   const files: FalSaved[] = [];
   const unsaved: { url: string; refused?: string; error?: string }[] = [];
@@ -704,7 +721,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), error: clip(`not saved: ${String((error as Error)?.message ?? error)}`, WORDS_SHOWN_MAX) });
     }
   }
-  return { ok: true, model, request_id: id, ...(usd === undefined ? {} : { usd }), files, ...(unsaved.length ? { unsaved } : {}), result: shown(result) };
+  return { ok: true, model, request_id: id, billable_units, ...(usd === undefined ? {} : { usd }), files, ...(unsaved.length ? { unsaved } : {}), result: shown(result) };
 }
 
 /** An answer as the model reads it. */
