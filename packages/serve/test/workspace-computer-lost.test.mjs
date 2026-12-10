@@ -614,7 +614,7 @@ test("the first call inside a tool call makes it once, as a start at the claim d
   assert.deepEqual(record.said, [["tool_use"], ["starting", "sandbox"], ["ready", "sandbox"], ["tool_result"]], "the Timeline's lines between the call's tool_use and its tool_result");
   assert.equal(record.minted, 1, "the run's mount minted for it");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "the claim's labels");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, "the claim's labels");
   assert.deepEqual(record.made, ["sandbox"], "told to the run's journal once");
   assert.equal(answer.computer.computer.id, "c1");
   assert.equal(await answer.computer.lazy.made(), true);

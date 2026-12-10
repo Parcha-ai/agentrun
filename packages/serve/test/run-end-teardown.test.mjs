@@ -31,7 +31,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
 const run$ = promisify(execFile);
@@ -302,7 +302,7 @@ async function opened(t, hostOf) {
     const store = wrap(own);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
     const computerDeps = { kinds: KINDS, providers: { docker: () => provided(host.options, prepare) }, spec: () => ({ image: BASE, lifetimeMs: 600_000, network: { allow: ["example.com"] } }), check: { readBackOf } };
-    const deps = { env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+    const deps = { env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const createLoop = createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim));
     const runner = startRunner({
       store, name, ...TIMING, createLoop,
