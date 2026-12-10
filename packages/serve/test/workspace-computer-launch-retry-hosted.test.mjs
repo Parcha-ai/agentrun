@@ -98,7 +98,7 @@ async function claimOn(provider) {
   await putSealedKey(store, sealKey, "E2B_API_KEY", "fake-test-key");
   const lines = [];
   const answer = await computerForClaim(
-    { runId: "run-1", epoch: 3, computer: { kind: "desktop", provider: "e2b" } },
+    { runId: "run-1", epoch: 3, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "desktop", provider: "e2b" } },
     store,
     { mode: 1, kinds: KINDS, sealKey, providers: { e2b: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: FAST },
   );

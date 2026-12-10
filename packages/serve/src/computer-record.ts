@@ -152,6 +152,12 @@ const lengthWords = (ms: number): string => (ms >= 3_600_000 && ms % 3_600_000 =
 /** A size in words: "500 MB". */
 const sizeWords = (bytes: number): string => (bytes >= 1024 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MB` : `${bytes} bytes`);
 
+/** Why the recorder ended by itself, rendered for the timeline and recording facts. */
+type RecordingEndReason =
+  | { readonly kind: "disk-list" | "byte-cap" | "time-cap" | "disk-full" | "ffmpeg-missing" | "computer-gone" | "watch-ended" }
+  | { readonly kind: "folder" | "file-prepare" | "ffmpeg-start"; readonly detail: string }
+  | { readonly kind: "ffmpeg-exit"; readonly code: number | null; readonly signal: NodeJS.Signals | null };
+
 /** One file being written: its ffmpeg, the image format it reads, its name in the run's folder and its path. `dead`: its
  *  ffmpeg ended; `ending`: this recorder ended its input. */
 type Part = {
@@ -169,6 +175,21 @@ type Part = {
  *  recording with a line on the timeline. */
 export function startRecording(input: RecordInput): Recording {
   const limits = { ...RECORDING_LIMITS, ...input.limits };
+  const reasonWords = (reason: RecordingEndReason): string => {
+    switch (reason.kind) {
+      case "disk-list": return "the run's disk did not answer, so the names already saved there could not be checked";
+      case "folder": return `its folder could not be made (${reason.detail})`;
+      case "file-prepare": return `its next file could not be prepared (${reason.detail})`;
+      case "byte-cap": return `it reached its cap of ${sizeWords(limits.maxBytes)}`;
+      case "time-cap": return `it reached its cap of ${lengthWords(limits.maxMs)}`;
+      case "disk-full": return "the disk is full";
+      case "ffmpeg-exit": return `ffmpeg stopped (${reason.signal ? `signal ${reason.signal}` : `exit code ${reason.code}`})`;
+      case "ffmpeg-missing": return "ffmpeg isn't installed on this runner (no ffmpeg command on PATH)";
+      case "ffmpeg-start": return `ffmpeg could not start (${reason.detail})`;
+      case "computer-gone": return "the computer is gone";
+      case "watch-ended": return "its screen stopped answering";
+    }
+  };
   const log = input.log ?? ((line: string) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   const what = `the ${input.kind}`;
   const say = (words: string): void => {
@@ -200,8 +221,10 @@ export function startRecording(input: RecordInput): Recording {
   const keeps: Promise<void>[] = [];
   /** Watches ended in a row with no frame between. */
   let misses = 0;
-  /** Set once the recording ends: why, in words, or "" when it was stopped. */
-  let over: string | undefined;
+  /** Set when the recording ends, by an explicit stop or on its own. */
+  let stopped = false;
+  /** Why the recording ended on its own. Absent after an explicit stop. */
+  let stopReason: RecordingEndReason | undefined;
   let finished: Promise<void> | undefined;
 
   /** Whether ffmpeg took the bytes. */
@@ -242,6 +265,11 @@ export function startRecording(input: RecordInput): Recording {
     let bytes: number;
     try {
       await mkdir(input.folder, { recursive: true, mode: 0o700 });
+    } catch (error) {
+      void finish({ kind: "folder", detail: (error as NodeJS.ErrnoException).code ?? "an error" });
+      return undefined;
+    }
+    try {
       const listed = await readdir(input.folder);
       const taken = new Set(listed);
       if (input.keep) {
@@ -253,7 +281,7 @@ export function startRecording(input: RecordInput): Recording {
           there = await input.keep.listed();
         } catch (error) {
           log(`the run's kept recordings could not be listed: ${(error as Error)?.message ?? error}`);
-          void finish("the run's disk did not answer, so the names already saved there could not be checked");
+          void finish({ kind: "disk-list" });
           return undefined;
         }
         for (const one of there) taken.add(one.name);
@@ -264,11 +292,11 @@ export function startRecording(input: RecordInput): Recording {
       name = `recordings/${fileName(input.tag, n)}`;
       path = join(input.folder, fileName(input.tag, n));
     } catch (error) {
-      void finish(`its folder could not be made (${(error as NodeJS.ErrnoException).code ?? "an error"})`);
+      void finish({ kind: "file-prepare", detail: (error as NodeJS.ErrnoException).code ?? "an error" });
       return undefined;
     }
     if (bytes >= limits.maxBytes) {
-      void finish(`it reached its cap of ${sizeWords(limits.maxBytes)}`);
+      void finish({ kind: "byte-cap" });
       return undefined;
     }
     const [width, height] = fitted(frame.frameWidth, frame.frameHeight, limits.edge);
@@ -284,9 +312,11 @@ export function startRecording(input: RecordInput): Recording {
       opened.dead = true;
       exited();
       if (opened.ending || unstarted) return;
-      const why = /no space left on device/i.test(opened.stderr) ? "the disk is full" : `ffmpeg stopped (${signal ? `signal ${signal}` : `exit code ${code}`})`;
+      const reason: RecordingEndReason = /no space left on device/i.test(opened.stderr)
+        ? { kind: "disk-full" }
+        : { kind: "ffmpeg-exit", code, signal };
       log(`ffmpeg stopped recording ${opened.name}: ${opened.stderr.trim().split("\n").at(-1) ?? ""}`);
-      void finish(why);
+      void finish(reason);
     });
     unstarted = await new Promise<NodeJS.ErrnoException | undefined>((resolve) => {
       child.once("spawn", () => resolve(undefined));
@@ -295,7 +325,7 @@ export function startRecording(input: RecordInput): Recording {
     if (unstarted) {
       opened.dead = true;
       exited();
-      void finish(unstarted.code === "ENOENT" ? "ffmpeg isn't installed on this runner (no ffmpeg command on PATH)" : `ffmpeg could not start (${unstarted.code ?? unstarted.message})`);
+      void finish(unstarted.code === "ENOENT" ? { kind: "ffmpeg-missing" } : { kind: "ffmpeg-start", detail: unstarted.code ?? unstarted.message });
       return undefined;
     }
     files.push(name);
@@ -330,11 +360,11 @@ export function startRecording(input: RecordInput): Recording {
       await endPart(before, last && last.format === before.format ? last.bytes : undefined);
       keepPart(before);
     }
-    if (over !== undefined) return;
+    if (stopped) return;
     const opened = await openPart(frame, before);
     if (!opened) return;
     // Stopped while it opened: its file ends at once.
-    if (over !== undefined) {
+    if (stopped) {
       await endPart(opened);
       return keepPart(opened);
     }
@@ -356,7 +386,7 @@ export function startRecording(input: RecordInput): Recording {
 
   /** The frame waiting goes to ffmpeg, when ffmpeg is free and the frame rate's bound allows. */
   const pump = (): void => {
-    if (over !== undefined || busy || !slot) return;
+    if (stopped || busy || !slot) return;
     const wait = wroteAt + gap - Date.now();
     if (wait > 0) {
       pacer ??= setTimeout(() => {
@@ -377,7 +407,7 @@ export function startRecording(input: RecordInput): Recording {
   const onFrame = (next: ScreenFrame, ack: () => void): void => {
     // Acked at once: the watch never waits on the encoder.
     ack();
-    if (over !== undefined) return;
+    if (stopped) return;
     misses = 0;
     if (slot) {
       if (busy) dropped += 1;
@@ -389,41 +419,42 @@ export function startRecording(input: RecordInput): Recording {
 
   const lost = (error: { readonly code: string; readonly message: string }): void => {
     watch = undefined;
-    if (over !== undefined) return;
+    if (stopped) return;
     log(`the ${input.kind}'s screen watch for its recording ended: ${error.code}: ${error.message}`);
     if (error.code !== "gone" && misses < limits.rewatches) {
       misses += 1;
       setTimeout(() => void open(), limits.rewatchMs).unref();
       return;
     }
-    void finish(error.code === "gone" ? "the computer is gone" : "its screen stopped answering");
+    void finish(error.code === "gone" ? { kind: "computer-gone" } : { kind: "watch-ended" });
   };
 
   const open = async (): Promise<void> => {
-    if (over !== undefined) return;
+    if (stopped) return;
     const started = await input.watch({ frame: onFrame, ended: lost }, { signal: abort.signal }).catch((error: unknown) => ({ ok: false as const, error: { code: "unreachable", message: (error as Error)?.message ?? String(error) } }));
     if (!started.ok) return lost(started.error);
-    if (over !== undefined) return void (await started.value.close().catch(() => undefined));
+    if (stopped) return void (await started.value.close().catch(() => undefined));
     watch = started.value;
   };
 
   const checker = setInterval(() => {
-    if (over !== undefined || firstAt === undefined) return;
-    if (Date.now() - firstAt >= limits.maxMs) return void finish(`it reached its cap of ${lengthWords(limits.maxMs)}`);
-    if (part) void runBytes().then((bytes) => (bytes >= limits.maxBytes && over === undefined ? finish(`it reached its cap of ${sizeWords(limits.maxBytes)}`) : undefined));
+    if (stopped || firstAt === undefined) return;
+    if (Date.now() - firstAt >= limits.maxMs) return void finish({ kind: "time-cap" });
+    if (part) void runBytes().then((bytes) => (bytes >= limits.maxBytes && !stopped ? finish({ kind: "byte-cap" }) : undefined));
   }, limits.checkMs);
   checker.unref();
 
-  /** The end of the recording, once: `why` in words when it ended by itself (said on the timeline), else stopped. */
-  const finish = (why?: string): Promise<void> => (finished ??= (async () => {
-    over = why ?? "";
+  /** The end of the recording, once, with a reason when it ended by itself. */
+  const finish = (reason?: RecordingEndReason): Promise<void> => (finished ??= (async () => {
+    stopped = true;
+    stopReason = reason;
     clearInterval(checker);
     if (pacer) clearTimeout(pacer);
     abort.abort();
     const watched = watch;
     watch = undefined;
     const closing = watched?.close().catch(() => undefined);
-    if (why) say(`The recording of ${what} stopped: ${why}.${files.length ? ` ${files.join(", ")} ${files.length === 1 ? "keeps" : "keep"} what was recorded until then.` : ""}`);
+    if (reason) say(`The recording of ${what} stopped: ${reasonWords(reason)}.${files.length ? ` ${files.join(", ")} ${files.length === 1 ? "keeps" : "keep"} what was recorded until then.` : ""}`);
     // A switch of files under way finishes first (the file before it ended, the next one not opened or ended at once),
     // so the stop returns with every ffmpeg done.
     await switching;
@@ -446,7 +477,7 @@ export function startRecording(input: RecordInput): Recording {
   void open();
   return {
     async stop(why) {
-      if (over === undefined && why === "parked" && files.length > 0) say(`The recording of ${what} pauses while the run is parked: it goes on in a new file when the run resumes.`);
+      if (!stopped && why === "parked" && files.length > 0) say(`The recording of ${what} pauses while the run is parked: it goes on in a new file when the run resumes.`);
       await finish().catch(() => undefined);
     },
     // The files kept after the stop: each keepPart is called before the stop's end, so every one is in `keeps` by then.
@@ -454,6 +485,6 @@ export function startRecording(input: RecordInput): Recording {
       await finished?.catch(() => undefined);
       await Promise.all(keeps);
     },
-    facts: () => ({ files: [...files], written, dropped, thinned, ...(over ? { ended: over } : {}) }),
+    facts: () => ({ files: [...files], written, dropped, thinned, ...(stopReason ? { ended: reasonWords(stopReason) } : {}) }),
   };
 }

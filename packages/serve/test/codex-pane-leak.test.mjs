@@ -122,6 +122,10 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
   // front's commands run there too.
   const procs = new Map();
+  // What Codex asks the box's exec-server to start (process/start params), as exec-server receives them (after the
+  // relay); and how many lines written to it were not JSON.
+  const boxStarts = [];
+  let unparsedToBox = 0;
   let n = 0;
   const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
@@ -140,11 +144,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       if (method === "process.start") {
         const id = `p${++n}`;
         const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
-        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
+        const execServer = params.argv.includes("exec-server");
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [], execServer, in: Buffer.alloc(0) };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
         // exec-server's stdout, line by line, as a hosted box's.
         let partial = "";
-        const hosted = params.argv.includes("exec-server")
+        const hosted = execServer
           ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
           : (d) => d;
         child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
@@ -153,7 +158,29 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         return { ok: true, value: { id } };
       }
       const p = procs.get(params?.id);
-      if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      if (["process.write", "process.read"].includes(method) && !p) return { ok: false, error: { code: "unknown_process", id: params?.id } };
+      if (method === "process.write") {
+        // Whole lines of bytes, decoded each as one: a character split across two writes is never cut.
+        if (p?.execServer) {
+          p.in = Buffer.concat([p.in, Buffer.from(params.data, "base64")]);
+          for (let end = p.in.indexOf(10); end !== -1; end = p.in.indexOf(10)) {
+            const line = p.in.subarray(0, end).toString("utf8");
+            p.in = p.in.subarray(end + 1);
+            if (!line.trim()) continue;
+            try {
+              // Every frame, alone or in a batch, whose params carry an environment, a policy, a folder or a command.
+              const parsed = JSON.parse(line);
+              for (const frame of Array.isArray(parsed) ? parsed : [parsed]) {
+                const sent = frame?.params;
+                if (sent && typeof sent === "object" && ["env", "envPolicy", "cwd", "argv"].some((field) => field in sent)) boxStarts.push({ ...sent, method: frame.method });
+              }
+            } catch {
+              unparsedToBox++;
+            }
+          }
+        }
+        return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      }
       if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
       if (method === "process.read") {
         if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
@@ -366,6 +393,58 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     walk(join(root, "home", "sessions"));
     assert.ok(rollouts.some((text) => text.includes("call-key")), "the rollout has the command");
     for (const [where, text] of [["a model request", requests.join("\n")], ["a rollout", rollouts.join("\n")], ["the client", JSON.stringify(got)], ["a log line", lines.join("\n")]]) assert.equal(text.includes(value), false, `the value reached ${where}`);
+  });
+
+  await t.test("a command Codex starts in the box is sent none of app-server's own environment: no value it holds, no AgentRun variable, no runner folder", async (t) => {
+    // Codex sends exec-server its own few variables and its policy (envPolicy); exec-server applies the policy to the
+    // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY) and the
+    // runner's folders (HOME, CODEX_HOME, TMPDIR); this session has no pane MCP server, so no pane token. Every frame
+    // written to exec-server is read: its env and its policy's `set` by name and by value, its cwd and argv by value.
+    const before = boxStarts.length;
+    const own = await ask("thread/start", { cwd: "/workspace" });
+    ok(own, "thread/start");
+    assert.equal((await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]))?.params.turn.status, "completed");
+    assert.ok(boxStarts.slice(before).some((started) => started.method === "process/start"), "this case's command reached the box");
+    assert.equal(unparsedToBox, 0, "a line written to exec-server was not JSON");
+
+    // app-server's own environment, as it holds it: the process whose CODEX_HOME is this session's home.
+    const home = join(root, "home");
+    let appServer;
+    for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+      let held;
+      try {
+        held = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean);
+      } catch {
+        continue;
+      }
+      let command = "";
+      try {
+        command = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      } catch {}
+      if (command.includes("app-server") && held.includes(`CODEX_HOME=${home}`) && held.some((kv) => kv.startsWith("AGENTRUN_SESSION_MODEL_KEY="))) {
+        appServer = Object.fromEntries(held.map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]));
+        break;
+      }
+    }
+    // Under the real jail its /proc environ may be hidden: then only the comparison with its values is skipped, in words,
+    // and every other check below still runs. The stand-in jail's run always compares them.
+    if (!appServer && !process.env.AGENTRUN_PANE_JAIL) assert.fail("app-server's environment was not read");
+    if (!appServer) t.diagnostic("the real jail hides app-server's /proc environ: its values are not compared here");
+    // Every value it holds but PATH (the box has one of its own) and flags too short to be anything's (NO_COLOR=1).
+    const secrets = Object.entries(appServer ?? {}).filter(([name, value]) => name !== "PATH" && value.length >= 8).map(([, value]) => value);
+    if (appServer) assert.ok(secrets.includes(appServer.AGENTRUN_SESSION_MODEL_KEY), "the model proxy's key is among the values checked");
+    const marks = [...new Set([...secrets, ENV_MARK, ...[home, join(root, "dir")].flatMap((dir) => [dir, realpathSync(dir)])])];
+    const holding = (value) => marks.some((mark) => String(value).includes(mark));
+    for (const started of boxStarts) {
+      for (const [where, sent] of [["env", started.env], ["envPolicy.set", started.envPolicy?.set]]) {
+        assert.ok(sent === undefined || (sent && typeof sent === "object" && !Array.isArray(sent)), `${started.method}'s ${where} is not a map of names to values`);
+        const entries = Object.entries(sent ?? {});
+        assert.deepEqual(entries.filter(([name]) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME").map(([name]) => name), [], `${started.method}'s ${where} names: ${entries.map(([name]) => name).join(", ")}`);
+        assert.deepEqual(entries.filter(([, value]) => holding(value)).map(([name]) => name), [], `${started.method}'s ${where} holds a value of app-server's environment`);
+      }
+      assert.ok(!holding(started.cwd ?? ""), `${started.method}'s cwd is a runner folder`);
+      assert.ok(!(started.argv ?? []).some(holding), `${started.method}'s argv holds a value of app-server's environment`);
+    }
   });
 
   await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {

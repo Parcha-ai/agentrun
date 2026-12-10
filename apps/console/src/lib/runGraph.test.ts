@@ -1,9 +1,35 @@
 import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchPausedRun, batchRunAt, kybRun } from "@/demo/dwf/runs";
-import { type Effect, itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, stoppedBy, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
+import { elapsedNow, type Effect, headerStatus, isFinal, itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, stoppedBy, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
 
 const MAP = "/root/steps/0";
+
+describe("workflow graph completion", () => {
+  it("uses the same complete status matrix for its header, held drawing and elapsed clock", () => {
+    const ended = "2026-12-10T00:00:09.000Z";
+    const terminal = new Set(["completed", "failed", "cancelled", "stopped", "escalated"]);
+    const statuses = ["queued", "working", "paused", "input_required", ...terminal];
+    for (const status of statuses) {
+      for (const endedAt of [null, ended]) {
+        for (const paused of [false, true]) {
+          const finished = endedAt !== null || terminal.has(status);
+          const graph = batchRunAt(BATCH_MID);
+          graph.run = { ...graph.run, status, endedAt, paused };
+          const marks = runMarks(graph, null);
+          const held = Object.values(marks.status!).includes("held") || marks.items![MAP].some((item) => item.status === "held");
+          const expectedHeader = finished ? status : paused && status === "working" ? "paused" : !paused && status === "paused" ? "working" : status;
+          const expectedHeld = !finished && (paused || status === "input_required");
+          const row = `${status}/${endedAt ?? "live"}/${paused}`;
+          expect(isFinal(status, endedAt), `${row}: final`).toBe(finished);
+          expect(headerStatus(status, graph.run), `${row}: header`).toBe(expectedHeader);
+          expect(held, `${row}: held`).toBe(expectedHeld);
+          expect(elapsedNow(graph, 10_000, 15_000), `${row}: elapsed`).toBe(finished ? graph.totals.elapsed_ms : graph.totals.elapsed_ms! + 5_000);
+        }
+      }
+    }
+  });
+});
 
 describe("item outcomes", () => {
   it("reads an item's outcome from its last route's branch, with its tone; a failed item is bad whatever it took", () => {

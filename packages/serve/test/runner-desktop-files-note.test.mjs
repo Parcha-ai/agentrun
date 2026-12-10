@@ -29,7 +29,7 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
@@ -86,7 +86,7 @@ async function desktopRun(t, { script = [], body = { tools: ["read", "write"] },
   await server.flush?.();
   const requests = [];
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
-  const deps = { env: cli?.env ?? {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: paired ? { ...FAUX_DEPS, attached: { rows: async () => [paired.row], hub: paired.hub } } : FAUX_DEPS };
+  const deps = { env: cli?.env ?? {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: paired ? { ...FAUX_DEPS, attached: { rows: async () => [paired.row], hub: paired.hub } } : FAUX_DEPS };
   const specs = [];
   const kept = async (made) => {
     const spec = await made;

@@ -206,10 +206,10 @@ export function runCap(options: RunCapOptions): RunCap {
     // the agent's own, counted apart (`localRequest`) and added to the run's other free requests there.
     const counted = ofRun && limitedFree(pricing.modelOf(request.model, request.route));
     const local = ofRun && !counted;
-    if (counted && limit !== undefined && (request.freeRequestsMade ?? 0) >= limit) return { refuse: freeCeilingEnd(limit), forGood: true, code: SPEND_CAP_REACHED };
-    if (ofRun && own !== undefined && (request.freeRequestsMade ?? 0) + (request.localRequestsMade ?? 0) >= own) return { refuse: freeCeilingEnd(own), forGood: true, code: SPEND_CAP_REACHED };
+    if (counted && limit !== undefined && (request.freeRequestsMade ?? 0) >= limit) return { refuse: freeCeilingEnd(limit), forGood: true, code: SPEND_CAP_REACHED, limit: "requests" };
+    if (ofRun && own !== undefined && (request.freeRequestsMade ?? 0) + (request.localRequestsMade ?? 0) >= own) return { refuse: freeCeilingEnd(own), forGood: true, code: SPEND_CAP_REACHED, limit: "requests" };
     const answer = await rule(request);
-    if (answer && "refuse" in answer) return await roomOf(request, answer);
+    if (answer && "refuse" in answer) return { ...(await roomOf(request, answer)), limit: "usd" };
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
     // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
     // check counts it against that provider's allowance.

@@ -5,6 +5,8 @@
 //   - one still out past the bound is kept as such (`look_back_pending`), and the run's ledger (learn/ledger.ts record,
 //     written at its end and again at a repair or heal of its cost) takes the compile's spend from the run's cost at that
 //     end once it is known, and keeps it on the round, so a later round never moves it;
+//   - a job whose own last request is still out when its end is kept (a turn beside its last one) is waited for the same
+//     way before the compile turn starts, so the job's figure, and the compile's with it, is known;
 //   - a cost that is unknown by the booking's own rule (no request still out) stays unknown, never $0 or a guess, and a
 //     step that asked no compile turn spent 0.
 import assert from "node:assert/strict";
@@ -102,6 +104,30 @@ test("a compile turn whose cost is unknown by its booking (no request still out)
   const ledger = ledgerOf(asked, JOB);
   assert.deepEqual([ledger.compile, ledger.compile_usd], [[], 0]);
   assert.ok(near(ledger.all_in_usd, JOB));
+});
+
+test("a job whose last request is booked just after its end (a turn beside its last one, still out) keeps its real cost: the step waits for it before the compile turn, so the compile's spend and the run's figures are known", async () => {
+  // As a run seen: its job's end kept with a request of the job still out (two turns at once, the later one booked 11 s
+  // after the end), so the run's cost read unknown as the step began; booked a moment later, before the compile turn.
+  const { run, calls } = hookWith({ reads: [{ learns: true, costUsd: null, open: 1 }, { learns: true, costUsd: JOB, open: 0 }, { learns: true, costUsd: TOTAL, open: 0 }] });
+  const proposal = await run();
+  assert.equal(proposal.job_cost_usd, JOB, `the job's own cost: ${JSON.stringify(proposal)}`);
+  assert.ok(near(proposal.look_back_usd, COMPILE), `the compile's own spend: ${JSON.stringify(proposal)}`);
+  assert.equal(proposal.look_back_pending, undefined);
+  assert.ok(calls.facts >= 3, "the run's cost read again once the job's request was booked");
+  const ledger = ledgerOf(proposal, TOTAL);
+  assert.ok(near(ledger.compile[0], COMPILE) && near(ledger.job, JOB) && near(ledger.all_in_usd, JOB), `its figures are known: ${JSON.stringify(ledger)}`);
+});
+
+test("a job whose request is still out past the step's bound stays unknown, as before; one unknown by its booking (nothing out) is not waited on", async () => {
+  const late = hookWith({ reads: [{ learns: true, costUsd: null, open: 1 }], settleMs: 100 });
+  const proposal = await late.run();
+  assert.deepEqual([proposal.job_cost_usd, proposal.look_back_usd, proposal.look_back_pending], [null, null, undefined], JSON.stringify(proposal));
+  assert.ok(late.calls.facts >= 3, "it waited for the job's request before it gave up");
+  const unknown = hookWith({ reads: [{ learns: true, costUsd: null, open: 0 }, { learns: true, costUsd: TOTAL, open: 0 }] });
+  const kept = await unknown.run();
+  assert.deepEqual([kept.job_cost_usd, kept.look_back_usd], [null, null], JSON.stringify(kept));
+  assert.equal(unknown.calls.facts, 2, "nothing to wait for");
 });
 
 test("on the store: a pending compile spend settles at the end that knows the run's cost, or at the repair of a cost its end read late, and stays on its round past a later end", async (t) => {
