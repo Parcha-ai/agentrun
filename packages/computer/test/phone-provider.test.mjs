@@ -439,7 +439,7 @@ test("two providers on one ledger: a create of the request with another spec whi
 
 test("a create that recovers its request's phone by the key never writes over the entry another create recorded, nor its release", async () => {
 	const fake = fakePhoneHarness();
-	const base = memoryLedger();
+	const { consume: _consume, swap: _swap, ...base } = memoryLedger();
 	const make = (ledger) => create({ apiKey: KEY, fetch: fake.fetch, adb: fake.adb, ledger, now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
 	const spec = { ...SPEC, labels: { run: "a" } };
 	const requestId = "phone-recovered-released";
@@ -484,7 +484,7 @@ test("a pending claim of the request's spec that no create here made, and no pho
 
 test("phone creation and release keep ledger row bytes and the vendor write trace", async () => {
 	const clock = fakeClock(Date.parse("2026-01-01T00:00:00Z"));
-	const base = memoryLedger();
+	const { consume: _consume, swap: _swap, ...base } = memoryLedger();
 	const changes = [];
 	const ledger = {
 		...base,
@@ -557,7 +557,7 @@ test("a paired pending row leaves the recorded phone or its release intact after
 
 test("list names a phone once while create swaps its pending key for the session's entry", async () => {
 	// The list runs inside create's put of the session's entry: the ledger holds the entry and the pending key at once.
-	const base = memoryLedger();
+	const { consume: _consume, swap: _swap, ...base } = memoryLedger();
 	let provider;
 	let during;
 	let listing = false;
@@ -1356,7 +1356,7 @@ test("a ledger put that fails once the phone's id is known ends the phone and an
 		[2, "the put of the deadline once ready"],
 	]) {
 		// The pending entry is written; the nth put of the session's own entry fails.
-		const base = memoryLedger();
+		const { consume: _consume, swap: _swap, ...base } = memoryLedger();
 		let puts = 0;
 		const ledger = {
 			...base,

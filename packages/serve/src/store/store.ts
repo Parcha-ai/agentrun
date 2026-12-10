@@ -1967,6 +1967,8 @@ export interface ComputerOwedRow {
 
 /** The labels of the sessions a provider runs with none of its own (a phone provider's), so its list, an attach by
  *  labels and the janitor outlive a restart. */
+type ComputerLedgerEntry = Pick<ComputerLedgerRow, "sessionId" | "labels" | "detail">;
+
 export interface ComputerLedger {
   /** Saves `labels` and `detail` for `provider`'s session `sessionId`, inserted or replaced in place. */
   put(provider: string, sessionId: string, labels: Readonly<Record<string, string>>, detail: Readonly<Record<string, unknown>>): Promise<void>;
@@ -1979,6 +1981,8 @@ export interface ComputerLedger {
   list(provider: string): Promise<ComputerLedgerRow[]>;
   /** The session's row goes. */
   remove(provider: string, sessionId: string): Promise<void>;
+  /** Consumes an exact row and optionally claims its replacement ID, in one transaction. Keeps an existing target. */
+  consume(provider: string, was: ComputerLedgerEntry, into?: ComputerLedgerEntry): Promise<boolean>;
   /** Replaces the session's `labels` and `detail` only while its row still holds `was`'s, in one statement (a
    *  compare-and-set, so two writers that read one row never both write it): true when it was replaced; false, with
    *  nothing written, when the row changed since or is gone. */
