@@ -38,6 +38,7 @@
 // said as its status in words, never as markup. Every answer reaches the model as JSON, cut at CLIP
 // characters, the whole of it then filed under the run's work/evidence/monid/.
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { wireName } from "./catalog.js";
 import { BUILT_IN_WEB_REASON, builtInWebWords, formatToolName, monidNameOf, parseToolName, sameWireWords, type ToolName } from "./tool-names.js";
@@ -96,8 +97,6 @@ const PIN_READ_MS = 24 * 3_600_000;
  *  429, its Retry-After up to the minute's end. The rest of the 60 is left to the key's other calls (a run's). */
 const PACE_WINDOW_MS = 60_000;
 const PACE_LIMIT = 55;
-/** Node timers can fire up to 1 ms early. */
-const EARLY_WAKE_MS = 2;
 
 /** monid's answer, or `error` saying why there is none, with the HTTP `status` when one came. */
 export type MonidAnswer = Json & { error?: string };
@@ -129,6 +128,7 @@ export type MonidOptions = {
   /** How long monid's reads of an async run may keep failing (no answer, a 429 or a 5xx), from when the first failing
    *  one was sent, before the wait ends early and the run is asked to stop (UNREAD_MS). */
   unreadMs?: number;
+  /** A sleep resolves when the wall clock reaches its start time plus `ms`, or when `signal` aborts. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** When a save's reads (the listing, an inspect) stop being sent (epoch ms); READ_BUDGET_MS after the first, unset. */
   readsEnd?: number;
@@ -136,10 +136,16 @@ export type MonidOptions = {
   pace?: MonidPace;
 };
 
-const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
-});
+const pause = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  const target = Date.now() + ms;
+  try {
+    for (let left = target - Date.now(); left > 0 && !signal?.aborted; left = target - Date.now()) {
+      await delay(left, undefined, { signal });
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "AbortError") throw error;
+  }
+};
 
 /** An amount monid reports (`{value, currency, unit?}`), in its currency: a micro-dollar amount in dollars. */
 const money = (amount: unknown) => (isObject(amount) && typeof amount.value === "number" ? { value: amount.unit === "MICRO_DOLLAR" ? amount.value / 1e6 : amount.value, currency: String(amount.currency ?? "USD") } : undefined);
@@ -457,14 +463,7 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;
         sends.splice(i, 0, at);
-        // A recording sleep can return without waiting. Only re-sleep near the reserved time.
-        let before = now;
-        while (before < at && !signal?.aborted && heldUntil <= at) {
-          await sleep(at - before, signal);
-          const wokeAt = Date.now();
-          if (wokeAt <= before || at - wokeAt > EARLY_WAKE_MS) break;
-          before = wokeAt;
-        }
+        if (at > now) await sleep(at - now, signal);
         // A hold that came while this read waited (another read's 429) moves it past the hold: its place is given back,
         // and it waits again, or is not sent when the hold runs past its save's time.
         if (!signal?.aborted && heldUntil <= at) return true;

@@ -246,7 +246,9 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   assert.deepEqual(waits, [500], "all three slots are due as soon as the hold ends");
   waits.length = 0;
   assert.equal(await pace.slot(1_000_000 + 4_500, sleep), false, "due at the save's end: not sent");
-  for (let n = 0; n < 3; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000], "the fourth read waits a full window after the hold");
+  for (let n = 0; n < 2; n++) assert.equal(await pace.slot(end, sleep), true);
   assert.deepEqual(waits, [1_000], "the refusal leaves all three slots free in the next window");
   // A read's own wait (a 5xx, an unanswered read) is waited first.
   waits.length = 0;
@@ -265,22 +267,6 @@ test("a clock tick during a slot check does not delay a read when there is room"
   assert.deepEqual(waits, []);
 });
 
-test("a full Monid window still holds a read when sleep wakes a millisecond early", async (t) => {
-  const start = 1_000_000;
-  t.mock.timers.enable({ apis: ["Date"], now: start });
-  const pace = monidPace({ windowMs: 1_000, limit: 1 });
-  const waits = [];
-  const sleep = async (ms) => {
-    assert.ok(waits.length < 2, "the second sleep reaches the slot's due time");
-    waits.push(ms);
-    t.mock.timers.tick(waits.length === 1 ? ms - 1 : ms);
-  };
-  assert.equal(await pace.slot(start + 5_000, sleep), true);
-  assert.equal(await pace.slot(start + 5_000, sleep), true);
-  assert.equal(Date.now(), start + 1_000, "the second send reaches the next window");
-  assert.deepEqual(waits, [1_000, 1]);
-});
-
 test("a Monid sleep that leaves the clock unchanged returns after one wait", async (t) => {
   const start = 1_000_000;
   t.mock.timers.enable({ apis: ["Date"], now: start });
@@ -294,7 +280,7 @@ test("a Monid sleep that leaves the clock unchanged returns after one wait", asy
   assert.deepEqual(waits, [700]);
 });
 
-test("a recording Monid sleep is called once when the clock ticks during the call", async (t) => {
+test("a Monid slot delegates a wait to the injected sleep once", async (t) => {
   const start = 1_000_000;
   t.mock.timers.enable({ apis: ["Date"], now: start });
   const pace = monidPace({ windowMs: 1_000, limit: 1 });
@@ -317,11 +303,12 @@ test("a ticking clock preserves the retry delay and full-window wait", async (t)
   assert.equal(await retry.slot(end, sleep, undefined, 700), true);
   assert.deepEqual(waits, [700]);
 
-  waits.length = 0;
-  const full = monidPace({ windowMs: 1_000, limit: 1 });
+  const windowMs = 1_000;
+  const full = monidPace({ windowMs, limit: 1 });
   assert.equal(await full.slot(end, sleep), true);
+  const first = Date.now();
   assert.equal(await full.slot(end, sleep), true);
-  assert.deepEqual(waits, [999], "one millisecond of the window has elapsed");
+  assert.ok(Date.now() >= first + windowMs, "the second send is at least one window after the first");
 });
 
 function pacedInspects(windowMs) {
