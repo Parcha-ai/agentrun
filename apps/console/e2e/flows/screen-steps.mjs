@@ -11,6 +11,9 @@
 // The viewer's link holds its token: it is never read out, printed or compared as text.
 import { check } from "../harness.mjs";
 
+/** How long each read for a failure's words may take: they all fit the flow's own bound after its last wait. */
+const READ_MS = 4_000;
+
 /** The frame and the list, as laid out now. */
 const measure = () => {
   const box = (el) => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) }; };
@@ -83,26 +86,37 @@ export default {
     // When the closed screen never shows, say where the run stood, in three lines (run.mjs prints a failure's first six):
     // its status, state and what it waits on; its last timeline rows; and its computer read (its state, kind, session, hold
     // and why only: the read's viewer link holds a token).
-    await page.getByText("The browser closed when the run ended.").waitFor({ timeout: 45_000 }).catch(async (e) => {
+    // The end comes within a second or two of the answer; the wait leaves the reads below room inside the flow's 60 s.
+    await page.getByText("The browser closed when the run ended.").waitFor({ timeout: 35_000 }).catch(async (e) => {
       const id = encodeURIComponent(runId);
-      // The computer's read is the owner's (the signed-in page's session), not an API key's.
-      const [run, computer] = await Promise.all([api("GET", `/runs/${id}`), page.request.get(`${origin}/v2/runs/${id}/computer`).then(async (r) => ({ status: r.status(), body: await r.json().catch(() => undefined) }))]);
-      // The timeline is paged from its start: read on to its last page (a bounded number of pages).
+      // Each read in at most READ_MS, at once, each failure said in its place: the timeout and whatever was read still
+      // reach the log within the flow's own bound.
+      const within = (read, what) => Promise.race([read(), new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer in ${READ_MS} ms`)), READ_MS))])
+        .then((value) => ({ value }), (error) => ({ failed: `${what}: ${String(error?.message ?? error).split("\n")[0]}` }));
+      // The timeline is paged from its start: read on to its last page (a bounded number of pages), keeping what was read.
       const rows = [];
-      let after;
-      for (let pages = 0; pages < 20; pages += 1) {
-        const got = (await api("GET", `/runs/${id}/timeline${after === undefined ? "" : `?after=${after}`}`)).body;
-        rows.push(...(got?.rows ?? []));
-        if (!got?.rows?.length || got.next_after === undefined || got.next_after === after) break;
-        after = got.next_after;
-      }
+      const timeline = async () => {
+        let after;
+        for (let pages = 0; pages < 20; pages += 1) {
+          const got = (await api("GET", `/runs/${id}/timeline${after === undefined ? "" : `?after=${after}`}`)).body;
+          rows.push(...(got?.rows ?? []));
+          if (!got?.rows?.length || got.next_after === undefined || got.next_after === after) break;
+          after = got.next_after;
+        }
+      };
+      const [run, read, computer] = await Promise.all([
+        within(() => api("GET", `/runs/${id}`), "the run's read"),
+        within(timeline, "the timeline's read"),
+        // The computer's read is the owner's (the signed-in page's session), not an API key's.
+        within(() => page.request.get(`${origin}/v2/runs/${id}/computer`, { timeout: READ_MS }).then(async (r) => ({ status: r.status(), body: await r.json().catch(() => undefined) })), "the computer's read"),
+      ]);
       const last = rows.slice(-8).map((row) => [row.kind, row.tool_name, row.tool_status, String(row.summary ?? row.text ?? "").slice(0, 60)].filter(Boolean).join(" "));
-      const { state, kind, session, hold, why } = computer.body ?? {};
-      const run_ = run.body ?? {};
+      const runBody = run.value?.body ?? {};
+      const { state, kind, session, hold, why } = computer.value?.body ?? {};
       throw new Error([
-        `the closed screen never showed (${e.message.split("\n")[0]}); the run: ${JSON.stringify({ status: run_.status ?? run.status, state: run_.state, pending: run_.pending?.kind })}`,
-        `  its last timeline rows (${rows.length} in all): ${last.join(" | ") || "none"}`,
-        `  its computer (${computer.status}): ${JSON.stringify({ state, kind, session, hold, why })}`,
+        `the closed screen never showed (${e.message.split("\n")[0]}); the run: ${run.failed ?? JSON.stringify({ status: runBody.status ?? run.value.status, state: runBody.state, pending: runBody.pending?.kind })}`,
+        `  its last timeline rows (${rows.length} read${read.failed ? `; ${read.failed}` : ""}): ${last.join(" | ") || "none"}`,
+        `  its computer: ${computer.failed ?? `(${computer.value.status}) ${JSON.stringify({ state, kind, session, hold, why })}`}`,
       ].join("\n"));
     });
     check(await page.locator('[role="region"][aria-label="The run\'s steps"]').count() === 0, "an ended run's closed screen has no steps beside it");

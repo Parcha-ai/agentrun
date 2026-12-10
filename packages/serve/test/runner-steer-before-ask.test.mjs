@@ -55,7 +55,13 @@ for (const holding of [false, true]) test(`${holding ? "with a tool host holding
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-steer-before-ask-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // One cleanup, in order: the held answer let go, the runner closed (it may still hold the run), then the stores and
+  // their folder.
+  let release = () => {};
+  let runner;
   t.after(async () => {
+    release();
+    await runner?.close().catch(() => {});
     await store.close().catch(() => {});
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -65,7 +71,6 @@ for (const holding of [false, true]) test(`${holding ? "with a tool host holding
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
 
-  let release;
   const held = new Promise((resolve) => (release = resolve));
   const requests = [];
   const fetch = async (_url, init) => {
@@ -81,14 +86,13 @@ for (const holding of [false, true]) test(`${holding ? "with a tool host holding
   // A tool host's hold for the wait in the claim, as the browser's is: it never lapses on its own here.
   const holds = [];
   const personWait = async (_harness, callId) => (holds.push(callId), { lapsed: new Promise(() => {}), drop: () => {}, confirmed: () => {} });
-  const runner = startRunner({
+  runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
       const spec = await adapterRunSpecFromLaunch(given, run, deps, claim);
       return holding ? { ...spec, lifecycle: { ...spec.lifecycle, personWait: [personWait] } } : spec;
     }) : undefined) }),
   });
-  t.after(() => runner.close().catch(() => {}));
 
   await until(() => requests.length === 1, "the turn's first model request");
   const row = await server.command(RUN, { kind: "steer", body: { text: MESSAGE } });
