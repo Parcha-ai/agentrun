@@ -1476,6 +1476,17 @@ const COMPUTER_PROVIDER = closedWith({
   secrets: { type: "array", items: SECRET_ITEM("\"computer:<provider>:<KEY>\": KEY is the name PUT /computers/{provider}/keys takes, and the environment variable that sets it."), description: "Each key the provider declares, as its SecretMeta: never a value." },
   required: { type: "array", items: { type: "string" }, description: "The names of the secrets the provider needs; any other may stay unset." },
   ready: { type: "boolean", description: "Whether a run could have its computer of this kind here now: it fits this server's folder mode and every required key is saved." },
+  last_start: {
+    oneOf: [
+      closed({
+        at: { type: "string", format: "date-time", description: "When the provider's last computer create on this server ended, past its tries." },
+        ok: { type: "boolean", description: "Whether it started a computer." },
+        words: { type: ["string", "null"], description: "Why it did not, in this server's words for the provider's failure (never the provider's own); null when it started." },
+      }),
+      { type: "null" },
+    ],
+    description: "The provider's last computer start on this server, beside `ready`, which says only that it is set up here: a provider whose starts fail is still offered, and says why here. Null where none is kept. A start this server stopped itself (a cancel, the run's stop) is none.",
+  },
   runs_refused: PROVIDER_RUNS_REFUSED,
   folder: { enum: ["bind", "archil", "sync", null], description: "The kind of the run's folder a run of an agent with this computer holds on this server now, by the rule a run's claim picks it by (this server's folder mode, and the provider's keys and image as this server has them). `bind`: a folder of this machine (Mode 1). `archil`: the owner's Archil disk, where the provider takes an Archil mount, has Archil's image and does not dial this server. `sync`: a synced folder the runner keeps, for any other computer that takes a folder in Mode 2. Null: none. For a computer with no GPUs: `gpu.mounts` says which kinds its GPU computers take. A kind alone, never a key, an image or an address." },
   shell: CHOICE_SHELL,

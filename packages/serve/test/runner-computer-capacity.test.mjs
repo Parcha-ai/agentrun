@@ -97,7 +97,7 @@ async function failedRun(t, refusal) {
   const served = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   // A claim's create request is its server's, its run's start and its run's, then its epoch (claimRequestId).
   const whose = `${await serverIdOf(server)}:${row.startedAt}:${RUN}`;
-  return { row, timeline, served, logged, creates: vendor.creates, requests, whose };
+  return { row, timeline, served, logged, creates: vendor.creates, requests, whose, lastStart: await server.settings.get("computer.last_start.docker") };
 }
 
 test("a create the provider refuses for capacity fails the run computer_unavailable, retryable, in the server's words on the run read and the Timeline; the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
@@ -113,6 +113,8 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
   }
   const line = run.logged.find((one) => one.includes(RUN) && one.includes(VENDOR));
   assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
+  // The provider list's last start (provider-last-start.ts): failed, in the server's capacity words, never the vendor's.
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: OURS, class: "capacity" }, JSON.stringify(run.lastStart));
 });
 
 // A start whose provider failed past its tries once ended the run run_failed, its stop carried as the cap's refusal for
@@ -133,6 +135,7 @@ test("a create whose provider answered its server's error past its tries fails t
   assert.doesNotMatch(JSON.stringify(run.served), /daemon is restarting/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the daemon is restarting"));
   assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker answered with an error on its side. Try again, or pick another place in Settings.", class: "down" }, JSON.stringify(run.lastStart));
 });
 
 // A computer its provider would not start for any other reason (a key refused, a setting it rejects) is a computer that
@@ -152,4 +155,5 @@ test("a create that fails for any other reason fails the run computer_unavailabl
   assert.doesNotMatch(JSON.stringify(run.served), /the key was refused/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the key was refused"));
   assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker refused its key. Check the Docker key in Settings.", class: "key" }, JSON.stringify(run.lastStart));
 });
