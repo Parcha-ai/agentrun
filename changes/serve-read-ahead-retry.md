@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A run's view whose read-ahead the store failed (a deadline, a session the database ended) is no longer built again with its reads inside one store transaction, which held that transaction open through the build and made every read twice just when the database was slow. The read-ahead is tried once more in a new snapshot, and a second failure is answered as the store's error. The read-ahead's cache keys now tag each argument by its type, so `undefined` and `null`, the string `"5n"` and the bigint `5n`, `NaN` and `null`, or a string and an object are never served each other's answer. A journal reader the read-ahead opened stays open until the read-ahead is done with it, whatever the build closes. Its log line is one logfmt line, `event=read_ahead_missed` or `event=read_ahead_failed`, with `reader`, `run` and `read`, the method path or the error's kind and never an argument or a message. `GET /v2/health` says `read_ahead: { missed, failed }`, the counts since the server started, for an exporter to report and an alert to read.
