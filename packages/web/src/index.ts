@@ -48,7 +48,7 @@ export {
   searchText,
 } from "./search.js";
 export { type Admit, type Via, type WebLog, type WebPage, webFetchText } from "./fetch.js";
-export type { Page, Part } from "./page.js";
+export type { Page, Part, RefusedCode } from "./page.js";
 export {
   WEB_FETCH_DESCRIPTION,
   WEB_FETCH_PARAMETERS,

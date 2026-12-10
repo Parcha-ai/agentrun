@@ -8,6 +8,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -286,6 +288,35 @@ test("a file at the recordings folder path ends the recording with the folder er
   await until(() => recorder.facts().ended, "the folder error");
   assert.deepEqual(lines, ["The recording of the desktop stopped: its folder could not be made (EEXIST)."]);
   await recorder.stop("ended");
+});
+
+test("a local listing error on an existing directory reports file preparation", async (t) => {
+  const folder = join(scratch(), "recordings");
+  mkdirSync(folder);
+  const { tv, recorder, lines } = recording({ folder, kind: "phone" });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  const original = fs.readdir;
+  let calls = 0;
+  const mock = t.mock.method(fs, "readdir", async (path, ...args) => {
+    if (path !== folder) return original(path, ...args);
+    calls++;
+    assert.equal((await fs.stat(path)).isDirectory(), true);
+    throw Object.assign(new Error(`denied ${path}`), { code: "EACCES" });
+  });
+  syncBuiltinESMExports();
+  try {
+    tv.show(frame("jpeg", [1]));
+    await until(() => recorder.facts().ended, "the listing failure");
+    await recorder.stop("ended");
+    assert.equal(calls, 1);
+    assert.deepEqual(recorder.facts().files, []);
+    assert.deepEqual(readdirSync(folder), []);
+    assert.deepEqual(lines, ["The recording of the phone stopped: its next file could not be prepared (EACCES)."]);
+    assert.equal(recorder.facts().ended, "its next file could not be prepared (EACCES)");
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("a stop during a change of format returns once the file before it is finished, and opens no next file", async () => {

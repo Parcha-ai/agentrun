@@ -76,7 +76,8 @@ test("the direct fetch: a page's status, the guard's refusal and a page that is 
   const cases = [
     ["http://public.example/missing", ["error", "PAGE_404", false]],
     ["http://evil.example/", ["refused", "GUARD", false]],
-    ["http://public.example/image.png", ["refused", "GUARD", false]],
+    // A body that is not text has its own code, from the guard's typed fact (web-fetch-not-text.test.mjs).
+    ["http://public.example/image.png", ["refused", "NOT_TEXT", false]],
   ];
   for (const [url, expected] of cases) {
     const page = await w.fetch(url);

@@ -23,7 +23,7 @@ import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
 import { codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
@@ -161,7 +161,7 @@ function inside(base: string, rel: string): string {
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number) => void): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const run = confined(parentWatched({ command: options.command, args: options.args ?? [] }, watch), confine);
   const child = spawnChild(run.command, run.args, {
@@ -170,8 +170,10 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything.
-  if (child.pid !== undefined) admit?.(child.pid);
+  // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything: the
+  // process Codex runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child under
+  // the shim).
+  if (child.pid !== undefined) admit?.(watchedProcessOf(child.pid, watch));
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {

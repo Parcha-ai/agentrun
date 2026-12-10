@@ -622,25 +622,17 @@ export class Triggers {
 
   /** Whether `id` is a trigger of the pushed source `kind` that is on: the one a request delivered for `kind` may fire. */
   async hookable(id: string, kind: string): Promise<boolean> {
-    return (await this.hookSource(id, kind)) !== undefined;
+    const found = await this.pushedSource(id);
+    return found !== undefined && found.on && found.source.kind === kind;
   }
 
-  /** The source of trigger `id` when it is hookable: what its pushed source's check and parse read (its filter). With no
-   *  `kind`, the source of any pushed trigger `id` that is on, so the hook's resolution can read its kind to find its
-   *  adapter (push-handler.ts): a path that names no such trigger is checked against the decoy, and learns no id.
-   *  `takes`, when given, must also take the trigger's source and target kinds (an API-only server's: apiOnlyTurnsOn). */
-  async hookSource(id: string, kind?: string, takes?: (source: string, target: string) => boolean): Promise<Source | undefined> {
+  /** Trigger `id`'s source when it is a trigger of a pushed source that `takes` (as hookSource's) takes, and whether it is
+   *  on, from one read of its row: what its hook checks a request against, the same work whether the id names no trigger,
+   *  one that is on or one that is off (push-handler.ts). */
+  async pushedSource(id: string, takes?: (source: string, target: string) => boolean): Promise<{ source: Source; on: boolean } | undefined> {
     const row = await this.store.triggers.get(id);
     const trigger = row && asTrigger(row);
-    return trigger !== undefined && (kind === undefined || trigger.source.kind === kind) && this.adapter(trigger.source)?.delivery === "push" && trigger.enabled && (takes === undefined || takes(trigger.source.kind, trigger.target.kind)) ? trigger.source : undefined;
-  }
-
-  /** The source of trigger `id` when it is a trigger of a pushed source that is off, and `takes` (as hookSource's) takes
-   *  it: what the hook checks a request to it against, so one signed by its own secret is told it is off (push-handler.ts). */
-  async offHookSource(id: string, takes?: (source: string, target: string) => boolean): Promise<Source | undefined> {
-    const row = await this.store.triggers.get(id);
-    const trigger = row && asTrigger(row);
-    return trigger !== undefined && this.adapter(trigger.source)?.delivery === "push" && !trigger.enabled && (takes === undefined || takes(trigger.source.kind, trigger.target.kind)) ? trigger.source : undefined;
+    return trigger !== undefined && this.adapter(trigger.source)?.delivery === "push" && (takes === undefined || takes(trigger.source.kind, trigger.target.kind)) ? { source: trigger.source, on: trigger.enabled } : undefined;
   }
 
   /** The triggers of the pushed source `kind` that are on and listen on `scope` (its adapter's scopeOf): the ones an
