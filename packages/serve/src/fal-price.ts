@@ -28,6 +28,7 @@ import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules 
 import { voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
+import { isGatewayPath } from "./mcp-probe.js";
 
 /** The host of fal's hosted MCP server (its key endpoint /mcp and its sign-in endpoint /mcp-relay). */
 export const FAL_MCP_HOST = "mcp.fal.ai";
@@ -1300,11 +1301,13 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
 }
 
 /** The meter of a pinned server (mcp-gateway.ts McpPin entry): fal's for one marked `fal` at its save, or, for a pin made
- *  before servers were marked, one whose URL is on fal's MCP host. Only a server at fal's host scopes its submission keys
- *  to `run` (falKeys): the journal they collide in is that server's, and a server marked `fal` elsewhere (a template
- *  eval's fake, whose answers and log graders read by the agent's own key) receives them as the agent sent them. */
+ *  before servers were marked, one whose URL is on fal's MCP host. Only a server at fal's host, or a `fal` server on the
+ *  model gateway (its url a path there, mcp-probe.ts isGatewayPath), scopes its submission keys to `run` (falKeys): the
+ *  journal they collide in is that server's, and behind the gateway every run's jobs reach fal on the gateway's one fal
+ *  account, so they share one journal as on fal's own host. A server marked `fal` anywhere else (a template eval's fake,
+ *  whose answers and log graders read by the agent's own key) receives them as the agent sent them. */
 export const meterFor = (pinned: { url: string; meter?: string }, { run, ...deps }: Parameters<typeof falMeter>[0] & { run?: string } = {}): McpMeter | undefined => {
   if (!meterNamed(pinned.url, pinned.meter)) return undefined;
   const meter = falMeter(deps);
-  return run && onFalHost(pinned.url) ? { ...meter, keys: falKeys(run) } : meter;
+  return run && (onFalHost(pinned.url) || isGatewayPath(pinned.url)) ? { ...meter, keys: falKeys(run) } : meter;
 };

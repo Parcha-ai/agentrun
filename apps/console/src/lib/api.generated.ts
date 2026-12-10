@@ -747,7 +747,7 @@ export interface components {
     };
     mcp_client?: {
       transports: "streamable-http"[];
-      auth: ("none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run")[];
+      auth: ("none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway")[];
       at_rest: "sealed";
       harnesses: string[];
       composio_key_envs?: string[];
@@ -3820,8 +3820,10 @@ export interface operations {
       url: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
+      tool_prefix?: string;
+      tools_from?: "declared" | "listed";
       auth: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         headers?: string[];
         api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };
@@ -6408,8 +6410,10 @@ export interface operations {
         url: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
+        tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
-          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
           api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
@@ -7175,10 +7179,11 @@ export interface operations {
     body: {
       url: string;
       auth?: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         token?: string;
         headers?: Record<string, string>;
       };
+      tool_prefix?: string | null;
       name?: string;
     } | {
       name: string;
@@ -7706,8 +7711,10 @@ export interface operations {
         url: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
+        tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
-          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
           api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
@@ -8117,8 +8124,10 @@ export interface operations {
         url: string;
         source: "composio" | "github" | "url";
         toolkit: string | null;
+        tool_prefix?: string;
+        tools_from?: "declared" | "listed";
         auth: {
-          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+          type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
           headers?: string[];
           api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
         };
@@ -8255,20 +8264,31 @@ export interface operations {
     body: {
       url: string;
       auth?: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         token?: string;
         headers?: Record<string, string>;
       };
       prices?: Record<string, number>;
       toolkit?: string | null;
+      tool_prefix?: string | null;
+      tools?: {
+        name: string;
+        title?: string;
+        description?: string;
+        input_schema: Record<string, unknown>;
+        output_schema?: Record<string, unknown>;
+        annotations?: Record<string, unknown>;
+      }[];
     };
     answer: {
       name: string;
       url: string;
       source: "composio" | "github" | "url";
       toolkit: string | null;
+      tool_prefix?: string;
+      tools_from?: "declared" | "listed";
       auth: {
-        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+        type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
         headers?: string[];
         api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
       };

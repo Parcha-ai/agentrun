@@ -5153,9 +5153,9 @@ serves these routes alone:
     it), and keeps an account it found there, which was never its own.
 
   The names route above is the listing: there is no list or read of a server's address, auth or tools here. The
-  generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at,
-  so by default the token saves no server at an address or with headers of its own. The preview is a `404` on the same
-  terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
+  generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at
+  or the server names a model gateway (below), so by default the token saves no server at an address or with headers of
+  its own. The preview is a `404` on the same terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
   is `403`, as `api_key` is: the owner's session saves a Composio server there either way;
 - a per_run MCP server's save at an origin the operator names: `AGENTRUN_API_ONLY_MCP_ORIGINS`, comma-separated
   http(s) origins (`https://mcp.example.com`), a plain setting. With it, the token's `PUT /settings/mcp-servers/{name}`
@@ -5171,6 +5171,16 @@ serves these routes alone:
   session with API-only off; the start names the servers off the list in one log line (`api_only_mcp_off_list`), never
   their addresses. A server the owner's session saved is not governed by the list, and its runs' `mcp_auth` still
   goes there;
+- an MCP server on the model gateway, when the server names one (`AGENT_MODEL_BASE_URL`): the token's
+  `PUT /settings/mcp-servers/{name}` saves `"auth": {"type": "gateway"}` with its path on the gateway as `url`
+  (`/mcp/<server>`), and the preview lists the same body, whatever `AGENTRUN_API_ONLY_MCP_ORIGINS` lists. Its url can
+  only be a path on the operator's own gateway, which already carries every model request, and it keeps no
+  credential: `auth.headers` only list its tools at the save, and each run calls it with its own model key. A save may
+  declare the server's tools instead (`tools`, each `{name, input_schema, ...}` by its own name): with no
+  `auth.headers` nothing is sent to the gateway and the declared tools are kept as a listing's, except over a server
+  at the same `url` a listing filled, whose listed tools it declares are kept as listed; with headers the listing is
+  kept and a tool it lists that is not declared refuses the save. A server with no gateway refuses such a save, `422`
+  under `url`;
 - a workspace's `per_run` MCP server at any public https origin: `AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1`
   (off by default; `1` or `true` on, `0`, `false` or unset off, any other value stops the start). With it, a
   workspace's token (the `AgentRun-Workspace` header) saves and previews `"auth": {"type": "per_run"}` at an https

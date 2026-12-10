@@ -8022,7 +8022,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "previewMcpServer": {
         // The API token's preview, as the gate reads a token's save: a server it saved is previewed at its shown address.
         // API-only: in a workspace, its own server by name or an address at the operator's MCP origins alone (api-only.ts
-        // apiOnlyMcpPreview); outside one, where this route is served only with those origins, the body the save there
+        // apiOnlyMcpPreview); outside one, where this route is served only with those origins or a model gateway, the body the save there
         // takes alone (apiOnlyMcpSave). Anything else is the refused route's 404, before anything reaches the address.
         const body = await bodyOf(req);
         const scoped = workspaceNow() !== undefined;
@@ -8034,9 +8034,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveMcpServer": {
         const body = await bodyOf(req);
         const preset = await mcpServers.composioPreset(id);
-        // API-only, where this route is served only with the operator's MCP origins: a per_run server at one of them alone,
-        // under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one with headers or a
-        // bearer token, sealed in its own row. Anything else is the refused route's own 404, before anything reaches the
+        // API-only, where this route is served only with the operator's MCP origins or a model gateway: a per_run server
+        // at one of them alone, under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one
+        // with headers or a bearer token, sealed in its own row; a server on the model gateway, which keeps no credential. Anything else is the refused route's own 404, before anything reaches the
         // address. The secret-write gate has already refused a credential outside a workspace, and a save over a server
         // the token did not save or (outside a workspace) one that seals a credential (403).
         if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined, workspaceMcpPublicHttps)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
@@ -8902,7 +8902,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
-    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    // The generic MCP save and preview are served with the operator's MCP origins, or a model gateway for a server on it.
+    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0 || mcpServers.namesGateway, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     const pre = preRouteOf(raw);

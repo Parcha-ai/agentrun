@@ -207,12 +207,16 @@ export function apiOnlyTriggerMade(body: unknown, hooked: boolean): InputIssue[]
  *  tokenWriteOverRefused). In a workspace (`scoped`), also a server with headers or a bearer token at one of `origins`:
  *  its credential is sealed in the workspace's own row (mcp-secret-writes.ts workspaceWriteRefused). With the workspace
  *  public-https mode (`publicHttps`, WORKSPACE_MCP_PUBLIC_HTTPS_ENV) in a workspace, also a per_run server at any https
- *  address, the list or none. */
+ *  address, the list or none. A server on the model gateway (auth `gateway`, mcp-probe.ts gatewayUrlOf), in a workspace
+ *  or not, whatever `origins` lists: its url can only be a path on the gateway this server names, which already carries
+ *  every model request, and it keeps no credential. The save itself refuses one, in words, on a server with no gateway. */
 export function apiOnlyMcpSave(body: unknown, preset: boolean, origins: readonly string[], scoped = false, publicHttps = false): boolean {
   const anyHttps = scoped && publicHttps;
-  if (preset || (origins.length === 0 && !anyHttps) || body === null || typeof body !== "object") return false;
+  if (preset || body === null || typeof body !== "object") return false;
   const { url, auth } = body as { url?: unknown; auth?: unknown };
   const type = auth !== null && typeof auth === "object" ? (auth as { type?: unknown }).type : undefined;
+  if (type === "gateway") return true;
+  if (origins.length === 0 && !anyHttps) return false;
   if (!(scoped ? TOKEN_SAVED_MCP_AUTHS : ["per_run"]).includes(String(type)) || typeof url !== "string") return false;
   const at = URL.parse(url);
   if (!at) return false;
@@ -232,6 +236,8 @@ export function apiOnlyMcpPreview(body: unknown, origins: readonly string[], pub
   const { url, auth } = body as { url?: unknown; auth?: unknown };
   if (url === undefined) return true;
   const type = auth === undefined ? "none" : auth !== null && typeof auth === "object" ? (auth as { type?: unknown }).type : undefined;
+  // A server on the model gateway, as its save takes (apiOnlyMcpSave).
+  if (type === "gateway") return true;
   if (typeof url !== "string" || !["none", "per_run", "headers", "bearer"].includes(String(type))) return false;
   const at = URL.parse(url);
   if (!at) return false;
@@ -246,13 +252,14 @@ const COMPUTER_LIVE = /^\/v2\/runs\/[^/]+\/computer\/live\//;
 /** A trigger's own hook: one segment under /v2/hooks/, never a path under a hook (Composio's). */
 const TRIGGER_HOOK = /^\/v2\/hooks\/[^/]+$/;
 
-/** The MCP settings routes an API-only server serves when the operator names MCP origins, each body checked at its route
- *  by apiOnlyMcpSave: the generic save, and the preview that lists such a server's tools before it is saved. */
+/** The MCP settings routes an API-only server serves when the operator names MCP origins or the server names a model
+ *  gateway, each body checked at its route by apiOnlyMcpSave: the generic save, and the preview that lists such a
+ *  server's tools before it is saved. */
 const API_ONLY_MCP_ORIGIN_ROUTES: ReadonlySet<string> = new Set(["saveMcpServer", "previewMcpServer"]);
 
 /** Whether an API-only server serves `method` on `raw` (the path as sent, its query cut): a /v2 path one of
  *  API_ONLY_ROUTES matches for that method (HEAD as GET), the generic MCP save and the preview when the operator names
- *  MCP origins (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
+ *  MCP origins or the server a model gateway (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
  *  server has the launch hook (`hooks`: each firing goes to the backend), a GET of a run's computer live view, or a GET of
  *  a ready upload's bytes (file-content.ts: the backend's read, a server token's alone). */
 export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false): boolean {
