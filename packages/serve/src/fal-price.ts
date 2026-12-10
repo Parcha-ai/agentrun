@@ -199,6 +199,32 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
  *  2026-11-23) bills it per second at $0.16, with no rate by resolution or turbo_mode. */
 const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/bytedance/omnihuman/v1.5"]);
 
+/** The endpoints fal bills by the video they are given (its length, frame rate and resolution, or the frames and pixels
+ *  it makes of them), where neither the input nor fal's OpenAPI bounds all of them, with what is left unbounded, in
+ *  words that complete "fal bills <endpoint> ...". Every job of one is refused: no count, length rule or estimate is a
+ *  bound for it, and a video's length is read here only from the samples an MP3 or a PCM WAV plays (voiceSeconds), never
+ *  from a header such as an mp4's. fal's pricing API states each in "units" (its model pages' endpointBilling, read
+ *  2026-12-10: Topaz $0.01, Clarity $1, Kandinsky $0.0003).
+ *  - Topaz (model pages and OpenAPI, read 2026-12-10): "Pricing uses the output resolution, frame rate, and duration";
+ *    each video is "limited to 5 minutes", the only bound its schema states. Topaz's own video pricing bills gigapixels
+ *    of output frames (frames times width times height). With no target_fps the output keeps the source's frame rate,
+ *    and with one Topaz bills the frames it generates against the source's, so a source's frame rate, which no input
+ *    names and nothing caps, sets the frames billed; its resolution is capped only by the output encoder (8192 × 8192
+ *    for H265, Topaz's request parameters page). At 30 fps and 4K a 5-minute precision upscale is about $15.50 (five of fal's $3.10 minutes), and
+ *    a 240 fps source at 8192 × 8192 hundreds of dollars.
+ *  - Clarity's crystal video upscaler (model page, read 2026-12-10): "$0.10 per megapixel per second" of the upscaled
+ *    video, times 1 to 3 by its frame rate; its OpenAPI caps the output at 5K but states no longest video.
+ *  - Kandinsky video SR v2 (model page and OpenAPI, read 2026-12-10): "$0.00030 per megapixel of upscaled video (output
+ *    width × height × frames)", at most 361 frames, the output the input's resolution times upscale_factor (up to 4);
+ *    its OpenAPI states no largest input. */
+const UNBOUNDED_VIDEO: ReadonlyMap<string, string> = new Map([
+  ...["deblur/video", "denoise/video", "interpolate/video", "sdr-to-hdr/video", "upscale/video/creative", "upscale/video/generative", "upscale/video/precision"].map(
+    (path) => [`topaz/${path}`, "by the frames and resolution it makes of the video it is given: up to 5 minutes, but at the source's frame rate (or the frames it generates against it), which no input names and nothing caps, at a resolution only its encoder caps"] as const,
+  ),
+  ["clarityai/crystal-video-upscaler", "per megapixel per second of the video it makes of the video it is given, times its frame rate's multiplier: the output is capped at 5K, but no input names the video's length and its OpenAPI states no longest"],
+  ["kandinsky/video-sr/v2", "per megapixel of every frame it makes of the video it is given: at most 361 frames, but at the source's resolution times upscale_factor, which no input names and its OpenAPI does not cap"],
+]);
+
 /** `input`'s `field`, or `fallback` (its default) when the job leaves it out, if it is one of the values `named`
  *  (compared exactly: the string "false" is not false); else why not, in words. */
 function settingOf(input: Record<string, unknown>, field: string, named: readonly unknown[], fallback?: unknown): { value: unknown; words: string } | { why: string } {
@@ -613,6 +639,7 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
  *  (RATE_TIERS), nor of one rate (ONE_RATE), whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
+  if (UNBOUNDED_VIDEO.has(endpoint)) return false;
   if (BOUNDED.has(endpoint) || RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
@@ -670,6 +697,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const [endpoint, bound] of BOUNDED) add(endpoint, "BOUNDED", [bound.unit], bound.base);
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
+  for (const endpoint of UNBOUNDED_VIDEO.keys()) add(endpoint, "UNBOUNDED_VIDEO");
   for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
     const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
@@ -687,6 +715,8 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
+  const unbounded = UNBOUNDED_VIDEO.get(endpoint);
+  if (unbounded) return { unknown: `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost` };
   if (TOKEN_BILLED.has(endpoint)) {
     return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
   }
@@ -1583,7 +1613,8 @@ function ratedOf(endpoint: string, price: { unitPrice: number; unit: string }, r
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   const exact = await exactJob(job, endpoint, price, reads);
-  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
+  // An endpoint whose cost nothing bounds (UNBOUNDED_VIDEO) is never held at a worst case: one could miss it by a whole job.
+  return "why" in exact && reads.estimate && !UNBOUNDED_VIDEO.has(endpoint) ? worstJob(exact, endpoint, price, reads) : exact;
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
