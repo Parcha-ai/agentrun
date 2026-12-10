@@ -1,5 +1,4 @@
 /** Resolve source requirements against this server's ordinary model, tool and execution registries. */
-import { createHash } from "node:crypto";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
 import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
@@ -15,12 +14,9 @@ import { wireOf } from "../wires.js";
 import { canonical, isObject } from "../store/agent-body.js";
 import type { McpServerRow, Store } from "../store/store.js";
 import type { SourcePreparationDeps } from "./prepare.js";
+import { readToolBinding, toolBindingGuard, toolDigest, toolStamp, writeToolBinding } from "./store.js";
 
-const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
-const bindingKey = (agentId: string, name: string): string => `source-sync.tool.${agentId}.${digest(name)}`;
-const stamp = (row: McpServerRow) => ({ url: row.url, auth: row.auth, credential: row.credentialChangedAt, sealedHash: row.sealed ? createHash("sha256").update(row.sealed).digest("hex") : null, tools: digest(row.tools) });
 const refused = (code: string, message: string, path?: string) => ({ blockers: [{ code, message, ...(path ? { path } : {}) }] });
-type ToolBinding = { requirement: string; server: string; stamp: ReturnType<typeof stamp> };
 function selectedTools(source: SourceSnapshotTool, row: McpServerRow): string[] {
   if (!sourceMcpSelection(source.selection) || !Array.isArray(source.resources)
     || source.resources.some(op => !["list", "templates", "read"].includes(op)))
@@ -48,9 +44,9 @@ const needsSignIn = (source: SourceSnapshotTool, row: McpServerRow): boolean => 
 export async function sourceToolConnections(store: Store, agentId: string, snapshot: SourceSnapshot) {
   const rows = await store.mcp.servers();
   return Promise.all(snapshot.configuration.tools.map(async source => {
-    const binding = await store.settings.get(bindingKey(agentId, source.name)) as ToolBinding | undefined;
+    const binding = await readToolBinding(store.settings, agentId, source.name);
     const selected = binding && rows.find(row => row.name === binding.server);
-    const ready = !!(binding && selected && binding.requirement === digest(source) && canonical(stamp(selected)) === canonical(binding.stamp));
+    const ready = !!(binding && selected && binding.requirement === toolDigest(source) && canonical(toolStamp(selected)) === canonical(binding.stamp));
     return { name: source.name, ready, ...(ready ? { selected: binding!.server } : {}),
       candidates: rows.filter(row => source.transport === "http" && source.url === row.url).map(row => ({ name: row.name, auth: row.auth })) };
   }));
@@ -64,7 +60,7 @@ export async function bindSourceTool(store: Store, agentId: string, source: Sour
   if (needsSignIn(source, row)) throw new ApiError("auth_required", "Sign in to this destination tool server first.");
   if (source.transport !== "http" || source.url !== row.url) throw new ApiError("input_invalid", "This source tool needs a verified destination equivalent before it can move.");
   selectedTools(source, row);
-  await store.settings.put(bindingKey(agentId, source.name), { requirement: digest(source), server, stamp: stamp(row) } satisfies ToolBinding);
+  await writeToolBinding(store.settings, agentId, source.name, { requirement: toolDigest(source), server, stamp: toolStamp(row) });
 }
 
 /** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive
@@ -156,16 +152,15 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       return { sourceModel: source, model, harness };
     },
     tool: async source => {
-      const key = bindingKey(agentId, source.name);
-      const binding = await store.settings.get(key) as ToolBinding | undefined;
+      const binding = await readToolBinding(store.settings, agentId, source.name);
       const row = binding && await store.mcp.server(binding.server);
-      if (!binding || binding.requirement !== digest(source) || !row || canonical(stamp(row)) !== canonical(binding.stamp)) return refused("tool_connection", `Connect ${JSON.stringify(source.name)} on AgentRun and choose the account this agent should use.`, `configuration.tools.${source.name}`);
+      if (!binding || binding.requirement !== toolDigest(source) || !row || canonical(toolStamp(row)) !== canonical(binding.stamp)) return refused("tool_connection", `Connect ${JSON.stringify(source.name)} on AgentRun and choose the account this agent should use.`, `configuration.tools.${source.name}`);
       if (needsSignIn(source, row)) return refused("tool_authentication", `Sign in to the destination connection for ${JSON.stringify(source.name)}.`);
       let names: string[];
       try { names = selectedTools(source, row); }
       catch (error) { if (!(error instanceof ApiError)) throw error; return refused("tool_capabilities", error.message, `configuration.tools.${source.name}`); }
       source.credentials.forEach(name => authenticated.add(name));
-      return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [{ key, fields: { requirement: binding.requirement, server: binding.server, stamp: binding.stamp } }] };
+      return { source, tools: names, mcpGuards: [{ name: row.name, url: row.url, auth: row.auth, credentialChangedAt: row.credentialChangedAt, tools: row.tools, sealed: row.sealed }], guards: [toolBindingGuard(agentId, source.name, binding)] };
     },
     policy: async (snapshot, external) => {
       let execution: Awaited<ReturnType<typeof options.projectExecution>>;

@@ -18,13 +18,13 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, type JobEndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
-import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
-import { raiseFollowUpId } from "../run-view.js";
+import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
+import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { absorbedProviders } from "../prices.js";
 import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
@@ -51,6 +51,9 @@ const CAP_RAISED_ORIGIN: MessageOrigin = { kind: "server", reason: "cap_raised" 
 const OUTPUT_RETRY_ORIGIN: MessageOrigin = { kind: "server", reason: "output_retry" };
 const OUTPUT_RETRY_REQUEST = "agentrun:output-retry";
 type EndCost = Required<Pick<EndData, "costUsd" | "costUpperBound">>;
+/** Whether the output retry is on the record at all, answered or not. */
+const outputRetryWritten = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean =>
+  entries.some((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === OUTPUT_RETRY_ORIGIN.reason);
 /** Whether the run had its one retry: the input entry the retry wrote (pi's submission, a CLI's record) with the model's
  *  answer after it. One written and never answered (a runner lost between a CLI's record and its send) is not had: the
  *  claim that opens the session again sends it, under the same request id, so it is written once. */
@@ -58,14 +61,56 @@ const outputRetried = (entries: readonly { readonly kind?: string; readonly data
   const at = entries.findLastIndex((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === OUTPUT_RETRY_ORIGIN.reason);
   return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
 };
+/** The one turn a run is asked to go on when its model ended a turn with no answer (CONTINUE_WORDS) is the server's
+ *  message, under one request id per run, as the output contract's retry is. */
+const CONTINUE_ORIGIN: MessageOrigin = { kind: "server", reason: "continue" };
+const CONTINUE_REQUEST = "agentrun:continue";
+/** Whether the run had its one continue: the input entry it wrote (pi's submission, a CLI's record) with the model's
+ *  answer after it (pi's, empty or not; a CLI's text). One written and never answered (a runner lost between a CLI's
+ *  record and its send) is not had: the claim that opens the session again sends it, under the same request id, so it
+ *  is written once, as the output retry is (outputRetried). */
+const continueAt = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): number =>
+  entries.findLastIndex((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === CONTINUE_ORIGIN.reason);
+/** Whether the continue is on the record at all, answered or not. */
+const continueWritten = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => continueAt(entries) >= 0;
+const continued = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => {
+  const at = continueAt(entries);
+  return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
+};
+/** Whether the continue's turn ran to its end on the record a claim finds (read before it writes anything): the model's
+ *  answer after it, or its turn's end on a CLI's record. A claim that finds it so never sends it again, even when that
+ *  turn gave no answer: the model was asked once. */
+const continueRan = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => {
+  const at = continueAt(entries);
+  return continued(entries) || (at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === KINDS.turnEnd));
+};
+/** Whether anyone wrote in the run after its first input (a person's follow-up, steer, answer to its question or declined
+ *  approval's words, or a trigger's message): pi's user entries with no origin or a trigger's (MESSAGE_ORIGIN read as the
+ *  Timeline reads it) and a CLI record's person, steer and trigger messages. The server's own messages (a raised cap, an
+ *  approval, a handback, a retry, a continue) are not. A run someone wrote in is theirs to watch: a turn of theirs that
+ *  shows nothing (a CLI's /compact, a trigger's message that needs no reply) ends as it is, never asked to go on. */
+const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
+  const originAt = originMatcher();
+  let inputs = 0;
+  for (const entry of entries) {
+    const marked = originAt(entry as unknown as EntryLike);
+    const data = entry.data as { role?: unknown; origin?: unknown } | undefined;
+    if (entry.kind !== "pi.user" && entry.kind !== KINDS.input && !(entry.kind === KINDS.message && (data?.role === "person" || data?.role === "steer"))) continue;
+    inputs += 1;
+    if (inputs === 1) continue;
+    const origin = entry.kind === "pi.user" ? marked : originOf(data?.origin);
+    if (origin === undefined || origin.kind === "trigger" || origin.reason === "approval_declined") return true;
+  }
+  return false;
+};
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -910,6 +955,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   /** A message boundary (text_end, a call) came in the end-of-run turn: its next text starts the answer anew. A partial
    *  stream the CLI asked again for whole is never read with the whole answer after it. */
   let answerCut = false;
+  /** Whether the turn in flight was cut at its model's output limit (its turn_end's stop reason "length"): kept on the
+   *  turn's end (TurnRecordData.cut), where a turn that said nothing has no model message to carry it. */
+  let turnCut = false;
   // One write at a time, in the order they were asked for, a failed one never stopping the next.
   let chain: Promise<void> = Promise.resolve();
   const inTurn = (work: () => Promise<void>): Promise<void> => (chain = chain.then(work, work));
@@ -944,7 +992,10 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
         if (answer !== undefined) answerCut = true;
         void flushText().catch(() => undefined);
       }
-      else if (event.type === "turn_end") void flushText(event).catch(() => undefined);
+      else if (event.type === "turn_end") {
+        turnCut = event.stopReason === "length";
+        void flushText(event).catch(() => undefined);
+      }
       else if (event.type === "notice") {
         // The adapter's own words (the ACP mirror past its budget): a phase row after what the model said before it.
         void flushText().catch(() => undefined);
@@ -1006,10 +1057,12 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
       // Taken now, as the turn ends: a request admitted after this is the next turn's.
       const stop = stopped;
       stopped = undefined;
+      const cut = turnCut;
+      turnCut = false;
       return inTurn(async () => {
         if (turnsOpen === 0) return;
         const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why } as unknown as JsonValue }), context);
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length" } : {}) } as unknown as JsonValue }), context);
         turnsOpen -= 1;
       });
     },
@@ -1507,6 +1560,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const askCut = turnCut();
   /** Whether this loop sent the run its output retry (sendOutputRetry): never a second, even when its turn gave no answer. */
   let outputRetrySent = false;
+  /** Whether this loop asked the run to go on (sendContinue): never a second time. */
+  let continueSent = false;
   /** The session's paid requests admitted and not yet booked (its model port's beforeRequest, then its afterRequest), and
    *  who waits for none: the run's end waits for them, since a booking written after the end (the run's release) is
    *  fenced and lost, and its request read back at its hold. */
@@ -2112,6 +2167,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const text = outputRetryWords(deps.redact(why));
     await cliRecord?.followUp(text, OUTPUT_RETRY_REQUEST, OUTPUT_RETRY_ORIGIN);
     await session!.send(text, { id: OUTPUT_RETRY_REQUEST, origin: OUTPUT_RETRY_ORIGIN });
+    await specNow?.hooks?.afterMessageSent?.();
+    return session!.turnEnd();
+  };
+
+  /** The one continue (CONTINUE_WORDS): the server's message to a model whose turn ended of its own accord with no
+   *  answer, sent once the turn is over (every call's result in the session's history) as a turn of its own on the same
+   *  session, its requests admitted and booked by the run's one cap as any turn's. Written and placed once under its
+   *  request id, as the output retry is: sent at most once by this loop (continueSent), and by a later claim only when
+   *  the record it found has the continue's turn never ended (continueRan). Its turn's end is what this gives. */
+  const sendContinue = async (): Promise<TurnEnd> => {
+    continueSent = true;
+    await cliRecord?.followUp(CONTINUE_WORDS, CONTINUE_REQUEST, CONTINUE_ORIGIN);
+    await session!.send(CONTINUE_WORDS, { id: CONTINUE_REQUEST, origin: CONTINUE_ORIGIN });
     await specNow?.hooks?.afterMessageSent?.();
     return session!.turnEnd();
   };
@@ -3642,6 +3710,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
+        if (continueRan(foundEntries)) continueSent = true;
         // The run's desktop or phone: its hold's changes go to the run's journal, through this pass's Harness (under its
         // fence), and the computer shows up, the agent driving.
         computerNow?.detach();
@@ -4270,18 +4340,43 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = record ? cliSteerAnswered(session!, steered) : turnOfRequest(harness, root, steered);
               continue;
             }
+            // A turn that ended of the model's own accord with no answer (saidNothing: no text and no call) is none to end
+            // on. The model is asked once to go on, in the same session (sendContinue): the turn is over, so every call it
+            // made has its result in the history the continue is read with. Only on such a natural stop: not once the run
+            // is at its cap (the cap's end, which ends the run as before), and not in a run a person or a trigger has
+            // written in since its input (someoneWrote: a turn of theirs may show nothing by design); a stop, a cancel, a lost
+            // claim, a failed or cut turn never reach here. A run asked once whose turn gives no answer again fails with
+            // no answer (cause no_answer), never completed. Read past the narrowing TypeScript did before the delivery.
+            const stopNow = stopReason as StopReason | undefined;
+            // An output retry on the record that this loop did not send and the model never answered (a runner lost
+            // between a CLI's record and its send) is sent again below, as before: its turn is not one that said nothing.
+            const retryUnsent = !outputRetrySent && outputRetryWritten(settledEntries) && !outputRetried(settledEntries);
+            const empty = !retryUnsent && !cut && !limitCut && saidNothing(settledEntries, spec.record === "loop");
+            // At its cap: wound down under the cap it has now (its model told to wrap up, or a call refused: the view's
+            // stopped_for "budget", windDownOf), or wrapping up as its spend reads now.
+            const atCap = (): Promise<boolean> => (windDownOf(settledEntries, capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
+            const silent = empty && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries) && !(await atCap());
+            // A continue on the record whose turn no claim saw end (a runner lost between a CLI's record and its send, or
+            // during its turn) is sent by this claim, under the same request id, so it is written once; one whose turn an
+            // earlier claim saw end is had (continueRan, read as this claim found the record), answered or not.
+            const unsent = !continueSent && stopNow === undefined && !deps.signal.aborted && continueWritten(settledEntries) && !continued(settledEntries);
+            if (unsent || (silent && !continueSent && !continued(settledEntries))) {
+              turn = sendContinue();
+              continue;
+            }
             // The output contract: an answer whose last json block misses the agent's output schema is asked again, once,
             // in the same session, never a second time (outputRetried reads the record, so a later claim does not ask
             // either), and not once the run is wrapping up at its cap (the room left is its answer's, and a retry that
             // could not fit would park the run for the retry's sake). The run's result then says why (output_error).
             // A cut answer is not asked again: what a retry would ask for is the same long answer, which the limit would cut
-            // again. One that misses the schema is served with why (output_error) beside its cut.
-            const miss = cut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
+            // again. One that misses the schema is served with why (output_error) beside its cut. No answer is not asked
+            // for its json: it has none yet (the continue above asks for the answer).
+            const miss = empty || cut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
             if (miss !== undefined && !(await wrapUp())) {
               turn = sendOutputRetry(miss);
               continue;
             }
-            data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : { state: "ended" };
+            data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : { state: "ended" };
           }
           break;
         }

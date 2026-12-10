@@ -13,7 +13,8 @@ export const TRIGGER_LABELS: Readonly<Record<TriggerSource, string>> = { schedul
  *    agent (runner/workflow-first.ts), the agent's first input saying what it found. `approval_declined`: a person's message that declined a call waiting for approval, which the
  *    server's resume carries as the deny note; `said` is their words, whole, which the Timeline shows as theirs beside
  *    the server's row. `output_retry`: the one turn a run is asked again when its answer's json misses its agent's output
- *    schema (answer-json.ts outputRetryWords).
+ *    schema (answer-json.ts outputRetryWords). `continue`: the one turn a run is asked to go on when its model ended a
+ *    turn with no answer (runner/loop-contract.ts CONTINUE_WORDS).
  *  - `trigger`: a trigger's firing (its first input, or its message), `trigger_id` the trigger's. `owner` is decided by
  *    the trigger's definition when it fires, never by its payload: true for a schedule (its owner wrote the words when
  *    they set it up), false for a webhook, Slack or GitHub firing, whose words come from outside. */
@@ -21,8 +22,8 @@ export type MessageOrigin =
   | { kind: "server"; reason: ServerReason }
   | { kind: "server"; reason: "approval_declined"; said: string }
   | { kind: "trigger"; trigger_id: string; source: TriggerSource; owner: boolean };
-type ServerReason = "cap_raised" | "approval" | "handed_back" | "output_retry";
-const REASONS: ReadonlySet<string> = new Set<ServerReason>(["cap_raised", "approval", "handed_back", "output_retry"]);
+type ServerReason = "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue";
+const REASONS: ReadonlySet<string> = new Set<ServerReason>(["cap_raised", "approval", "handed_back", "output_retry", "continue"]);
 const SOURCES: ReadonlySet<string> = new Set(TRIGGER_SOURCES);
 
 /** An entry kind that names the origin of the next user entry in its conversation whose text is exactly `text`: written

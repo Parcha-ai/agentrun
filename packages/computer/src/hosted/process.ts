@@ -121,10 +121,33 @@ export function codeOfError(host: Pick<MachineHost, "errorCode">, error: unknown
 	return host.errorCode?.(error) ?? "vendor";
 }
 
-/** A Result's value, or a HostError in its words: for a host whose own client answers Results (hosted/rest.ts). */
+/** A Result's value, or a HostError in its words and with the status the vendor answered: for a host whose own client
+ *  answers Results (hosted/rest.ts). */
 export function orThrow<T>(result: Result<T>): T {
 	if (result.ok) return result.value;
-	throw new HostError(result.error.code, result.error.message);
+	throw new HostError(result.error.code, result.error.message, result.error.status);
+}
+
+/** The HTTP status a host's thrown error says its vendor answered with: a HostError's own, else an SDK error's integer
+ *  `status`, `statusCode` or `response.status` (100 to 599). Undefined where none is said: words are never read. */
+export function statusOfError(error: unknown): number | undefined {
+	if (error instanceof HostError) return error.status;
+	if (typeof error !== "object" || error === null) return undefined;
+	const { status, statusCode, response } = error as { status?: unknown; statusCode?: unknown; response?: unknown };
+	const answered = typeof response === "object" && response !== null ? (response as { status?: unknown }).status : undefined;
+	for (const value of [status, statusCode, answered]) if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) return value;
+	return undefined;
+}
+
+/** `failed`, a failure built from what a host threw, with the status that error carries (statusOfError) where it has one. */
+export function withStatusOf<T>(failed: Result<T>, error: unknown): Result<T> {
+	const status = statusOfError(error);
+	return status === undefined || failed.ok ? failed : { ok: false, error: { ...failed.error, status } };
+}
+
+/** A host call's thrown error as its failure: its code (codeOfError), its words, and the status it carries. */
+function thrownFailure(host: Pick<MachineHost, "descriptor" | "errorCode">, error: unknown, what: string): Result<never> {
+	return withStatusOf(failFor(host.descriptor.id)(codeOfError(host, error), `${what} failed: ${words(error)}`), error);
 }
 
 /**
@@ -151,7 +174,7 @@ export function race<T>(host: Pick<MachineHost, "descriptor" | "errorCode">, pro
 		}
 		promise.then(
 			(value) => done(ok(value)),
-			(error: unknown) => done(signal?.aborted ? fail("aborted", `${what} was aborted`) : fail(codeOfError(host, error), `${what} failed: ${words(error)}`)),
+			(error: unknown) => done(signal?.aborted ? fail("aborted", `${what} was aborted`) : thrownFailure(host, error, what)),
 		);
 	});
 }
@@ -175,13 +198,13 @@ export async function hostCall<T>(
 	try {
 		promise = Promise.resolve(run({ timeoutMs: ms, ...(signal ? { signal } : {}) }));
 	} catch (error) {
-		return fail(codeOfError(host, error), `${what} failed: ${words(error)}`);
+		return thrownFailure(host, error, what);
 	}
 	const raced = await race(host, promise, what, ms + CALL_SLACK_MS, signal);
 	if (!raced.ok && onLate && (raced.error.code === "timeout" || raced.error.code === "aborted")) {
 		promise.then(
 			(value) => onLate(ok(value)),
-			(error: unknown) => onLate(fail(codeOfError(host, error), `${what} failed: ${words(error)}`)),
+			(error: unknown) => onLate(thrownFailure(host, error, what)),
 		);
 	}
 	return raced;
