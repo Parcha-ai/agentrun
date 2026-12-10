@@ -55,9 +55,9 @@ test("a served run whose branch fails while a sibling llm call is in flight fail
   assert.equal(ended.status, "failed", JSON.stringify(ended));
   assert.ok(existsSync(started), "the slow read was in flight when its sibling failed");
   assert.match(JSON.stringify(ended), /the provider refused the request/, "the run says why it failed");
-  // Whether the cut call is also counted uncertain depends on when its adapter settles after the cut (one that settles at
-  // once is a settled failure), so it is not asserted here: servedEffectOf below and the DSL's own case (recovery-read-
-  // effects, "on a journal without retract a read is no read") pin that a served run declares no read yet.
+  // Serve's run journal takes back a read's admission (workflow/store.ts retract), so the served run declares its reads
+  // (servedEffectOf): the cut read is abandoned or settled, never an uncertain sibling effect to reconcile.
+  assert.doesNotMatch(JSON.stringify(ended), UNCERTAIN, JSON.stringify(ended));
 });
 
 test("servedEffectOf: a served run declares reads only on a run journal that can take one back", async () => {
