@@ -2532,6 +2532,9 @@ export interface Store {
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
+  /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
+   *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
+  refusedMessages(runId: string): Promise<Command[]>;
   /** The newest pause or resume request accepted for the run, without reading its command history. */
   pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
