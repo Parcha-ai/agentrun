@@ -25,6 +25,7 @@ import { after, test } from "node:test";
 import { modelPortFor, sessionSpendOf } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { Harness } from "@earendil-works/pi-durable";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
 import { release, stores, until } from "./runner-support.mjs";
@@ -84,7 +85,7 @@ function heldStream(signal, answer) {
  *  resolves. `cap`: its launch's cap.
  *  `over`: laid on its spec. Returns its row once it rests, its journal's entries, its view, the origin's requests and
  *  what the runner warned. */
-async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (store) => store, afterEnd, waitForCompaction = true }) {
+async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (store) => store, afterEnd, waitForCompaction = true, beforeLast, last = { say: "done" } }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-inflight-"));
   const { server, runners: [store] } = await stores();
   let runner;
@@ -98,26 +99,29 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Read the page, then say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: MODEL }, ...(cap === undefined ? {} : { max_cost_usd: cap }) } });
   const requests = [];
   const summaries = [];
+  let specs = 0;
   const compactionAtOrigin = Promise.withResolvers();
   // The second answer reports 45,000 input tokens: pi's estimate of the third turn's context starts from it.
-  const scripted = scriptedOrigin([{ call: "read_page" }, { call: "read_page" }, { say: "done" }, { say: "done again" }], requests, { inputOf: (body) => ((body.messages ?? []).filter((m) => m.role === "assistant").length === 1 ? 45_000 : 100) });
-  const fetch = async (url, init = {}) => {
+  const scripted = scriptedOrigin([{ call: "read_page" }, { call: "read_page" }, last, { say: "done again" }], requests, { inputOf: (body) => ((body.messages ?? []).filter((m) => m.role === "assistant").length === 1 ? 45_000 : 100) });
+  const fetch = async (pass, url, init = {}) => {
     const body = JSON.parse(String(init.body ?? "{}"));
     // A capped run's proxy counts a request's input first (Messages' count_tokens): answered here, never a request.
     if (String(url).includes("count_tokens")) return Response.json({ input_tokens: 1_000 });
     if (JSON.stringify(body.system ?? "").includes(SUMMARY)) {
-      summaries.push(Date.now());
+      summaries.push(pass);
       compactionAtOrigin.resolve();
       return heldStream(init.signal, answer());
     }
     // The cut cases start with a request already at the origin when the final answer comes back.
-    if (waitForCompaction && requests.length === 2) await withinAdmissionTest(compactionAtOrigin.promise);
+    if (requests.length === 2) {
+      if (waitForCompaction) await withinAdmissionTest(compactionAtOrigin.promise);
+      await beforeLast?.();
+    }
     return scripted(url, init);
   };
   const route = {
     model: MODEL, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => KEY },
     like: { contextWindow: WINDOW },
-    fetch,
     price: () => REQUEST_USD,
     cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 64_000,
   };
@@ -128,7 +132,7 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
     call: async () => ({ text: (reads += 1) === 1 ? PAGE : "That is the whole page." }),
   };
   const deps = {
-    env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => route,
+    env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3),
     computerForClaim: async () => ({ release: async () => {} }),
   };
   runner = startRunner({
@@ -136,7 +140,8 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
     createLoop: createDispatchLoop({
       launchOf: (runId) => store.runs.launch(runId),
       resolve: (_name, given) => createAdapterLoop(async (claim, run) => {
-        const spec = await adapterRunSpecFromLaunch(given, run, deps, claim);
+        const pass = ++specs;
+        const spec = await adapterRunSpecFromLaunch(given, run, { ...deps, routeOf: async () => ({ ...route, fetch: (url, init) => fetch(pass, url, init) }) }, claim);
         return over({ ...spec, gate: undefined, session: { ...spec.session, tools: [...spec.session.tools, readPage] } });
       }),
     }),
@@ -464,6 +469,53 @@ test("an admission past the end's wait is withdrawn before a follow-up can charg
   assert.equal(got.entries.filter((entry) => entry.kind === "agentrun.request_ended" && entry.data?.unsent).length, 1);
 });
 
+test("withdrawing a request waits for its pending start mark before marking it unsent", { timeout: 120_000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const finishStart = Promise.withResolvers();
+  t.after(finishStart.resolve);
+  const open = Harness.open;
+  let starts = 0;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    const commit = harness.commit.bind(harness);
+    t.mock.method(harness, "commit", async (change, context) => {
+      let holdStart = false;
+      let withdrew = false;
+      const result = await commit((tx) => change(new Proxy(tx, {
+        get(target, key) {
+          const method = Reflect.get(target, key, target);
+          if (key !== "appendEntry") return typeof method === "function" ? method.bind(target) : method;
+          return (conversation, entry) => {
+            if (entry.kind === "agentrun.request_started" && ++starts === 4) holdStart = true;
+            if (entry.kind === "runner.turn" && entry.data?.turn === 4 && entry.data.unsent) withdrew = true;
+            return method.call(target, conversation, entry);
+          };
+        },
+      })), context);
+      if (holdStart) {
+        started.resolve();
+        await finishStart.promise;
+      }
+      if (withdrew) setImmediate(finishStart.resolve);
+      return result;
+    });
+    return harness;
+  });
+  const got = await endedRun(t, {
+    answer: never, waitForCompaction: false,
+    over: (spec) => ({
+      ...shortBound(spec), bookingWriteMs: 300,
+      endCheckout: () => withinAdmissionTest(started.promise, "the compaction's start mark to be written"),
+    }),
+  }).finally(finishStart.resolve);
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+  assert.equal(got.requests.length, 3);
+  assert.equal(got.summaries.length, 0);
+  assert.equal(got.entries.filter((entry) => entry.kind === "agentrun.request_started").length, 4);
+  assert.equal(got.entries.filter((entry) => entry.kind === "agentrun.request_ended" && entry.data?.unsent).length, 1);
+  assert.equal(got.view.cost.usd, 3 * REQUEST_USD);
+});
+
 test("a refused withdrawal leaves an unknown cost and retains the hold on the failed run", { timeout: 120_000 }, async (t) => {
   const flush = delayCompactionFlush(t, () => {}, true);
   const got = await endedRun(t, {
@@ -507,6 +559,8 @@ function holdRequestSpend(t, turn) {
   const entered = Promise.withResolvers();
   const resume = Promise.withResolvers();
   const result = Promise.withResolvers();
+  const precedingBooked = Promise.withResolvers();
+  const cut = Promise.withResolvers();
   let asks = 0;
   let wrote = false;
   t.after(resume.resolve);
@@ -521,7 +575,11 @@ function holdRequestSpend(t, turn) {
             if (method !== "commit") return typeof read === "function" ? read.bind(journal) : read;
             return async (batches, ...rest) => {
               const result = await read.call(journal, batches, ...rest);
-              if (batches.flat().some((w) => w.type === "entry" && w.value?.kind === "runner.request" && w.value.data?.turn === turn)) wrote = true;
+              for (const write of batches.flat()) {
+                if (write.type !== "entry" || write.value?.data?.turn !== turn) continue;
+                if (write.value.kind === "runner.request") wrote = true;
+                if (write.value.kind === "runner.turn" && write.value.data.cut) cut.resolve();
+              }
               return result;
             };
           },
@@ -557,11 +615,17 @@ function holdRequestSpend(t, turn) {
                 throw error;
               }
             }),
+            afterRequest: async (usage, ticket, ended) => {
+              await io.models.afterRequest(usage, ticket, ended);
+              if (ticket?.turn === turn - 1) precedingBooked.resolve();
+            },
           },
         }),
       },
     }),
     entered: entered.promise,
+    precedingBooked: precedingBooked.promise,
+    cut: cut.promise,
     result: result.promise,
     release: resume.resolve,
   };
@@ -610,6 +674,88 @@ test("a model request still reading spend is withdrawn when the run ends", { tim
     assert.equal(part.turns[0].usd, 0);
   }
 });
+
+test("a park waits for the booking of a request already reading spend", { timeout: 120_000 }, async (t) => {
+  const held = holdRequestSpend(t, 4);
+  let calls = 0;
+  let parking = false;
+  let waited = false;
+  const got = await endedRun(t, {
+    answer: () => Promise.resolve(), waitForCompaction: false, storeOf: held.tapStore, last: { call: "read_page" },
+    beforeLast: () => withinAdmissionTest(held.entered, "the compaction to enter its spend read before the approval"),
+    over: (spec) => ({
+      ...held.spec(spec),
+      gate: async () => {
+        if (++calls !== 3) return "allow";
+        await withinAdmissionTest(held.precedingBooked, "the tool-call request to finish booking before park");
+        return "ask";
+      },
+      lifecycle: {
+        ...spec.lifecycle,
+        beforeRelease: [...(spec.lifecycle?.beforeRelease ?? []), () => { parking = true; }],
+      },
+      hooks: {
+        beforeIntent: async () => {},
+        beforeResult: async () => {},
+        awaitingBookings() {
+          if (!parking) return;
+          waited = true;
+          held.release();
+        },
+      },
+    }),
+  }).finally(held.release);
+  assert.equal(got.row.state, "parked", JSON.stringify(got.row.summary));
+  assert.equal(waited, true, "the park treats the issued ticket as an unsettled booking");
+  assert.equal(got.summaries.length, 1, "the request reached the origin before the park sealed its journal");
+  const compaction = bookingOf(got.entries).find((one) => one.request?.turn === 4);
+  assert.equal(compaction?.turns.length, 1, "the response was booked before the park released its claim");
+  assert.equal(compaction.turns[0].usd, REQUEST_USD);
+});
+
+for (const resumeBeforeCut of [true, false]) {
+  test(`a fault restart settles a pending request once (${resumeBeforeCut ? "resumed before the cut" : "resumed after the cut"})`, { timeout: 120_000 }, async (t) => {
+    const held = holdRequestSpend(t, 4);
+    if (!resumeBeforeCut) void held.cut.then(held.release);
+    let passes = 0;
+    let results = 0;
+    const got = await endedRun(t, {
+      cap: 5, answer: () => Promise.resolve(), waitForCompaction: false, storeOf: held.tapStore, last: { call: "read_page" },
+      beforeLast: () => withinAdmissionTest(held.entered, "the compaction to enter its spend read before the fault"),
+      afterEnd: () => withinAdmissionTest(held.result, "the first pass's admission to resume"),
+      over: (spec) => {
+        ++passes;
+        if (passes === 2 && resumeBeforeCut) held.release();
+        return {
+          ...(passes === 1 ? held.spec(spec) : shortBound(spec)),
+          hooks: {
+            beforeIntent: async () => {},
+            beforeResult: async () => {
+              if (++results === 3) throw new Error("the first pass faults before recording the tool result");
+            },
+          },
+        };
+      },
+    }).finally(held.release);
+    assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+    assert.equal(passes, 2, "the fault restarted the session within the claim");
+    const parts = bookingOf(got.closedEntries);
+    for (const part of parts) assert.equal(part.turns.length, 1, JSON.stringify(part));
+    const firstPass = parts.find((part) => part.request?.turn === 4);
+    assert.ok(firstPass?.request.heldUsd > 0);
+    if (resumeBeforeCut) {
+      assert.equal(firstPass.turns[0].rule, "nothing:never_left");
+      assert.equal(firstPass.turns[0].usd, 0);
+      assert.equal(firstPass.turns[0].bookedUsd, 0);
+    } else {
+      assert.deepEqual(firstPass.turns, [{
+        turn: 4, usd: null, cut: true, bookedUsd: firstPass.request.heldUsd, rule: "cut", atMost: true,
+      }]);
+    }
+    assert.equal(await held.result, "accepted", "the old port returned a ticket after its proxy closed");
+    assert.equal(got.summaries.filter((pass) => pass === 1).length, 0, "the old pass did not send the compaction after its gate sealed");
+  });
+}
 
 test("a fresh claim can send a follow-up after the previous end closed admission", { timeout: 120_000 }, async (t) => {
   const got = await endedRun(t, { answer: never, over: shortBound });
