@@ -547,7 +547,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
   // budget row supplies its exact sentence, while a stop whose park row was lost gets a safe actionable fallback.
   if ("stop" in end) {
     const stop = end.stop;
-    if (stop?.kind !== SPEND_CAP_REACHED || stop.limit !== "usd" || stop.forGood) return undefined;
+    if (stop?.kind !== SPEND_CAP_REACHED || stop.limit !== "usd" || stop.forGood !== false || typeof stop.needsUsd !== "number") return undefined;
     return run.pausedWords ?? "The run's spend cap refused a request; raise the cap to continue.";
   }
   // A row written before `stop` existed has no field to decide from, so its historical exact opening remains its decoder.
