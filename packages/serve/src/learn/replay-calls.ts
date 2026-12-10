@@ -184,11 +184,20 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded>, classOf: (t
       if (value) return value.value;
       const known = cache.get(key);
       if (known) {
-        // Joined a read another caller started: when that caller was cut, this one, not cut, runs it again rather than
-        // end with its abort.
-        return known.running.catch((error: unknown) => {
-          if (known.signal?.aborted && !signal?.aborted) return calls.call(node, args, run, signal);
-          throw error;
+        // Joined a read another caller started. The moment that caller is cut, this one, not cut, runs it again: it never
+        // waits on the cut read, nor takes its abort or its late answer.
+        const starter = known.signal;
+        if (!starter) return known.running;
+        return new Promise<unknown>((resolve, reject) => {
+          let over = false;
+          const end = () => { over = true; starter.removeEventListener("abort", again); };
+          const again = () => {
+            if (over || signal?.aborted) return;
+            end();
+            resolve(calls.call(node, args, run, signal));
+          };
+          starter.addEventListener("abort", again, { once: true });
+          known.running.then((value) => { if (!over) { end(); resolve(value); } }, (error: unknown) => { if (!over) { end(); reject(error); } });
         });
       }
       live += 1;

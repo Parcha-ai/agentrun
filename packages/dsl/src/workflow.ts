@@ -2146,12 +2146,12 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         if (outcome.status === "rejected") throw outcome.reason;
         result = outcome.value;
         if (deps.signal?.aborted) throw deps.signal.reason ?? new Error("workflow aborted");
-        if (controller.signal.aborted || performance.now() >= deadlineNow()) {
-          // A read that answered past its cut changed nothing outside the run: the catch reads it as the cut it was (its
-          // deadline's timeout, or the poll's budget), which a retry may take, never as a late effect to reconcile.
-          if (read) throw controller.signal.aborted ? new Error(`call node "${node.label}" answered after it was cut`) : new EffectFailure(`call node "${node.label}" exceeded its ${node.deadline_s}s deadline`, "timeout");
-          throw new EffectDeadlineExceededError(node.label, result);
-        }
+        // A read cut before its answer was read changed nothing outside the run: the catch reads it as the cut it was (its
+        // deadline's timeout, or the poll's budget), which a retry may take, never as a late effect to reconcile. A read
+        // that answered past its deadline before the deadline cut it keeps its answer: nothing cut it, and a host may
+        // already have recorded it.
+        if (read && controller.signal.aborted) throw new Error(`call node "${node.label}" answered after it was cut`);
+        if (!read && (controller.signal.aborted || performance.now() >= deadlineNow())) throw new EffectDeadlineExceededError(node.label, result);
         failed = false;
         lastError = undefined;
         break;

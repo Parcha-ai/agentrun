@@ -136,3 +136,18 @@ test("a read joining another's in-flight read of the same call runs it again whe
   assert.equal(await joined, "OWN", "the joiner, not cut, ran the read itself");
   assert.equal(replay.live, 2);
 });
+
+test("a read joining another's in-flight read runs it again the moment that one is cut: it neither waits on the cut read nor takes its late answer", async () => {
+  const replay = replayCalls(new Map(), (tool) => toolClassOf(tool));
+  const node = { label: "search", tool: "web_search" };
+  const short = new AbortController();
+  let late;
+  // The starter ignores its signal: it answers only when `late` is called.
+  const first = replay.call(node, { q: "x" }, () => new Promise((resolve) => { late = resolve; }), short.signal);
+  const joined = replay.call(node, { q: "x" }, async () => "OWN", new AbortController().signal);
+  short.abort();
+  const waited = await Promise.race([joined, new Promise((resolve) => setTimeout(() => resolve("STILL WAITING"), 200))]);
+  late("LATE");
+  assert.equal(waited, "OWN", "the joiner ran the read itself once the starter was cut");
+  assert.equal(await first, "LATE", "the cut starter still settles for its own caller");
+});
