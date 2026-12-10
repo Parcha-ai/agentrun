@@ -29,44 +29,56 @@ type SubmissionData = Omit<Submission, "receivedAt"> & { receivedAt: string };
 
 /** The state a session's records fold to. */
 export function foldSession(runId: string, records: readonly SessionRecord[]): SessionState {
+  const fold = sessionFold(runId);
+  fold.add(records);
+  return fold.state;
+}
+
+/** A fold kept open: `add` folds more records into `state` in place, so a drive's append costs the records it wrote,
+ *  not the whole log again. Records added in order fold to what `foldSession` gives for all of them. */
+function sessionFold(runId: string): { state: SessionState; add(records: readonly SessionRecord[]): void } {
   const state: SessionState = { runId, status: "running", submissions: [], placed: new Set(), withdrawn: new Set(), effects: new Map(), effectOrder: [] };
   const byStep = new Map<string, EffectRecord>();
   const carry = carrying();
-  for (const record of records) {
-    if (record.kind === KERNEL_RECORDS.submission) {
-      const data = record.data as unknown as SubmissionData;
-      if (state.submissions.some((s) => s.id === data.id)) continue;
-      // A withdraw lands only while its target is not placed yet.
-      if (data.kind === "withdraw" && data.target && !state.placed.has(data.target)) state.withdrawn.add(data.target);
-      const text = carry(state, data);
-      state.submissions.push({ ...data, ...(text === undefined ? {} : { text }), receivedAt: new Date(data.receivedAt) });
-    } else if (record.kind === KERNEL_RECORDS.start) {
-      const data = record.data as unknown as StartData;
-      const existing = state.effects.get(data.key);
-      // A key's first intent wins; a later one is the same key run again after a release.
-      if (existing && existing.status !== "pending") continue;
-      // A placement a withdraw beat places nothing, not even its other submissions: the effect that wrote it is
-      // refused (`Restart`), and the next drive places what is still pending.
-      const placed = data.placed.some((id) => state.withdrawn.has(id)) ? [] : data.placed;
-      const effect: EffectRecord = { key: data.key, stepId: data.stepId, name: data.name, replay: data.replay, input: data.input, status: "running", attempt: data.attempt, startedAt: new Date(data.startedAt), placed };
-      if (existing) Object.assign(existing, effect, { output: undefined, error: undefined });
-      else { state.effects.set(data.key, effect); state.effectOrder.push(effect); }
-      byStep.set(data.stepId, existing ?? effect);
-      for (const id of placed) state.placed.add(id);
-    } else if (record.kind === KERNEL_RECORDS.end) {
-      const data = record.data as unknown as EndData;
-      const effect = byStep.get(data.stepId);
-      // An outcome applies only to an effect that is running under that step.
-      if (!effect || effect.status !== "running" || effect.stepId !== data.stepId) continue;
-      effect.status = data.status;
-      if (data.status === "completed") effect.output = data.output;
-      else effect.error = data.error ?? { message: "failed" };
-    } else if (record.kind === KERNEL_RECORDS.retry) {
-      const effect = byStep.get((record.data as { stepId: string }).stepId);
-      if (effect && effect.status === "running") effect.status = "pending";
-    }
-  }
-  return state;
+  return {
+    state,
+    add: (records) => {
+      for (const record of records) {
+        if (record.kind === KERNEL_RECORDS.submission) {
+          const data = record.data as unknown as SubmissionData;
+          if (state.submissions.some((s) => s.id === data.id)) continue;
+          // A withdraw lands only while its target is not placed yet.
+          if (data.kind === "withdraw" && data.target && !state.placed.has(data.target)) state.withdrawn.add(data.target);
+          const text = carry(state, data);
+          state.submissions.push({ ...data, ...(text === undefined ? {} : { text }), receivedAt: new Date(data.receivedAt) });
+        } else if (record.kind === KERNEL_RECORDS.start) {
+          const data = record.data as unknown as StartData;
+          const existing = state.effects.get(data.key);
+          // A key's first intent wins; a later one is the same key run again after a release.
+          if (existing && existing.status !== "pending") continue;
+          // A placement a withdraw beat places nothing, not even its other submissions: the effect that wrote it is
+          // refused (`Restart`), and the next drive places what is still pending.
+          const placed = data.placed.some((id) => state.withdrawn.has(id)) ? [] : data.placed;
+          const effect: EffectRecord = { key: data.key, stepId: data.stepId, name: data.name, replay: data.replay, input: data.input, status: "running", attempt: data.attempt, startedAt: new Date(data.startedAt), placed };
+          if (existing) Object.assign(existing, effect, { output: undefined, error: undefined });
+          else { state.effects.set(data.key, effect); state.effectOrder.push(effect); }
+          byStep.set(data.stepId, existing ?? effect);
+          for (const id of placed) state.placed.add(id);
+        } else if (record.kind === KERNEL_RECORDS.end) {
+          const data = record.data as unknown as EndData;
+          const effect = byStep.get(data.stepId);
+          // An outcome applies only to an effect that is running under that step.
+          if (!effect || effect.status !== "running" || effect.stepId !== data.stepId) continue;
+          effect.status = data.status;
+          if (data.status === "completed") effect.output = data.output;
+          else effect.error = data.error ?? { message: "failed" };
+        } else if (record.kind === KERNEL_RECORDS.retry) {
+          const effect = byStep.get((record.data as { stepId: string }).stepId);
+          if (effect && effect.status === "running") effect.status = "pending";
+        }
+      }
+    },
+  };
 }
 
 /** What the next prompt or follow-up says of the ones a stop withdrew before any work on them began (`carry`). */
@@ -133,8 +145,11 @@ export interface Drive extends DriveContext {
 export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   const { writer } = options;
   const key = writer.key;
-  let records = await writer.read();
-  let state = foldSession(key, records);
+  // This drive's own copy of the log: appends push onto it (a writer's read may hand back its own array).
+  const records = [...(await writer.read())];
+  let fold = sessionFold(key);
+  fold.add(records);
+  let state = fold.state;
   const appendNow = async (written: SessionRecord[]) => {
     try {
       await writer.append(written);
@@ -143,8 +158,8 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
       if (error instanceof SessionFenced) throw new Restart(`agentrun-kernel: ${error.message}`);
       throw error;
     }
-    records = [...records, ...written];
-    state = foldSession(key, records);
+    records.push(...written);
+    fold.add(written);
   };
   // Appends go to the writer one at a time, in call order, so the state folds records in the order the log holds
   // them even when a submit's input and an effect's intent are written at once and a writer resolves them out of order.
@@ -185,7 +200,9 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
     // No read: this drive is the session's only writer, so its records are the whole log, and a read that resolved
     // after a newer append would put older state back.
     async refresh() {
-      state = foldSession(key, records);
+      fold = sessionFold(key);
+      fold.add(records);
+      state = fold.state;
     },
     live: (event) => options.live?.(event),
     onHint(listener) {
