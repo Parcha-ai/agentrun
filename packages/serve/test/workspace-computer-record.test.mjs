@@ -109,7 +109,7 @@ async function server({ setting, groups = DESKTOP_GROUPS, machine = "linux", key
   const lines = [];
   const providers = Object.fromEntries(["e2b", "phone-harness"].map((id) => [id, () => account.provider]));
   const deps = { mode: 1, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), revokeMount: async () => {}, inheritMount: () => {}, recordings: { folder, say: (words) => void lines.push(words), ffmpeg } };
-  const claim = (epoch, extra = {}) => computerForClaim({ runId: "run-1", epoch, computer: setting }, store, { ...deps, check: { readBackOf, epoch }, ...extra });
+  const claim = (epoch, extra = {}) => computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: setting }, store, { ...deps, check: { readBackOf, epoch }, ...extra });
   return { data, root, folder, lines, account, claim };
 }
 
@@ -230,21 +230,51 @@ function heldDisk() {
   return { kept, land, keep: { listed: async () => [], bytes: () => 0, keep: async (name) => { await landed; kept.push(name); } } };
 }
 
-test("Mode 2: the release lets the computer go before its recording's upload, and returns only once the file is on the run's disk", async () => {
+test("Mode 2: release drains the watch before letting the computer go, and waits for the upload after", async () => {
   const one = await server({ setting: { ...DESKTOP, record: true } });
   const runDisk = heldDisk();
+  const closing = Promise.withResolvers();
+  let closeStarted = false;
+  let releases = 0;
+  const { provider } = one.account;
+  const { watch, release } = provider;
+  provider.watch = async (...args) => {
+    const opened = await watch(...args);
+    return { ...opened, value: { ...opened.value, close: async () => {
+      closeStarted = true;
+      await closing.promise;
+      await opened.value.close();
+    } } };
+  };
+  provider.release = async (...args) => {
+    const result = await release(...args);
+    releases += 1;
+    return result;
+  };
   const claimed = await one.claim(3, { recordings: { folder: one.folder, say: (words) => void one.lines.push(words), ffmpeg: join(one.data, "ffmpeg"), keep: runDisk.keep } });
   await until(() => one.account.watches.length === 1, "the recorder's watch");
+  assert.equal(claimed.held.hold.take(), true);
   show(one.account.watches[0], 1);
   await until(() => existsSync(join(one.folder, "c1.mp4")), "the file");
-  await sleep(150);
+
   let returned = false;
-  const releasing = claimed.release().then(() => void (returned = true));
-  await until(() => one.account.watches[0].closed, "the watch let go");
-  await sleep(100);
-  assert.equal(returned, false, "the release waits for the upload");
-  runDisk.land();
-  await releasing;
+  const releasing = claimed.release().then(() => { returned = true; });
+  try {
+    await until(() => closeStarted, "the recorder to begin closing its watch");
+    assert.equal(claimed.held.hold.state(), "person");
+    assert.equal(releases, 0, "provider release waits for the watch");
+    closing.resolve();
+    await until(() => releases === 1, "provider release while the upload is held");
+
+    assert.equal(one.account.watches[0].closed, true);
+    assert.equal(claimed.held.hold.state(), "agent");
+    assert.equal(returned, false, "the release waits for the upload");
+    assert.deepEqual(runDisk.kept, []);
+  } finally {
+    closing.resolve();
+    runDisk.land();
+    await releasing;
+  }
   assert.deepEqual(runDisk.kept, ["c1.mp4"]);
 });
 

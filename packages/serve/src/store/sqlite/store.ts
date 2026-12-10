@@ -2365,8 +2365,8 @@ class SqliteStore implements Store {
       },
       claimsOf: async (runner) => {
         const n = clock();
-        const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string }>(`SELECT id, epoch, claimed_until FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
-        return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const }));
+        const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string; started_at: number | string }>(`SELECT id, epoch, claimed_until, started_at FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
+        return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const, startedAt: Number(row.started_at) }));
       },
       claimMany: (runner, k, { leaseMs = DEFAULT_LEASE_MS, except = [] } = {}) => this.#claimRuns(runner, leaseMs, { k, except }),
       update: async (claim, patch, rows = {}) => {
@@ -2951,6 +2951,18 @@ class SqliteStore implements Store {
       remove: async (provider, sessionId) => {
         await db.write([{ sql: "DELETE FROM computer_ledger WHERE provider = ? AND session_id = ?", params: [provider, sessionId] }]);
       },
+      consume: (provider, was, into) => db.transaction(async (tx) => {
+        const taken = await tx.all<{ session_id: string }>(
+          "DELETE FROM computer_ledger WHERE provider = ? AND session_id = ? AND labels = ? AND detail = ? RETURNING session_id",
+          provider, was.sessionId, JSON.stringify(was.labels), JSON.stringify(was.detail),
+        );
+        if (taken.length === 0) return false;
+        if (into && into.sessionId !== was.sessionId) await tx.run(
+          "INSERT INTO computer_ledger (provider, session_id, labels, detail, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider, session_id) DO NOTHING",
+          provider, into.sessionId, JSON.stringify(into.labels), JSON.stringify(into.detail), now(),
+        );
+        return true;
+      }),
       // The row is compared as the JSON text put wrote: a row read and parsed gives the same text back, its keys in order.
       swap: async (provider, sessionId, was, labels, detail) => {
         const [result] = await db.write([{
@@ -3430,8 +3442,8 @@ class SqliteStore implements Store {
       const lock = "runId" in pick ? this.#db.dialect.claimOneLock : this.#db.dialect.claimLock;
       const except = "except" in pick && pick.except.length > 0 ? ` AND id NOT IN (${pick.except.map(() => "?").join(", ")})` : "";
       const picked = "runId" in pick
-        ? await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
-        : await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
+        ? await tx.all<{ id: string; state: RunState; runner: string | null; started_at: number | string }>(`SELECT id, state, runner, started_at FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
+        : await tx.all<{ id: string; state: RunState; runner: string | null; started_at: number | string }>(`SELECT id, state, runner, started_at FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
       if (picked.length === 0) return [];
       const stamp = this.#clock();
       const rows = await tx.all<{ id: string; epoch: number; claimed_until: number }>(
@@ -3469,10 +3481,10 @@ class SqliteStore implements Store {
       // A running run that still names its runner was taken from it: that runner's lease ran out mid-run (CLAIMABLE).
       const lostOf = (state: RunState, held: string | null) => (state === "running" && held !== null ? held : undefined);
       const attempts = await this.#attemptsAt(tx, runner, stamp, picked.map(({ id, state, runner: held }) => ({ runId: id, epoch: epochs.get(id)!, from: state, lost: lostOf(state, held) !== undefined })));
-      return picked.map(({ id, state, runner: held }) => {
+      return picked.map(({ id, state, runner: held, started_at }) => {
         const lost = lostOf(state, held);
         const at = attempts.get(id);
-        return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
+        return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, startedAt: Number(started_at), ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
       });
     });
   }
@@ -3820,6 +3832,10 @@ class SqliteStore implements Store {
 
   async commands(runId: string, after: number): Promise<Command[]> {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? ORDER BY id`, runId, after)).map(commandOf);
+  }
+
+  async refusedMessages(runId: string): Promise<Command[]> {
+    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
   }
 
   async pauseRequest(runId: string): Promise<PauseRequest> {

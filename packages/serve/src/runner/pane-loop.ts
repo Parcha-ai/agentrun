@@ -36,6 +36,7 @@ import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import { runRevision } from "../default-tools.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -49,7 +50,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -205,8 +206,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           }
           const run = await host.store.runs.get(claim.runId);
           if (!run) throw new Error("The pane's run no longer exists.");
-          const revision = await host.store.agents.revision(run.revisionId);
-          if (!revision) throw new Error("The pane's revision no longer exists.");
+          const stored = await host.store.agents.revision(run.revisionId);
+          if (!stored) throw new Error("The pane's revision no longer exists.");
+          // As the run runs it (default-tools.ts runRevision): its start's own denies (RunCreate tool_settings) over its
+          // agent's tool settings, which the pane's gate reads.
+          const revision = runRevision(stored, launch);
           // What the run booked, this claim's requests added as they are: its spend for the cap and its end. Each added one
           // carries the conversation it is written in (the run's), as bookedSpend pairs a request with its answer by
           // conversation and turn: one without it never answers an earlier claim's request, leaving the spend unknown.
@@ -287,6 +291,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const webEnding = new AbortController();
           const webCalls = new Set<Promise<unknown>>();
           const openPaid = new Map<string, number>();
+          // The session's last sandbox's release while it runs (makeBox): a push waits it out, and so does the claim's end.
+          let boxGoing: Promise<unknown> | undefined;
           const settlePaid = async () => {
             webEnding.abort();
             if (webCalls.size > 0) {
@@ -384,7 +390,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
               const computer = await host.computerForClaim(
-                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
+                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
                 { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
@@ -398,9 +404,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
             // release while it runs: its mount holds the disk till it ends.
             let liveBox: Awaited<ReturnType<typeof claimBox>>["box"] | undefined;
-            let boxGoing: Promise<unknown> | undefined;
             // A sandbox its provider lost is let go (the session's sharedBox), and the next need makes a new one: its commands
             // come from outside the run's tool calls, where the claim starts none in place of a lost one (lostAware).
+            // A person's stop: the session's stop never waits on its sandbox's release (Archil's takes about 30 s). The
+            // run's end is written first, and the claim waits for the release (boxGoing, in the finally below) before its
+            // holds go and it lets the run go: the release ends once, under the claim's holds, as before. Its time is the
+            // computer's interval, ended at the delete's answer whenever that comes; a crash before then leaves the
+            // interval open for the run's end sweep and the janitor, as any lost runner's computer.
             const makeBox = async (lost: (words: string) => void): Promise<CodexBox> => {
               const { box, release } = await claimBox(lost);
               liveBox = box;
@@ -410,7 +420,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (liveBox === box) liveBox = undefined;
                   const going = release();
                   boxGoing = going.catch(() => undefined);
-                  return going;
+                  if (stopped?.kind !== "command") return going;
+                  going.catch((error: unknown) => host.log?.(`pane ${claim.runId}: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+                  return Promise.resolve();
                 },
               };
             };
@@ -483,6 +495,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
                   ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
+                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId, grants)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
                 })
@@ -886,6 +899,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
+            // Its CLI ended with nobody stopping it while its runner closes, or as it begins to (RUN_GONE_CLOSE_WAIT_MS): a
+            // machine's stop that signalled every process at once (Ctrl+C on the terminal a server runs in, a systemd stop),
+            // the CLI's end heard first. Handed back as a run whose process is gone then is (runner.ts closesUnder), its
+            // files mirrored first, for the next claim to resume; never failed for the machine's stop. A person's stop wins,
+            // one that lands in that wait too (closesUnder answers no): the pane ends stopped below.
+            if (sessionEnd !== undefined && !stopped && (await deps.closesUnder?.())) {
+              await mirror(true).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
+              return { state: "interrupted" as const };
+            }
             await mirror(true);
             await settlePaid();
             const patch = { costUsd: spend() };
@@ -924,8 +946,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(KINDS.end, { state: "failed", error: message, cause }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
             return { state: "failed" as const, error: { code: "pane_failed", message, cause } };
           } finally {
-            // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
-            // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the
+            // run's end did not wait on (makeBox), is waited out now. The holds let go in their order (the Archil revoke,
+            // the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            await boxGoing;
             deps.signal.removeEventListener("abort", cut);
             // A claim lost or a runner's stop: the web calls under way stop too. What they leave open, the next claim books
             // cut at its hold as it opens the paid-tools session.
@@ -1009,17 +1033,24 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
   for (const at of found) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path) || (keep && !keep(path))) continue;
-    // One read a file, at most MIRROR_READ_MAX, at a tick: the CLI is live and may write a file in place for as long as
-    // it likes, so a tick that read on until a file was whole could last as long, its loop's checks (a stop, the idle
-    // limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
+    // One read a file, at most MIRROR_READ_MAX (two, up to MIRROR_LINE_MAX, for one line longer than that), at a tick:
+    // the CLI is live and may write a file in place for as long as it likes, so a tick that read on until a file was
+    // whole could last as long, its loop's checks (a stop, the idle limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
     // read by read, to the last whole line, so the last mirror before the home goes leaves nothing behind.
     for (;;) {
       const from = sizes.get(path) ?? 0;
-      const grown = await ownGrowth(at, from);
+      let grown = await ownGrowth(at, from);
       if (!grown) break;
-      // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
-      // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
-      const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
+      // Up to its last whole line. A read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
+      // read) is read again up to MIRROR_LINE_MAX, so the line goes whole, in one piece: the journal's carried cut reads a
+      // rollout piece line by line (redact.ts rolloutCut), and half a line is no JSON it can cut as a record, so a half it
+      // answered whole came back as "[redacted]" with the rest of the line glued on, a line no CLI could read. A line
+      // longer still goes up to its last character's start, in pieces, joined again by restoreThreads.
+      let end = grown.lastIndexOf(0x0a) + 1;
+      if (!end && grown.length === MIRROR_READ_MAX) {
+        grown = (await ownGrowth(at, from, PROC_FD, MIRROR_LINE_MAX)) ?? grown;
+        end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_LINE_MAX ? charStart(grown) : 0);
+      }
       if (end === 0) break;
       await put(path, grown.subarray(0, end).toString("utf8"));
       sizes.set(path, from + end);
@@ -1032,6 +1063,10 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
  *  that drains (after the CLI's session stopped). */
 const MIRROR_READ_MAX = 16 * 1024 * 1024;
 
+/** The longest line a mirror reads whole, in one piece (one read again past MIRROR_READ_MAX); a longer one goes in
+ *  pieces. As long as the carried cut's whole-text bound (secret-cut.ts SCRUB_MAX_CHARS), in bytes. */
+const MIRROR_LINE_MAX = 32 * 1024 * 1024;
+
 /** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */
 const charStart = (bytes: Buffer): number => {
   let at = bytes.length - 1;
@@ -1043,14 +1078,14 @@ const charStart = (bytes: Buffer): number => {
  *  /proc keeps this check, which then reads nothing. */
 const PROC_FD = process.platform !== "darwin";
 
-/** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
+/** A thread file's bytes past `from` (up to `max`, MIRROR_READ_MAX unless a mirror reads one long line whole), read from a handle that is the file at `at` itself: opened
  *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. Where the
  *  host names a handle's path (`procFd`), that path must be `at`; elsewhere (macOS), `at` must be its own real path (no
  *  link above it) and the file there the handle's own, by device and inode: with no other name, a file a link led the
  *  open to elsewhere is never the one at `at`. The macOS check doesn't hold against a folder above `at` swapped for a
  *  link while it reads (the open can go through the link while the checks after it see the real folder); it runs only on macOS,
  *  where a pane has no jail. */
-export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Promise<Buffer | undefined> {
+export async function ownGrowth(at: string, from: number, procFd = PROC_FD, max = MIRROR_READ_MAX): Promise<Buffer | undefined> {
   const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return undefined;
   try {
@@ -1063,7 +1098,7 @@ export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Pro
       const there = await lstat(at).catch(() => undefined);
       if (!there || there.dev !== held.dev || there.ino !== held.ino) return undefined;
     }
-    const grown = Buffer.alloc(Math.min(held.size - from, MIRROR_READ_MAX));
+    const grown = Buffer.alloc(Math.min(held.size - from, max));
     const { bytesRead } = await file.read(grown, 0, grown.length, from);
     return grown.subarray(0, bytesRead);
   } finally {

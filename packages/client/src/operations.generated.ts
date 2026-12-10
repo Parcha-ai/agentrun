@@ -242,6 +242,7 @@ export type DefinitionInput = {
     fal?: {
       permission?: "allow" | "ask" | "deny";
       models?: Array<string> | Record<string, number>;
+      only_listed?: true;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -701,6 +702,8 @@ export type RunError = {
   next_action?: NextAction;
   details?: {
     reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+    model?: string;
+    status?: number;
   };
   limit?: "usd" | "requests";
 };
@@ -891,12 +894,20 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   cap_pricing?: "expected";
   raises?: "never";
   paid_calls_refused?: Array<{
     provider: string;
     allowance: "none" | "short" | null;
     calls: number;
+  }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
   }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -1216,6 +1227,9 @@ export type RunCreateInline = {
     check?: boolean;
     reason?: string;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   pane?: "codex" | "pi" | "claude" | "agy";
 };
 
@@ -1332,6 +1346,9 @@ export type RunCreate = {
     ask?: boolean;
     check?: boolean;
     reason?: string;
+  }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
   trigger_firing?: {
@@ -1579,6 +1596,7 @@ export type Capabilities = {
     blurb?: string;
     nodes: boolean;
     calls: boolean;
+    effect: "read" | "write";
     output_schema?: Record<string, unknown>;
     input_schema?: Record<string, unknown>;
     call_only?: boolean;
@@ -1723,6 +1741,7 @@ export type Features = {
   caller_revoke?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
+  run_tool_denies?: boolean;
   tool_quota_check?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
@@ -1746,7 +1765,7 @@ export type Features = {
   };
   mcp_client?: {
     transports: Array<"streamable-http">;
-    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run">;
+    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway">;
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
@@ -5380,8 +5399,10 @@ export type SaveComposioServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5818,8 +5839,10 @@ export type GetMcpServerResponse = {
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -5870,8 +5893,10 @@ export type ListMcpServersResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5923,10 +5948,11 @@ export type McpOAuthClientResponse = Record<string, unknown>;
 export type PreviewMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
+  tool_prefix?: string | null;
   name?: string;
 } | {
   name: string;
@@ -5970,8 +5996,10 @@ export type RefreshMcpServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -6020,20 +6048,31 @@ export type RefreshMcpServerResponse = {
 export type SaveMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
   prices?: Record<string, number>;
   toolkit?: string | null;
+  tool_prefix?: string | null;
+  tools?: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    output_schema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>;
 };
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -7397,6 +7436,7 @@ export type GetTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7523,6 +7563,7 @@ export type ImportTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7642,6 +7683,7 @@ export type ListTemplatesResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;

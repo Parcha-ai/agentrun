@@ -299,6 +299,27 @@ export function openRequestsOf(entries: readonly EntryLike[]): number {
   return new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request && !booked.has(turnOf(e))).map(turnOf)).size;
 }
 
+/** A run's booking told apart at journal entry `from` (its newest end-of-run turn's first: end-of-run.ts reflectRanges):
+ *  `job`, what the requests admitted before it cost (the run's spend as that round's step began, earlier rounds' turns
+ *  included), `turn`, what those admitted from it on cost, each by the one rule (runCostOf), null while one has no known
+ *  cost or is counted at its hold; and how many of each are still out (`jobOpen`, `turnOpen`: admitted, no booking yet,
+ *  openRequestsOf). A request is on the side its runner.request is, wherever its booking lands (a request of the job
+ *  booked during the turn is the job's); a booking with no request of its own, on the side it is. */
+export type CostApart = { readonly job: number | null; readonly jobOpen: number; readonly turn: number | null; readonly turnOpen: number };
+export function runCostApart(entries: readonly EntryLike[], from: number): CostApart {
+  const admitted = new Map<string, number>();
+  for (const e of entries) if (e.kind === RUNNER_RECORDS.request && !admitted.has(turnOf(e))) admitted.set(turnOf(e), Number(e.id));
+  const booking = (e: EntryLike) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn;
+  // Every entry that is no booking (the session keys bookedSpend reads its sessions by) is on both sides.
+  const side = (job: boolean) => entries.filter((e) => !booking(e) || ((admitted.get(turnOf(e)) ?? Number(e.id)) < from) === job);
+  const usdOf = (part: readonly EntryLike[]) => {
+    const cost = runCostOf(part);
+    return cost.atMost > 0 ? null : cost.usd;
+  };
+  const [job, turn] = [side(true), side(false)];
+  return { job: usdOf(job), jobOpen: openRequestsOf(job), turn: usdOf(turn), turnOpen: openRequestsOf(turn) };
+}
+
 /** A run's cost as its end stores it (the run row's cost_usd and cost_upper_bound): its figure, and whether that is the most
  *  it can have cost (a request cut at its hold counted in it). An unknown cost is never a bound. */
 export type EndCost = { readonly costUsd: number | null; readonly costUpperBound: boolean };

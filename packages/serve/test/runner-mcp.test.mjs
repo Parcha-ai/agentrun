@@ -27,7 +27,8 @@ const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { META_REASON } = await import("../dist/mcp-meta.js");
 const { TOOL_COST, TOOL_UNMETERED } = await import("../dist/timeline/index.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
-const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+const { claimMcpOfHeld, heldMcpOf, mcpForClaim } = await import("../dist/runner/mcp-run.js");
+const { toolClassOf } = await import("../dist/learn/replay-calls.js");
 const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { GITHUB_UNUSABLE } = await import("../dist/runner/mcp-github.js");
@@ -138,6 +139,23 @@ async function mcpRun(t, { script, grants, settings = {}, tools = [ADD, PAID], p
   const row = await settle(until);
   return { row, sent, fake, server, store, dir, settle };
 }
+
+test("R12b: a claim's tool annotations are its pin's, never the registry's or the server's listing now, and cross to the run's process as pinned", async (t) => {
+  // The registry and the server list add read-only and paid unmarked; the run's pin, as its save made it, the reverse.
+  const { annotations: _, ...bareAdd } = ADD;
+  const pin = ({ url, grants }) => savePin({ url, tools: [bareAdd, { ...PAID, annotations: { readOnlyHint: true } }], grants });
+  const opened = [];
+  const run = await mcpRun(t, { script: [{ say: "done" }], grants: ["mcp:fake/add", "mcp:fake/paid"], pin, opened });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.ok(opened.length >= 1, "the claim opened its MCP");
+  for (const mcp of [opened[0], claimMcpOfHeld(heldMcpOf(opened[0], keepText))]) {
+    const of = (name) => mcp.annotationsOf?.(name);
+    assert.deepEqual(of("mcp:fake/add"), {}, "pinned with none: unmarked, though the server lists it read-only now");
+    assert.deepEqual(of("mcp:fake/paid"), { readOnlyHint: true });
+    assert.equal(of("mcp:fake/slow_write"), undefined, "a tool the pin does not hold has none");
+    assert.deepEqual(["mcp:fake/add", "mcp:fake/paid"].map((name) => toolClassOf(name, of)), ["unmarked", "read"]);
+  }
+});
 
 /** Every line written to stdout, stderr or the console from here until the test ends. */
 function captureLines(t) {

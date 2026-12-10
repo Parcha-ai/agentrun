@@ -72,7 +72,7 @@ import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
-import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
+import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
 import { publicMedia } from "./fal-price.js";
@@ -135,7 +135,7 @@ import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { isRunStatus, STATUSES } from "./run-status.js";
-import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
+import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
@@ -156,7 +156,7 @@ import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf,
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
-import { runTools } from "./default-tools.js";
+import { runRevision, runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
@@ -167,6 +167,7 @@ import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from 
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelFilter, labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
+import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { observationOf } from "./factory-activity.js";
 import { factoryRunsPage } from "./factory-runs.js";
@@ -1166,6 +1167,9 @@ async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptB
   // default keeps why.
   const granted = runTools(body?.tools, launch).includes("browser");
   const leftOut = launch?.toolsLeftOut?.find((one) => one.tool === "browser")?.why;
+  // A browser its definition names that the run's own start denied (RunCreate tool_settings): its gate refuses every call
+  // of it, and a browser computer it is the only tool of is never started, so the run has none, in the deny's words.
+  if (granted && launch?.toolSettings && Object.hasOwn(launch.toolSettings, "browser")) return { kept: undefined, leftOut: leftOut ?? runDeniedWords("browser") };
   if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
   const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
@@ -1421,6 +1425,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  arguments, once it would run, and runs only on the host's allow. Only on a server with a launch hook, which its
        *  answer says (the capabilities route); false here, where no server's options are read. */
       tool_quota_check: false as boolean,
+      /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
+       *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
+       *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. The capabilities
+       *  route answers it against the live runners' builds (runner/presence.ts runToolDeniesKnown), as messages.expect_mode. */
+      run_tool_denies: true as boolean,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** DELETE /caller (caller/1): the key that carries the request revokes itself, as `agentrun logout` does. */
@@ -3027,6 +3036,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
+    // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
+    refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
@@ -3037,7 +3048,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     told: (error) => told(error),
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
-    // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
+    // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
+    // start, at the place it would run.
     shareShort: async (revision, capUsd, limits, input, rateOf, pane) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
@@ -3149,7 +3161,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const run = await store.runs.get(runId);
     if (run === undefined) return false;
     const place = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.place, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-    return (await settingOf({ runId, epoch: 0, revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
+    return (await settingOf({ revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
   };
   const keptRecordings = keptRecordingsReader(runRecords, recordingsOnDisk, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // A run read as a whole (its own read, its archive) lists its recordings too: those in its recordings folder on this
@@ -4574,8 +4586,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
     // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
     const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
-    // fal's models: prices written beside them (never used) and, on the gateway, a model the operator prices no job of.
-    const fal = falSaveWarnings((revision.body as AgenticBody).toolSettings, envAtPlace(env, shape.place));
+    // fal's models: held to its listed models (only_listed) with none listed, on a revision that grants fal (grantedTools:
+    // a workflow's model and call nodes grant what they name, listed in its tools or not); prices written beside them
+    // (never used); and, on the gateway, an operator price list that does not read.
+    const body = revision.body as { tools?: string[]; workflow?: unknown; toolSettings?: unknown };
+    const granted = await grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow });
+    const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
     return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
   }
 
@@ -5664,9 +5680,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function withFileWarning(view: Record<string, unknown> | undefined, runId: string, fileIds: unknown): Promise<Record<string, unknown> | undefined> {
     if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
     const row = await store.runs.get(runId);
-    const revision = row ? await store.agents.revision(row.revisionId) : undefined;
+    const stored = row ? await store.agents.revision(row.revisionId) : undefined;
+    // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
+    const revision = stored ? runRevision(stored, await launchOf(store, runId)) : undefined;
     const body = revision?.body as { tools?: readonly unknown[]; harness?: string; toolSettings?: Parameters<typeof permissionFrom>[2] } | undefined;
-    // A reader whose permission in force is deny (the agent's setting or this server's) reads nothing, as the run's gate refuses it.
+    // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
     const server = settings.get() as Parameters<typeof permissionFrom>[1];
     const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
     if (!revision || opensFiles(revision.kind, body?.tools, harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate, denied)) return view;
@@ -5764,6 +5782,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     else if (body.learning !== undefined && body.learning !== RUN_LEARNING_USE) issues.push({ field: "learning", reason: "not_an_option", message: `learning is "${RUN_LEARNING_USE}" (the run starts from what its agent learned and keeps nothing), an object { settings } (the run learns for its agent with these loop numbers, on its own model_key inside its own max_cost_usd), or absent (its agent's own)` });
     issues.push(...labelsIssues(body.labels));
     issues.push(...toolQuotasIssues(body.tool_quotas));
+    // A run's own denies (run-tool-settings.ts): on every server, launch hook or not, as a deny only takes a tool away.
+    issues.push(...runToolSettingsIssues(body.tool_settings));
     // A quota's check is put to the launch hook's host: a server with none has no one to ask, and refuses it here rather
     // than refuse every call it covers.
     if (!options.launchHook && Array.isArray(body.tool_quotas)) {
@@ -6391,6 +6411,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.messages.said, .learn and .expect_mode: whether every live runner's build knows the field (runner/presence.ts
       // messageFieldsKnown), since the runner that ends a run reads it, not this server; neither on a read that failed.
       const messageFields = await messageFieldsKnown(store.runners).catch(() => ({ said: false, learn: false, expect_mode: false }));
+      // features.run_tool_denies: whether every live runner's build knows a run's own tool_settings (runner/presence.ts
+      // runToolDeniesKnown), since the runner that claims the run reads them, not this server; false on a read that failed.
+      const runToolDenies = await runToolDeniesKnown(store.runners).catch(() => false);
       // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
       // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
@@ -6412,7 +6435,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -6432,7 +6455,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const hookAdapters = options.apiOnly ? adapters.filter((adapter) => adapter.settings?.scope === "trigger") : adapters;
       const takes = options.apiOnly ? (source: string, target: string) => apiOnlyTurnsOn(source, target, options.launchHook !== undefined) : undefined;
       // A body cut at its cap or its time is answered, then its socket closed: never read to its end.
-      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.hookSource(id, undefined, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
+      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.pushedSource(id, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
       return send(res, answer.status, answer.body, answer.headers ?? {});
     }
     // A paired computer's driver trading its pairing code for its token: the code is its credential (computer-attach.ts),
@@ -8017,7 +8040,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "previewMcpServer": {
         // The API token's preview, as the gate reads a token's save: a server it saved is previewed at its shown address.
         // API-only: in a workspace, its own server by name or an address at the operator's MCP origins alone (api-only.ts
-        // apiOnlyMcpPreview); outside one, where this route is served only with those origins, the body the save there
+        // apiOnlyMcpPreview); outside one, where this route is served only with those origins or a model gateway, the body the save there
         // takes alone (apiOnlyMcpSave). Anything else is the refused route's 404, before anything reaches the address.
         const body = await bodyOf(req);
         const scoped = workspaceNow() !== undefined;
@@ -8029,9 +8052,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveMcpServer": {
         const body = await bodyOf(req);
         const preset = await mcpServers.composioPreset(id);
-        // API-only, where this route is served only with the operator's MCP origins: a per_run server at one of them alone,
-        // under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one with headers or a
-        // bearer token, sealed in its own row. Anything else is the refused route's own 404, before anything reaches the
+        // API-only, where this route is served only with the operator's MCP origins or a model gateway: a per_run server
+        // at one of them alone, under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one
+        // with headers or a bearer token, sealed in its own row; a server on the model gateway, which keeps no credential. Anything else is the refused route's own 404, before anything reaches the
         // address. The secret-write gate has already refused a credential outside a workspace, and a save over a server
         // the token did not save or (outside a workspace) one that seals a credential (403).
         if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined, workspaceMcpPublicHttps)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
@@ -8897,7 +8920,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
-    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    // The generic MCP save and preview are served with the operator's MCP origins, or a model gateway for a server on it.
+    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0 || mcpServers.namesGateway, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     const pre = preRouteOf(raw);

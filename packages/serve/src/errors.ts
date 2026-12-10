@@ -42,6 +42,8 @@ export const ERROR_STATUS = {
   budget_reached: 409,
   webhook_off: 409,
   slack_off: 409,
+  // A hook request signed by its trigger's own secret while that trigger is off (push-handler.ts).
+  trigger_off: 409,
   precondition_required: 428,
   auth_required: 422,
   not_mcp: 422,

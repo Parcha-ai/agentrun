@@ -10,7 +10,7 @@
 // the model, as data, and the turn answers again, up to COMPILE_RETRIES times. A draft that passes is committed to main
 // directly. Every attempt is recorded (CompiledRecord), and a draft that never passed is never silent: its errors go
 // with the run's learning (`draft_errors`).
-import type { RunRow, Store } from "../store/store.js";
+import { type RunRow, type Store, StoreLaunchMissing } from "../store/store.js";
 import type { AuthorHostAddendum } from "@parcha/agentrun-dsl";
 import { createHash } from "node:crypto";
 import { LEARNED_MAX_TURNS, WORKFLOW_NAME } from "./workflow-draft.js";
@@ -243,12 +243,52 @@ const OWN_PAGE_GROWTH = 4;
  *  or only one caller's, run-caller.ts), newest first, picked before anything else limits them: runs it does not keep,
  *  however many, never push them out of the read (it reads more of the agent's runs until it has `n`, or there are no
  *  more). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
-export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string } = {}): Promise<RunRow[]> {
+export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string } = {}, read?: (row: RunRow) => Promise<boolean>): Promise<RunRow[]> {
+  // `read`: a second test that reads the store, asked only of a row `keep` kept, in order, until `n` are found, and once
+  // a row however many pages are read.
+  const asked = new Map<string, Promise<boolean>>();
   for (let limit = Math.max(OWN_PAGE_MIN, 3 * n); ; limit *= OWN_PAGE_GROWTH) {
     const page = await store.runs.list({ agentId, disk: null, ...listed, limit });
-    const found = page.filter(keep).slice(0, n);
+    const found: RunRow[] = [];
+    for (const row of page) {
+      if (found.length >= n) break;
+      if (!keep(row)) continue;
+      if (read) {
+        let kept = asked.get(row.id);
+        if (kept === undefined) asked.set(row.id, (kept = read(row)));
+        if (!(await kept)) continue;
+      }
+      found.push(row);
+    }
     if (found.length >= n || page.length < limit) return found;
   }
+}
+
+/** Whether run `runId`'s start denied tools of its own (its launch's `tool_settings`, RunCreate tool_settings): such a
+ *  run is outside learning (runs-over-store.ts learningStartFor), and no learning read of its agent's runs takes it: not
+ *  serve_after's count nor a check's wait (lastOwnRuns), not a check's input (runner/promotion.ts checkInputs), not a
+ *  compile's trace (learnedRuns). Read off the stored body, so a member there that can't be read counts too; a run with
+ *  no launch row denied nothing. Any other failure to read throws: never read as denying nothing. */
+export async function deniedAtStart(store: Pick<Store, "runs">, runId: string): Promise<boolean> {
+  try {
+    return deniedInLaunch((await store.runs.launch(runId)).body);
+  } catch (error) {
+    if (error instanceof StoreLaunchMissing) return false;
+    throw error;
+  }
+}
+
+/** Whether a stored launch body (`body`) holds a start's own denies (`tool_settings`), whatever it holds (deniedAtStart). */
+export const deniedInLaunch = (body: unknown): boolean => typeof body === "object" && body !== null && (body as { tool_settings?: unknown }).tool_settings !== undefined;
+
+/** The first `n` of `rows`, in order, whose start denied no tools (deniedAtStart): what learning may read of them. */
+export async function learnedRuns<R extends Pick<RunRow, "id">>(store: Pick<Store, "runs">, rows: readonly R[], n: number): Promise<R[]> {
+  const out: R[] = [];
+  for (const row of rows) {
+    if (out.length >= n) break;
+    if (!(await deniedAtStart(store, row.id))) out.push(row);
+  }
+  return out;
 }
 
 /** Which of agent `agentId`'s runs its learning may read, by its reset watermark (learn/promote.ts resetAtOf): every run
@@ -265,7 +305,8 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
 }
 
 /** The agent's last `n` completed runs of its own (agentRun: not one its learned workflow answered alone, not a replay
- *  nor a shadow audit; never `exceptRunId`, an archived run or an imported one) since its learning's reset (sinceReset),
+ *  nor a shadow audit; never `exceptRunId`, an archived run, an imported one or one whose start denied tools,
+ *  deniedAtStart) since its learning's reset (sinceReset),
  *  newest first (lastRunsOf: runs its workflow served since never push them out of the read). The one read of what
  *  compile_after counts and of a check's inputs. `caller`: only the runs started for that caller (run-caller.ts), as a
  *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
@@ -275,7 +316,7 @@ export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agent
   if (caller === null) return [];
   const since = await sinceReset(store, agentId);
   const before = (row: RunRow) => upTo === undefined || row.startedAt <= upTo.startedAt;
-  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
+  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) }, async (row) => !(await deniedAtStart(store, row.id)));
 };
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or

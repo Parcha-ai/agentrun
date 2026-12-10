@@ -8,6 +8,7 @@ import { schemaProblems } from "./schema-support.mjs";
 import { agent, serve } from "./support.mjs";
 
 const { agentLoopOverStore } = await import("../dist/store-reads/loop.js");
+const { StoreLaunchMissing } = await import("../dist/store/store.js");
 
 const D1 = "a1b2c3d4e5f60718";
 const D2 = "0f1e2d3c4b5a6978";
@@ -22,7 +23,8 @@ const runOf = (id, n, metrics, extra = {}) => ({ id, agentId: "sorter", state: "
 function storeOf({ runs, promotions = [], kept = {}, learning = true }) {
   const roundsOf = (id) => (kept[id] === undefined ? [] : Array.isArray(kept[id]) ? kept[id].map(({ at, row }, i) => ({ round: i + 1, createdAt: at, proposal: row })) : [{ round: 1, createdAt: T0 + 3_600_000, proposal: kept[id] }]);
   return {
-    runs: { list: async () => runs },
+    // No run here has a launch row: none denied tools at its start (learn/compile.ts deniedAtStart).
+    runs: { list: async () => runs, launch: async (runId) => { throw new StoreLaunchMissing(runId); } },
     agents: { get: async () => ({ currentRevision: "rev" }), revision: async () => ({ body: { learning } }) },
     settings: { get: async () => undefined },
     learning: {

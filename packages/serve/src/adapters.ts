@@ -300,8 +300,9 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  server that serves its owner alone (serves-others.ts); elsewhere the model's arguments are dropped, and the skill loads
  *  by its name alone. `installRoot`: the folder of the harness's install its claim's look already found holding
  *  (cli-run-spec.ts: the image's install, held to its seal), loaded from without another look. `cliVouch`: the claim's
- *  runner's pass of claude-agent's CLI there (harness-table.ts vouch), which a run's own process keeps in place of its own
- *  sha256 read and `claude --version` while the CLI is the same file. `codexStateSeed`: the seed of Codex's state databases
+ *  runner's pass of the harness's binary there (harness-table.ts vouch: claude-agent's CLI, Codex's binary with its
+ *  code-mode hosts), which a run's own process keeps in place of its own sha256 reads and `--version` while those are the
+ *  same files; handed only with the image's install the claim's look found (cli-run-spec.ts), never from the environment. `codexStateSeed`: the seed of Codex's state databases
  *  its runner holds in memory (startCodexStateSeed, for runs of its own user), asked for by codexOf alone. */
 export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined> };
 
@@ -427,6 +428,17 @@ export async function codexPins(): Promise<HarnessPins> {
   return { version: codex.CODEX_VERSION, platform: target?.pkg ?? `${process.platform}-${process.arch}`, ...(target ? { target: target.target } : {}) };
 }
 
+/** A runner's pass of Codex in the image's install at `root` (the package's codexBinaryVouch: its sha256 and its
+ *  code-mode hosts' against the pins, then `codex --version`, once while they stay the same files), for the claim's own
+ *  process to keep (AdapterNeeds.cliVouch), as claudeCliVouch is claude-agent's. None where the install holds no binary
+ *  at the pin, the check failed, or the platform's pins can't vouch (no sha256, or its code-mode host unpinned): that
+ *  process checks Codex itself, and refuses one that fails in the words it always has. */
+export async function codexVouch(root: string, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<string | undefined> {
+  const codex = await load();
+  const binary = codexBinaryIn(root, await codexPins());
+  return binary === undefined ? undefined : codex.codexBinaryVouch(binary);
+}
+
 /** Whether a harness that installs on first use (its entry's `installs`) is installed whole in this server's data; true
  *  for any other harness. */
 export async function harnessInstalled(harness: HarnessEntry, env: NodeJS.ProcessEnv): Promise<boolean> {
@@ -522,7 +534,7 @@ export const thinkingFor = (facts: AdapterFacts, level: string): SessionSpec["th
 /** The Codex binary installed for the data `env` names, checked against its pins (off the event loop): the one codexOf
  *  runs. Throws HarnessUnavailable, saying the command that installs it, when it is not installed there or not whole, or
  *  is not its pinned build. */
-async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string) {
+async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string, vouch?: string) {
   const entry = harnessOf(env, codexFacts.id)!.installs!;
   const dir = installDirOf(dataOf(env), codexFacts.id);
   const pins = await codexPins();
@@ -536,6 +548,10 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
   if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
   const binary = codexBinaryIn(root, pins);
   try {
+    // A run's own process keeps its runner's pass of the same binary and hosts (`vouch`, handed only with the folder the
+    // claim's look found) while they are those files, unchanged, so it reads and runs nothing here; where the pass is not
+    // kept the check runs as before.
+    if (vouch && found !== undefined && binary) codex.keepCodexBinaryVouch(binary, vouch);
     // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
     // check then answers from what this kept.
     await codex.verifyCodexAsync(binary);
@@ -683,7 +699,7 @@ export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log:
 export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<AgentAdapter> {
   const codex = await load();
   const standIn = env[CODEX_STANDIN_ENV] ? (JSON.parse(env[CODEX_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
-  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot);
+  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot, needs.cliVouch);
   // The runner's seed of Codex's state databases, given only to a run of another uid than the data owner's (a slot's),
   // which can't write it; the adapter holds the same. A data folder not made yet holds no seed.
   const runsAs = process.getuid?.();

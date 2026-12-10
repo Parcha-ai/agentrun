@@ -95,6 +95,7 @@ test("a CLI run's record: the person's input, the call's start and end around it
   const messages = messagesOf(records);
   assert.deepEqual(messages.map((message) => [message.role, message.text]), [["person", "Find it."], ["model", "Looking."], ["model", "It said found."]]);
   assert.ok(messages[1].entry < calls[0].startEntry && calls[0].endEntry < messages[2].entry, "in the order they happened");
+  assert.deepEqual(records.entries.filter((entry) => entry.kind === KINDS.turnEnd).map((entry) => entry.data.stop), [null], "a current ordinary turn carries an explicit non-stop");
 });
 
 test("a call a fault cut off after it ran ends interrupted when the session opens again, and never runs twice", async (t) => {
@@ -653,6 +654,7 @@ test("a follow-up to a CLI run stopped while its call ran is the reopened run's 
   assert.deepEqual({ recovered: log.recovered, settled: log.settled }, { recovered: 0, settled: 1 }, "the turn the stop cut is settled, never carried on");
   assert.deepEqual(log.sent, ["Write s1.txt.", "go on"], "the follow-up is the session's next turn");
   const records = await recordAt(opened.server, row);
+  assert.ok(records.entries.filter((entry) => entry.kind === KINDS.turnEnd).every((entry) => "stop" in entry.data && entry.data.stop === null), "every turn the run ended carries an explicit non-stop");
   assert.deepEqual(messagesOf(records).map((message) => [message.role, message.text]), [
     ["person", "Write s1.txt."],
     ["person", "go on"],

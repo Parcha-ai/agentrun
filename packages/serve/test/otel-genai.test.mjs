@@ -1282,12 +1282,8 @@ test("after a header value's first URL query, a later URL's query is read while 
   assert.equal(over.includes(key(4089).replace("+", " ")), false, "a later query over 4,096 characters is not read as a query");
 });
 
-test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 URLs each in the last's query, starts the tracer and cuts an [otel] line in time that grows with its length, not its square, and still holds its URL's user as RFC 3986 reads it (before the last @)", () => {
-  // Each shape is timed at 1 KB and at 16 KB in the same child, the sizes taking turns, and the 16 KB median is compared
-  // with the 1 KB median: 16 times the text takes about 16 times the time read in one pass, and about 256 times read once
-  // per URL start, per @ or per nested query. A busy machine slows both sizes alike, so the ratio holds where a bound in
-  // milliseconds does not. The child is bounded by its own timeout, so a reading that grows with the count fails by
-  // time, never hangs the file.
+test("large OTLP headers start the tracer, keep the whole URL user and cut quoted values with bounded growth", () => {
+  // The parser's work is counted in otel-header-work.test.mjs. The cut's 16 KB and 1 KB medians use the same child.
   const script = [
     "const dist = process.env.TRACER_DIST;",
     "const { genAiTracing } = await import(`${dist}otel/tracer.js`);",
@@ -1309,25 +1305,17 @@ test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 
     "const value = (of) => of.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length);",
     "const timed = async (shape) => {",
     "  const line = `401 from relay: user ${shape.user}; 2 spans passed`;",
-    "  const ms = {};",
-    "  let started = performance.now();",
     "  await genAiTracing(shape.at, { exporter, log: () => {} });",
     "  const otel = otlpHeaderCut(shape.at)(line);",
     "  const runner = secretRedactor(runnerSecrets(shape.at))(line);",
-    "  ms.at = performance.now() - started;",
-    "  started = performance.now();",
     "  await genAiTracing(shape.nested, { exporter, log: () => {} });",
     "  otlpHeaderCut(shape.nested)(line);",
-    "  ms.nested = performance.now() - started;",
-    "  started = performance.now();",
     "  await genAiTracing(shape.queried, { exporter, log: () => {} });",
     "  otlpHeaderCut(shape.queried)(line);",
-    "  ms.queried = performance.now() - started;",
     // The [otel] cut, which finds every place each value starts, over lines quoting each value twice.
-    "  started = performance.now();",
+    "  const started = performance.now();",
     "  const cuts = [shape.at, shape.queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
-    "  ms.cut = performance.now() - started;",
-    "  return { ms, otel, runner, cuts };",
+    "  return { cutMs: performance.now() - started, otel, runner, cuts };",
     "};",
     "const small = shapes(16);",
     "const large = shapes(1);",
@@ -1335,29 +1323,19 @@ test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 
     "const rounds = [];",
     "for (let round = 0; round < 3; round += 1) rounds.push({ small: await timed(small), large: await timed(large) });",
     "const median = (values) => values.slice().sort((a, b) => a - b)[values.length >> 1];",
-    "const ratios = Object.fromEntries(['at', 'nested', 'queried', 'cut'].map((phase) => {",
-    "  const of = (size) => median(rounds.map((round) => round[size].ms[phase]));",
-    "  return [phase, { small: of('small'), large: of('large') }];",
-    "}));",
+    "const cutMedian = (size) => median(rounds.map((round) => round[size].cutMs));",
+    "const cut = { small: cutMedian('small'), large: cutMedian('large') };",
     "const { otel, runner, cuts } = rounds[0].large;",
     "const held = runnerSecrets(large.at).includes(large.user);",
-    "console.log(JSON.stringify({ ratios, held, otel, runner, cuts }));",
+    "console.log(JSON.stringify({ cut, held, otel, runner, cuts }));",
     "process.exit(0);",
   ].join("\n");
   const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, ["--max-old-space-size=1024", "--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(child.error?.code ?? child.signal ?? child.status, 0, `the tracer started within 20 s and the child ended on its own (stderr: ${(child.stderr ?? "").slice(-300)})`);
-  const { ratios, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
-  const what = {
-    at: "starting the tracer on 8,000 @ and cutting a line quoting its user",
-    nested: "starting the tracer on 4,000 URL starts, each inside the last",
-    queried: "starting the tracer on 1,000 URLs with a query, each inside the last's query",
-    cut: "the [otel] cut of two lines each quoting the value twice",
-  };
-  // Three times what a reading in one pass takes, a twelfth of what one read once per piece takes.
-  const grew = Object.entries(ratios).filter(([, { small, large }]) => large > 48 * Math.max(small, 1)).map(([phase, { small, large }]) => `${what[phase]}: ${Math.round(large)} ms at 16 KB, ${Math.round(small)} ms at 1 KB`);
-  assert.deepEqual(grew, [], "16 times the text takes under 48 times the time");
+  const { cut, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
+  assert.ok(cut.large <= 48 * Math.max(cut.small, 1), `the [otel] cut took ${Math.round(cut.large)} ms at 16 KB and ${Math.round(cut.small)} ms at 1 KB`);
   // The nested queries' value holds `token=a`, so the cut, which has no floor, takes every `a` of the line too.
   assert.deepEqual(cuts.map((cut) => !cut.includes("a@a") && !cut.includes("://") && cut.includes("[redacted] [redacted]") || cut.slice(0, 200)), [true, true], "each quoted value is cut, none of it left");
   assert.equal(held, true, "the URL's user before the last @ is held");

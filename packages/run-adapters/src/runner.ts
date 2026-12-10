@@ -118,6 +118,8 @@ export type BeforeRequest = (request: {
  *  beside the run's spend with none of them out): a booking that can wait (runBooking) asks again once they settle, and
  *  any other reads it as the refusal it is. */
 export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd: number; heldUsd?: number; needsUsd: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number } };
+  /** Which limit refused the request. Current cap writers always set this; absent only on an older or third-party host. */
+  limit?: "usd" | "requests";
   /** The refusal's code, from a host that gives one (a spend cap's: `spend_cap_reached`): carried on the error that ends
    *  the node (HarnessRunError.refusal), so a reader knows the refusal by it, never by its words. */
   code?: string;
@@ -237,6 +239,8 @@ export interface ModelPortOptions {
   /** A pause is draining the attempt: the error a new paid request is refused with, while the attempt itself goes on. A
    *  request is refused if the pause began before its record is written, even while the host's check of it was running. */
   draining?: () => Error | undefined;
+  /** The host has a final asynchronous check after admission, before it can send the request. */
+  deferRequestReady?: true;
   /** A note the host has for the session's next main-model request, taken by the call (ModelPort.note). */
   note?: (model: string, request?: NoteRequest) => string | undefined;
   /** A note given back by the request that took it, before its admission (ModelPort.noteReturned). */
@@ -310,6 +314,12 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
 export interface ModelBooking {
   /** The port the adapter's session reports every paid request to (`SessionIO.models`). */
   readonly models: ModelPort;
+  /** The host is going to send a request admitted with deferRequestReady. */
+  requestReady(turn: number): void;
+  /** Withdraw a recorded request the host will not send. */
+  withdrawRequest(turn: number): Promise<void>;
+  /** Withdraw all recorded requests not ready to send. False while a request write's outcome is unknown. */
+  withdrawPending(): Promise<boolean>;
   /** Paid requests that left in this session, one a crash cut off included. */
   turns(): number;
   /** What they cost; null once one's price is unknown. */
@@ -351,12 +361,13 @@ export async function modelPortFor(writer: SessionWriter, options: ModelPortOpti
  *  one charged has no figure. `openHolds`: the hold-only steps still open; `pending`: the pending paid steps still open
  *  (ModelRequest.paid.pending: their call returned, a later call settles them), each counted in `spentUsd` at its hold. */
 export function sessionSpendOf(records: readonly SessionRecord[]): { turns: number[]; held: Map<number, number>; hosts: Map<number, string>; answered: Set<number>; openHolds: Set<number>; pending: Set<number>; spentUsd: number | null; chargedUsd: number | null; figures: { turn: number; usd: number | null }[]; cost: SessionCost } {
-  const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data ?? {}) as { turn?: number; heldUsd?: unknown; host?: unknown; hold?: unknown; pending?: unknown });
+  const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data ?? {}) as { turn?: number; heldUsd?: unknown; host?: unknown; hold?: unknown; reserve?: unknown; pending?: unknown });
   const turns = requests.map((data, i) => data.turn ?? i + 1);
   // Hold-only steps (ModelRequest.paid.hold): money reserved, never spent. One still open is no spend here: the process
-  // that holds it counts it in flight (runBooking), and a lost claim's is given back (bookCut), never booked as cut.
+  // that holds it counts it in flight (runBooking), and a lost claim's is given back (bookCut), never booked as cut. A
+  // call's reserve (ModelRequest.paid.reserve) likewise: nothing is sent under it, its own model request is what spends.
   const holdOnly = new Set<number>();
-  requests.forEach((data, i) => { if (data.hold === true) holdOnly.add(turns[i]!); });
+  requests.forEach((data, i) => { if (data.hold === true || data.reserve === true) holdOnly.add(turns[i]!); });
   const hosts = new Map<number, string>();
   requests.forEach((data, i) => { if (typeof data.host === "string") hosts.set(turns[i]!, data.host); });
   // One billed to a person's plan (Admitted.plan) costs the run $0 however it ends: its figure for the cap, held or not,
@@ -606,15 +617,50 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   // runner.turn writes with the ids is dropped, never written twice. A process that dies before writing for its booking
   // again loses them: the request is then booked once, cut, at an unknown cost, with no ids.
   let carry: SessionRecord[] = [];
+  const pending = new Map<number, { host?: string; started: boolean; withdrawal?: Promise<void> }>();
+  let writingRequest = false;
+  // A refused append can have an unknown outcome. A later success is no proof of what that write stored.
+  let uncertainRequest = false;
   const write = async (records: SessionRecord[], covers: (record: SessionRecord) => boolean = () => false) => {
     const taken = carry;
     carry = [];
+    const request = options.deferRequestReady
+      ? records.find((record) => record.kind === RUNNER_RECORDS.request)?.data as { turn: number; host?: string } | undefined
+      : undefined;
+    if (request) writingRequest = true;
     try {
       await append([...taken.filter((r) => !covers(r)), ...records]);
+      if (request) pending.set(request.turn, { host: request.host, started: false });
     } catch (error) {
       carry = [...taken, ...carry];
+      if (request) uncertainRequest = true;
       throw error;
+    } finally {
+      if (request) writingRequest = false;
     }
+  };
+  const neverLeft = (turn: number, host: string | undefined) =>
+    emit({ type: "request_end", turn, usage: { input: 0, output: 0, cacheRead: 0, usd: 0 }, ...(host === undefined ? {} : { host }), ended: { end: "nothing", label: "never_left" } });
+  const withdrawRequest = async (turn: number): Promise<void> => {
+    const request = pending.get(turn);
+    if (!request) return;
+    // A late admission and the ending host can both try to withdraw it. Share the original write even if it fails.
+    request.withdrawal ??= (async () => {
+      await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]);
+      answered.add(turn);
+      const at = open.findIndex((flight) => flight.turn === turn);
+      if (at >= 0) open.splice(at, 1);
+      settles.get(turn)?.();
+      if (request.started) await neverLeft(turn, request.host);
+      pending.delete(turn);
+    })();
+    await request.withdrawal;
+  };
+  const refuseUnsent = async (turn: number, host: string | undefined, started = false): Promise<void> => {
+    if (options.deferRequestReady) return withdrawRequest(turn).catch(() => undefined);
+    answered.add(turn);
+    await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]).catch(() => undefined);
+    if (started) await neverLeft(turn, host);
   };
   // Admissions run one at a time (the turn limit, the host's check and the durable write), so two requests asked for at
   // once can't both pass a limit only one fits; the requests themselves still run side by side once admitted.
@@ -662,7 +708,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // hold is its fee as admitted, never a bound on what its provider charged (bookCut).
     // `at`: when it left, so a reader shows a request still in flight from its start (a run page's live row), and
     // `inputTokensMax`, the input it was admitted with, beside it.
-    await write([{ kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(hold === undefined ? {} : { heldUsd: hold }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } }]);
+    await write([{ kind: RUNNER_RECORDS.request, data: { turn, model, at: new Date((options.now ?? Date.now)()).toISOString(), ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(paid ? { paid: true as const } : {}), ...(hold === undefined ? {} : { heldUsd: hold }), ...(onPlan ? { plan: true as const } : {}), ...(freeRequest ? { freeRequest: true as const } : {}), ...(localRequest ? { localRequest: true as const } : {}), ...(side ? { side } : {}), ...(host === undefined ? {} : { host }), ...(paid?.call === undefined ? {} : { call: paid.call }), ...(chargedBy === undefined ? {} : { charged_by: chargedBy }), ...(paid?.tool === undefined ? {} : { tool: paid.tool }), ...(paid?.tag === undefined ? {} : { tag: paid.tag }), ...(paid?.owed ? { owed: true as const } : {}), ...(paid?.hold ? { hold: true as const } : {}), ...(paid?.reserve ? { reserve: true as const } : {}), ...(paid?.pending ? { pending: true as const } : {}), ...(paid?.ref === undefined ? {} : { ref: paid.ref }), ...(paid?.reported ? { reported: true as const } : {}), ...(paid?.on_model_key ? { on_model_key: true as const } : {}) } }]);
     turns = turn;
     if (host !== undefined) hosts.set(turn, host);
     if (hold !== undefined) held.set(turn, hold);
@@ -681,27 +727,25 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // Its record is written, so it costs a turn of the cap, never money.
     const stoppedNow = options.stopped?.(host === undefined ? {} : { host });
     if (stoppedNow) {
-      answered.add(turn);
       // Through the booking's own write: a response's ids still waiting to be carried go with the withdrawal.
-      await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]).catch(() => undefined);
+      await refuseUnsent(turn, host);
       throw stoppedNow;
     }
     // The host's start mark, awaited before the request leaves (its handler commits and syncs it). One it refuses is
     // booked as a stop is, withdrawn at $0, and the request never joins the open ones, which a ticketless answer reads.
     try {
+      const request = pending.get(turn);
+      if (request) request.started = true;
       await emit({ type: "request_start", turn, model, ...(host === undefined ? {} : { host }) });
     } catch (error) {
-      answered.add(turn);
-      await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]).catch(() => undefined);
+      await refuseUnsent(turn, host);
       throw error;
     }
     // A stop that came while the mark was made: the request has not left either. Booked withdrawn as above, and its end
     // told to the host, whose mark has it started: at $0, so the host never reads it cut at an unknown price.
     const stoppedLate = options.stopped?.(host === undefined ? {} : { host });
     if (stoppedLate) {
-      answered.add(turn);
-      await write([{ kind: RUNNER_RECORDS.turn, data: { turn, usd: 0, unsent: true } }]).catch(() => undefined);
-      await emit({ type: "request_end", turn, usage: { input: 0, output: 0, cacheRead: 0, usd: 0 }, ...(host === undefined ? {} : { host }), ended: { end: "nothing", label: "never_left" } });
+      await refuseUnsent(turn, host, true);
       throw stoppedLate;
     }
     open.push({ turn, model, inputTokensMax, ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(hold === undefined ? {} : { holdUsd: hold }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }), ...(paid?.hold || paid?.pending ? { stays: true as const } : {}) });
@@ -1002,6 +1046,13 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   };
   return {
     models,
+    requestReady: (turn) => { pending.delete(turn); },
+    withdrawRequest,
+    async withdrawPending() {
+      const unconfirmed = writingRequest || uncertainRequest;
+      await Promise.all([...pending.keys()].map(withdrawRequest));
+      return !unconfirmed && pending.size === 0;
+    },
     turns: () => turns,
     spentUsd: () => spentUsd,
     heldUsd: (flying) => heldAt(() => 1, flying),

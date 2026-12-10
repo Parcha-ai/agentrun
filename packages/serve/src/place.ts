@@ -97,9 +97,9 @@ export function newAgentPlace(registry: readonly BoxOffer[]): { place: Place } |
 
 /** The place a revision that names none resolves to, at its create and at each run alike: this server's default place
  *  (newAgentPlace) for an agentic revision with a tool that runs only in a box (`flags`, tools.ts: bash and the
- *  background tools); the runner for a workflow, which is never given a box, for one whose tools need no shell (none, or
- *  only read and write: a container would only hold up its start), and for one that names a tool the box refuses (the
- *  browser, runner-only for now). In Mode 2 (`runnerShell` not false), the runner for every revision: Docker's box can't
+ *  background tools), whatever else it names (the browser runs on the runner beside a box); the runner for a workflow,
+ *  which is never given a box, and for one whose tools need no shell (none, or only read, write or the browser: a
+ *  container would only hold up its start). In Mode 2 (`runnerShell` not false), the runner for every revision: Docker's box can't
  *  mount the folder Mode 2 keeps on Archil. Where the runner has no shell there either (`noExec`), a shell tool's agent
  *  is refused at its save (noBoxRefusal) and its run (runnable.ts), never given Docker's box. */
 export function defaultPlaceOf(kind: "agentic" | "workflow", tools: readonly unknown[], registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell): Place {
@@ -108,13 +108,13 @@ export function defaultPlaceOf(kind: "agentic" | "workflow", tools: readonly unk
   return "place" in fresh ? fresh.place : { mode: "runner" };
 }
 
-type ToolFlags = (tool: string) => { readonly sandboxOnly?: true; readonly runnerOnly?: true } | undefined;
+type ToolFlags = (tool: string) => { readonly sandboxOnly?: true } | undefined;
 
 /** Whether an agentic revision naming `tools` and no place would be given the default box: one of them runs only in a
- *  box, and none is a tool the box refuses. */
+ *  box. */
 const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
   const named = tools.flatMap((tool) => (typeof tool === "string" ? [flags(tool)] : []));
-  return !named.some((tool) => tool?.runnerOnly) && named.some((tool) => tool?.sandboxOnly);
+  return named.some((tool) => tool?.sandboxOnly);
 };
 
 /** The refusal of an agentic definition that names no place (noPlaceIssue), at its create or at an edit that would
