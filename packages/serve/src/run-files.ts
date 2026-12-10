@@ -36,22 +36,126 @@ export const viewOf = (path: string, entry: Entry): FileView => ({
  *  that cannot answer (UNAVAILABLE, TIMEOUT) fails the list. */
 const skipped = (error: unknown): boolean => isWorkspaceError(error) && (error.code === "NOT_FOUND" || error.code === "ESCAPE" || error.code === "REFUSED");
 
+/** A queue that gives back its least item first, by `before`: a binary heap. */
+function walkOrder<T>(before: (a: T, b: T) => boolean): { push: (item: T) => void; pop: () => T | undefined } {
+  const heap: T[] = [];
+  const swap = (i: number, j: number) => { [heap[i], heap[j]] = [heap[j]!, heap[i]!]; };
+  return {
+    push(item) {
+      heap.push(item);
+      for (let i = heap.length - 1; i > 0 && before(heap[i]!, heap[(i - 1) >> 1]!); i = (i - 1) >> 1) swap(i, (i - 1) >> 1);
+    },
+    pop() {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length === 0 || last === undefined) return top;
+      heap[0] = last;
+      for (let i = 0; ;) {
+        const [l, r] = [2 * i + 1, 2 * i + 2];
+        let least = i;
+        if (l < heap.length && before(heap[l]!, heap[least]!)) least = l;
+        if (r < heap.length && before(heap[r]!, heap[least]!)) least = r;
+        if (least === i) return top;
+        swap(i, least);
+        i = least;
+      }
+    },
+  };
+}
+
+/** How many folder listings the walk (listFiles) has asked of its Workspace at once: on a remote box each is a round
+ *  trip, so a tree of many folders is listed several at a time, not one after another. One is the folder the walk is
+ *  at, asked the moment it gets there; the rest are asked ahead of it. */
+export const LIST_AHEAD = 8;
+/** How many folders' listings the walk holds, asked or answered, before it has reached them: past it, it asks for no
+ *  more until it reads one, so a walk the cap stops has asked for few it never reads. */
+const HELD_AHEAD = 2 * LIST_AHEAD;
+/** How many listings every walk in this process has asked ahead at once, together, each held from when it is asked to
+ *  when it answers: past it, a walk asks for the folder it is at alone, one at a time, so many lists at once make no
+ *  more calls ahead on a box than this. */
+export const SHARED_AHEAD = 4 * LIST_AHEAD;
+let sharedAhead = 0;
+
 /** The files of `workspace`, walked from its root: each file's own size and time, a dot-name and all below it left
  *  out. It stops past `cap` files. `deep` when a folder more than WALK_DEPTH deep was there and not entered. A name at
- *  the root that `owned` says is the host's (an agent home's learning/) is named in `owned`, and nothing below it read. */
+ *  the root that `owned` says is the host's (an agent home's learning/) is named in `owned`, and nothing below it read.
+ *  The answer is one folder at a time, in each listing's order; the listings are asked ahead of it, up to LIST_AHEAD at
+ *  once, each folder once. A folder's listing that failed counts only when the walk reaches it: one past where the cap
+ *  stopped it fails nothing, and one still unanswered then does not hold the answer. */
 export async function listFiles(workspace: Workspace, cap: number, { owned: isOwned }: { owned?: (name: string) => boolean } = {}): Promise<{ files: FileView[]; deep: boolean; owned: string[] }> {
   const files: FileView[] = [];
   const owned: string[] = [];
   let deep = false;
-  const into = async (dir: string, level: number): Promise<boolean> => {
+  /** The folder the walk enters for `entry` of folder `dir` at `level`, or undefined for one it passes by. */
+  const entered = (dir: string, level: number, entry: Entry): string | undefined =>
+    entry.kind === "file" || entry.name.startsWith(".") || level + 1 > WALK_DEPTH || (dir === "" && isOwned?.(entry.name)) ? undefined : dir === "" ? entry.name : `${dir}/${entry.name}`;
+
+  // The listings asked ahead: `held` by folder until the walk reads it, and `next` the folders found and not yet asked,
+  // kept in the walk's order (each folder's place: its listings' positions from the root), so the ones asked ahead are
+  // the ones it reaches next. `reached` is the place of the folder the walk is at: one found at or before it the walk
+  // has asked itself, so none is asked twice and no finished folder is remembered.
+  type Found = { dir: string; level: number; place: number[] };
+  const before = (a: number[], b: number[]): boolean => {
+    for (let i = 0; i < Math.min(a.length, b.length); i += 1) if (a[i] !== b[i]) return a[i]! < b[i]!;
+    return a.length < b.length;
+  };
+  const held = new Map<string, Promise<Entry[]>>();
+  const next = walkOrder<Found>((a, b) => before(a.place, b.place));
+  let reached: number[] | undefined;
+  // This walk's listings asked ahead and not yet answered: LIST_AHEAD less the one the walk asks itself.
+  let ahead = 0;
+  let done = false;
+  /** Asks for folder `dir`'s listing: `early` when the walk has not reached it, counted in `ahead` and SHARED_AHEAD
+   *  until it answers, whenever that is. */
+  const ask = (dir: string, level: number, place: number[], early: boolean): void => {
+    if (early) {
+      ahead += 1;
+      sharedAhead += 1;
+    }
+    const listing = (async () => workspace.list(dir))();
+    held.set(dir, listing);
+    // Its folders are found here. Its failure, and any here, is the walk's alone, when it reads this listing: nothing
+    // of this chain is left to reject.
+    void listing.then((entries) => {
+      if (done) return;
+      entries.forEach((entry, i) => {
+        const path = entered(dir, level, entry);
+        if (path !== undefined) next.push({ dir: path, level: level + 1, place: [...place, i] });
+      });
+    }).catch(() => undefined).finally(() => {
+      if (early) {
+        ahead -= 1;
+        sharedAhead -= 1;
+      }
+      pump();
+    });
+  };
+  const pump = (): void => {
+    while (!done && ahead < LIST_AHEAD - 1 && held.size < HELD_AHEAD && sharedAhead < SHARED_AHEAD) {
+      const found = next.pop();
+      if (!found) return;
+      if (reached === undefined || before(reached, found.place)) ask(found.dir, found.level, found.place, true);
+    }
+  };
+  /** Folder `dir`'s listing: the one asked ahead, or asked now, never waiting for a slot. */
+  const listingOf = (dir: string, level: number, place: number[]): Promise<Entry[]> => {
+    reached = place;
+    if (!held.has(dir)) ask(dir, level, place, false);
+    const listing = held.get(dir)!;
+    held.delete(dir);
+    pump();
+    return listing;
+  };
+
+  const into = async (dir: string, level: number, place: number[]): Promise<boolean> => {
     let entries: Entry[];
     try {
-      entries = await workspace.list(dir);
+      entries = await listingOf(dir, level, place);
     } catch (error) {
       if (skipped(error)) return true;
       throw error;
     }
-    for (const entry of entries) {
+    for (const [i, entry] of entries.entries()) {
       if (entry.name.startsWith(".")) continue;
       if (dir === "" && isOwned?.(entry.name)) {
         owned.push(entry.name);
@@ -62,11 +166,17 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
         files.push(viewOf(path, entry));
         if (files.length > cap) return false;
       } else if (level + 1 > WALK_DEPTH) deep = true;
-      else if (!(await into(path, level + 1))) return false;
+      else if (!(await into(path, level + 1, [...place, i]))) return false;
     }
     return true;
   };
-  await into("", 0);
+  try {
+    await into("", 0, []);
+  } finally {
+    // The list answers now: a listing asked ahead and not read is left to settle on its own, and holds its share of
+    // SHARED_AHEAD until it does.
+    done = true;
+  }
   return { files, deep, owned };
 }
 
