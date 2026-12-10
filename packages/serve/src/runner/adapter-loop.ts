@@ -266,6 +266,8 @@ export interface AdapterRunSpec {
   /** The most a booking whose write has begun is waited for before an answer's cost, a park or the end goes on without
    *  it. Default BOOKING_WRITE_MS. */
   readonly bookingWriteMs?: number;
+  /** For tests: the end has closed admission and is about to wait for pending requests to withdraw. */
+  readonly endWaitForAdmissions?: () => void;
   /** For tests: awaited once the end's cut of the requests still out (cutAtEnd) has read the session's bookings, before
    *  it claims them: what lets a request answer in between. */
   readonly endCutRead?: () => Promise<void>;
@@ -1508,6 +1510,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  fenced and lost, and its request read back at its hold. */
   let unbooked = 0;
   let bookedAll: (() => void)[] = [];
+  // A request may have a durable record before its start is flushed and it can join openTurns.
+  let admissionsPending = 0;
+  let admissionsDrained: (() => void) | undefined;
+  let admissionClosed: Error | undefined;
   /** Of those, the ones whose booking has begun (the request answered or ended, its runner.turn on its way to the
    *  store), and who waits for none: a booking under way is waited for past CLOSE_MS (bookingsSettled), so a busy store
    *  never lets the end, or an answer's cost, go ahead of it. */
@@ -2981,6 +2987,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 await on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_STARTED, data: {} as unknown as JsonValue }), context);
               }
               await deps.flush();
+              // Refresh the cap's other sessions before the kernel's final stop check, while this request can still be
+              // withdrawn without a send.
+              if (!admissionClosed) {
+                try {
+                  capNote.restUsd = await restOf();
+                } catch (error) {
+                  capNote.restUsd = null;
+                  console.warn(`[runner] the run's other sessions' spend was not read; no wrap-up until it is: ${said(error)}`);
+                }
+              }
             }
             // Its end, when the request did not answer at a price: the stream ended with no answer or none priced (a stop cut
             // it), which reads cut and unknown once the run's answer entries are counted; or it never left (a stop landed as it was marked), which withdraws the mark (`unsent`), at no cost.
@@ -3001,6 +3017,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // mark cut all the same.
               await on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_ENDED, data: data as unknown as JsonValue }), context).catch(() => undefined);
             }
+          },
+          stopped: () => admissionClosed,
+          onRequestReady: (turn) => {
+            unbooked += 1;
+            openTurns.add(turn);
           },
         });
         bookingNow = booking;
@@ -3264,31 +3285,34 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A run with no cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures).
           measures: () => capNow() !== undefined,
           beforeRequest: async (request) => {
+            if (admissionClosed) throw admissionClosed;
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
             if (askCut.armed && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
-            // A command row since the MCP credentials were made fresh: made fresh again before this request.
-            if (mcpStale && mcp) {
-              mcpStale = false;
-              await mcp.fresh();
-            }
-            // The note this request carries, the one it took (takeNote: one at a time). Admitted with it, the request holds it
-            // until it ends (afterRequest tells it or gives it back); a refusal (the throw) or a dropped note gives it back
-            // now, for a later request.
-            const taken = (request as { noted?: boolean }).noted === true && carried?.turn === undefined ? carried : undefined;
+            admissionsPending += 1;
+            let taken: typeof carried;
             let ticket: Awaited<ReturnType<typeof port.beforeRequest>>;
             try {
+              // A command row since the MCP credentials were made fresh: made fresh again before this request.
+              if (mcpStale && mcp) {
+                mcpStale = false;
+                await mcp.fresh();
+                if (admissionClosed) throw admissionClosed;
+              }
+              // The request holds its note until it ends. A refusal or a dropped note gives it back.
+              taken = (request as { noted?: boolean }).noted === true && carried?.turn === undefined ? carried : undefined;
               ticket = await port.beforeRequest(request);
             } catch (error) {
               if (taken && carried === taken) carried = undefined;
               throw error;
+            } finally {
+              admissionsPending -= 1;
+              if (admissionsPending === 0) admissionsDrained?.();
             }
             if (taken && carried === taken) {
               if (ticket && !(ticket as { noteDropped?: true }).noteDropped) taken.turn = ticket.turn;
               else carried = undefined;
             }
-            unbooked += 1;
-            if (ticket) openTurns.add(ticket.turn);
             // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
             // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
             // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
@@ -3326,14 +3350,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) {
               const figures = figuresOf(request.model, request);
               if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort });
-            }
-            // What follows is the wrap-up's own bookkeeping, after the request was admitted and its hold booked: it never fails
-            // the request (a throw here would leave it admitted and never sent, read as cut at its worst case).
-            try {
-              capNote.restUsd = await restOf();
-            } catch (error) {
-              capNote.restUsd = null;
-              console.warn(`[runner] the run's other sessions' spend was not read; no wrap-up until it is: ${said(error)}`);
             }
             return ticket;
           },
@@ -5268,6 +5284,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!written) console.warn(`[runner] ${bookingsWriting} paid request booking(s) still being written after ${boundMs / 1000} s; going on without them: each reads at its hold, and the run's cost unknown`);
   }
 
+  /** After admission closes, let pending requests withdraw their durable records while the journal is still writable. */
+  async function admissionsSettled(): Promise<boolean> {
+    if (admissionsPending === 0) return true;
+    specNow?.endWaitForAdmissions?.();
+    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        new Promise<void>((resolve) => (admissionsDrained = resolve)),
+        new Promise<void>((resolve) => (timer = setTimeout(resolve, boundMs))),
+      ]);
+    } finally {
+      admissionsDrained = undefined;
+      clearTimeout(timer);
+    }
+    if (admissionsPending > 0) console.warn(`[runner] model request admission did not settle within the booking bound (${boundMs / 1000} s)`);
+    return admissionsPending === 0;
+  }
+
   /** The run's end, before it reads the run's cost: every model request of the session still out beside the last answer
    *  (pi's context compaction, which pi starts with a turn's request and does not wait on, so the final answer can come
    *  while it streams) is waited for, at most the spec's endSiblingsMs (END_SIBLINGS_MS), and booked as it answers, at
@@ -5354,6 +5389,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  looked back: it is written at that time, and a stop or cancel taken here cut the look-back alone, never the end
    *  (the store refuses one still waiting: RunPatch.keepsEnd). */
   async function writeEnd(on: Harness, conversation: Conversation, theGate: Gate, base: EndData, take: readonly number[], also: readonly AlsoRow[] = [], failedWith?: string, keptAt?: number): Promise<LoopEnd> {
+    admissionClosed ??= new Error("the run ended before the request could be sent");
     // A person's stop of a run that holds its computer ends its agent, not the hold (computer-held.ts): the end, and the
     // computer's release after it, wait for the owner's release or the hold's lapse, the owner's calls still answered.
     // A cancel, a lost claim or a shutdown meanwhile ends the wait; a cancel's end is then the run's, taking both rows.
@@ -5376,7 +5412,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
     await endSiblingsSettled();
-    await bookingsSettled();
+    const [, admissionsComplete] = await Promise.all([bookingsSettled(), admissionsSettled()]);
     await cutAtEnd(on);
     let projectCheckpoint: ProjectCheckpoint | undefined;
     if (specNow?.projectCheckpoint) {
@@ -5400,6 +5436,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // stop that comes while it closes is this end's; what its close writes (a turn it halts) lands above the end.
     if (cliRecord) await closeCliSession();
     const { patch, repair } = await endPatchOf(base);
+    // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
+    const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };
     // A person's stop that came while the end waited (its host's release, its bookings, its patch's reads, up to
     // END_PATCH_MS on a busy store) is this end's, as a stop during any earlier await of the end path is: the run ends
     // stopped and the end takes its row, never written completed with the stop left to be refused (refuseLeftovers).
@@ -5408,7 +5446,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const lateStop = late?.kind === "command" && !take.includes(late.commandId) ? late : undefined;
     if (lateStop) take = [...take, lateStop.commandId];
     // An end that keeps the job's takes it too, and stays the job's.
-    const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd, ...(patch.costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
+    const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
     // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).
     const unread = repair ? { ...repair, cost: repair.cost && data.costUsd === null, metrics: repair.metrics && data.metrics === null } : undefined;

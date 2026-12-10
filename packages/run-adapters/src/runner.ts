@@ -237,6 +237,9 @@ export interface ModelPortOptions {
   /** A pause is draining the attempt: the error a new paid request is refused with, while the attempt itself goes on. A
    *  request is refused if the pause began before its record is written, even while the host's check of it was running. */
   draining?: () => Error | undefined;
+  /** Register the request for end-of-run accounting, synchronously after the last stop check and before giving its ticket
+   *  to the sender. */
+  onRequestReady?: (turn: number) => void;
   /** A note the host has for the session's next main-model request, taken by the call (ModelPort.note). */
   note?: (model: string, request?: NoteRequest) => string | undefined;
   /** A note given back by the request that took it, before its admission (ModelPort.noteReturned). */
@@ -708,6 +711,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     fly(turn);
     // The cap's figures for a cut of its answer, only with the limit they are about.
     const capCut = limited !== undefined && verdict && "capCut" in verdict && verdict.capCut ? verdict.capCut : undefined;
+    options.onRequestReady?.(turn);
     return { turn, ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(withoutNote ? { noteDropped: true as const } : {}), ...(capCut ? { capCut } : {}) };
   };
   const models: ModelPort = {

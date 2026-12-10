@@ -26,7 +26,6 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
 import { release, stores, until } from "./runner-support.mjs";
-const { quiet } = await import("../dist/runner/loop.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -81,7 +80,7 @@ function heldStream(signal, answer) {
  *  resolves. `cap`: its launch's cap.
  *  `over`: laid on its spec. Returns its row once it rests, its journal's entries, its view, the origin's requests and
  *  what the runner warned. */
-async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (store) => store, afterEnd }) {
+async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (store) => store, afterEnd, waitForCompaction = true }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-inflight-"));
   const { server, runners: [store] } = await stores();
   let runner;
@@ -95,6 +94,7 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Read the page, then say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: MODEL }, ...(cap === undefined ? {} : { max_cost_usd: cap }) } });
   const requests = [];
   const summaries = [];
+  const compactionAtOrigin = Promise.withResolvers();
   // The second answer reports 45,000 input tokens: pi's estimate of the third turn's context starts from it.
   const scripted = scriptedOrigin([{ call: "read_page" }, { call: "read_page" }, { say: "done" }], requests, { inputOf: (body) => ((body.messages ?? []).filter((m) => m.role === "assistant").length === 1 ? 45_000 : 100) });
   const fetch = async (url, init = {}) => {
@@ -103,8 +103,11 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
     if (String(url).includes("count_tokens")) return Response.json({ input_tokens: 1_000 });
     if (JSON.stringify(body.system ?? "").includes(SUMMARY)) {
       summaries.push(Date.now());
+      compactionAtOrigin.resolve();
       return heldStream(init.signal, answer());
     }
+    // The cut cases start with a request already at the origin when the final answer comes back.
+    if (waitForCompaction && requests.length === 2) await withinAdmissionTest(compactionAtOrigin.promise);
     return scripted(url, init);
   };
   const route = {
@@ -369,7 +372,7 @@ function delayCompactionFlush(t, withdrew) {
       };
     },
   });
-  return { storeOf, flushing: flushing.promise, waiting: () => waiting, release: done.resolve };
+  return { storeOf, flushing: flushing.promise, release: done.resolve };
 }
 
 for (const cap of [undefined, 5]) {
@@ -377,11 +380,11 @@ for (const cap of [undefined, 5]) {
     const departed = Promise.withResolvers();
     const flush = delayCompactionFlush(t, departed.resolve);
     const got = await endedRun(t, {
-      cap, storeOf: flush.storeOf, afterEnd: flush.release,
+      cap, storeOf: flush.storeOf, afterEnd: flush.release, waitForCompaction: false,
       answer: () => { departed.resolve(); return never(); },
       over: (spec) => ({
         ...shortBound(spec),
-        hooks: { ...quiet, ...spec.hooks, awaitingBookings: () => { if (flush.waiting()) flush.release(); } },
+        endWaitForAdmissions: () => { void flush.flushing.then(flush.release); },
         endCheckout: async () => {
           // On a runner that skipped the outstanding admission, let it finish the flush before writing the end.
           await withinAdmissionTest(flush.flushing);
@@ -420,8 +423,14 @@ async function withinAdmissionTest(promise) {
 test("the end leaves cost unknown when an admission's flush outlasts the booking bound", { timeout: 120_000 }, async (t) => {
   const flush = delayCompactionFlush(t, () => {});
   const got = await endedRun(t, {
-    cap: 5, storeOf: flush.storeOf, afterEnd: flush.release, answer: never,
-    over: (spec) => ({ ...shortBound(spec), bookingWriteMs: 300, endCheckout: () => withinAdmissionTest(flush.flushing) }),
+    cap: 5, storeOf: flush.storeOf, afterEnd: flush.release, answer: never, waitForCompaction: false,
+    over: (spec) => ({
+      ...shortBound(spec),
+      bookingWriteMs: 300,
+      endCheckout: () => withinAdmissionTest(flush.flushing),
+      // The end's cost read may only include the answers it read before the admission finished writing.
+      endCost: async () => ({ costUsd: 3 * REQUEST_USD, costUpperBound: false }),
+    }),
   }).finally(flush.release);
   assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
   assert.ok(got.warned.some((line) => /model request admission.*booking bound/.test(line)), "the end exhausted the admission wait");
