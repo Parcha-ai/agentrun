@@ -931,7 +931,7 @@ const browserTool: ToolEntry = {
 };
 
 /** fal's call and its answers, the same for every reader of its summary. */
-const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }; { search, category?, cursor? } -> { ok: true, models, next_cursor? }, fal's catalog less every model this server can't price, with no job and no charge";
+const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/; usd: fal's price for the job; the run's bill for it can be higher where the server adds a margin), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }; { search, category?, cursor? } -> { ok: true, models, next_cursor? }, fal's catalog less every model this server can't price, with no job and no charge";
 
 export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   read: fileTool("Read a file in the run's work/; in a sandbox, an image anywhere in the run's box too (a render in /tmp)."),
