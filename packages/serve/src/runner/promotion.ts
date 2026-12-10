@@ -75,7 +75,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
-import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
+import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
 import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
@@ -671,8 +671,13 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   }
   // Each with its launch; a check for one caller's run reads that caller's runs alone (run-caller.ts): the named and
   // audited ones are read by bare id, so each is held to it here.
-  const own = (await Promise.all(listed.map(async (row) => ({ row, launch: await deps.store.runs.launch(row.id).then((one) => readLaunchBody(one.body), () => undefined) }))))
-    .filter(({ launch }) => !("caller" in of) || launch?.caller === of.caller);
+  // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
+  // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
+  // would run its caller's input with the tools that caller denied.
+  const own = (await Promise.all(listed.map(async (row) => {
+    const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
+    return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
+  }))).filter(({ launch, denied }) => !denied && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade

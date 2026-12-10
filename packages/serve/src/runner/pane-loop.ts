@@ -36,6 +36,7 @@ import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import { runRevision } from "../default-tools.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -205,8 +206,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           }
           const run = await host.store.runs.get(claim.runId);
           if (!run) throw new Error("The pane's run no longer exists.");
-          const revision = await host.store.agents.revision(run.revisionId);
-          if (!revision) throw new Error("The pane's revision no longer exists.");
+          const stored = await host.store.agents.revision(run.revisionId);
+          if (!stored) throw new Error("The pane's revision no longer exists.");
+          // As the run runs it (default-tools.ts runRevision): its start's own denies (RunCreate tool_settings) over its
+          // agent's tool settings, which the pane's gate reads.
+          const revision = runRevision(stored, launch);
           // What the run booked, this claim's requests added as they are: its spend for the cap and its end. Each added one
           // carries the conversation it is written in (the run's), as bookedSpend pairs a request with its answer by
           // conversation and turn: one without it never answers an earlier claim's request, leaving the spend unknown.
@@ -386,7 +390,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
               const computer = await host.computerForClaim(
-                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
+                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
                 { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );

@@ -1241,6 +1241,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     labels: runRow.labels,
     // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
+    // Its own denies, as its start gave them (RunCreate tool_settings); absent for none.
+    ...(launch?.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
     // absent when it did not.
     ...(launch?.raises ? { raises: launch.raises } : {}),

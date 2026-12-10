@@ -1228,12 +1228,14 @@ __all__ = [
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
     "RunCreateInlineToolQuotasItem",
+    "RunCreateInlineToolSettingsValue",
     "RunCreateLearning",
     "RunCreateLearningSettings",
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
     "RunCreateToolQuotasItem",
+    "RunCreateToolSettingsValue",
     "RunCreateTriggerFiring",
     "RunError",
     "RunErrorCode",
@@ -1338,6 +1340,7 @@ __all__ = [
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
+    "RunToolSettingsValue",
     "RunTrigger",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -7290,6 +7293,7 @@ class Run(_RunRequired, total=False):
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
+    tool_settings: dict[str, RunToolSettingsValue]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -7502,6 +7506,10 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
     ask: bool
     check: bool
     reason: str
+
+
+class RunToolSettingsValue(TypedDict):
+    permission: Literal["deny"]
 
 
 class RunPaidCallsRefusedItem(TypedDict):
@@ -9577,6 +9585,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
+    tool_settings: dict[str, RunCreateInlineToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
 
 
@@ -9628,6 +9637,10 @@ class RunCreateInlineToolQuotasItem(_RunCreateInlineToolQuotasItemRequired, tota
     ask: bool
     check: bool
     reason: str
+
+
+class RunCreateInlineToolSettingsValue(TypedDict):
+    permission: Literal["deny"]
 
 
 CreateInlineRunResponse: TypeAlias = "Run"
@@ -10218,6 +10231,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
+    tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
     trigger_firing: RunCreateTriggerFiring
 
@@ -10277,6 +10291,10 @@ class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
     ask: bool
     check: bool
     reason: str
+
+
+class RunCreateToolSettingsValue(TypedDict):
+    permission: Literal["deny"]
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -10881,6 +10899,7 @@ class Features(_FeaturesRequired, total=False):
     caller_revoke: bool
     replay_only: bool
     tool_quotas: bool
+    run_tool_denies: bool
     tool_quota_check: bool
     caller_run_id: bool
     run_learning: bool
