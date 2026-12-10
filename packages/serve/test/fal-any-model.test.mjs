@@ -62,8 +62,8 @@ test("gateway: a model the agent does not list makes a job where fal's catalog h
   const done = await answer;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.deepEqual(asked, [MODEL], "looked up once, by its id");
-  // square_hd is 2 megapixels at $0.003: the price any unlisted model is held at on the gateway.
-  assert.ok(near(book.admits[0]?.holdUsd, 0.006), `held at fal's price for its input: ${book.admits[0]?.holdUsd}`);
+  // square_hd is 1024x1024, one fal megapixel, at $0.003: the price any unlisted model is held at on the gateway.
+  assert.ok(near(book.admits[0]?.holdUsd, 0.003), `held at fal's price for its input: ${book.admits[0]?.holdUsd}`);
   assert.ok(gw.calls.includes(`POST ${base}/fal-submit/${MODEL}`));
 });
 
