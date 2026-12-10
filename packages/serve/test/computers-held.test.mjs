@@ -696,6 +696,29 @@ test("a sized start answered 202 (wait: false) gets its size file once: the firs
   assert.deepEqual(sizeRows(), []);
 });
 
+test("a start's sweep never takes another workspace's live computer's rows: a run its caller can't read (404) is judged by the server's own run, not as gone", async () => {
+  let hidden;
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ method, path }) => (method === "GET" && hidden !== undefined && path === `/runs/${hidden}` ? answer(404, { error: { code: "not_found", message: `no run ${hidden}` } }) : undefined) });
+  const other = (await routes.route("startHeldComputer", { body: { kind: "sandbox" } })).body;
+  // The other workspace's computer, still up: its push's files_hash, a command with no end kept, and its exec gate.
+  const rows = [`computers.push.${other.id}.work`, `computers.exec.${other.id}.p1`, `computers.execgate.${other.id}`];
+  await routes.walks.putIfAbsent(rows[0], { files_hash: "h1" });
+  await routes.walks.putIfAbsent(rows[1], { started_at: 1 });
+  await routes.walks.putIfAbsent(rows[2], { releasing: false, started: [] });
+  // The next start is another workspace's: its scoped read of this run answers 404, as a run it does not own.
+  hidden = other.id;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), rows, "every row of the live computer stays");
+  // Once its run has ended, the same sweep takes them, whoever's start it is.
+  hidden = undefined;
+  await routes.route("releaseHeldComputer", { id: other.id });
+  hidden = other.id;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), [], "and go once it has ended");
+});
+
 test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
   assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium" });
   assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308" });
