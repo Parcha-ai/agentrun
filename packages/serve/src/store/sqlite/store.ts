@@ -61,6 +61,7 @@ import type { LedgerRow, SpendRow } from "../../learn/ledger.js";
 import { workflowCallsIn } from "../../learning-cost.js";
 import { readProjectCheckpoints } from "./project-checkpoints.js";
 import { aadOf, sealedAt } from "../seal.js";
+import type { PauseRequest } from "../../run-pause-state.js";
 
 /** Registry writers UPDATE/DELETE this same row, so a prepared cutover and a credential/catalog edit serialize. */
 async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly McpGuard[] = []): Promise<void> {
@@ -168,6 +169,8 @@ function triggerSet(patch: TriggerPatch, at: number): { set: string; params: Sql
 const AGENT_COLUMNS = "id, name, description, current_revision, created_at, archived_at, external_ref, purged_at";
 const REVISION_COLUMNS = "id, agent_id, parent_id, kind, body, skills, note, package, created_at, external_version, mcp_pin, monid_pin";
 const COMMAND_COLUMNS = "id, run_id, kind, body, created_at, taken_at, refused, tries";
+/** The newest accepted pause control alone. `commands_by_run (run_id, id)` supplies the order in both stores. */
+export const LATEST_PAUSE_REQUEST_SQL = "SELECT kind FROM commands WHERE run_id = ? AND kind IN ('pause', 'resume') ORDER BY id DESC LIMIT 1";
 const TRIGGER_COLUMNS = "id, agent_id, name, enabled, source, target, next_at, last_run_id, catchup_window_s, failures_in_a_row, disabled, max_active_runs, created_at, updated_at, template_id";
 /** Whether the pane `p.run_id` names has a stop or a cancel asked of it (one the store did not refuse): it is ending, a
  *  pane no start joins (Runs.create `pane`, Runs.livePane). A pane's stop ends it for good (pane-loop.ts paneEnd). */
@@ -3817,6 +3820,11 @@ class SqliteStore implements Store {
 
   async commands(runId: string, after: number): Promise<Command[]> {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? ORDER BY id`, runId, after)).map(commandOf);
+  }
+
+  async pauseRequest(runId: string): Promise<PauseRequest> {
+    const row = await this.#db.get<{ kind: "pause" | "resume" }>(LATEST_PAUSE_REQUEST_SQL, runId);
+    return row?.kind ?? "none";
   }
 
   async runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined> {
