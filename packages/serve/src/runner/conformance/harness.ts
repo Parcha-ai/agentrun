@@ -55,10 +55,19 @@ const RUN = "run-1";
 /** A case's bound, and the cap on a wait for a runner process's own event: caps on waits for events, never a sleep. */
 const CASE_TIMEOUT_MS = 180_000;
 const EVENT_WAIT_MS = 60_000;
+const FENCED_RENEW_WAIT_MS = 15_000;
 /** A cancelled run's summary, as main's cancel ends a run: its state stopped, its summary "cancelled" (runs.ts settle). */
 const CANCELLED = "cancelled";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A fixture's revival retries only a skipped row. Fenced and every other answer are final. */
+export async function retryBusy<T extends { kind: string }>(attempt: () => Promise<T | undefined>, by: number, { now = Date.now, wait = sleep }: { now?: () => number; wait?: (ms: number) => Promise<unknown> } = {}): Promise<T | undefined> {
+  for (;;) {
+    const answer = await attempt();
+    if (answer?.kind !== "busy" || now() >= by) return answer;
+    await wait(Math.min(10, Math.max(0, by - now())));
+  }
+}
 async function until<T>(check: () => Promise<T | false | undefined | null> | T | false | undefined | null, what: string, ms = 10_000): Promise<T> {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -574,7 +583,7 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     // renew can decide the claim, as a process paused at any point in its renew interval can.
     // After the first stale write is refused, the fixture renews that same epoch briefly. It deterministically models the
     // runner renewal that can land between the refused commit and the loop reporting its failure.
-    ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250 } : {}),
+    ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250, renewAfterFencedWaitMs: FENCED_RENEW_WAIT_MS, busyReviveOnce: true } : {}),
   };
   const launch = processLaunch(config, w.storeUrl);
   const child = spawn(process.execPath, launch.args, { env: childEnv(), stdio: ["pipe", "ignore", "pipe"] });
@@ -608,7 +617,7 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     const laterRenew = await until(
       () => afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "later-renew" && event.epoch === refused.epoch),
       "the fixture renews the refused epoch",
-      15_000,
+      FENCED_RENEW_WAIT_MS,
     );
     assert.deepEqual(laterRenew && { epoch: laterRenew.epoch, kind: laterRenew.kind }, { epoch: refused.epoch, kind: "renewed" }, `the fixture renews the refused epoch before the loop decides it: ${JSON.stringify(childEvents(eventsFile))}`);
     await until(
