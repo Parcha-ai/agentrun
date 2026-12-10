@@ -399,6 +399,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       } catch (error) {
         if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
         if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
+        // It ended between its write turn's read and its door: a delivery sent as a steer or an answer is refused as the
+        // follow-up it would be now (412 mode_not_expected), nothing written, as a conversation's is.
+        if (error instanceof RunFinal && (expected === "steer" || expected === "answer")) throw modeNotExpected("follow_up");
         throw error;
       }
     },
