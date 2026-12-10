@@ -145,11 +145,17 @@ export const ERROR_STATUS = {
   push_refused: 409,
   // A push into a folder of a computer while another push into it is in flight (computers-push.ts): nothing sent; retryable.
   push_busy: 409,
+  // A backend's script (remote-script.ts): refused where scripts are not jailed (AGENTRUN_SCRIPT_JAIL is not required),
+  // nothing run; refused past the scripts this server or a workspace runs at once (retryable); an answer to a call its
+  // script has not made or that was answered, nothing changed.
+  script_jail_off: 503,
+  too_many_scripts: 429,
+  script_call_unasked: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
 
-const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy"]);
+const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy", "too_many_scripts"]);
 
 /** A field that is missing or wrong. `example`: a value the field accepts, read from the request body's schema (explain.ts). */
 export type InputIssue = { field: string; reason: string; message: string; expected?: string; fix?: string; code?: string; example?: unknown };

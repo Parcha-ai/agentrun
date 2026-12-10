@@ -220,6 +220,8 @@ const TABLE = {
   ...Object.fromEntries(
     ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort", "listComputerVolumes", "deleteComputerVolume"].map((name) => [name, { apart: "api-only-held.test.mjs" }]),
   ),
+  // A backend's scripts: a workspace's own alone, another's id read as one no script has (remote-script.test.mjs).
+  ...Object.fromEntries(["startScript", "answerScript", "stopScript"].map((name) => [name, { apart: "remote-script.test.mjs" }])),
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
   listComposioToolkits: { catalog: true },
   listComposioTools: { catalog: true },

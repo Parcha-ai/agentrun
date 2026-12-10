@@ -4998,6 +4998,16 @@ serves these routes alone:
   its starts kept (`GET` and `DELETE /computers/volumes`). Each runs on the operator's provider keys, whose save, test
   and choices stay refused here. In a workspace each is the workspace's own: another workspace's computer or volume
   is the `404` a missing one gets, and a held computer's named volumes are the workspace's own at the provider;
+- a script whose calls the backend answers (`POST /scripts`), for a backend that gives its users code mode over its own
+  API: the script runs here in the jailed child (`AGENTRUN_SCRIPT_JAIL=required`, else `503 script_jail_off` and
+  nothing runs), and the answer is its stream of JSON lines (`application/x-ndjson`): its id, each call as the script
+  makes it, a tick every 10 s, and its end. The backend makes each call as its user's own request and posts the answer
+  (`POST /scripts/{id}/answers`, `{n, ok, value}` or `{n, ok: false, message}`); this server answers none of the calls
+  and holds nothing of the backend's. `DELETE /scripts/{id}`, or the stream's close, kills the script. 8 scripts run
+  at once (computers_code's among them) and 2 of one workspace's (`429 too_many_scripts`); in a workspace a script is
+  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: a deployment of more
+  than one server routes a script's requests to the one that holds it. The server's own token alone, sent for no
+  person;
 - `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
   a backend that builds runs from saved servers holds back a job whose server isn't saved, before its launch is refused;

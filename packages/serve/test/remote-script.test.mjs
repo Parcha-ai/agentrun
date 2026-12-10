@@ -216,7 +216,7 @@ test("a stream's close kills its script's child, and no process of it is left; D
   assert.deepEqual([end.t, end.is_error], ["end", true]);
   assert.match(end.text, /stopped/);
   await until(() => its.every((pid) => !running(pid)), "the stopped script's child is gone", 10_000);
-  assert.equal((await stopScript(server, stopped.id)).status, 204, "a stop of a script that is gone is a stop");
+  assert.equal((await stopScript(server, stopped.id)).status, 404, "a stopped script is gone: its id is no script's");
 });
 
 test("past MAX_SCRIPTS scripts at once, or past the most a workspace runs at once, a script is refused 429 too_many_scripts", { skip: !LINUX && "a jail is Linux's", timeout: 180_000 }, async (t) => {

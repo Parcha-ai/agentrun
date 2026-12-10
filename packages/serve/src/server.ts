@@ -77,6 +77,7 @@ import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./err
 import { falModelOptions } from "./fal-catalog.js";
 import { publicMedia } from "./fal-price.js";
 import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
+import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopScript } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -986,6 +987,11 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
   // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
   { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
+  // A backend's script, run here jailed, each call it makes answered by the backend (remote-script.ts): its start, whose
+  // answer is its stream, a call's answer, and its stop.
+  { method: "POST", pattern: /^\/scripts$/, name: "startScript" },
+  { method: "POST", pattern: /^\/scripts\/([^/]+)\/answers$/, name: "answerScript" },
+  { method: "DELETE", pattern: /^\/scripts\/([^/]+)$/, name: "stopScript" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -7796,6 +7802,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
         const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
         return send(res, 200, await quoteFalJob(body, { media, signal: done.signal }), { "cache-control": "no-store" });
+      }
+      case "startScript":
+      case "answerScript":
+      case "stopScript": {
+        // A backend's alone (remote-script.ts): its own token, sent for no person, in its user's workspace or in none.
+        if (!byHost(req)) throw new ApiError("forbidden", SCRIPT_BACKEND_ONLY);
+        if (found.name === "startScript") return await startScript(await bodyOf(req), res, workspaceNow());
+        if (found.name === "answerScript") {
+          answerScript(id, await bodyOf(req, ANSWER_BODY_MAX), workspaceNow());
+          return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        }
+        stopScript(id, workspaceNow());
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
