@@ -445,6 +445,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     let open = 0;
     const rolloutListeners: ((line: string) => void)[] = [];
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
+    const answerListeners: ((exec?: string) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
     // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
@@ -465,10 +466,12 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
             response: () => {
               open += 1;
               announced = open > 1 ? UNWATCHED : undefined;
+              for (const listener of answerListeners) listener();
             },
             exec: (callId, input) => {
               script = { callId, input: input ?? "" };
               announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
+              for (const listener of answerListeners) listener(callId);
             },
             failed: () => void (announced = UNWATCHED),
             end: () => void (open = Math.max(0, open - 1)),
@@ -531,6 +534,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
       onRolloutLine: (listener) => void rolloutListeners.push(listener),
       onCut: (listener) => void cutListeners.push(listener),
+      onAnswer: (listener) => void answerListeners.push(listener),
       openTurn: () => proxy.openTurn(),
       ...(search || catalog ? {
         configure: (config: Record<string, TomlValue>) => {
