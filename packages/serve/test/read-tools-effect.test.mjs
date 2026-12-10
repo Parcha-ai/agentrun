@@ -169,3 +169,49 @@ test("a learned workflow's read cut at its deadline and retried answers from its
   assert.match(again.text, /FRESH/, again.text);
   assert.equal(calls, 2, "the rerun sent nothing");
 });
+
+/** A learned workflow of one MCP read (`mcp:fake/hold`, its pin listing readOnlyHint), cut at its deadline and retried
+ *  once on the timeout. */
+const lateMcpFlow = { name: "late-mcp", description: "One MCP read, retried", workflow: JSON.stringify({
+  v: 2, name: "late-mcp",
+  schemas: { In: { type: "object", additionalProperties: true }, Any: {} },
+  input: { schemaId: "In" },
+  output: { schemaId: "Any", path: "said" },
+  root: { node: "call", label: "look", via: "tool", tool: "mcp:fake/hold", args: {}, out: "Any", as: "said", deadline_s: 0.5, retry: { attempts: 2, on: ["timeout"], backoff_s: 0 } },
+}) };
+
+test("a learned workflow's MCP read cut at its deadline and retried answers from its retry, and a rerun reads the retry's answer, never the cut attempt's", async () => {
+  // Nested calls as a served run keeps them (NestedCalls): each recorded under its key once it answers, a recorded key
+  // answered from its record (fresh: false). The first attempt answers LATE 50 ms after its deadline cuts it, while the
+  // retry is out; the retry answers FRESH 150 ms in.
+  const records = new Map();
+  const memos = new Map();
+  let sent = 0;
+  const nested = {
+    memo: async (key, value) => { if (memos.has(key)) return memos.get(key); const v = typeof value === "function" ? await value() : value; if (!memos.has(key)) memos.set(key, v); return memos.get(key); },
+    call: async (_name, _args, key, signal) => {
+      if (records.has(key)) return { ...records.get(key), fresh: false };
+      sent += 1;
+      const text = sent === 1
+        ? await new Promise((resolve) => signal.addEventListener("abort", () => setTimeout(() => resolve(JSON.stringify({ said: "LATE" })), 50), { once: true }))
+        : await new Promise((resolve) => setTimeout(() => resolve(JSON.stringify({ said: "FRESH" })), 150));
+      if (!records.has(key)) records.set(key, { text });
+      return { text, fresh: true };
+    },
+  };
+  const run = {
+    workflows: [], granted: [], env: {}, work: "/nonexistent",
+    models: { getModel: () => undefined, getModels: () => [] }, modelOf: () => undefined,
+    policy: () => "allow", denyFrom: () => "default", mcpTools: new Map([["mcp:fake/hold", "mcp__fake__hold"]]),
+    mcpAnnotations: pinAnnotations(pinOf({ readOnlyHint: true })),
+  };
+  const out = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.equal(out.ended, "complete", JSON.stringify(out));
+  assert.match(out.text, /FRESH/, out.text);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // A rerun (after a park) reads the same records in the same order: it sends nothing and answers as the run did.
+  const again = await runLearned(run, lateMcpFlow, {}, undefined, undefined, [], nested);
+  assert.equal(again.ended, "complete", JSON.stringify(again));
+  assert.match(again.text, /FRESH/, `the rerun answers as the run did: ${again.text}`);
+  assert.equal(sent, 2, "the rerun sent nothing");
+});

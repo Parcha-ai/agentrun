@@ -533,10 +533,21 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
       // the node's own signal too, so a sibling's failure or the node's deadline cuts it at the server.
       const name = run.mcpTools?.get(tool);
       if (!name || !nested) throw new Error(`call node "${node.label}": this agent runs no tool ${tool}`);
-      // Every answer of a nested call is recorded, an error's too, so each moves the count.
+      // Every answer of a nested call is recorded, an error's too, so each attempt takes its key as it starts: a read cut
+      // at its deadline is retried while the cut attempt may still be out, and the retry asks under a key of its own. A
+      // rerun makes the same attempts in the same order, so it reaches the same keys.
       const key = nestedKey(node.label, executionPath, item);
-      const answer = await nested.call(name, given, at(key), own);
+      const here = at(key);
       answered(key);
+      const answer = await nested.call(name, given, here, own);
+      // An attempt cut before it answered (its deadline, a sibling's failure) is recorded too, whatever it answers late,
+      // so whether it was cut is recorded beside it: a rerun, reading this attempt's record, is cut here again (it waits
+      // for its own deadline or sibling) and goes on as the run did, never from the cut attempt's answer.
+      const wasCut = await nested.memo(`cut:${here}`, own.aborted);
+      if (wasCut) {
+        if (!own.aborted) await new Promise((resolve) => own.addEventListener("abort", resolve, { once: true }));
+        throw own.reason ?? new Error("The operation was aborted");
+      }
       if (answer.refused || answer.isError || answer.interrupted) throw new Error(answer.text);
       return mcpValue(answer.text);
     }
