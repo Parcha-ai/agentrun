@@ -275,6 +275,7 @@ test("an ffmpeg file without execute permission ends the recording with the spaw
   await until(() => recorder.facts().ended, "ffmpeg refused to start");
   assert.equal(recorder.facts().ended, "ffmpeg could not start (EACCES)");
   assert.deepEqual(lines, ["The recording of the desktop stopped: ffmpeg could not start (EACCES)."]);
+  await recorder.stop("ended");
 });
 
 test("a file at the recordings folder path ends the recording with the folder error", async () => {
@@ -284,6 +285,7 @@ test("a file at the recordings folder path ends the recording with the folder er
   tv.show(frame("jpeg", [1]));
   await until(() => recorder.facts().ended, "the folder error");
   assert.deepEqual(lines, ["The recording of the desktop stopped: its folder could not be made (EEXIST)."]);
+  await recorder.stop("ended");
 });
 
 test("a stop during a change of format returns once the file before it is finished, and opens no next file", async () => {
@@ -322,6 +324,7 @@ test("the recording says when its screen watch stops answering and cannot reopen
   tv.watches[0].handlers.ended({ code: "unreachable", message: "the connection dropped" });
   await until(() => recorder.facts().ended, "the watch ended");
   assert.deepEqual(lines, ["The recording of the desktop stopped: its screen stopped answering."]);
+  await recorder.stop("ended");
 });
 
 test("playback: real frames through this machine's ffmpeg make an H.264 file ffprobe reads, frames and a duration, one per image format", async (t) => {

@@ -220,7 +220,9 @@ export function startRecording(input: RecordInput): Recording {
   const keeps: Promise<void>[] = [];
   /** Watches ended in a row with no frame between. */
   let misses = 0;
+  /** Set when the recording ends, by an explicit stop or on its own. */
   let stopped = false;
+  /** Why the recording ended on its own. Absent after an explicit stop. */
   let stopReason: RecordingEndReason | undefined;
   let finished: Promise<void> | undefined;
 
