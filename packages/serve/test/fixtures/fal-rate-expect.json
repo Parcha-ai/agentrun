@@ -1,0 +1,1903 @@
+[
+ {
+  "id": "alibaba/happy-horse/image-to-video",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 15
+  },
+  "worst_usd": 4.2
+ },
+ {
+  "id": "alibaba/happy-wan/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 1.0,
+  "fal_list_usd": 1.0,
+  "worst": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 45
+  },
+  "worst_usd": 9.0
+ },
+ {
+  "id": "alibaba/happy-wan/prime/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 45
+  },
+  "worst_usd": 12.6
+ },
+ {
+  "id": "alibaba/happy-wan/prime/reference-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 45,
+   "reference_image_urls": [
+    "https://example.com/in.png"
+   ]
+  },
+  "worst_usd": 12.6
+ },
+ {
+  "id": "alibaba/happy-wan/prime/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 45
+  },
+  "worst_usd": 12.6
+ },
+ {
+  "id": "alibaba/happy-wan/reference-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.0,
+  "fal_list_usd": 1.0,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 45,
+   "reference_image_urls": [
+    "https://example.com/in.png"
+   ]
+  },
+  "worst_usd": 9.0
+ },
+ {
+  "id": "alibaba/happy-wan/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.0,
+  "fal_list_usd": 1.0,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 45
+  },
+  "worst_usd": 9.0
+ },
+ {
+  "id": "alibaba/happy-wan/us/prime/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 45
+  },
+  "worst_usd": 12.6
+ },
+ {
+  "id": "alibaba/happy-wan/us/prime/reference-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 45,
+   "reference_image_urls": [
+    "https://example.com/in.png"
+   ]
+  },
+  "worst_usd": 12.6
+ },
+ {
+  "id": "alibaba/happy-wan/us/prime/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 45
+  },
+  "worst_usd": 12.6
+ },
+ {
+  "id": "alibaba/qwen-image-3/edit",
+  "typical": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": null,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ],
+   "image_size": "square_hd",
+   "num_images": 6
+  },
+  "worst_usd": 0.24
+ },
+ {
+  "id": "alibaba/qwen-image-3/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.04,
+  "fal_list_usd": 0.04,
+  "worst": {
+   "prompt": "example prompt",
+   "image_size": "square_hd",
+   "num_images": 6
+  },
+  "worst_usd": 0.24
+ },
+ {
+  "id": "bytedance/seedream/v5.5/edit",
+  "typical": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.0645,
+  "fal_list_usd": 0.0645,
+  "worst": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png",
+    "https://example.com/ref-7.png",
+    "https://example.com/ref-8.png",
+    "https://example.com/ref-9.png"
+   ],
+   "image_size": {
+    "width": 3840,
+    "height": 2160
+   },
+   "num_images": 6
+  },
+  "worst_usd": 1.431
+ },
+ {
+  "id": "bytedance/seedream/v5.5/layerize",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": null,
+  "fal_list_usd": null,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "image_size": "auto_2K",
+   "max_images": 100
+  },
+  "worst_usd": 4.062
+ },
+ {
+  "id": "bytedance/seedream/v5.5/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.0525,
+  "fal_list_usd": 0.0525,
+  "worst": {
+   "prompt": "example prompt",
+   "image_size": {
+    "width": 3840,
+    "height": 2160
+   },
+   "num_images": 6
+  },
+  "worst_usd": 0.711
+ },
+ {
+  "id": "bytedance/seedream/v5/pro/edit",
+  "typical": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.135,
+  "fal_list_usd": 0.135,
+  "worst": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png",
+    "https://example.com/ref-7.png",
+    "https://example.com/ref-8.png",
+    "https://example.com/ref-9.png"
+   ],
+   "image_size": "auto_2K",
+   "num_images": 6
+  },
+  "worst_usd": 1.053
+ },
+ {
+  "id": "bytedance/seedream/v5/pro/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.135,
+  "fal_list_usd": 0.135,
+  "worst": {
+   "prompt": "example prompt",
+   "image_size": "auto_2K",
+   "num_images": 6
+  },
+  "worst_usd": 0.81
+ },
+ {
+  "id": "bytedance/seedream/v5/pro/us/edit",
+  "typical": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.135,
+  "fal_list_usd": 0.135,
+  "worst": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png",
+    "https://example.com/ref-7.png",
+    "https://example.com/ref-8.png",
+    "https://example.com/ref-9.png"
+   ],
+   "image_size": "auto_2K",
+   "num_images": 6
+  },
+  "worst_usd": 1.053
+ },
+ {
+  "id": "bytedance/seedream/v5/pro/us/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.135,
+  "fal_list_usd": 0.135,
+  "worst": {
+   "prompt": "example prompt",
+   "image_size": "auto_2K",
+   "num_images": 6
+  },
+  "worst_usd": 0.81
+ },
+ {
+  "id": "fal-ai/kandinsky6-pro/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 1.4,
+  "fal_list_usd": 1.4,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "num_inference_steps": 50,
+   "upscale_factor": 4
+  },
+  "worst_usd": 1.98
+ },
+ {
+  "id": "fal-ai/kandinsky6-pro/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 1.35,
+  "fal_list_usd": 1.35,
+  "worst": {
+   "prompt": "example prompt",
+   "num_inference_steps": 50,
+   "upscale_factor": 4
+  },
+  "worst_usd": 1.91
+ },
+ {
+  "id": "fal-ai/kling-video/video-to-audio",
+  "typical": {
+   "video_url": "https://example.com/in.mp4"
+  },
+  "typical_usd": 0.035,
+  "fal_list_usd": 0.035,
+  "worst": {
+   "video_url": "https://example.com/in.mp4"
+  },
+  "worst_usd": 0.035
+ },
+ {
+  "id": "fal-ai/ltx-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.02,
+  "fal_list_usd": 0.02,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.02
+ },
+ {
+  "id": "fal-ai/ltx-video/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.02,
+  "fal_list_usd": 0.02,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.02
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-2.3-fast/pro/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.33,
+  "fal_list_usd": 0.33,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.33
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-2.3-fast/standard/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.19,
+  "fal_list_usd": 0.19,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "duration": "10"
+  },
+  "worst_usd": 0.32
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-2.3/pro/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.49,
+  "fal_list_usd": 0.49,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.49
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-2.3/pro/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.49,
+  "fal_list_usd": 0.49,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.49
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-2.3/standard/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.28,
+  "fal_list_usd": 0.28,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "duration": "10"
+  },
+  "worst_usd": 0.56
+ },
+ {
+  "id": "fal-ai/minimax/hailuo-2.3/standard/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.28,
+  "fal_list_usd": 0.28,
+  "worst": {
+   "prompt": "example prompt",
+   "duration": "10"
+  },
+  "worst_usd": 0.56
+ },
+ {
+  "id": "fal-ai/minimax/video-01",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/video-01-director",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/video-01-director/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/video-01-live",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/video-01-live/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/video-01-subject-reference",
+  "typical": {
+   "prompt": "example prompt",
+   "subject_reference_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt",
+   "subject_reference_image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/video-01/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "fal-ai/minimax/voice-clone",
+  "typical": {
+   "audio_url": "https://example.com/in.mp3"
+  },
+  "typical_usd": 1.8,
+  "fal_list_usd": 1.5201,
+  "worst": {
+   "audio_url": "https://example.com/in.mp3"
+  },
+  "worst_usd": 1.8
+ },
+ {
+  "id": "fal-ai/motion-to-code/glsl",
+  "typical": {},
+  "typical_usd": 1.8,
+  "fal_list_usd": 1.8,
+  "worst": {
+   "duration": 15
+  },
+  "worst_usd": 4.5
+ },
+ {
+  "id": "fal-ai/motion-to-code/gsap",
+  "typical": {},
+  "typical_usd": 1.8,
+  "fal_list_usd": 1.8,
+  "worst": {
+   "duration": 15
+  },
+  "worst_usd": 4.5
+ },
+ {
+  "id": "fal-ai/ovi",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.2
+ },
+ {
+  "id": "fal-ai/ovi/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.2
+ },
+ {
+  "id": "fal-ai/phota",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.09,
+  "fal_list_usd": 0.09,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "4K",
+   "num_images": 4
+  },
+  "worst_usd": 0.72
+ },
+ {
+  "id": "fal-ai/phota/edit",
+  "typical": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.09,
+  "fal_list_usd": 0.09,
+  "worst": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ],
+   "resolution": "4K",
+   "num_images": 4
+  },
+  "worst_usd": 0.72
+ },
+ {
+  "id": "fal-ai/pixverse/v3.5/effects",
+  "typical": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "8"
+  },
+  "worst_usd": 0.8
+ },
+ {
+  "id": "fal-ai/pixverse/v3.5/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v3.5/image-to-video/fast",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "720p"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v3.5/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v3.5/text-to-video/fast",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "720p"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v3.5/transition",
+  "typical": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "8"
+  },
+  "worst_usd": 0.8
+ },
+ {
+  "id": "fal-ai/pixverse/v4.5/effects",
+  "typical": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "8"
+  },
+  "worst_usd": 0.8
+ },
+ {
+  "id": "fal-ai/pixverse/v4.5/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4.5/image-to-video/fast",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "720p"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4.5/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4.5/text-to-video/fast",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "720p"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4.5/transition",
+  "typical": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "8"
+  },
+  "worst_usd": 0.8
+ },
+ {
+  "id": "fal-ai/pixverse/v4/effects",
+  "typical": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "8"
+  },
+  "worst_usd": 0.8
+ },
+ {
+  "id": "fal-ai/pixverse/v4/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4/image-to-video/fast",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "720p"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v4/text-to-video/fast",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "720p"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v5.5/effects",
+  "typical": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.267,
+  "fal_list_usd": 0.267,
+  "worst": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "8"
+  },
+  "worst_usd": 1.067
+ },
+ {
+  "id": "fal-ai/pixverse/v5.5/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.267,
+  "fal_list_usd": 0.267,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "generate_audio_switch": true,
+   "generate_multi_clip_switch": true,
+   "duration": "8"
+  },
+  "worst_usd": 1.245
+ },
+ {
+  "id": "fal-ai/pixverse/v5.5/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.267,
+  "fal_list_usd": 0.267,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "generate_audio_switch": true,
+   "generate_multi_clip_switch": true,
+   "duration": "8"
+  },
+  "worst_usd": 1.245
+ },
+ {
+  "id": "fal-ai/pixverse/v5.5/transition",
+  "typical": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.267,
+  "fal_list_usd": 0.267,
+  "worst": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "generate_audio_switch": true,
+   "duration": "8"
+  },
+  "worst_usd": 1.111
+ },
+ {
+  "id": "fal-ai/pixverse/v5.6/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "generate_audio_switch": true,
+   "duration": "8"
+  },
+  "worst_usd": 0.867
+ },
+ {
+  "id": "fal-ai/pixverse/v5.6/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "generate_audio_switch": true,
+   "duration": "8"
+  },
+  "worst_usd": 0.867
+ },
+ {
+  "id": "fal-ai/pixverse/v5.6/transition",
+  "typical": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "generate_audio_switch": true,
+   "duration": "8"
+  },
+  "worst_usd": 0.867
+ },
+ {
+  "id": "fal-ai/pixverse/v5/effects",
+  "typical": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "effect": "Kiss Me AI",
+   "image_url": "https://example.com/in.png",
+   "resolution": "720p",
+   "duration": "8"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v5/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v5/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/pixverse/v5/transition",
+  "typical": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "first_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": "5"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/sam-3-1/image",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.01,
+  "fal_list_usd": 0.01,
+  "worst": {
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.01
+ },
+ {
+  "id": "fal-ai/sam-3-1/image-rle",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.01,
+  "fal_list_usd": 0.01,
+  "worst": {
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.01
+ },
+ {
+  "id": "fal-ai/sam-3/image",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.005,
+  "fal_list_usd": 0.005,
+  "worst": {
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.005
+ },
+ {
+  "id": "fal-ai/sam-3/image-rle",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.005,
+  "fal_list_usd": 0.005,
+  "worst": {
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.005
+ },
+ {
+  "id": "fal-ai/vidu/q1/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/vidu/q1/reference-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "reference_image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "reference_image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/vidu/q1/start-end-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt",
+   "start_image_url": "https://example.com/in.png",
+   "end_image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/vidu/q1/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.4,
+  "fal_list_usd": 0.4,
+  "worst": {
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.4
+ },
+ {
+  "id": "fal-ai/vidu/q2/image-to-video/pro",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.3,
+  "fal_list_usd": 0.3,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 8
+  },
+  "worst_usd": 1.1
+ },
+ {
+  "id": "fal-ai/vidu/q2/image-to-video/turbo",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 8
+  },
+  "worst_usd": 0.6
+ },
+ {
+  "id": "fal-ai/vidu/q2/reference-to-video/pro",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.3,
+  "fal_list_usd": 0.3,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 8
+  },
+  "worst_usd": 1.0
+ },
+ {
+  "id": "fal-ai/vidu/q2/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.3,
+  "fal_list_usd": 0.3,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 8
+  },
+  "worst_usd": 1.0
+ },
+ {
+  "id": "fal-ai/vidu/q2/video-extension/pro",
+  "typical": {
+   "video_url": "https://example.com/in.mp4"
+  },
+  "typical_usd": 0.3,
+  "fal_list_usd": 0.3,
+  "worst": {
+   "video_url": "https://example.com/in.mp4",
+   "resolution": "1080p",
+   "duration": 7
+  },
+  "worst_usd": 0.805
+ },
+ {
+  "id": "fal-ai/vidu/q3/image-to-video",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.77,
+  "fal_list_usd": 0.77,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "resolution": "720p",
+   "duration": 16
+  },
+  "worst_usd": 2.464
+ },
+ {
+  "id": "fal-ai/vidu/q3/image-to-video/turbo",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.385,
+  "fal_list_usd": 0.385,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "resolution": "720p",
+   "duration": 16
+  },
+  "worst_usd": 1.232
+ },
+ {
+  "id": "fal-ai/vidu/q3/reference-to-video/mix",
+  "typical": {
+   "prompt": "example prompt",
+   "reference_image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.77,
+  "fal_list_usd": 0.77,
+  "worst": {
+   "prompt": "example prompt",
+   "reference_image_urls": [
+    "https://example.com/in-1.png"
+   ],
+   "resolution": "720p",
+   "duration": 16
+  },
+  "worst_usd": 2.464
+ },
+ {
+  "id": "fal-ai/vidu/q3/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.77,
+  "fal_list_usd": 0.77,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "720p",
+   "duration": 16
+  },
+  "worst_usd": 2.464
+ },
+ {
+  "id": "fal-ai/vidu/q3/text-to-video/turbo",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.385,
+  "fal_list_usd": 0.385,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "720p",
+   "duration": 16
+  },
+  "worst_usd": 1.232
+ },
+ {
+  "id": "fal-ai/vidu/q4/image-to-video",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.475,
+  "fal_list_usd": 0.475,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "resolution": "4K",
+   "duration": 16
+  },
+  "worst_usd": 6.24
+ },
+ {
+  "id": "fal-ai/vidu/q4/reference-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.475,
+  "fal_list_usd": 0.475,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "4K",
+   "duration": 16
+  },
+  "worst_usd": 6.24
+ },
+ {
+  "id": "fal-ai/void-video-inpainting",
+  "typical": {
+   "video_url": "https://example.com/in.mp4",
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.05,
+  "fal_list_usd": 0.05,
+  "worst": {
+   "video_url": "https://example.com/in.mp4",
+   "prompt": "example prompt",
+   "enable_pass2_refinement": true,
+   "mask_prompt": "example mask_prompt"
+  },
+  "worst_usd": 0.15
+ },
+ {
+  "id": "hitem3d/hi3d/image-to-relief",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.2
+ },
+ {
+  "id": "ideogram/vector/image-to-vector",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.1,
+  "fal_list_usd": 0.1,
+  "worst": {
+   "image_url": "https://example.com/in.png"
+  },
+  "worst_usd": 0.1
+ },
+ {
+  "id": "ideogram/vector/text-to-vector",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.16,
+  "fal_list_usd": 0.16,
+  "worst": {
+   "prompt": "example prompt",
+   "quality": "high",
+   "num_images": 8,
+   "image_urls": [
+    "https://example.com/ref-0.png"
+   ]
+  },
+  "worst_usd": 2.56
+ },
+ {
+  "id": "kling/v4/image-to-image",
+  "typical": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/in-1.png"
+   ]
+  },
+  "typical_usd": 0.066,
+  "fal_list_usd": 0.066,
+  "worst": {
+   "prompt": "example prompt",
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png"
+   ],
+   "resolution": "8K",
+   "num_images": 9,
+   "elements": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png"
+   ]
+  },
+  "worst_usd": 1.443
+ },
+ {
+  "id": "kling/v4/long-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.549,
+  "fal_list_usd": 0.549,
+  "worst": {
+   "prompt": "example prompt",
+   "skill": "ecommerce",
+   "length": "long",
+   "resolution": "2K",
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png"
+   ],
+   "subject_image_url": "https://example.com/subject_image_url.png",
+   "style_image_url": "https://example.com/style_image_url.png"
+  },
+  "worst_usd": 0.877
+ },
+ {
+  "id": "kling/v4/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.063,
+  "fal_list_usd": 0.063,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "8K",
+   "num_images": 9
+  },
+  "worst_usd": 1.413
+ },
+ {
+  "id": "krea/v2/large/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.06,
+  "fal_list_usd": 0.06,
+  "worst": {
+   "prompt": "example prompt",
+   "image_style_references": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png",
+    "https://example.com/ref-7.png",
+    "https://example.com/ref-8.png",
+    "https://example.com/ref-9.png"
+   ]
+  },
+  "worst_usd": 0.065
+ },
+ {
+  "id": "krea/v2/medium/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.03,
+  "fal_list_usd": 0.03,
+  "worst": {
+   "prompt": "example prompt",
+   "image_style_references": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png",
+    "https://example.com/ref-7.png",
+    "https://example.com/ref-8.png",
+    "https://example.com/ref-9.png"
+   ]
+  },
+  "worst_usd": 0.035
+ },
+ {
+  "id": "krea/v2/medium/turbo/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.015,
+  "fal_list_usd": 0.015,
+  "worst": {
+   "prompt": "example prompt",
+   "image_style_references": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png",
+    "https://example.com/ref-5.png",
+    "https://example.com/ref-6.png",
+    "https://example.com/ref-7.png",
+    "https://example.com/ref-8.png",
+    "https://example.com/ref-9.png"
+   ]
+  },
+  "worst_usd": 0.0175
+ },
+ {
+  "id": "lightricks/ltx-2.5/image-to-video/fast",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": null,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "2160p",
+   "duration": 20
+  },
+  "worst_usd": 6.0
+ },
+ {
+  "id": "lightricks/ltx-2.5/image-to-video/pro",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": null,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "1080p",
+   "duration": 10
+  },
+  "worst_usd": 1.7
+ },
+ {
+  "id": "lightricks/ltx-2.5/text-to-video/fast",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": null,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2160p",
+   "duration": 20
+  },
+  "worst_usd": 6.0
+ },
+ {
+  "id": "lightricks/ltx-2.5/text-to-video/pro",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": null,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 10
+  },
+  "worst_usd": 1.7
+ },
+ {
+  "id": "mureka/api/generate/lyrics-video",
+  "typical": {},
+  "typical_usd": 0.1,
+  "fal_list_usd": 0.1,
+  "worst": {},
+  "worst_usd": 0.1
+ },
+ {
+  "id": "mureka/api/song/stem",
+  "typical": {
+   "audio_url": "https://example.com/in.mp3"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "audio_url": "https://example.com/in.mp3",
+   "model": "audio-separation-2"
+  },
+  "worst_usd": 0.7
+ },
+ {
+  "id": "mureka/v8/generate/instrumental",
+  "typical": {},
+  "typical_usd": 0.045,
+  "fal_list_usd": 0.045,
+  "worst": {},
+  "worst_usd": 0.045
+ },
+ {
+  "id": "mureka/v8/generate/song",
+  "typical": {},
+  "typical_usd": 0.3,
+  "fal_list_usd": 0.3,
+  "worst": {},
+  "worst_usd": 0.3
+ },
+ {
+  "id": "mureka/v8/song/remix",
+  "typical": {
+   "lyrics": "example lyrics",
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.2,
+  "fal_list_usd": 0.2,
+  "worst": {
+   "lyrics": "example lyrics",
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.2
+ },
+ {
+  "id": "mureka/v9.5/generate/instrumental",
+  "typical": {},
+  "typical_usd": 0.15,
+  "fal_list_usd": 0.15,
+  "worst": {},
+  "worst_usd": 0.15
+ },
+ {
+  "id": "mureka/v9.5/generate/song",
+  "typical": {},
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {},
+  "worst_usd": 0.5
+ },
+ {
+  "id": "mureka/v9.5/song/remix",
+  "typical": {
+   "lyrics": "example lyrics",
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.5,
+  "fal_list_usd": 0.5,
+  "worst": {
+   "lyrics": "example lyrics",
+   "prompt": "example prompt"
+  },
+  "worst_usd": 0.5
+ },
+ {
+  "id": "mureka/v9/generate/instrumental",
+  "typical": {},
+  "typical_usd": 0.045,
+  "fal_list_usd": 0.045,
+  "worst": {},
+  "worst_usd": 0.045
+ },
+ {
+  "id": "mureka/v9/generate/song",
+  "typical": {},
+  "typical_usd": 0.3,
+  "fal_list_usd": 0.3,
+  "worst": {},
+  "worst_usd": 0.3
+ },
+ {
+  "id": "speridlabs/iris-z",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.01,
+  "fal_list_usd": 0.01,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "ensemble_size": 10
+  },
+  "worst_usd": 0.1
+ },
+ {
+  "id": "speridlabs/iris-z/small",
+  "typical": {
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.01,
+  "fal_list_usd": 0.01,
+  "worst": {
+   "image_url": "https://example.com/in.png",
+   "ensemble_size": 10
+  },
+  "worst_usd": 0.1
+ },
+ {
+  "id": "wan/v2.6/reference-to-video/flash",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.75,
+  "fal_list_usd": 0.75,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": "10"
+  },
+  "worst_usd": 1.5
+ },
+ {
+  "id": "xai/grok-imagine-image/quality/edit",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.05,
+  "fal_list_usd": 0.05,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2k",
+   "num_images": 4,
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png"
+   ]
+  },
+  "worst_usd": 0.31
+ },
+ {
+  "id": "xai/grok-imagine-image/quality/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.05,
+  "fal_list_usd": 0.05,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2k",
+   "num_images": 4
+  },
+  "worst_usd": 0.28
+ },
+ {
+  "id": "xai/grok-imagine-image/v2.0/edit",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.06,
+  "fal_list_usd": 0.06,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2k",
+   "quality": "medium",
+   "num_images": 10,
+   "image_urls": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png",
+    "https://example.com/ref-4.png"
+   ]
+  },
+  "worst_usd": 0.85
+ },
+ {
+  "id": "xai/grok-imagine-image/v2.0/text-to-image",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.06,
+  "fal_list_usd": 0.06,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2k",
+   "quality": "medium",
+   "num_images": 10
+  },
+  "worst_usd": 0.8
+ },
+ {
+  "id": "xai/grok-imagine-video/v1.5/lite/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.19,
+  "fal_list_usd": 0.19,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/image_url.png",
+   "resolution": "1080p",
+   "duration": 15,
+   "keyframes": [
+    "https://example.com/ref-0.png",
+    "https://example.com/ref-1.png",
+    "https://example.com/ref-2.png",
+    "https://example.com/ref-3.png"
+   ],
+   "end_image_url": "https://example.com/end_image_url.png"
+  },
+  "worst_usd": 2.16
+ },
+ {
+  "id": "xai/grok-imagine-video/v1.5/lite/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.18,
+  "fal_list_usd": 0.18,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "1080p",
+   "duration": 15
+  },
+  "worst_usd": 2.1
+ }
+]
