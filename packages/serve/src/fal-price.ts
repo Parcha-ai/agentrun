@@ -74,7 +74,7 @@ export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undef
 /** fal's image_size presets, in pixels. */
 const SIZES: Record<string, readonly [number, number]> = { square_hd: [1024, 1024], square: [512, 512], portrait_4_3: [768, 1024], portrait_16_9: [576, 1024], landscape_4_3: [1024, 768], landscape_16_9: [1024, 576] };
 /** A unit as one of it reads: "per image". */
-const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", seconds: "second", minutes: "minute", audios: "audio", "compute seconds": "compute second" };
+const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", seconds: "second", minutes: "minute", audios: "audio", "compute seconds": "compute second", requests: "request", generations: "generation" };
 const oneOf = (unit: string): string => ONE[unit] ?? unit;
 /** Units fal counts only once the job has run. */
 const AFTER_ONLY = new Set(["compute seconds", "1m tokens"]);
@@ -594,6 +594,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const endpoint of TALKING_HEADS) add(endpoint, "TALKING_HEADS", length);
   for (const endpoint of BILLING_STEP.keys()) add(endpoint, "BILLING_STEP", length);
   add(COMPOSE, "COMPOSE", length);
+  for (const [endpoint, count] of CALL_COUNTS) add(endpoint, "CALL_COUNTS", [count.unit]);
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
   for (const [endpoint, { table }] of TOKEN_BILLED) {
@@ -705,6 +706,32 @@ function composeSeconds(input: Record<string, unknown>): number | undefined {
 }
 const COMPOSE = "fal-ai/ffmpeg-api/compose";
 
+/** fal's units that count a job's outputs, one a call unless a field asks for more: "requests" and "generations". */
+const PER_CALL_UNITS: readonly string[] = ["requests", "generations"];
+/** How many of fal's per-call units one job of each endpoint makes, in the unit fal's pricing API states it in: one a
+ *  call (no `field`), or as many as `field` asks for, a whole number from 1 to `max`, `fallback` when left out. From each
+ *  endpoint's model page and fal OpenAPI (read 2026-12-10): Mureka's song, track and voice endpoints bill per request and
+ *  answer one each; Bria's eraser and expand, feynobg, rembg-enhance, Kling's voice and TTS, MiniMax Music and Lyria 3.5
+ *  answer one image, voice or audio and take no count; Bria's background replace and genfill (num_images), product shot
+ *  and reimagine (num_results), text-to-image (num_images, 4 by default) and FASHN's try-on (num_samples) make that many.
+ *  Not here, so refused: Bria's background remove, whose page bills a job with a prompt at another rate than one
+ *  without, and CassetteAI's sound effects, whose page states no rate and whose input names a duration. */
+type CallCount = { unit: string; field?: string; fallback?: number; max?: number };
+const oneA = (unit: string): CallCount => ({ unit });
+const upTo = (field: string, fallback: number, max = 4): CallCount => ({ unit: "generations", field, fallback, max });
+const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
+  ...["mureka/api/song/describe", "mureka/api/song/edit", "mureka/api/song/recognize", "mureka/api/song/transcribe", "mureka/api/voice/clone",
+    "mureka/v8/generate/soundtrack", "mureka/v8/generate/track", "mureka/v8/song/extend", "mureka/v9.5/generate/soundtrack", "mureka/v9/generate/soundtrack"].map((endpoint) => [endpoint, oneA("requests")] as const),
+  ...["fal-ai/bria/eraser", "fal-ai/bria/expand", "fal-ai/feynobg", "smoretalk-ai/rembg-enhance", "fal-ai/kling-video/create-voice", "fal-ai/kling-video/v1/tts",
+    "fal-ai/minimax-music", "fal-ai/minimax-music/v1.5", "fal-ai/minimax-music/v2", "google/lyria-3.5"].map((endpoint) => [endpoint, oneA("generations")] as const),
+  ["fal-ai/bria/background/replace", upTo("num_images", 1)],
+  ["fal-ai/bria/genfill", upTo("num_images", 1)],
+  ["fal-ai/bria/product-shot", upTo("num_results", 1)],
+  ["fal-ai/bria/reimagine", upTo("num_results", 1)],
+  ...["base", "fast", "hd"].map((variant) => [`fal-ai/bria/text-to-image/${variant}`, upTo("num_images", 4)] as const),
+  ...["v1.5", "v1.6"].map((version) => [`fal-ai/fashn/tryon/${version}`, upTo("num_samples", 1)] as const),
+]);
+
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
  *  rule fal's OpenAPI gives an endpoint whose length no rule here reads (derivesLength), or why it gives none; none read,
  *  such an endpoint's length is not read. */
@@ -751,6 +778,16 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     const pixels = typeof size === "string" && Object.hasOwn(SIZES, size) ? SIZES[size] : isObject(size) && positive(size.width) && positive(size.height) ? ([size.width, size.height] as const) : undefined;
     if (!count || !pixels) return { unknown: `${bills}, and this job's input names no image_size (a preset such as landscape_4_3, or a width and height) and count to work them out from` };
     return { units: megapixels(pixels[0], pixels[1]) * count.n, from: `image_size ${typeof size === "string" ? size : `${pixels[0]}x${pixels[1]}`}, ${plural(count.n, "image")}` };
+  }
+  if (PER_CALL_UNITS.includes(unit)) {
+    const count = CALL_COUNTS.get(endpoint);
+    if (!count) return { unknown: `${bills}, and how many one job makes is not decided here` };
+    if (count.unit !== unit) return { unknown: `${bills}, and how many one job makes was decided per ${oneOf(count.unit)}` };
+    if (!count.field) return { units: 1, from: `one ${oneOf(unit)} a call` };
+    const given = input[count.field];
+    if (given === undefined || given === null) return { units: count.fallback!, from: `${count.field} ${count.fallback}, its default` };
+    if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > count.max!) return { unknown: `${bills}, and this job's ${count.field} ${JSON.stringify(given)} is not a whole number from 1 to ${count.max}` };
+    return { units: given as number, from: `${count.field} ${given}` };
   }
   if (unit === "1000 characters") {
     const lines = typeof input.text === "string" ? [input.text] : Array.isArray(input.inputs) ? input.inputs.map((line) => (isObject(line) ? line.text : undefined)) : [];
