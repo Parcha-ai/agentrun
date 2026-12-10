@@ -79,8 +79,8 @@ function checkSplitCarriedValue(key) {
     const at = Math.floor(key.length * share);
     const [head, tail] = [`tail of a text ...${key.slice(0, at)}`, `${key.slice(at)} and the next text`];
     const out = [head, tail].map((text) => cut(text));
+    // The exact output accounts for both key fragments, even when they share letters with the replacement text.
     assert.deepEqual(out, ["tail of a text ...[redacted]", "[redacted] and the next text"], `split at ${at}`);
-    assert.ok(leak(JSON.stringify(out), key) <= 2, "no more than two of its characters together");
   }
   // Shorter than FRAGMENT_MIN: left, as a vendor's fixed prefix is text.
   const short = key.slice(0, FRAGMENT_MIN - 1);
