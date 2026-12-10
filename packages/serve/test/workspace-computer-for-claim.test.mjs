@@ -599,12 +599,12 @@ test("a run of an agent in a workspace never takes a paired computer: its claim 
     // the workspace's own (Runs.workspace: its own, else its agent's). The run's workspace refuses it.
     const runWorkspaces = { "run-held-w": "org:w1", "run-held-free": null };
     const heldStore = { ...store, runs: { get: async () => ({ epoch: 1, runner: null }), workspace: async (id) => runWorkspaces[id] ?? workspaces["agent-free"] } };
-    await assert.rejects(computerForClaim({ runId: "run-held-w", epoch: 1, agentId: "agent-free", computer: setting }, heldStore, deps), (error) => {
+    await assert.rejects(computerForClaim({ runId: "run-held-w", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, heldStore, deps), (error) => {
       assert.equal(error.code, "computer_unavailable");
       assert.equal(error.message, scopedPairedWords(row.id));
       return true;
     }, "a held computer started in a workspace never takes a paired computer");
-    const unscoped = await computerForClaim({ runId: "run-held-free", epoch: 1, agentId: "agent-free", computer: setting }, heldStore, deps);
+    const unscoped = await computerForClaim({ runId: "run-held-free", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, heldStore, deps);
     assert.equal(unscoped.computer?.kind, "desktop", "one started unscoped takes it, as before");
     await unscoped.release();
   } finally {
