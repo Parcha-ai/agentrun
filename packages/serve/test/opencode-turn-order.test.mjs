@@ -23,6 +23,7 @@ async function start(t, {
   statusFailures = 0, messageFailures = 0, throwOnText = false, eventConnectMs,
   earlyStreamError = false, cut = false, omitRecoveredAnswer = false, holdStatus = false, gatedAbort = false, abortRefused = false, gateHistory = 0,
   statusRefused = false, ignoreAbort = false, streamingMessages = false, staleStreamCut = false,
+  abortTail = false, dropPromptReply = false,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-turn-order-"));
   const trace = join(dir, "trace.jsonl");
@@ -79,6 +80,8 @@ async function start(t, {
       ...(omitRecoveredAnswer ? { FAKE_OPENCODE_OMIT_RECOVERED_ANSWER: "1" } : {}),
       ...(holdStatus ? { FAKE_OPENCODE_HOLD_STATUS: "1" } : {}),
       ...(gatedAbort ? { FAKE_OPENCODE_GATED_ABORT: "1" } : {}),
+      ...(abortTail ? { FAKE_OPENCODE_ABORT_TAIL: "1" } : {}),
+      ...(dropPromptReply ? { FAKE_OPENCODE_DROP_PROMPT_REPLY: "1" } : {}),
       ...(abortRefused ? { FAKE_OPENCODE_ABORT_REFUSED: "1" } : {}),
       ...(statusRefused ? { FAKE_OPENCODE_STATUS_REFUSED: "1" } : {}),
       ...(ignoreAbort ? { FAKE_OPENCODE_IGNORE_ABORT: "1" } : {}),
@@ -231,6 +234,31 @@ test("managed close mirrors while the child is still alive", options, async (t) 
   await closing;
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   assert.equal((await s.transcript()).filter((entry) => entry.type === "turn").length, 0);
+});
+
+test("a confirmed stop mirrors the aborted answer before interrupt returns", options, async (t) => {
+  const s = await start(t, { busy: true, gatedAbort: true, gateHistory: 3, abortTail: true });
+  await s.providerStarted;
+  const interrupt = s.session.interrupt();
+  const gates = await Promise.race([Promise.all([s.abortRequest, s.history]), interrupt]);
+  assert.ok(gates, "the first history snapshot and abort POST must overlap");
+  const [releaseAbort, releaseSnapshot] = gates;
+  releaseSnapshot();
+  releaseAbort();
+  await interrupt;
+  assert.deepEqual(await s.session.turnEnd(), { status: "interrupted" });
+  assert.ok(s.events.some((event) => event.type === "text" && event.delta === "Text before idle."));
+  const history = await s.mirror();
+  assert.deepEqual(history.filter(({ data }) => data.info?.error?.name === "MessageAbortedError").map(({ data }) => data.info.role), ["assistant"]);
+  assert.equal(history.filter(({ data }) => data.part?.text === "Text before idle.").length, 1);
+  assert.equal(s.aborts(), 1);
+});
+
+test("a dropped prompt connection reports its transport failure", options, async (t) => {
+  const s = await start(t, { dropPromptReply: true });
+  assert.deepEqual(await endWithin(s), { status: "failed", error: "socket hang up" });
+  assert.deepEqual(s.events, [{ type: "turn_end", status: "failed" }]);
+  assert.equal(s.paid().sent, 0);
 });
 
 test("hard owner fence kills without waiting for a history request", options, async (t) => {

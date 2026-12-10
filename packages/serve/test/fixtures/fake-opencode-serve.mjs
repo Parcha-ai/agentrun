@@ -54,6 +54,7 @@ const gatedEarlyIdle = process.env.FAKE_OPENCODE_GATED_EARLY_IDLE === "1";
 const earlyStreamError = process.env.FAKE_OPENCODE_EARLY_STREAM_ERROR === "1";
 const omitRecoveredAnswer = process.env.FAKE_OPENCODE_OMIT_RECOVERED_ANSWER === "1";
 const gatedAbort = process.env.FAKE_OPENCODE_GATED_ABORT === "1";
+const abortTail = process.env.FAKE_OPENCODE_ABORT_TAIL === "1";
 const statusRefused = process.env.FAKE_OPENCODE_STATUS_REFUSED === "1";
 const streamingMessages = process.env.FAKE_OPENCODE_STREAM_MESSAGES === "1";
 const gatedHistory = Number(process.env.FAKE_OPENCODE_GATE_HISTORY ?? 0);
@@ -267,6 +268,14 @@ async function loop(sid, user) {
   } finally {
     running.delete(sid);
   }
+  if (abortTail && error?.name === "MessageAbortedError") {
+    const info = s.messages.at(-1).info;
+    const part = { id: "abort-tail", messageID: info.id, sessionID: sid, type: "text", text: "" };
+    record(sid, "message.part.updated", { sessionID: sid, part, time: Date.now() });
+    emit("message.part.delta", { sessionID: sid, messageID: info.id, partID: part.id, field: "text", delta: "Text before idle." });
+    record(sid, "message.part.updated", { sessionID: sid, part: { ...part, text: "Text before idle." }, time: Date.now() });
+    record(sid, "message.updated", { sessionID: sid, info: { ...info, error, time: { ...info.time, completed: Date.now() } } });
+  }
   if (error) emit("session.error", { sessionID: sid, error });
   status(sid, "idle");
   if (gatedStaleBusy) marker();
@@ -336,7 +345,8 @@ const server = createServer(async (req, res) => {
     return json(res, 200, info);
   }
   if (req.method === "POST" && path === "/sync/history") {
-    if (++historyReads === gatedHistory) await reachGate("/history");
+    const gated = ++historyReads === gatedHistory;
+    if (gated && !abortTail) await reachGate("/history");
     if (goneAfter && !goneWaited) {
       goneWaited = true;
       await new Promise((resolve) => setTimeout(resolve, goneAfter));
@@ -357,6 +367,7 @@ const server = createServer(async (req, res) => {
     }
     const exclude = body ?? {};
     const all = [...sessions.values()].flatMap((s) => s.events).filter((e) => !(e.aggregate_id in exclude && e.seq <= exclude[e.aggregate_id]));
+    if (gated && abortTail) await reachGate("/history");
     return json(res, 200, all.sort((a, b) => a.seq - b.seq));
   }
   if (req.method === "POST" && path === "/sync/replay") {
@@ -433,6 +444,7 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { name: "BadRequest", data: { message: "agent hands is not configured" } });
     }
     if (action === "prompt_async" && req.method === "POST") {
+      if (process.env.FAKE_OPENCODE_DROP_PROMPT_REPLY === "1") return res.destroy();
       if (running.has(sid)) return json(res, 409, { error: "busy" });
       const user = { id: body.messageID ?? id("msg"), sessionID: sid, role: "user", time: { created: Date.now() }, agent: body.agent, model: body.model, ...(body.system ? { system: body.system } : {}) };
       if (!s.messages.some((x) => x.info.id === user.id)) {
