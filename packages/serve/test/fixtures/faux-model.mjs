@@ -348,6 +348,19 @@ function replyTo(context, faux) {
   const echoed = /Hold, then echo, until (\S+)\./.exec(first)?.[1];
   if (echoed) return untilExists(echoed).then(() => faux.message(`On ${last}: done.`));
   if (first.includes("six times seven")) return faux.message([faux.thinking("six times seven"), faux.text("The answer is 42.")]);
+  // An answer of nothing on the run's first message, as below; the message after it (the server's, when a turn ends with
+  // no answer) answered with its words quoted ("Went on: <its words>"), or with ", then with this json: <J>" with J as
+  // its last fenced json block. "Write a note, then ...": a write first, its result in the turn before the empty answer.
+  const silentFirst = /^(Write a note, then a|A)nswer with nothing, then (?:go on when told\.|with this json: (.+))$/.exec(first);
+  if (silentFirst) {
+    if (silentFirst[1] && results === 0) return faux.message(faux.toolCall("write", { path: "note.md", content: "noted" }), { stopReason: "toolUse" });
+    if (users.length === 1) return faux.message([faux.thinking("Thinking it over."), faux.text("")]);
+    return faux.message(silentFirst[2] === undefined ? `Went on: ${last}` : `Here is the answer.\n\n\`\`\`json\n${silentFirst[2]}\n\`\`\``);
+  }
+  // "Answer with nothing to anyone once <file> exists.": the first answer, held until the test has made that file, and
+  // every later one, nothing (a person's follow-up that shows no text, as a CLI's /compact does).
+  const silentHeld = /^Answer with nothing to anyone once (\S+) exists\.$/.exec(first);
+  if (silentHeld) return users.length === 1 ? untilExists(silentHeld[1]).then(() => faux.message("")) : faux.message("");
   // An answer of nothing: one empty thinking block and one empty text block, a stop with no tool call.
   if (first.includes("Answer with nothing")) return faux.message([faux.thinking(""), faux.text("")]);
   // "Keep <word> everywhere.": a write of <word> to a file, a read of it back, then an answer that says it (in its

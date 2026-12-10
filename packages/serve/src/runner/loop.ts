@@ -313,6 +313,28 @@ export function lastAnswerText(entries: readonly EntryRecord[]): string {
   return Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n") : "";
 }
 
+/** Whether the turn the run would end on ended of the model's own accord with no answer: on pi, its newest assistant
+ *  message stopped (stop reason "stop") with no text and no call; on a CLI's record (`cli`), its newest turn
+ *  (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model message with text after its last call. A turn
+ *  that ended any other way (an error, a stop, a cut at the output limit) is not one: its own end says what happened. */
+export function saidNothing(entries: readonly EntryRecord[], cli: boolean): boolean {
+  if (cli) {
+    const opened = entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
+    // A turn whose end is not on the record never ran to its end here (a message written and never sent, which the next
+    // claim sends): it said nothing yet, and is not one that ended with nothing.
+    if (opened >= 0 && !entries.slice(opened + 1).some((entry) => entry.kind === KINDS.turnEnd)) return false;
+    const last = entries.slice(opened + 1).findLast((entry) => entry.kind === KINDS.callStart || entry.kind === KINDS.callEnd || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
+    if (last?.kind !== KINDS.message) return true;
+    const said = last.data as { text?: unknown; stopReason?: unknown };
+    return said.stopReason === undefined && String(said.text ?? "").trim() === "";
+  }
+  const message = (entries.findLast((entry) => entry.kind === "pi.assistant") as { model?: { stopReason?: string; content?: unknown }[] } | undefined)?.model?.[0];
+  if (message?.stopReason !== "stop") return false;
+  const content = message.content;
+  if (typeof content === "string") return content.trim() === "";
+  return Array.isArray(content) && !content.some((block) => block?.type === "toolCall" || (block?.type === "text" && typeof block.text === "string" && block.text.trim() !== ""));
+}
+
 /** A tool result pi wrote for a call it cut off at its restart limit, as its message, if any. */
 export function restartLimited(entries: readonly EntryRecord[]): string | undefined {
   for (const entry of entries) {

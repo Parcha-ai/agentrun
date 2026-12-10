@@ -35,7 +35,7 @@ import type { RunTrace } from '../otel/tracer.js';
 import type { ModelUsage } from '@parcha/agentrun-kernel';
 import { claimTrace, endingTrace } from './loop-trace.js';
 import { bookedSpend, cliRunMetrics } from './metrics.js';
-import { stopEnd, type AlsoRow, type Claim, type LoopFactory, type StopReason } from './loop-contract.js';
+import { CONTINUE_WORDS, NO_ANSWER_WORDS, stopEnd, type AlsoRow, type Claim, type LoopFactory, type StopReason } from './loop-contract.js';
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from './loop.js';
 import { storeSecrets } from './store-secrets.js';
 import { runnerSecrets, mustHold } from './redact.js';
@@ -53,6 +53,8 @@ const ROOT=ROOT_CONVERSATION_ID;
 const MARK='agentrun.native';
 const pendingProjects=new Set<string>();
 class NativeProjectBusy extends Error {}
+/** A native run whose task gave no answer, and none when asked to go on: it fails with no answer (cause no_answer). */
+class NoAnswer extends Error {constructor(){super(NO_ANSWER_WORDS);}}
 
 /** One source directory at a time, across this runner's claims and other local runner processes. A stale process's
  * lock is not stolen: uncertain native side effects require the owner to inspect the source project first. */
@@ -241,6 +243,14 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
      return result;
     };
     let result=await task(content);
+    // An answer of nothing is asked once, in the same session, to go on (adapter-loop.ts sendContinue's rule): the task's
+    // turn is over, so what it did is in the session it is read with. A second answer of nothing fails the run with no
+    // answer (cause no_answer), never completed, and is never asked for its json.
+    if(!result.answer.trim()){
+     await append(KINDS.message,{role:'person',text:CONTINUE_WORDS,at:Date.now(),origin:{kind:'server',reason:'continue'}});
+     result=await task(CONTINUE_WORDS);
+     if(!result.answer.trim())throw new NoAnswer();
+    }
     const miss=outputSchema===undefined?undefined:outputMiss(result.answer,outputSchema);
     if(miss){
      const retry=outputRetryWords(redact(miss));
@@ -274,8 +284,9 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     await openTrace();
     const hook=automaticLearningUnavailable?undefined:learningEndOfRun(launch,{store:host.store,data:host.data});
     if(hook&&!also)also=(await hook({runId:claim.runId,agentId,claim,outcome:'failed',cut:reflect?'stopped-looking':'faulted',signal,ask:async()=>({failed:{code:'native_failed',message}})}))?.also;
-    await append(KINDS.end,{state:'failed',error:message},{state:'failed',outcome:null,summary:message,...partial},also);
-    return {state:'failed' as const,error:{code:'native_failed',message}};
+    const cause=error instanceof NoAnswer?{cause:'no_answer' as const}:{};
+    await append(KINDS.end,{state:'failed',error:message,...cause},{state:'failed',outcome:null,summary:message,...partial},also);
+    return {state:'failed' as const,error:{code:'native_failed',message,...cause}};
    }finally{await session?.close();await unlock?.();await rm(join(host.data,'native-context',claim.runId),{recursive:true,force:true});}
   };
   const run=endingTrace(()=>trace,work());settled=run;return run;

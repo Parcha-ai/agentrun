@@ -234,7 +234,8 @@ export function script(spec, session = {}) {
   // request, whose input is 1,000 tokens; then one request more.
   if (/Wrap up after a side call comes first\./.test(text)) return [{ call: "read", args: { path: "a.txt" }, inputTokensMax: 1_000, usd: 0.01, sideFirst: { usd: 0.0005, say: "Titled." } }, { say: "Done.", usd: 0.01 }];
   // The wrap-up due only after a turn's one request ($0.40): the next turn's first request is the first that can take it.
-  if (/Wrap up in the next turn\./.test(text)) return [{ end: true, usd: 0.4, outputTokensAsked: 1_024 }, { say: "Second.", usd: 0.01 }];
+  // The turn's answer comes past the proxy (no request of its own), so the turn says something and its one request is $0.40.
+  if (/Wrap up in the next turn\./.test(text)) return [{ unbooked: "First." }, { end: true, usd: 0.4, outputTokensAsked: 1_024 }, { say: "Second.", usd: 0.01 }];
   // One call that ends before its answer is paid, on a store slow to write (the tests' ROOT_WRITE_DELAY_ENV).
   if (/Write once on a slow store\./.test(text)) return [{ calls: [{ say: "Writing a.md.", call: "write", args: { path: "a.md", content: "alpha" } }], usd: 0.001, bookAfter: true }, { end: true, usd: 0.002 }];
   // One answer that writes, calls, writes again and calls again, both calls ending before it is paid (Claude Code's
@@ -342,6 +343,12 @@ export function script(spec, session = {}) {
   // 2,000-character summary, which the run reads whole.
   if (/The second turn answers nothing, after a long answer\./.test(text)) return [{ say: LONG_ANSWER, usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
   if (/The second turn answers nothing\./.test(text)) return [{ say: "Answer 1.", usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
+  // A first turn that ends of its own accord with nothing to show, after a write; the turn after it answers.
+  if (/The first turn writes, then answers nothing\./.test(text)) return [{ call: "write", args: { path: "note.md", content: "noted" }, usd: 0.001 }, { end: true, usd: 0.001 }, { say: "Went on.", usd: 0.001 }, { end: true, usd: 0.001 }];
+  // Every turn ends with nothing to show.
+  if (/Every turn answers nothing\./.test(text)) return [{ end: true, usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
+  // The harness halts its first turn (as a spend cap of its own does): the turn ends failed, naming why.
+  if (/The harness halts the turn\./.test(text)) return [{ halt: "the harness's own limit" }];
   // A turn that holds in its own process (web_fetch waits for the file, faux-web-hold.mjs), answers, then answers the
   // follow-up the person sent meanwhile in a turn of its own.
   const held = /Hold the answer until (\S+)\./.exec(text)?.[1];

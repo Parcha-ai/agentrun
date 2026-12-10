@@ -16,7 +16,7 @@ const { callsOf, journalRecords, messagesOf } = await import("../dist/runner/jou
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
-const { deniedText } = await import("../dist/runner/loop-contract.js");
+const { CONTINUE_WORDS, deniedText } = await import("../dist/runner/loop-contract.js");
 const { deniedText: setToDenyText, STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
 /** A lease no stall of a loaded machine outlasts: no case here is about the lease. On a short one (600 ms) a stall of the
  *  box while the call ran let the claim lapse unrenewed, the runner took the run back, and the reopened session ended the
@@ -549,13 +549,86 @@ test("an output retry written on the record but never sent is sent by the next c
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run ended and released", 10_000);
   assert.equal(row.state, "ended", JSON.stringify(row));
-  const retry ="Your final JSON did not match the output schema: the answer has no fenced json block. Reply again, ending with the corrected json block.";
+  const retry ="Your final JSON did not match the output schema: the answer has no fenced json block. If the task is not finished, finish it with your tools first. Then end with the corrected json block, reporting only what this run's tool results show.";
   assert.deepEqual(sent, ["Say hello.", retry], "the retry reached the session once, after the claim that lost it");
   assert.deepEqual(messagesOf(await journalOf(row)).map((message) => [message.role, message.text]), [
     ["person", "Say hello."],
     ["model", "Hello in prose."],
     ["person", retry],
     ["model", 'Fixed.\n\n```json\n{"ok": true}\n```'],
+  ], "written once, answered once");
+});
+
+test("a continue written on the record but never sent is sent by the next claim, once, and the run ends on its answer", async (t) => {
+  const opened = await stores({ runners: 2 });
+  await queue(opened.server, "run-1");
+  const sent = [];
+  let lost = 0;
+  const adapter = {
+    id: "stand-in-cli",
+    capabilities: () => ({}),
+    check: () => [],
+    async open(_spec, io) {
+      let state = (await io.writer.read()).some((record) => record.kind === "stand-in.sent") ? "idle" : "new";
+      let turn;
+      return {
+        get state() { return state; },
+        async send(text) {
+          if (text === CONTINUE_WORDS && lost++ === 0) return new Promise(() => {});
+          sent.push(text);
+          await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+          state = "idle";
+          turn = (async () => {
+            if (text === CONTINUE_WORDS) io.onEvent({ type: "text", delta: "Went on." });
+            io.onEvent({ type: "turn_end", status: "completed" });
+            return { status: "completed" };
+          })();
+        },
+        async recover() {},
+        async settleOpenTurn() { state = "idle"; },
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  const createLoop = createAdapterLoop(() => ({
+    adapter,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    input: "Say hello.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    record: "loop",
+    hooks: quiet,
+    gate: () => "allow",
+  }));
+  // One claim each: a lease no stall of a loaded machine outlasts, so the first runner never loses its claim before the
+  // test kills it (a stall past a short lease retook it, and the retry was never written); the test moves the store's
+  // clock past it instead.
+  const first = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY });
+  const journalOf = async (row) => journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return lost === 1 && messagesOf(await journalOf(now)).length === 2;
+  }, "the continue on the record, its send never done", 10_000);
+  first.kill();
+  // The killed claim's lease runs out for the next runner at once.
+  opened.clock.skewMs += STEADY.leaseMs * 2;
+  const next = startRunner({ store: observed(opened.runners[1], recorder()), createLoop, name: "runner-b", ...STEADY });
+  // Its three stores' connections go when the case ends, never held to the file's end beside the other files' on Postgres.
+  t.after(async () => {
+    await next.close();
+    await release(opened);
+  });
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
+  }, "the run ended and released", 10_000);
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.deepEqual(sent, ["Say hello.", CONTINUE_WORDS], "the continue reached the session once, after the claim that lost it");
+  assert.deepEqual(messagesOf(await journalOf(row)).map((message) => [message.role, message.text]), [
+    ["person", "Say hello."],
+    ["person", CONTINUE_WORDS],
+    ["model", "Went on."],
   ], "written once, answered once");
 });
 

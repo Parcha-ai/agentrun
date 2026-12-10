@@ -56,6 +56,13 @@ export const noAnswerEnd = (status: "failed" | "interrupted"): string => `the ru
 const NO_ANSWER_ENDS: ReadonlySet<string> = new Set([noAnswerEnd("failed"), noAnswerEnd("interrupted")]);
 export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(summary);
 
+/** The server's one message to a model whose turn ended of its own accord with no answer (no text and no call): sent
+ *  once a run, in the same session, as a turn of its own. Only once the turn is over, every call's result in the
+ *  session's history, so "finish it with your tools first" asks for work not yet done, never again for a call it made. */
+export const CONTINUE_WORDS = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+/** A run's failed end (cause `no_answer`) when the turn after CONTINUE_WORDS gave no answer either. */
+export const NO_ANSWER_WORDS = "The model ended its turn without an answer, and again when asked to go on.";
+
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
 export type EndOfRunKept = Readonly<Record<string, string | number | boolean | null>>;

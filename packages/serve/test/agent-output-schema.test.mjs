@@ -75,7 +75,7 @@ async function ranOn(api, id, content) {
   await follow(api, started.body.run_id, ["completed"]);
   return { run: (await api("GET", `/runs/${started.body.run_id}`)).body, rows: (await api("GET", `/runs/${started.body.run_id}/timeline`)).body.rows };
 }
-const RETRY = /^Your final JSON did not match the output schema: (.+)\. Reply again, ending with the corrected json block\.$/;
+const RETRY = /^Your final JSON did not match the output schema: (.+)\. If the task is not finished, finish it with your tools first\. Then end with the corrected json block, reporting only what this run's tool results show\.$/;
 /** The server's retry rows a run's timeline shows (the output contract's one retry), by their text. */
 const retriesOf = (rows) => rows.filter((row) => row.origin === "server" && RETRY.test(row.text ?? ""));
 

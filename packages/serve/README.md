@@ -256,7 +256,7 @@ at=2026-10-25T21:04:09.010Z event=auth_failed route=/v2/runs reason=wrong_token
 
 A failed run's `run_ended` says why: `cause`, which part of the run failed (`model_error`, `harness_error`,
 `harness_install`, `harness_signin`, `child_exit`, `refused`, `setup`, `protocol`, `platform`, `limit`,
-`workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
+`no_answer`, `workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
 was handed, so they stay on the run's `error.message`, served under the run's own redaction. A `run_failed` error with no
 more specific `details.reason` carries the same class there.
 
@@ -6471,7 +6471,16 @@ left out: 2 sessions still being written: they come in next time
      on Archil's serverless exec in Mode 2; in Mode 1 a run with no such computer has the file tools alone. The run is
      `queued` until its first message shows. The timeline is read from the run's journal. When the turn ends on the
      agent's answer, the loop writes the run's end and the runner releases the claim. A model error ends it `failed`
-     (`run_failed`). A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
+     (`run_failed`). A turn the model ends of its own accord with no answer (no text and no tool call) is not one: the
+     server asks the same session once to go on, a message of its own on the timeline ("Your last turn ended without an
+     answer. If the task is not finished, finish it with your tools first. Then reply with your final answer."), sent
+     only once the turn is over, so every tool call's result is in the history the model reads it with, and booked
+     under the run's cap like any turn. When that turn gives no answer either, the run ends `failed`: `run_failed`,
+     `details.reason` `no_answer`, never `completed`. The output schema's retry is never sent for an empty answer. A turn
+     the cap's wrap-up ended, one a person stopped or cancelled, one its harness halted or failed, and a run a person has
+     written in since its input (a follow-up, a steer, an answer to its question: a CLI's `/compact` shows nothing by
+     design) are not asked, and end as they did. A host that bills a run on what it delivered maps this end to no
+     delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
      [below](#spend-cap)). A
      provider's content filter stopping the answer ends it `failed` with `moderated` on every harness, saying so in plain
