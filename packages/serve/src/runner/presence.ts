@@ -241,12 +241,15 @@ export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, 
 
 /** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
  *  the run's definition at its claim (default-tools.ts runRevision), so the run's gate refuses each tool its start denied.
- *  A runner before it reads the launch without them and runs every tool its definition grants. Set past the release the
- *  change was written after (v0.1.0-beta.560), with room for the releases tagged before it lands, by EXPECT_MODE_FLOOR's
+ *  A runner before it reads the launch without them and runs every tool its definition grants. By EXPECT_MODE_FLOOR's
  *  rule: a floor at or below a release without the change lets that release's runner run a tool a start denied, and one
- *  above the first release with it only waits for a later runner. If a release at or past this floor is tagged without
- *  it, the floor moves past that release. */
-export const RUN_TOOL_DENIES_FLOOR = "0.1.0-beta.600";
+ *  above the first release with it only waits for a later runner (each release between refuses a start that denies).
+ *  A cut's version is the newest release its main commit carries, plus one, and never one not newer than what is out
+ *  (scripts/release-cut.mjs, release-version.mjs), so once the change is on main at most one release without it can still
+ *  be tagged: the cut already running then. The floor is therefore at least two past the newest release tag when the
+ *  change lands; set with room past v0.1.0-beta.561, the newest when it was written. If the newest tag is past the floor
+ *  less two when it lands, the floor moves to that tag plus two. */
+export const RUN_TOOL_DENIES_FLOOR = "0.1.0-beta.580";
 
 /** Whether a runner whose row says `version` knows a run's `tool_settings` (RUN_TOOL_DENIES_FLOOR), by knowsLearn's rule. */
 export function knowsRunToolDenies(version: string | null, server: string = RUNNER_VERSION): boolean {
