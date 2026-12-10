@@ -22,7 +22,7 @@ const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/codex-web-search-or
 
 /** One turn of `line` (the stand-in's script): the live events and the host's rows, in the one order they came, the
  *  text events joined between two others. */
-async function turn(line) {
+async function turn(line, { slowRow = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-search-order-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify([line]));
@@ -37,7 +37,16 @@ async function turn(line) {
   const seen = [];
   const text = (delta) => (typeof seen.at(-1) === 'object' ? (seen.at(-1).text += delta) : seen.push({ text: delta }));
   const onEvent = (e) => (e.type === 'text' ? text(e.delta) : e.type === 'tool_start' || e.type === 'tool_end' ? seen.push(`${e.type} ${e.name}`) : undefined);
-  const ownCalls = { opened: async (_id, name) => void seen.push(`row opened ${name}`), nestedIn: () => {}, ended: async () => void seen.push('row ended') };
+  // `slowRow`: the first search's row takes that long to write, as a host's store can.
+  let rows = 0;
+  const ownCalls = {
+    opened: async (_id, name) => {
+      if (rows++ === 0 && slowRow) await new Promise((resolve) => setTimeout(resolve, slowRow));
+      seen.push(`row opened ${name}`);
+    },
+    nestedIn: () => {},
+    ended: async () => void seen.push('row ended'),
+  };
   const session = await adapter.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent, ownCalls });
   await session.send('What is the capital of France?');
   const end = await session.turnEnd();
@@ -67,4 +76,14 @@ test('a search with no words before it: its answer still comes after it', async 
   const { end, seen } = await turn('search capital of france');
   assert.equal(end.status, 'completed');
   assert.deepEqual(seen, ['tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended', 'text Searched for capital of france.'], JSON.stringify(seen));
+});
+
+test("a second search never passes the words held behind the first, while the first's row is still being written", async () => {
+  const { end, seen } = await turn('search capital of france --before Let me search. --and population of paris --silent', { slowRow: 300 });
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(
+    seen,
+    ['text Let me search.', 'tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended', 'text Searched for capital of france.', 'tool_start web_search', 'tool_end web_search', 'row opened web_search', 'row ended'],
+    JSON.stringify(seen)
+  );
 });

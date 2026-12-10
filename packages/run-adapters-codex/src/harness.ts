@@ -1175,12 +1175,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
           if (typeof p.item.id === 'string' && p.item.id) {
-            // Words already held behind an earlier search go out first; words from here wait for this one too.
-            const done = record({ id: p.item.id, input: webSearchInput(p.item) });
-            const gate = (liveAfter ?? Promise.resolve()).then(() => done);
-            liveAfter = gate;
-            void gate.finally(() => {
-              if (liveAfter === gate) liveAfter = undefined;
+            // The search waits for what is already held behind an earlier search (its call, then the words after it), so
+            // its own call never passes them; the words from here wait for it in turn. A turn ends only once it is in.
+            const search = { id: p.item.id, input: webSearchInput(p.item) };
+            const done = liveAfter ? liveAfter.then(() => record(search)) : record(search);
+            ending.add(done);
+            liveAfter = done;
+            void done.finally(() => {
+              ending.delete(done);
+              if (liveAfter === done) liveAfter = undefined;
             });
           }
         } else if (n.method === 'item/completed' && p.item) {
