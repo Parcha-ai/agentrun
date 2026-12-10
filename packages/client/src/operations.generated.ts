@@ -188,9 +188,9 @@ export type DefinitionInput = {
     mode: "sandbox";
     box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
   };
-  computer?: {
-    kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
-    provider?: string;
+  computers?: Array<{
+    kind: "sandbox" | "desktop" | "phone" | "browser";
+    provider: string;
     image?: string | {
       from: string;
       build?: Array<string>;
@@ -208,7 +208,7 @@ export type DefinitionInput = {
     volumes?: Record<string, string>;
     record?: boolean;
     needs?: Array<string>;
-  };
+  }>;
   tool_settings?: {
     read?: {
       permission?: "allow" | "ask" | "deny";

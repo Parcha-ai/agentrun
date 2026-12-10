@@ -108,7 +108,7 @@ async function opened(t, body, launch) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" }, ...body } });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computers: [{ kind: "sandbox", provider: "docker" }], ...body } });
   const row = await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   const request = `${await serverIdOf(server)}:${row.startedAt}:${RUN}#1`;
   await server.flush?.();
@@ -225,7 +225,7 @@ const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's st
  *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
  *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. */
 async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {} }) {
-  const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
+  const run = await opened(t, { tools: ["bash"], computers: [{ kind: "sandbox", provider: "daytona" }] }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
   await storeAgentDisk(run.server, "agent-1", { diskId: ARCHIL.diskId });

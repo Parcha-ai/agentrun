@@ -71,7 +71,7 @@ async function computerForClaim() {
 async function heldRun(t) {
   withEnv(t, { PARALLEL_API_KEY: HELD, TAVILY_API_KEY: SHORT });
   const server = await serve(t, { childRuns: {}, computerForClaim });
-  const made = await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "faux-desktop" } }));
+  const made = await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "faux-desktop" }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await server.api("POST", "/agents/desk/runs", { input: { content: "Hold the desktop." }, hold: true });
   assert.equal(started.status, 202, JSON.stringify(started.body));

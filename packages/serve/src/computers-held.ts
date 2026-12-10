@@ -765,7 +765,7 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
   const digest = Object.keys(identity).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 12)}`;
   return {
     external: { source: "computers", kind: "held", id: `${kind}-${provider}${digest}`, version: DEFINITION_VERSION },
-    definition: { name: `Held ${kind} on ${provider}`, instructions: HELD_INSTRUCTIONS, tools: [], computer: { kind, provider, ...pinned } },
+    definition: { name: `Held ${kind} on ${provider}`, instructions: HELD_INSTRUCTIONS, tools: [], computers: [{ kind, provider, ...pinned }] },
     input: { content: HELD_INSTRUCTIONS },
     run_id: runId,
     hold: true,

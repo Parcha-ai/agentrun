@@ -8,8 +8,8 @@ import { optionsOf, picker, pick } from "@/test/picker";
 
 // A run of an agent on Claude Agent in a box, refused for its model while Claude Code's login on this machine is on: the
 // login runs agents on the runner only, so serve says so and sets details.login_on_runner. The Playground then offers to
-// move the agent to the runner, by the edit the agent's Computer step makes for a runner pick: the definition's computer
-// set to none (the server writes its place from it) and the tools that run only in a box dropped, saved as a new revision
+// move the agent to the runner, by the edit the agent's Computer step makes for a runner pick: the definition's computers
+// set to none, [] (the server writes its place from them) and the tools that run only in a box dropped, saved as a new revision
 // on the version just read (If-Match). A refusal without that detail offers nothing.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -29,7 +29,7 @@ const CAPS = {
 const SIGNED_IN = { place: "agentrun", command: "claude auth login", can_start: false, folder: "/data/claude-login", machine: { folder: "/u/p/.claude", source: "default" }, state: "signed_in", account: { method: "claude.ai", email: "person@example.com", plan: "max" } };
 const BOXED: Agent = {
   ...SERVED_AGENT, agent_id: "boxed", kind: "agentic", revision: "r1", revisions: 1, archived_at: null,
-  definition: { version: 1, name: "Boxed", instructions: "Answer.", harness: "claude-agent", skills: [], tools: ["bash", "read"], place: { mode: "sandbox", box: "docker" }, computer: { kind: "sandbox", provider: "docker" } } as Agent["definition"],
+  definition: { version: 1, name: "Boxed", instructions: "Answer.", harness: "claude-agent", skills: [], tools: ["bash", "read"], place: { mode: "sandbox", box: "docker" }, computers: [{ kind: "sandbox", provider: "docker" }] } as Agent["definition"],
 };
 // A second agent on Claude Agent in the same box, picked after BOXED's run was refused.
 const OTHER: Agent = { ...BOXED, agent_id: "other", revision: "o1", definition: { ...BOXED.definition, name: "Other" } };
@@ -121,8 +121,8 @@ describe("the Playground's offer to move an agent in a box to the runner, where 
     await settle();
     expect(page.saved.length, "taking the offer saved no definition").toBe(1);
     const [{ body, ifMatch }] = page.saved;
-    expect(body.definition.computer, "the agent's computer after the move").toEqual({ kind: "none" });
-    expect(body.definition.place, "a definition with a computer goes without its place: the server writes it").toBeUndefined();
+    expect(body.definition.computers, "the agent's computers after the move").toEqual([]);
+    expect(body.definition.place, "a definition with computers goes without its place: the server writes it").toBeUndefined();
     expect(body.definition.tools, "the tools after the move: bash runs only in a box").toEqual(["read"]);
     expect(body.definition.harness).toBe("claude-agent");
     expect(ifMatch, "the save is made on the version read").toBe("\"r1\"");
@@ -187,7 +187,7 @@ describe("the Playground's offer to move an agent in a box to the runner, where 
     reads.release();
     await settle();
     expect(page.saved.map((s) => s.body.definition.tools), "once the capabilities answered, the move saved the agent on the runner without bash, once").toEqual([["read"]]);
-    expect(page.saved[0].body.definition.computer).toEqual({ kind: "none" });
+    expect(page.saved[0].body.definition.computers).toEqual([]);
     expect(page.host.textContent).toContain("Moved to the runner without bash, which runs only in a box.");
   });
 

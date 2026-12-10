@@ -105,7 +105,8 @@ export const shadowRunId = (runId: string): string => {
 /** Whether `runId` is a shadow run's. */
 export const isShadowRun = (runId: string): boolean => runId.startsWith(SHADOW_PREFIX);
 
-/** The tools an agent's computer brings beside its grants (a browser's one tool, a desktop's or a phone's kernel tools). */
+/** The tools an agent's computers bring beside its grants (a browser's one tool, alone or beside a shell, a desktop's or
+ *  a phone's kernel tools), each computer of its definition's `computers`. */
 const broughtBy = (computer: unknown): readonly string[] => {
   const kind = (computer as { kind?: unknown } | null | undefined)?.kind;
   return kind === "browser" ? ["browser"] : kind === "desktop" || kind === "phone" ? COMPUTER_TOOLS : [];
@@ -134,11 +135,11 @@ export const AUDIT_READ_TOOLS: readonly string[] = ["read", "web_fetch", "web_se
  *  second run of the agent on the same input, could do that write again. Given a run's `launch`, the run's own tools:
  *  its revision's and those its start gave it by default (default-tools.ts runRevision: the browser, a writer). */
 export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined, launch?: { readonly defaultTools?: readonly string[] }): string | undefined {
-  const body = (revision && launch ? runRevision(revision, launch) : revision)?.body as { tools?: unknown; computer?: unknown } | undefined;
+  const body = (revision && launch ? runRevision(revision, launch) : revision)?.body as { tools?: unknown; computers?: unknown } | undefined;
   const granted = Array.isArray(body?.tools) ? body.tools.filter((tool): tool is string => typeof tool === "string") : [];
   const annotations = pinAnnotations(revision?.mcpPin as McpPin | null | undefined);
   const reads = (tool: string) => (tool.startsWith("mcp:") ? toolClassOf(tool, annotations) === "read" : AUDIT_READ_TOOLS.includes(tool));
-  return [...granted, ...broughtBy(body?.computer)].find((tool) => !reads(tool));
+  return [...granted, ...(Array.isArray(body?.computers) ? body.computers : []).flatMap(broughtBy)].find((tool) => !reads(tool));
 }
 
 /** What the promotions read says of an agent never audited (auditWriterOf names `tool`). */

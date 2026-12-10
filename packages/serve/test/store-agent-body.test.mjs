@@ -64,49 +64,49 @@ test("a revision keeps the place it names, {mode, box?}; one that names none kee
   }
 });
 
-test("a revision keeps the computer it names, {kind, provider?, image?, gpu?}; one with no image keeps none, so its body (and id) is as before", () => {
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "desktop", provider: "orgo" } }).body.computer, { kind: "desktop", provider: "orgo" });
-  assert.deepEqual(bodyOf({ ...A, computer: { image: "windows", provider: "orgo", kind: "desktop" } }).body.computer, { kind: "desktop", provider: "orgo", image: "windows" });
+test("a revision keeps the computers it names, a list of {kind, provider?, image?, gpu?}; one with no image keeps none, so its body (and id) is as before", () => {
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "desktop", provider: "orgo" }] }).body.computers, [{ kind: "desktop", provider: "orgo" }]);
+  assert.deepEqual(bodyOf({ ...A, computers: [{ image: "windows", provider: "orgo", kind: "desktop" }] }).body.computers, [{ kind: "desktop", provider: "orgo", image: "windows" }]);
   for (const computer of [{ kind: "desktop", provider: "orgo", image: "" }, { kind: "desktop", provider: "orgo", image: " windows" }, { kind: "desktop", provider: "orgo", image: 3 }, { kind: "desktop", provider: "orgo", os: "windows" }]) {
-    assert.throws(() => bodyOf({ ...A, computer }), refused(/computer/), JSON.stringify(computer));
+    assert.throws(() => bodyOf({ ...A, computers: [computer] }), refused(/computer/), JSON.stringify(computer));
   }
 });
 
 test("a revision's computer keeps a sandbox's gpu, {type, count}: a GPU type name and a whole count from 1; anything else is refused", () => {
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "sandbox", provider: "daytona", gpu: { count: 2, type: "H100" } } }).body.computer, { kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 2 } });
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "sandbox", provider: "daytona" } }).body.computer, { kind: "sandbox", provider: "daytona" }, "no gpu named, none kept");
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "sandbox", provider: "daytona", gpu: { count: 2, type: "H100" } }] }).body.computers, [{ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 2 } }]);
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "sandbox", provider: "daytona" }] }).body.computers, [{ kind: "sandbox", provider: "daytona" }], "no gpu named, none kept");
   for (const gpu of ["H100", null, { type: "H100" }, { type: "", count: 1 }, { type: "H 100", count: 1 }, { type: "H100", count: 0 }, { type: "H100", count: 1.5 }, { type: "H100", count: 1, region: "earth" }]) {
-    assert.throws(() => bodyOf({ ...A, computer: { kind: "sandbox", provider: "daytona", gpu } }), refused(/gpu is not \{type, count\}/), JSON.stringify(gpu));
+    assert.throws(() => bodyOf({ ...A, computers: [{ kind: "sandbox", provider: "daytona", gpu }] }), refused(/gpu is not \{type, count\}/), JSON.stringify(gpu));
   }
-  assert.deepEqual(bodyOf({ ...A, computer: { gpu: { type: "H100", count: 1 }, image: "cuda", provider: "daytona", kind: "sandbox" } }).body.computer, { kind: "sandbox", provider: "daytona", image: "cuda", gpu: { type: "H100", count: 1 } }, "an image and GPUs both kept, in the body's order");
-  assert.throws(() => bodyOf({ ...A, computer: { kind: "sandbox", provider: "daytona", region: "earth" } }), refused(/not \{kind, provider\?, image\?, gpu\?, persistent\?, surface\?, exec\?, record\?\}/));
+  assert.deepEqual(bodyOf({ ...A, computers: [{ gpu: { type: "H100", count: 1 }, image: "cuda", provider: "daytona", kind: "sandbox" }] }).body.computers, [{ kind: "sandbox", provider: "daytona", image: "cuda", gpu: { type: "H100", count: 1 } }], "an image and GPUs both kept, in the body's order");
+  assert.throws(() => bodyOf({ ...A, computers: [{ kind: "sandbox", provider: "daytona", region: "earth" }] }), refused(/not \{kind, provider\?, image\?, gpu\?, persistent\?, surface\?, exec\?, record\?\}/));
 });
 
 test("a revision's computer keeps persistent, a boolean; anything else is refused, and none named keeps none", () => {
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "desktop", provider: "orgo", persistent: true } }).body.computer, { kind: "desktop", provider: "orgo", persistent: true });
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "desktop", provider: "orgo" } }).body.computer, { kind: "desktop", provider: "orgo" });
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "desktop", provider: "orgo", persistent: true }] }).body.computers, [{ kind: "desktop", provider: "orgo", persistent: true }]);
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "desktop", provider: "orgo" }] }).body.computers, [{ kind: "desktop", provider: "orgo" }]);
   for (const persistent of ["yes", 1, null]) {
-    assert.throws(() => bodyOf({ ...A, computer: { kind: "desktop", provider: "orgo", persistent } }), refused(/persistent a boolean/), JSON.stringify(persistent));
+    assert.throws(() => bodyOf({ ...A, computers: [{ kind: "desktop", provider: "orgo", persistent }] }), refused(/persistent a boolean/), JSON.stringify(persistent));
   }
 });
 
 test("a revision's computer keeps surface (code or tools) and exec (a boolean); anything else is refused, and none named keeps none", () => {
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "phone", provider: "phone-harness", surface: "code", exec: false } }).body.computer, { kind: "phone", provider: "phone-harness", surface: "code", exec: false });
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "desktop", provider: "e2b", surface: "tools" } }).body.computer, { kind: "desktop", provider: "e2b", surface: "tools" });
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "phone", provider: "phone-harness", surface: "code", exec: false }] }).body.computers, [{ kind: "phone", provider: "phone-harness", surface: "code", exec: false }]);
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "desktop", provider: "e2b", surface: "tools" }] }).body.computers, [{ kind: "desktop", provider: "e2b", surface: "tools" }]);
   for (const surface of ["both", "", 1, null]) {
-    assert.throws(() => bodyOf({ ...A, computer: { kind: "desktop", provider: "e2b", surface } }), refused(/surface code or tools/), JSON.stringify(surface));
+    assert.throws(() => bodyOf({ ...A, computers: [{ kind: "desktop", provider: "e2b", surface }] }), refused(/surface code or tools/), JSON.stringify(surface));
   }
   for (const exec of ["no", 0, null]) {
-    assert.throws(() => bodyOf({ ...A, computer: { kind: "desktop", provider: "e2b", exec } }), refused(/exec a boolean/), JSON.stringify(exec));
+    assert.throws(() => bodyOf({ ...A, computers: [{ kind: "desktop", provider: "e2b", exec }] }), refused(/exec a boolean/), JSON.stringify(exec));
   }
 });
 
 test("a revision's computer keeps record, a boolean; anything else is refused, and none named keeps none", () => {
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "phone", provider: "phone-harness", record: true } }).body.computer, { kind: "phone", provider: "phone-harness", record: true });
-  assert.deepEqual(bodyOf({ ...A, computer: { kind: "desktop", provider: "e2b", record: false } }).body.computer, { kind: "desktop", provider: "e2b", record: false });
-  assert.equal("record" in bodyOf({ ...A, computer: { kind: "desktop", provider: "e2b" } }).body.computer, false);
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "phone", provider: "phone-harness", record: true }] }).body.computers, [{ kind: "phone", provider: "phone-harness", record: true }]);
+  assert.deepEqual(bodyOf({ ...A, computers: [{ kind: "desktop", provider: "e2b", record: false }] }).body.computers, [{ kind: "desktop", provider: "e2b", record: false }]);
+  assert.equal("record" in bodyOf({ ...A, computers: [{ kind: "desktop", provider: "e2b" }] }).body.computers[0], false);
   for (const record of ["yes", 1, null]) {
-    assert.throws(() => bodyOf({ ...A, computer: { kind: "desktop", provider: "e2b", record } }), refused(/record a boolean/), JSON.stringify(record));
+    assert.throws(() => bodyOf({ ...A, computers: [{ kind: "desktop", provider: "e2b", record }] }), refused(/record a boolean/), JSON.stringify(record));
   }
 });
 

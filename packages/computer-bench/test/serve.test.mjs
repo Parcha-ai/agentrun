@@ -130,12 +130,13 @@ async function fakeServe({ holdPolls = 1, endAs, cost = 0.01, refuseRuns = 0, la
 			const agent = { ...FAKE_AGENTS, ...extraAgents }[run.definition.harness];
 			// The turn's start, as serve's loop writes the run's input when its agent starts.
 			row({ kind: "user_message", text: "the task" });
-			// The agent's surface as serve gives it (its definition's computer.surface): "tools", one computer method per tool
-			// call; "code", one script per tool call and no per-step tool; absent, both. computer.exec false: no shell. Each
-			// tool call is a tool_use row and its tool_result row, which carries the computer calls it made, as serve's does.
-			// A script's own rows carry none: each computer call it makes is a nested call of its own, under the script's call
-			// in the same conversation, whose tool_result row carries that call (serve's codemode-computer.test.mjs).
-			const { surface, exec } = run.definition.computer ?? {};
+			// The agent's surface as serve gives it (its computer's `surface`, the first of its definition's `computers` as the
+			// bench writes them): "tools", one computer method per tool call; "code", one script per tool call and no per-step
+			// tool; absent, both. Its `exec` false: no shell. Each tool call is a tool_use row and its tool_result row, which
+			// carries the computer calls it made, as serve's does. A script's own rows carry none: each computer call it makes
+			// is a nested call of its own, under the script's call in the same conversation, whose tool_result row carries
+			// that call (serve's codemode-computer.test.mjs).
+			const { surface, exec } = run.definition.computers?.[0] ?? {};
 			let uses = 0;
 			const toolCall = async (name, input, work, extra = {}, { use = `call-${(uses += 1)}`, parent } = {}) => {
 				const under = parent ? { parent_tool_use_id: parent } : {};
@@ -245,7 +246,7 @@ test("serve: a held run is set up, driven, checked before release, and released,
 			assert.deepEqual(Object.keys(run.body).sort(), ["hold", "hold_minutes", "input", "max_cost_usd"]);
 		}
 		const definition = [...serve.agents.values()].find((one) => one.harness === "fake-right");
-		assert.deepEqual(definition.computer, { kind: "desktop", provider: "fake-vendor", surface: "tools" });
+		assert.deepEqual(definition.computers, [{ kind: "desktop", provider: "fake-vendor", surface: "tools" }]);
 		assert.deepEqual(definition.tools, ["computer"], "the arm's definition fields are passed as they are");
 		assert.equal(serve.agents.size, 2, "one agent per arm and kind, made once");
 		const order = serve.requests.filter((line) => /run_1\/(computer\/call|start|computer\/release)$/.test(line)).map((line) => line.split("/run_1/")[1]);
@@ -293,7 +294,7 @@ test("serve: steps are computer calls: one script of six calls is six steps and 
 		assert.deepEqual(result.routes, { semantic: 3 }, "the routes table fills from the script's ui.act calls");
 		assert.deepEqual([result.acts, result.verified], [3, 3]);
 		const [definition] = serve.agents.values();
-		assert.deepEqual(definition.computer, { kind: "desktop", surface: "code" });
+		assert.deepEqual(definition.computers, [{ kind: "desktop", surface: "code" }]);
 		assert.match(definition.id, /-desktop-code$/);
 		const entries = recordOf(s, result.run);
 		assert.deepEqual(entries[0].data.agent, { surface: "code", exec: "allow", groups: ["exec", "files", "screen", "input.pointer", "input.keys", "apps", "ui"], id: definition.id });
@@ -446,20 +447,22 @@ test("serve: an exec deny task runs on its own agent whose computer has exec fal
 		const deny = withSpec(task, { id: "fake.settings.dark-theme-ui", exec: "deny" });
 		const s = store();
 		const backend = withTask(serveBackend({ baseUrl: serve.baseUrl, token: TOKEN, pollMs: 5 }), serve);
-		// An arm whose definition pins its own computer keeps its provider, never its say over the surface or exec.
-		const pinned = { ...arm("shell", "pinned"), options: { definition: { computer: { kind: "desktop", provider: "pinned-vendor", surface: "code", exec: true } } } };
+		// An arm whose definition pins its own computer of the task's kind keeps its provider, never its say over the surface
+		// or exec; its browser stays beside, and its computer of another kind is for tasks of that kind.
+		const browser = { kind: "browser", provider: "auto" };
+		const pinned = { ...arm("shell", "pinned"), options: { definition: { computers: [{ kind: "sandbox", provider: "other-vendor" }, { kind: "desktop", provider: "pinned-vendor", surface: "code", exec: true }, browser] } } };
 		const [allowed, pinnedAllowed, denied, pinnedDenied] = await runBench({ tasks: [task, deny], arms: [arm("shell"), pinned], seeds: [1], backend, store: s, grade: "never" });
 		assert.deepEqual([allowed.exec, allowed.outcome, allowed.exec_calls], ["allow", "pass", 1]);
 		assert.deepEqual([denied.exec, denied.outcome, denied.exec_calls], ["deny", "fail", 0]);
 		assert.deepEqual([pinnedAllowed.outcome, pinnedDenied.exec, pinnedDenied.outcome, pinnedDenied.exec_calls], ["pass", "deny", "fail", 0]);
 		const definitions = [...serve.agents.values()];
 		assert.deepEqual(
-			definitions.map((one) => [one.id.replace(/^.*?-(shell|pinned)-/, "$1-"), one.computer]),
+			definitions.map((one) => [one.id.replace(/^.*?-(shell|pinned)-/, "$1-"), one.computers]),
 			[
-				["shell-desktop-tools", { kind: "desktop", surface: "tools" }],
-				["pinned-desktop-tools", { kind: "desktop", provider: "pinned-vendor", surface: "tools" }],
-				["shell-desktop-tools-ui", { kind: "desktop", surface: "tools", exec: false }],
-				["pinned-desktop-tools-ui", { kind: "desktop", provider: "pinned-vendor", surface: "tools", exec: false }],
+				["shell-desktop-tools", [{ kind: "desktop", surface: "tools" }]],
+				["pinned-desktop-tools", [{ kind: "desktop", provider: "pinned-vendor", surface: "tools" }, browser]],
+				["shell-desktop-tools-ui", [{ kind: "desktop", surface: "tools", exec: false }]],
+				["pinned-desktop-tools-ui", [{ kind: "desktop", provider: "pinned-vendor", surface: "tools", exec: false }, browser]],
 			],
 		);
 		const header = recordOf(s, denied.run)[0].data;
@@ -676,7 +679,7 @@ test("this repository's serve saves an arm's agent: its effort is the definition
 	assert.equal(saved.status, 200, await saved.clone().text());
 	const agent = await saved.json();
 	assert.equal((agent.definition ?? agent).thinking, "high");
-	assert.equal((agent.definition ?? agent).computer.surface, "tools", "serve keeps the arm's surface");
+	assert.equal((agent.definition ?? agent).computers[0].surface, "tools", "serve keeps the arm's surface");
 	// A computer's file ops need read and write among the agent's tools: without them serve offers none of the files group.
 	assert.deepEqual([...(agent.definition ?? agent).tools].sort(), ["read", "write"], "the agent is given the computer's file ops");
 });

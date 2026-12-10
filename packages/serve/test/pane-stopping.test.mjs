@@ -23,7 +23,7 @@ async function fakeDocker(t) {
   await writeFile(join(bin, "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
   withEnv(t, { PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
 }
-const boxed = (id) => agent(id, { computer: { kind: "sandbox", provider: "docker" } });
+const boxed = (id) => agent(id, { computers: [{ kind: "sandbox", provider: "docker" }] });
 
 async function paneServer(t) {
   await fakeDocker(t);

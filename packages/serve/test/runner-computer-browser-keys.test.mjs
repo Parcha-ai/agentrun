@@ -103,7 +103,7 @@ test("a run's computer never gets a browser key the runner holds: not in any cal
       else process.env[name] = value;
     }
   });
-  await server.agents.create({ id: "agent-1", name: "Shell" }, { id: "rev-1", kind: "agentic", body: { instructions: "List the environment.", computer: { kind: "sandbox", provider: "docker" }, tools: ["bash"] } });
+  await server.agents.create({ id: "agent-1", name: "Shell" }, { id: "rev-1", kind: "agentic", body: { instructions: "List the environment.", computers: [{ kind: "sandbox", provider: "docker" }], tools: ["bash"] } });
   const launch = { input: { content: "List the environment." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();

@@ -1,8 +1,9 @@
 import type { NativeBinding } from "./native";
 import { type Place, type Places, computerOfPlace, placeOf } from "./place";
+import { computersOf } from "./computers";
 import type { ClientError } from "./client";
 import type { LearningProblem } from "./learning";
-import type { Agent, Approvals, Computer, ToolSettings } from "./v2";
+import type { Agent, Approvals, Computer, ListedComputer, ToolSettings } from "./v2";
 import { decisionStarter, STARTER_PROVIDERS } from "./decisionStarter";
 import { workflowStarter } from "./workflowStarter";
 
@@ -15,7 +16,7 @@ export type LearningSetting = boolean | { compile_after?: number; agree_min?: nu
 export const learningOn = (learning: unknown): boolean => learning === true || (typeof learning === "object" && learning !== null && !Array.isArray(learning));
 /** `max_cost_usd`: the agent's default spend cap per run, in dollars, for a run (or a trigger) with no cap of its own; an
  *  agentic revision's only. Absent or 0 is none, and an edit clears it only with an explicit 0. */
-export type Definition = { native?: NativeBinding; version: number; approvals?: Approvals; name: string; description?: string; instructions?: string; workflow?: unknown; harness?: string; thinking?: string; model?: string; learning?: LearningSetting; max_cost_usd?: number; skills: string[]; tools: string[]; tool_settings?: ToolSettings; [field: string]: unknown };
+export type Definition = { native?: NativeBinding; version: number; approvals?: Approvals; name: string; description?: string; instructions?: string; workflow?: unknown; harness?: string; thinking?: string; model?: string; learning?: LearningSetting; max_cost_usd?: number; skills: string[]; tools: string[]; tool_settings?: ToolSettings; computers?: ListedComputer[]; [field: string]: unknown };
 /** What a save's answer says this host lacks to run the revision (`reason` not_set_up_here, say): it saved, and a run of it
  *  is refused until the host has it. `field` names the definition's field (`definition.model`, `definition.tools[2]`). */
 export type SaveWarning = NonNullable<Agent["warnings"]>[number];
@@ -29,12 +30,14 @@ export type AgentFields = Partial<Pick<Definition, "name" | "description" | "ins
 export function editBody(agent: Agent, fields: AgentFields, note: string, originalSkills?: Record<string, string>): { definition: Definition; skills?: Record<string, string>; note?: string; unchanged: boolean } {
   // The agent store keeps an agent's id and name from its creation: an edit never sends a changed one.
   const { name: _name, skillFiles, ...editable } = fields as AgentFields & { id?: string };
-  const edited: Definition = { ...agent.definition, ...editable, ...(skillFiles !== undefined ? { skills: skillNames(skillFiles) } : {}) };
+  // The form edits the run's computer; the definition keeps the list it makes (computers.ts computersOf).
+  const { computer, ...rest } = editable;
+  const edited: Definition = { ...agent.definition, ...rest, ...(computer !== undefined ? { computers: computersOf(computer, agent.definition.computers) } : {}), ...(skillFiles !== undefined ? { skills: skillNames(skillFiles) } : {}) };
   if (edited.description === "" && agent.definition.description === undefined) delete edited.description;
-  // The computer is the setting; place is the server's view of it. A definition with a computer goes without its place,
-  // which would still say the old computer after a change (the server writes place from computer).
+  // The computers are the setting; place is the server's view of them. A definition with computers goes without its
+  // place, which would still say the old computer after a change (the server writes place from computers).
   const current: Definition = { ...agent.definition };
-  if (edited.computer !== undefined) { delete edited.place; delete current.place; }
+  if (edited.computers !== undefined) { delete edited.place; delete current.place; }
   // The requested revision's workflow takes no instructions, model or thinking beside it (validate.ts refuses each).
   // The saved kind may differ when a complete definition converts in either direction.
   if (edited.workflow !== null && typeof edited.workflow === "object" && !Array.isArray(edited.workflow)) { delete edited.thinking; delete edited.instructions; delete edited.model; }
@@ -52,10 +55,10 @@ export function editBody(agent: Agent, fields: AgentFields, note: string, origin
       max_cost_usd: definition.max_cost_usd === 0 ? undefined : definition.max_cost_usd,
       checkout: definition.checkout === "none" ? undefined : definition.checkout,
     };
-    // A place-only edit means a basic computer; compare it against the full saved computer, including all its options.
+    // A place-only edit means a basic computer; compare it against the full saved computers, including all their options.
     const place = placeOf(definition.place);
-    const computer = definition.computer === undefined && place ? computerOfPlace(place) : definition.computer;
-    if (computer !== undefined) { compared.computer = computer; delete compared.place; }
+    const computers = definition.computers === undefined && place ? computersOf(computerOfPlace(place)) : definition.computers;
+    if (computers !== undefined) { compared.computers = computers; delete compared.place; }
     return compared;
   };
   const unchanged = same(comparable(edited), comparable(current)) && (skillFiles === undefined || same(skillFiles, originalSkills));
@@ -116,7 +119,7 @@ export function createBody(f: { name: string; description: string; instructions:
   return {
     definition: {
       version: 1, name: f.name, ...(f.description.trim() ? { description: f.description } : {}), instructions: f.instructions, harness: f.harness,
-      ...(f.thinking ? { thinking: f.thinking } : {}), ...(f.model?.trim() ? { model: f.model.trim() } : {}), ...(f.computer ? { computer: f.computer } : {}), ...(f.learning ? { learning: f.learning } : {}), ...(f.max_cost_usd !== undefined ? { max_cost_usd: f.max_cost_usd } : {}), skills: skillNames(f.skillFiles ?? {}), tools: f.tools,
+      ...(f.thinking ? { thinking: f.thinking } : {}), ...(f.model?.trim() ? { model: f.model.trim() } : {}), ...(f.computer ? { computers: computersOf(f.computer) } : {}), ...(f.learning ? { learning: f.learning } : {}), ...(f.max_cost_usd !== undefined ? { max_cost_usd: f.max_cost_usd } : {}), skills: skillNames(f.skillFiles ?? {}), tools: f.tools,
       ...(f.tool_settings && Object.keys(f.tool_settings).length ? { tool_settings: f.tool_settings } : {}),
       // Approvals: sent only when it never asks (ask is the server's default).
       ...(f.approvals === "never" ? { approvals: "never" as const } : {}),

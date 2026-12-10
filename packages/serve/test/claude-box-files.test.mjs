@@ -168,7 +168,7 @@ test("a claude-agent run with a box: Claude's file tools are the host's (mcp__ha
   });
   t.after(() => fake.close());
 
-  await server.agents.create({ id: AGENT, name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness: "claude-agent", tools: ["read", "write", "edit", "bash"], computer: { kind: "sandbox", provider: "e2b" } } });
+  await server.agents.create({ id: AGENT, name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness: "claude-agent", tools: ["read", "write", "edit", "bash"], computers: [{ kind: "sandbox", provider: "e2b" }] } });
   const launch = { input: { content: "Write the marker files, read them back and list the folder." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL } };
   await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   // Mode 2: the server's Archil settings, the agent's own disk, and the account key sealed under the runner's seal key,

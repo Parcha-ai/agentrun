@@ -153,7 +153,7 @@ async function bashRun(t) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: AGENT, name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "daytona" }, tools: ["bash"] } });
+  await server.agents.create({ id: AGENT, name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computers: [{ kind: "sandbox", provider: "daytona" }], tools: ["bash"] } });
   await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", SEALED);
   await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", DAYTONA_KEY);
   // Mode 2: the agent's Archil disk, the in-memory fake, its folder holding FILES.

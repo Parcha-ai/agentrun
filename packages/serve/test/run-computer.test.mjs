@@ -35,7 +35,7 @@ test("a stopped run's computer reads released, and a parked run's once its claim
   /** A store with one run, `state` as its row says, whose agent has a desktop; `kept` its settings' kept rows. */
   const store = (state) => ({
     runs: { get: async () => ({ id: "r1", revisionId: "rev-1", state }), launch: async () => ({ body: {} }) },
-    agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "faux-desktop" } } }) },
+    agents: { revision: async () => ({ body: { computers: [{ kind: "desktop", provider: "faux-desktop" }] } }) },
     settings: { get: async (key) => kept.get(key) },
     sealedKeys: { clock: async () => NOW },
   });
@@ -60,7 +60,7 @@ test("a parked run's kept desktop reads kept on a server whose clock is a minute
   const kept = new Map([[keptKeyOf("r1"), row]]);
   const over = {
     runs: { get: async () => ({ id: "r1", revisionId: "rev-1", state: "parked" }), launch: async () => ({ body: {} }) },
-    agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "faux-desktop" } } }) },
+    agents: { revision: async () => ({ body: { computers: [{ kind: "desktop", provider: "faux-desktop" }] } }) },
     settings: { get: async (key) => kept.get(key) },
     sealedKeys: { clock: async () => store.now },
   };

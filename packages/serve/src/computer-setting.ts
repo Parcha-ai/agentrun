@@ -1,14 +1,18 @@
-// An agent's computer, its one setting for where its tools run (Settings → Computers): `computer: { kind, provider?,
-// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes? }` on its revision. kind is none, sandbox, desktop, phone or browser;
-// provider names one of the computer providers (the computer package's kind registry), and is absent for none; image
-// names one the provider offers for the kind, and absent is the kind's default; a sandbox's gpu is { type, count };
-// persistent: true keeps the agent's own computer between its runs, where the configuration declares persistence. A
-// desktop's or a phone's surface ("code" or "tools") is how the agent drives it, and exec: false gives the agent no
-// shell and no program start on it (run-tools.ts); the owner's own computer calls keep everything. record: true makes
-// each run a video of a desktop's, a phone's or a browser's screen (computer-record.ts). The v2 API's `place` is this
-// setting's view, one to one where it can say it: {mode: "runner"} is {kind: "none"}, and {mode: "sandbox", box: X} is
-// {kind: "sandbox", provider: X}. Writing either sets both. A desktop, phone or browser computer leaves the run's folder
-// on the runner, so its place reads runner.
+// An agent's computers, its settings for where its tools run (Settings → Computers): `computers: [{ kind, provider,
+// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes? }]` on its revision, at most one of each kind. kind
+// is sandbox, desktop, phone or browser; provider names one of the computer providers (the computer package's kind
+// registry); image names one the provider offers for the kind, and absent is the kind's default; a sandbox's gpu is
+// { type, count }; persistent: true keeps the agent's own computer between its runs, where the configuration declares
+// persistence. A desktop's or a phone's surface ("code" or "tools") is how the agent drives it, and exec: false gives the
+// agent no shell and no program start on it (run-tools.ts); the owner's own computer calls keep everything. record: true
+// makes each run a video of a desktop's, a phone's or a browser's screen (computer-record.ts).
+//
+// The shell kinds (sandbox, desktop, phone) are where the run's tools run: at most one of them, the run's computer, which
+// its claim starts. A browser beside one never sets the place: it is the run's browser tool, which the runner's tool plane
+// opens at its first call (the run's default browser, default-tools.ts, its provider the entry's). A browser alone is the
+// run's computer, as before. An empty list is no computer. The v2 API's `place` is the run's computer's view, one to one
+// where it can say it: {mode: "runner"} is no shell computer, and {mode: "sandbox", box: X} is a sandbox on X. Writing
+// either sets both. A desktop, phone or browser computer leaves the run's folder on the runner, so its place reads runner.
 import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isImageSpec, PROVIDERS, serves, WORK } from "@parcha/agentrun-computer";
 import { needsIssues } from "./computer-needs.js";
 import { recorderMissing } from "./computer-record.js";
@@ -17,9 +21,12 @@ import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The kinds of computer an agent can be given. */
+/** The kinds of computer an agent can be given; none is an empty `computers`. */
 export const COMPUTER_KINDS = ["none", "sandbox", "desktop", "phone", "browser"] as const;
 export type ComputerKind = (typeof COMPUTER_KINDS)[number];
+
+/** The kinds that hold the run's shell and set its place: a definition names at most one of them. */
+export const SHELL_KINDS: readonly ComputerKind[] = ["sandbox", "desktop", "phone"];
 
 /** A sandbox's GPUs: a type its provider declares (GET /v2/computers lists each provider's) and how many. */
 export type GpuSetting = { readonly type: string; readonly count: number };
@@ -205,28 +212,96 @@ function persistenceIssues(kind: Exclude<ComputerKind, "none">, provider: string
   }];
 }
 
-/** The setting and its place a definition says, from `computer` or `place` (both: they must agree), or undefined when
- *  it says neither. Each is checked already (computerIssues, placeIssues). */
+/** The run's computer of a definition's list: its shell kind's entry, else a browser alone, else none. A browser beside
+ *  a shell is the run's browser tool (browserBeside), never its computer. */
+export const computerOfList = (computers: readonly ComputerSetting[]): ComputerSetting =>
+  computers.find((one) => SHELL_KINDS.includes(one.kind)) ?? (computers.length === 1 && computers[0]!.kind === "browser" ? computers[0]! : { kind: "none" });
+
+/** The browser a definition names beside its shell computer, or undefined: the run's browser tool, opened by the tool
+ *  plane on its provider (`auto`: the plane's own order), granted at the run's start as the default browser is. */
+export function browserBeside(definition: Definition): { readonly provider: string } | undefined {
+  const list = Array.isArray(definition.computers) ? (definition.computers as readonly ComputerSetting[]) : [];
+  const browser = list.find((one) => one.kind === "browser");
+  return browser && list.some((one) => SHELL_KINDS.includes(one.kind)) ? { provider: (browser as { provider: string }).provider } : undefined;
+}
+
+/** A body's tool settings with the provider of the browser it names beside its shell (browserBeside) as the browser's
+ *  pick, the one place a definition says it (validate.ts refuses tool_settings.browser.provider beside it): what the tool
+ *  plane resolves the run's browser from (tools.ts toolingOf, default-tools.ts, runnable.ts). `auto` picks nothing. */
+export function withBrowserPick<T>(toolSettings: T, definition: Definition): T {
+  const beside = browserBeside(definition);
+  if (!beside || beside.provider === "auto") return toolSettings;
+  const own = (isObject(toolSettings) ? toolSettings : {}) as Record<string, unknown>;
+  return { ...own, browser: { ...(isObject(own.browser) ? own.browser : {}), provider: beside.provider } } as T;
+}
+
+/** The run's computer a definition's `computers` says (computerOfList), or undefined where it names none (a place
+ *  alone, or neither). */
+export const computerOfDefinition = (definition: Definition): ComputerSetting | undefined => (Array.isArray(definition.computers) ? computerOfList(definition.computers as ComputerSetting[]) : undefined);
+
+/** The list a place says: a sandbox on its box, or none. */
+export const computersOfPlace = (place: PlaceView): ComputerSetting[] => (place.mode === "sandbox" ? [{ kind: "sandbox", provider: place.box }] : []);
+
+/** Why a stored revision body does not run here, or undefined for any other. One that keeps `computer`, the single
+ *  computer before `computers`: this server reads no `computer`, so a run of it would start without its computer's
+ *  image, GPUs, size or exec setting. One whose `computers` names a computer of kind none (no save writes one:
+ *  computersIssues): its run would have no computer and drop what that entry says, its needs say. Saving the agent
+ *  again with `computers` runs it. */
+export function computerKeptBefore(body: unknown): string | undefined {
+  if (!isObject(body)) return undefined;
+  if (Array.isArray(body.computers)) {
+    const none = body.computers.find((one) => isObject(one) && one.kind === "none") as Record<string, unknown> | undefined;
+    if (!none) return undefined;
+    const said = Object.keys(none).filter((key) => key !== "kind");
+    return `This agent's revision names a computer of kind none in \`computers\`${said.length ? `, with ${said.join(" and ")}` : ""}, which no run keeps: save the agent again with \`computers: []\` for no computer, or a sandbox for what it needs, to run it.`;
+  }
+  if (body.computer === undefined) return undefined;
+  return "This agent's revision was saved with `computer`, which this server no longer reads: save the agent again with `computers` (a list: [{kind, provider, ...}], or [] for none) to run it.";
+}
+
 /** What settingOfDefinition reads of a definition or a stored revision body. */
-export type Definition = { computer?: unknown; place?: unknown };
-export function settingOfDefinition(definition: Definition): { computer: ComputerSetting; place: PlaceView } | undefined {
-  if (isObject(definition.computer)) {
-    const computer = definition.computer as ComputerSetting;
-    return { computer, place: placeOfComputer(computer) };
+export type Definition = { computers?: unknown; place?: unknown };
+
+/** The run's computer, its place and the list a definition says, from `computers` or `place` (both: they must agree),
+ *  or undefined when it says neither. Each is checked already (computersIssues, placeIssues). */
+export function settingOfDefinition(definition: Definition): { computer: ComputerSetting; place: PlaceView; computers: readonly ComputerSetting[] } | undefined {
+  if (Array.isArray(definition.computers)) {
+    const computers = definition.computers as readonly ComputerSetting[];
+    const computer = computerOfList(computers);
+    return { computer, place: placeOfComputer(computer), computers };
   }
   if (isObject(definition.place)) {
     const place = definition.place as PlaceView;
-    return { computer: computerOfPlace(place), place };
+    return { computer: computerOfPlace(place), place, computers: computersOfPlace(place) };
   }
   return undefined;
 }
 
-/** Why `computer` and `place`, both given, are not one setting, at `field`; none when they agree. */
-export function settingConflict(computer: unknown, place: unknown, field: string): InputIssue[] {
-  if (!isObject(computer) || !isObject(place) || computerIssues(computer, `${field}.computer`).length) return [];
+/** What is wrong with `value` as a definition's computers, at `field`: a list of computers (computerIssues), none of kind
+ *  none (an empty list is no computer), at most one of each kind and one shell kind; beside a shell, a browser names
+ *  its provider alone (the run's browser tool, which keeps no image, persistence or recording of its own). */
+export function computersIssues(value: unknown, field: string): InputIssue[] {
+  if (!Array.isArray(value)) return [{ field, reason: "wrong_type", message: `${field} is a list of computers, at most one of each kind: [] for none, [{kind: "sandbox", provider}], or a sandbox, desktop or phone and a browser beside it` }];
+  const each = value.flatMap((one, index) => (isObject(one) && one.kind === "none" ? [{ field: `${field}[${index}].kind`, reason: "not_an_option", message: `${field} names no computer of kind none: an empty list is no computer`, fix: `Remove ${field}[${index}].` }] : computerIssues(one, `${field}[${index}]`)));
+  if (each.length) return each;
+  const kinds = (value as ComputerSetting[]).map((one) => one.kind);
+  const twice = kinds.find((kind, index) => kinds.indexOf(kind) !== index);
+  if (twice) return [{ field, reason: "not_allowed", message: `${field} names a ${twice} twice: at most one of each kind`, fix: `Keep one ${twice} in ${field}.` }];
+  const shells = kinds.filter((kind) => SHELL_KINDS.includes(kind));
+  if (shells.length > 1) return [{ field, reason: "not_allowed", message: `${field} names a ${shells.join(" and a ")}: a run has one computer for its shell (a sandbox, a desktop or a phone), with a browser beside it`, fix: `Keep one of ${shells.join(", ")} in ${field}.` }];
+  const index = kinds.indexOf("browser");
+  if (index < 0 || shells.length === 0) return [];
+  const extra = Object.keys(value[index] as object).filter((key) => key !== "kind" && key !== "provider");
+  return extra.length ? [{ field: `${field}[${index}]`, reason: "not_allowed", message: `a browser beside a ${shells[0]} is the run's browser tool, which takes its provider alone, not ${extra.join(" or ")}`, fix: `Remove ${extra.map((key) => `${field}[${index}].${key}`).join(" and ")}.` }] : [];
+}
+
+/** Why `computers` and `place`, both given, are not one setting, at `field`; none when they agree. */
+export function settingConflict(computers: unknown, place: unknown, field: string): InputIssue[] {
+  if (!Array.isArray(computers) || !isObject(place) || computersIssues(computers, `${field}.computers`).length) return [];
   // A place says a kind and a provider only: a computer's image or GPUs are not ones it can contradict.
   const said = computerOfPlace(place as PlaceView);
+  const computer = computerOfList(computers as ComputerSetting[]);
   const { kind, provider } = computer as { kind: ComputerSetting["kind"]; provider?: string };
   if (sameComputer((kind === "none" ? { kind } : { kind, provider }) as ComputerSetting, said)) return [];
-  return [{ field: `${field}.place`, reason: "invalid", message: "computer and place say two settings: give one (place is computer's v2 view)", fix: `Remove ${field}.place, or make it ${JSON.stringify(placeOfComputer(computer as ComputerSetting))}.` }];
+  return [{ field: `${field}.place`, reason: "invalid", message: "computers and place say two settings: give one (place is the run's computer's v2 view)", fix: `Remove ${field}.place, or make it ${JSON.stringify(placeOfComputer(computer))}.` }];
 }

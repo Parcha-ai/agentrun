@@ -469,9 +469,9 @@ export interface components {
       mode: "sandbox";
       box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     };
-    computer?: {
-      kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
-      provider?: string;
+    computers?: {
+      kind: "sandbox" | "desktop" | "phone" | "browser";
+      provider: string;
       image?: string | {
         from: string;
         build?: string[];
@@ -489,7 +489,7 @@ export interface components {
       volumes?: Record<string, string>;
       record?: boolean;
       needs?: string[];
-    };
+    }[];
     tool_settings?: {
       read?: {
         permission?: "allow" | "ask" | "deny";

@@ -18,7 +18,7 @@ export const editorDefinition = {
   harness: 'pi',
   model: 'particle/particle-1',
   tools: [],
-  computer: { kind: 'none' },
+  computers: [],
   learning: false,
   max_cost_usd: budget,
   output_schema: {

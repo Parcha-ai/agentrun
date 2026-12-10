@@ -20,7 +20,7 @@ not, a `reason`. For a search report:
 This report needs no shell. When an agent does, note that on AgentRun Cloud `bash`'s `available` in capabilities
 describes a run with no computer, and `places.boxes` lists where the agent's own process runs, not the computers it
 can drive. To give it a shell, give it a computer from `agentrun local list-computers` (such as
-`"computer": {"kind": "sandbox", "provider": "daytona"}`) and grant `bash`.
+`"computers": [{"kind": "sandbox", "provider": "daytona"}]`) and grant `bash`.
 
 On AgentRun Cloud, start with its tool catalogue: every tool Cloud hosts, each with the exact string that grants it.
 
@@ -99,7 +99,7 @@ agentrun agents get "$AGENT_ID"
 Use the `agent_id` the create answered, here `$AGENT_ID`, in every later path and in the trigger's target: on AgentRun
 Cloud the stored id can differ from the `id` you picked (it carries the workspace).
 
-Add `harness`, `model` and `computer` as the person chose them. Each entry of `tools` is a grant string:
+Add `harness`, `model` and `computers` as the person chose them. Each entry of `tools` is a grant string:
 
 - a built-in tool by its name in `capabilities.tools`. `codemode`, `tools_search` and `tools_call` are not granted: they
   are host tools Settings, Tools allows or denies, and each tool call made through them is checked and billed exactly

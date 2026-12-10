@@ -92,7 +92,7 @@ async function server(t, clock, vendor, computer = { kind: "sandbox", provider: 
   });
   const root = join(dir, "work");
   mkdirSync(root);
-  await store.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer } });
+  await store.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computers: [computer] } });
   const computers = { kinds: KINDS, providers: { [computer.provider]: () => vendor.provider() } };
   const deps = { ...computers, mode: 1, sealKey: SEAL_KEY, startNow: true, workspace: localWorkspace(root), spec: () => ({ image: "agentrun/computer:test", lifetimeMs: LIFETIME_MS, network: "none" }), check: { readBackOf } };
   const said = [];

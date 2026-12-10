@@ -571,7 +571,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   });
   // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
   const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computers: [{ kind: "sandbox", provider: "e2b" }], ...more }, ...pinned });
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   // What the server keeps before the claim (a Mode 2 server's Archil settings and key).

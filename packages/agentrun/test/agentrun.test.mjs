@@ -958,7 +958,7 @@ test("the native creation adapter commands preserve a self-hosted destination an
   const commands = shellBlocks(adapter).flatMap(block => block.split("\n")).filter(line => /^agentrun (?:server capabilities|agents create|agents get) /.test(line))
     .map(command => command.replace(/^agentrun /, "~/.agentrun/bin/agentrun ").replace("<creation-key>", "review-create").replace("<agent-id>", "notes-helper"));
   assert.equal(commands.length, 3, "capabilities, one native create and readback");
-  const definition = { id: "notes-helper", name: "Review text", description: "Review supplied text", instructions: "Review only the supplied text.", harness: "codex", model: "openai/gpt-5.2-codex", computer: { kind: "none" }, tools: [] };
+  const definition = { id: "notes-helper", name: "Review text", description: "Review supplied text", instructions: "Review only the supplied text.", harness: "codex", model: "openai/gpt-5.2-codex", computers: [], tools: [] };
   const saved = { agent_id: definition.id, revision: "revision-new", definition, skills: [] };
   const f = setupFixture(t, {});
   const bin = join(f.dir, ".agentrun", "bin");
@@ -1021,7 +1021,7 @@ test("the setup skill's Cloud recipe preserves the exact model and text skills w
   assert.deepEqual(pkg.mcp, []);
   const result = compiled(pkg, apply.parameters, { harness: pkg.harness[0], model: apply.model, mcp: [], defaultTools: ["bash"], grants: apply.grants, computer: pickComputer(pkg, { none: "no shell" }) });
   assert.deepEqual(result.agent.skills, skills, "supporting UTF-8 files and line endings survive compilation");
-  assert.deepEqual(result.agent.definition, { name: "cloud-review", description: "Review selected text", instructions, harness: "codex", model, computer: { kind: "none" }, tools: ["read"], skills: ["review"] });
+  assert.deepEqual(result.agent.definition, { name: "cloud-review", description: "Review selected text", instructions, harness: "codex", model, computers: [], tools: ["read"], skills: ["review"] });
   assert.deepEqual(result.triggers, []);
   const inventory = Object.entries(skills).map(([path, content]) => ({ path, sha256: createHash("sha256").update(content).digest("hex"), size_bytes: Buffer.byteLength(content) }));
   const saved = { revision: "revision-1", definition: result.agent.definition, skills: inventory };

@@ -18,6 +18,7 @@ import { isObject, type Json, MODEL_TIER_NAMES, stable } from "./validate.js";
 import { fileIssues } from "./filed-tool.js";
 import { PAIRED_ID_PREFIX } from "./workspace/attached-computers.js";
 import { FAL_TOOL, falModelsOf } from "./fal-gateway-models.js";
+import { browserBeside, computerOfDefinition } from "./computer-setting.js";
 
 /** A package's file as the API carries it: text as itself, anything else base64. */
 export type PackageFile = { path: string; encoding: "utf8" | "base64"; content: string };
@@ -196,10 +197,13 @@ export function agentPackage(input: ExportInput): AgentPackage {
 
   // The computer it needs, read down to what any server gives: a shell, or none. The box, the provider, a paired
   // computer and a sandbox's own setup are this server's.
-  const computer = isObject(definition.computer) ? definition.computer : undefined;
+  const computer = computerOfDefinition(definition) as Json | undefined;
+  // A browser beside its shell is the target's default browser, on its own provider.
+  const beside = browserBeside(definition);
+  if (beside && beside.provider !== "auto") remade.push({ kind: "computer", name: "browser", reason: `Its browser's provider (${beside.provider}) is set on this server: set it again on the target.` });
   const shellTools = (plain ?? []).filter((tool) => toolOf(tool)?.sandboxOnly);
   let computers: string[] | undefined;
-  // The programs its sandbox must have (computer.needs), which a package names beside [shell] alone.
+  // The programs its sandbox must have (its sandbox's needs), which a package names beside [shell] alone.
   let needs: string[] | undefined;
   if (computer?.kind === "none") computers = shellTools.length ? ["shell", "none"] : ["none"];
   else if (computer?.kind === "sandbox") {

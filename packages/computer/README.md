@@ -487,9 +487,9 @@ params and results of `files.*` and `tar.*` sit beside their code in `daemon/int
 ## Kinds: the computer an agent is given
 
 Two axes. The machine kind is the protocol's, `capabilities().kind` (`linux`, `desktop`, `android`, `ios`, `browser`;
-below). The setting kind is what an agent is given in Settings, `computer: { kind, provider? }`: one of five, each a
-set of machine kinds and capability groups (`src/kinds.ts`, `SETTING_KINDS`). The model's tools are not here: they live
-in the kernel's tool registry, keyed by these groups.
+below). The setting kind is what an agent is given in Settings, each entry of its `computers: [{ kind, provider? }]`
+(`none` is an empty list): one of five, each a set of machine kinds and capability groups (`src/kinds.ts`,
+`SETTING_KINDS`). The model's tools are not here: they live in the kernel's tool registry, keyed by these groups.
 
 | setting kind | machine kinds | required groups | optional groups |
 | --- | --- | --- | --- |

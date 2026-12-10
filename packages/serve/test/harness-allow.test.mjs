@@ -237,7 +237,7 @@ test("the operator's log names the harnesses off for serving others and the sett
 test("a pane is its CLI's harness: on a public-URL server, the list unset, a pi agent's agy pane is refused at its start, naming agy; its pi pane is not refused for its harness; with agy listed, the agy pane passes that check", { timeout: 90_000 }, async (t) => {
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }, [LIST, "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
   const { api } = await serve(t, { publicUrl: PUBLIC, runner: false });
-  const made = await api("POST", "/agents", { definition: { id: "pi-box", version: 1, name: "pi-box", instructions: "Be brief.", harness: "pi", computer: { kind: "sandbox", provider: "e2b" } } });
+  const made = await api("POST", "/agents", { definition: { id: "pi-box", version: 1, name: "pi-box", instructions: "Be brief.", harness: "pi", computers: [{ kind: "sandbox", provider: "e2b" }] } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const start = (pane) => api("POST", "/agents/pi-box/runs", { input: { content: "hi" }, pane });
   const agy = await start("agy");
@@ -408,7 +408,7 @@ for (const [shape, options] of [["a public URL", { publicUrl: PUBLIC }], ["every
   test(`an opencode run made held on loopback (a desktop agent), started once the same data is served on ${shape}, the list unset: 409 harness_not_allowed, and OpenCode never starts`, { timeout: 150_000 }, async (t) => {
     const { marker } = await fakeOpenCode(t);
     const first = await serve(t, { runner: false });
-    const made = await first.api("POST", "/agents", agent("coder", { harness: "opencode", computer: { kind: "desktop", provider: "faux-desktop" } }));
+    const made = await first.api("POST", "/agents", agent("coder", { harness: "opencode", computers: [{ kind: "desktop", provider: "faux-desktop" }] }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const held = await first.api("POST", "/agents/coder/runs", { input: { content: "Say what you did." }, hold: true, max_cost_usd: 0.5 });
     assert.ok(held.status < 300, JSON.stringify(held.body));

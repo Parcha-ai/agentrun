@@ -62,7 +62,7 @@ test("an agent's own repository joins its triggers' binding; a start with no rep
   assert.deepEqual(bindingOf([], "a", undefined), { repos: [], open: false });
 });
 
-const boxed = (id, extra = {}) => agent(id, { computer: { kind: "sandbox", provider: "docker" }, ...extra });
+const boxed = (id, extra = {}) => agent(id, { computers: [{ kind: "sandbox", provider: "docker" }], ...extra });
 
 test("an agent's definition names its repository: kept by an edit that leaves it out, cleared by null, refused unless owner/name", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
@@ -93,7 +93,7 @@ test("a pane on an inline agent's run (POST /runs), Codex's or pi's, is refused,
   const server = await serve(t, { runner: false });
   const inline = (pane) => server.api("POST", "/runs", {
     external: { source: "src", kind: "coder", id: "7", version: 1 },
-    definition: { name: "Coder 7", instructions: "Code.", skills: [], tools: [], computer: { kind: "sandbox", provider: "docker" } },
+    definition: { name: "Coder 7", instructions: "Code.", skills: [], tools: [], computers: [{ kind: "sandbox", provider: "docker" }] },
     input: { content: pane ? "" : "Fix the failing test." },
     ...(pane ? { pane } : {}),
   });

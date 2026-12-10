@@ -50,7 +50,7 @@ function seamOf(root) {
   const seam = { seen: [], released: [] };
   seam.computerForClaim = async (launch, store, deps) => {
     const revision = await store.agents.revision(launch.revisionId);
-    const setting = revision.body.computer;
+    const [setting] = revision.body.computers;
     seam.seen.push({ runId: launch.runId, provider: setting.provider, noFolder: deps.noFolder === true, startNow: deps.startNow === true, mode: deps.mode, listed: (await deps.workspace.list("")).map((one) => one.name) });
     const box = fakeComputer(root, { exec: ({ argv }) => ({ exitCode: 0, stdout: Buffer.from(`ran ${argv.join(" ")}\n`), stderr: new Uint8Array(0), timedOut: false, truncated: false }) });
     return { computer: { kind: setting.kind, computer: box, hello: setting.kind === "desktop" ? DESKTOP_HELLO : SANDBOX_HELLO }, release: async () => void seam.released.push(launch.runId) };
@@ -75,7 +75,7 @@ async function server(t, { archil = false, docker = false, keys = {}, table = []
 }
 
 /** An agent's own held run of a sandbox on `provider` (POST /runs with hold: true), the benchmark's way. */
-const heldRun = (api, provider) => api("POST", "/runs", { external: { source: "test", kind: "job", id: `held-${provider}`, version: "1" }, definition: { name: "Held", instructions: "Hold a sandbox.", tools: [], computer: { kind: "sandbox", provider } }, input: { content: "hold it" }, hold: true });
+const heldRun = (api, provider) => api("POST", "/runs", { external: { source: "test", kind: "job", id: `held-${provider}`, version: "1" }, definition: { name: "Held", instructions: "Hold a sandbox.", tools: [], computers: [{ kind: "sandbox", provider }] }, input: { content: "hold it" }, hold: true });
 
 /** What is in run `runId`'s local folder: nothing when it is not there. */
 const localFiles = async (api, data, runId) => {
@@ -118,7 +118,7 @@ test("Mode 1: a Modal or E2B sandbox held with no agent is ready, comes up and m
   const refused = await heldRun(api, "modal");
   assert.deepEqual([refused.status, refused.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(refused.body));
   assert.match(refused.body.error.message, MODE1_WORDS);
-  assert.match(refused.body.error.fields.find((one) => one.field === "definition.computer")?.message ?? "", MODE1_WORDS);
+  assert.match(refused.body.error.fields.find((one) => one.field === "definition.computers")?.message ?? "", MODE1_WORDS);
 
   const named = await api("POST", "/computers/held", { kind: "sandbox", provider: "modal", hold_minutes: 5 });
   assert.equal(named.status, 201, JSON.stringify(named.body));
@@ -161,7 +161,7 @@ test("Mode 2: Docker's sandbox held with no agent comes up with no Archil claim 
   const refused = await heldRun(api, "docker");
   assert.deepEqual([refused.status, refused.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(refused.body));
   assert.match(refused.body.error.message, MODE2_WORDS);
-  assert.match(refused.body.error.fields.find((one) => one.field === "definition.computer")?.message ?? "", MODE2_WORDS);
+  assert.match(refused.body.error.fields.find((one) => one.field === "definition.computers")?.message ?? "", MODE2_WORDS);
 
   const routed = (await api("GET", "/computers/providers?kind=sandbox")).body;
   assert.equal(routed.picks.find((one) => one.provider === "docker")?.provider, "docker", JSON.stringify(routed));
@@ -174,13 +174,13 @@ test("Mode 2: Docker's sandbox held with no agent comes up with no Archil claim 
 
 test("a create body can't make a computer with no agent: hold: true is an agent's held run, labelled or not, its read has no agent field, the held routes don't take it, and no body field says agent",{ timeout: 120_000 }, async (t) => {
   const { api } = await server(t, { docker: true });
-  const plain = await api("POST", "/runs", { external: { source: "test", kind: "job", id: "labelled", version: "1" }, definition: { name: "Held", instructions: "Hold a sandbox.", tools: [], computer: { kind: "sandbox", provider: "docker" } }, input: { content: "hold it" }, hold: true, labels: { "agentrun.mcp": "computer" } });
+  const plain = await api("POST", "/runs", { external: { source: "test", kind: "job", id: "labelled", version: "1" }, definition: { name: "Held", instructions: "Hold a sandbox.", tools: [], computers: [{ kind: "sandbox", provider: "docker" }] }, input: { content: "hold it" }, hold: true, labels: { "agentrun.mcp": "computer" } });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
   const read = (await api("GET", `/runs/${plain.body.run_id}`)).body;
   assert.equal(read.computer.held.agent, undefined, JSON.stringify(read.computer));
   assert.equal((await api("GET", `/computers/held/${plain.body.run_id}`)).status, 404, "a labelled agent's hold is no held computer");
   for (const extra of [{ hold_agent: false }, { agent: false }]) {
-    const odd = await api("POST", "/runs", { external: { source: "test", kind: "job", id: "odd", version: "1" }, definition: { name: "Held", instructions: "Hold a sandbox.", tools: [], computer: { kind: "sandbox", provider: "docker" } }, input: { content: "hold it" }, hold: true, ...extra });
+    const odd = await api("POST", "/runs", { external: { source: "test", kind: "job", id: "odd", version: "1" }, definition: { name: "Held", instructions: "Hold a sandbox.", tools: [], computers: [{ kind: "sandbox", provider: "docker" }] }, input: { content: "hold it" }, hold: true, ...extra });
     assert.equal(odd.status, 422, `${JSON.stringify(extra)}: ${JSON.stringify(odd.body)}`);
   }
   await api("POST", `/runs/${plain.body.run_id}/cancel`);

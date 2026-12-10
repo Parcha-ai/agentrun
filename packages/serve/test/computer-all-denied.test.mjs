@@ -54,7 +54,7 @@ async function readsItsFile(spec, workFolder) {
 for (const [where, options] of [["on this server", { settings: { desktop: { permission: "deny" } } }], ["for this agent", { toolSettings: { desktop: { permission: "deny" } } }]]) {
   test(`pi: a desktop set to deny ${where} is never launched: no desktop tool, no desktop skill in the prompt, and the run's read still runs`, async (t) => {
     const counted = { launches: 0 };
-    const { spec, workFolder } = await specFor(t, { body: { tools: ["read"], computer: FAUX_DESKTOP, ...(options.toolSettings ? { toolSettings: options.toolSettings } : {}) }, ...(options.settings ? { settings: options.settings } : {}), computer: countingFaux(counted) });
+    const { spec, workFolder } = await specFor(t, { body: { tools: ["read"], computers: [FAUX_DESKTOP], ...(options.toolSettings ? { toolSettings: options.toolSettings } : {}) }, ...(options.settings ? { settings: options.settings } : {}), computer: countingFaux(counted) });
     assert.equal(counted.launches, 0, "the faux desktop's provider made no desktop");
     const names = toolNames(spec);
     assert.deepEqual(COMPUTER_TOOLS.filter((name) => names.includes(name)), [], `no desktop tool is handed: ${JSON.stringify(names)}`);
@@ -65,7 +65,7 @@ for (const [where, options] of [["on this server", { settings: { desktop: { perm
 
 test("pi: a desktop allowed (its one key, which every desktop tool follows) is launched once and its tools are handed", async (t) => {
   const counted = { launches: 0 };
-  const { spec } = await specFor(t, { body: { tools: ["read"], computer: FAUX_DESKTOP }, settings: { desktop: { permission: "allow" }, read: { permission: "deny" } }, computer: countingFaux(counted) });
+  const { spec } = await specFor(t, { body: { tools: ["read"], computers: [FAUX_DESKTOP] }, settings: { desktop: { permission: "allow" }, read: { permission: "deny" } }, computer: countingFaux(counted) });
   assert.equal(counted.launches, 1, "the faux desktop was made");
   assert.ok(toolNames(spec).includes("computer_act"), JSON.stringify(toolNames(spec)));
   assert.equal(await spec.gate({ callId: "a1", tool: "computer_act", args: CLICK }), "allow");
@@ -73,7 +73,7 @@ test("pi: a desktop allowed (its one key, which every desktop tool follows) is l
 
 test("pi: a phone set to deny is never made: its provider is not even loaded, and the run's read still runs", async (t) => {
   const counted = { loads: 0 };
-  const { spec, workFolder } = await specFor(t, { body: { tools: ["read"], computer: PHONE }, settings: { phone: { permission: "deny" } }, computer: countingLoads(counted) });
+  const { spec, workFolder } = await specFor(t, { body: { tools: ["read"], computers: [PHONE] }, settings: { phone: { permission: "deny" } }, computer: countingLoads(counted) });
   assert.equal(counted.loads, 0, "no phone provider was loaded");
   const names = toolNames(spec);
   assert.deepEqual(COMPUTER_TOOLS.filter((name) => names.includes(name)), [], `no phone tool is handed: ${JSON.stringify(names)}`);
@@ -85,7 +85,7 @@ test("pi: a phone set to deny is never made: its provider is not even loaded, an
 // the agent grants where the run's shell is on that computer (a sandbox, a desktop that mounts the folder).
 test("computerDenied: a computer is denied only when every tool it serves the run is set to deny, by kind and by where the shell is", () => {
   const read = (settings) => ({ settings, problems: [] });
-  const agent = (computer, tools, toolSettings) => ({ kind: "agentic", body: { tools, computer, ...(toolSettings ? { toolSettings } : {}) } });
+  const agent = (computer, tools, toolSettings) => ({ kind: "agentic", body: { tools, computers: computer.kind === "none" ? [] : [computer], ...(toolSettings ? { toolSettings } : {}) } });
   const sandbox = { kind: "sandbox", provider: "docker" };
   assert.equal(computerDenied(agent(sandbox, ["read", "bash"]), "computer", read({ read: { permission: "deny" }, bash: { permission: "deny" } })), "sandbox", "a sandbox whose every granted host tool is denied");
   assert.equal(computerDenied(agent(sandbox, ["read", "bash"]), "computer", read({ bash: { permission: "deny" } })), undefined, "read still runs on it");
@@ -98,7 +98,7 @@ test("computerDenied: a computer is denied only when every tool it serves the ru
   assert.equal(computerDenied(agent(PHONE, ["read"]), "local", read({})), undefined, "allowed by default");
   assert.equal(computerDenied(agent({ kind: "browser", provider: "local-chrome" }, ["browser"]), "none", read({ browser: { permission: "deny" } })), "browser");
   assert.equal(computerDenied(agent({ kind: "none" }, ["read"]), "none", read({ read: { permission: "deny" } })), undefined, "no computer");
-  assert.equal(computerDeniedWords("phone"), "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set the computer to none.");
+  assert.equal(computerDeniedWords("phone"), "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set its computers to [].");
 });
 
 // The skill list of a run whose computer is off, a moved project's included (its files read from the folder, the kind's
@@ -119,7 +119,7 @@ test("pi: the model calls a denied phone tool 4 times: the first is refused with
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const phone = fakeComputer(root);
   phone.overrides["input.actions"] = ({ actions }) => ({ done: actions.length });
-  const { spec, server, store, claim } = await specFor(t, { body: { tools: ["read"], computer: PHONE }, computer: phoneComposer(phone) });
+  const { spec, server, store, claim } = await specFor(t, { body: { tools: ["read"], computers: [PHONE] }, computer: phoneComposer(phone) });
   assert.ok(toolNames(spec).includes("computer_act"), "the phone started with its tools allowed");
   const reached = () => phone.calls.filter(([method]) => method !== "hello" && method !== "ping").length;
   const before = reached();
@@ -173,7 +173,7 @@ test("pi: a later claim of a run whose phone an earlier claim's deny turned off 
   };
   // The earlier claim's deny, as its gate wrote it on the run's root; the phone allowed (no setting) since.
   const earlier = (harness) => harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: OFF_KIND, data: { computer: "phone" } }), bg);
-  const { spec, workFolder } = await specFor(t, { body: { tools: ["read"], computer: PHONE }, computer: counting, journal: earlier });
+  const { spec, workFolder } = await specFor(t, { body: { tools: ["read"], computers: [PHONE] }, computer: counting, journal: earlier });
   assert.deepEqual(claimed, ["phone"], "the claim told computerForClaim the phone is off, so it starts none");
   const names = toolNames(spec);
   assert.deepEqual(COMPUTER_TOOLS.filter((name) => names.includes(name)), [], `no phone tool is handed: ${JSON.stringify(names)}`);

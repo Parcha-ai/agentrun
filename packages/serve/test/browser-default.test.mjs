@@ -72,7 +72,7 @@ test("a workflow never gets it: its model nodes take no browser", () => {
 test("an agent that names it, or whose computer is a browser, has it already: no default, and the explicit grant's checks stand", async () => {
   const named = { ...PLAIN, body: { ...PLAIN.body, tools: ["read", "browser"] } };
   assert.deepEqual(defaultTools({}, named, RUNNER, {}), { granted: [], leftOut: [] }, "its own grant, not the default");
-  assert.deepEqual(defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, tools: ["read"], computer: { kind: "browser", provider: "browserbase" } } }, RUNNER, {}), { granted: [], leftOut: [] });
+  assert.deepEqual(defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, tools: ["read"], computers: [{ kind: "browser", provider: "browserbase" }] } }, RUNNER, {}), { granted: [], leftOut: [] });
   // Named, with no key: the save warns and a run is refused, as before (runnable.ts), never started without it.
   const blockers = await blockersOf({}, { kind: "agentic", instructions: "Answer.", tools: ["read", "browser"], place: RUNNER }, {}, { offers: [{ id: "pi", available: true }] });
   assert.ok(blockers.some((b) => b.field === "definition.tools[1]" && b.host === true && /The tool browser does not run here on pi: it needs/.test(b.message)), JSON.stringify(blockers));
@@ -85,6 +85,23 @@ test("a sandbox place takes the browser by default too, by the same rule an expl
   assert.deepEqual(granted, ["browser"]);
   assert.deepEqual(leftOut, []);
   assert.deepEqual(defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, toolSettings: { browser: { permission: "deny" } } } }, SANDBOX, {}).granted, [], "its agent's deny turns it off");
+});
+
+test("a browser beside a sandbox in computers is this default, on the provider it names: granted where that one runs, left out in its words where not", async () => {
+  const beside = (provider, extra = {}) => ({ ...PLAIN, body: { ...PLAIN.body, computers: [{ kind: "sandbox", provider: "docker" }, { kind: "browser", provider }], ...extra } });
+  assert.deepEqual(defaultTools(BB, beside("auto"), SANDBOX, {}), { granted: ["browser"], leftOut: [] }, "auto: the plane's own order");
+  // Named kernel on a server with Browserbase's keys alone: kernel's words, never Browserbase in its place.
+  const kernel = defaultTools(BB, beside("kernel"), SANDBOX, {});
+  assert.deepEqual(kernel.granted, []);
+  assert.match(kernel.leftOut[0].why, /kernel is picked, and it needs .*KERNEL_API_KEY/);
+  assert.deepEqual(defaultTools({ ...BB, KERNEL_API_KEY: "fake-test-key" }, beside("kernel"), SANDBOX, {}).granted, ["browser"]);
+  // The run's plane resolves the browser on that pick (tools.ts toolingOf), as the claim reads it back.
+  const { toolingOf } = await import("../dist/tools.js");
+  assert.equal((await toolingOf(beside("kernel"))).overrides?.browser?.provider, "kernel");
+  assert.equal((await toolingOf(beside("auto"))).overrides, undefined, "auto picks nothing");
+  // A save of it is held to the pick: a vendor whose key is missing warns at the browser, as an explicit pick does.
+  const blockers = await blockersOf(BB, { kind: "agentic", instructions: "Answer.", tools: ["read", "browser"], place: SANDBOX, computers: beside("kernel").body.computers }, {}, { offers: [{ id: "pi", available: true }] });
+  assert.ok(blockers.some((b) => b.field === "definition.tools[1]" && /kernel is picked, and it needs/.test(b.message)), JSON.stringify(blockers));
 });
 
 test("under a dollar cap, a browser whose session time has no price is left out, never given to end the run at its first call", () => {

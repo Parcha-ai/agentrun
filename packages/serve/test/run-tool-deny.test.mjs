@@ -272,7 +272,7 @@ test("a shell tool other than bash is no settings key, and is refused in a run's
 // and the gate holds each computer tool to both (the stricter), so a run's deny of either refuses them.
 test("a run's deny of desktop or phone is read by the gate: a computer's tools are refused under it; without it they run", async () => {
   const { runGate } = await import("../dist/tool-gate.js");
-  const stored = { kind: "agentic", body: { instructions: "Answer.", tools: ["read"], computer: { kind: "desktop", provider: "kernel" }, approvals: "never" } };
+  const stored = { kind: "agentic", body: { instructions: "Answer.", tools: ["read"], computers: [{ kind: "desktop", provider: "kernel" }], approvals: "never" } };
   const gateOf = (toolSettings) => runGate({ root: tmpdir(), work: tmpdir(), computer: true, facts: undefined }, "run-1", runRevision(stored, toolSettings ? { toolSettings } : undefined), () => ({ settings: {}, problems: [] }), false);
   for (const key of ["desktop", "phone"]) {
     assert.deepEqual(runToolSettingsIssues({ [key]: { permission: "deny" } }), [], `${key} is taken`);
@@ -372,9 +372,9 @@ test("through the API: a pane start with its own denies joins the live pane only
   await writeFile(join(dir, "bin", "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${join(dir, "state")}'\nexec '${process.execPath}' '${FAKE_DOCKER}' "$@"\n`, { mode: 0o755 });
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
   const { api, store } = await serve(t, { runner: false });
-  for (const id of ["open-pane", "denied-pane"]) assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })))).status, 201);
+  for (const id of ["open-pane", "denied-pane"]) assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computers: [{ kind: "sandbox", provider: "docker" }] })))).status, 201);
   // And one whose own definition denies the browser.
-  assert.equal((await whenFree(() => api("POST", "/agents", agent("own-pane", { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" }, tool_settings: { browser: { permission: "deny" } } })))).status, 201);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("own-pane", { instructions: "Answer.", tools: ["read"], computers: [{ kind: "sandbox", provider: "docker" }], tool_settings: { browser: { permission: "deny" } } })))).status, 201);
   const pane = (agentId, extra = {}) => api("POST", `/agents/${agentId}/runs`, { input: { content: "" }, pane: "codex", ...extra });
   // The live panes: one started without denies, one with denies that cover what the start below asks for.
   const open = await pane("open-pane");

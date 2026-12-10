@@ -45,6 +45,7 @@ import { fakeFetch, fakeSaveOptions, fakeSearch, type WebFake } from "./web-fake
 import { LENGTH_TYPES, SAVE_MAX_BYTES, type SaveSlots, WEB_SAVE_TOOL, webSaveTool } from "./web-save.js";
 import { FAL_TOOL } from "./fal-gateway-models.js";
 import { browserNeeds, DEFAULT_BROWSER_VENDOR, explainsView, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, PICKABLE, planeOf, type Plane, PROVIDERS, type Resolution, serverGate, type Tooling, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
+import { withBrowserPick } from "./computer-setting.js";
 import type { DenyFrom, SettingFrom } from "./tool-gate.js";
 import { fauxFetch, PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
@@ -1125,8 +1126,10 @@ export const shellTools = (shell: ShellPlace): ReadonlySet<string> => new Set(ho
 
 /** What a stored revision's tools resolve from (tool-plane.ts): the tools it grants, its harness, model and settings. */
 export async function toolingOf(revision: Revision): Promise<Tooling> {
+  // The browser a definition names beside its shell picks the browser's provider (computer-setting.ts withBrowserPick).
+  const overrides = withBrowserPick(revision.body.toolSettings as ToolSettingsMap | undefined, revision.body);
   const tools = await grantedTools(revision.kind === "agentic" ? { kind: "agentic", tools: revision.body.tools } : { kind: "workflow", tools: revision.body.tools, workflow: revision.body.workflow });
-  return { tools, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.body.harness ? { harness: revision.body.harness } : {}), ...(revision.kind === "agentic" && revision.body.model ? { model: revision.body.model } : {}), ...(revision.body.toolSettings ? { overrides: revision.body.toolSettings as ToolSettingsMap } : {}), ...(revision.body.approvals === "never" ? { approvals: "never" as const } : {}) };
+  return { tools, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.body.harness ? { harness: revision.body.harness } : {}), ...(revision.kind === "agentic" && revision.body.model ? { model: revision.body.model } : {}), ...(overrides ? { overrides } : {}), ...(revision.body.approvals === "never" ? { approvals: "never" as const } : {}) };
 }
 
 /** The variables `entry` needs that `env` does not set, by name. */

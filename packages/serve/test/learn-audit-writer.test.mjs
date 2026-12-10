@@ -29,8 +29,8 @@ test("an agent that can call a built-in that writes, or reaches a person, is nev
     assert.equal(auditWriterOf(agent(["read", "web_search", tool])), tool, tool);
   }
   assert.equal(auditsOffWords(auditWriterOf(agent(["read", "write"]))), "audits off: write can write");
-  assert.equal(auditWriterOf(agent(["read"], { computer: { kind: "browser" } })), "browser", "a browser computer brings its tool");
-  assert.equal(auditWriterOf(agent(["read"], { computer: { kind: "desktop" } })), "computer_observe", "a desktop brings its tools");
+  assert.equal(auditWriterOf(agent(["read"], { computers: [{ kind: "browser" }] })), "browser", "a browser computer brings its tool");
+  assert.equal(auditWriterOf(agent(["read"], { computers: [{ kind: "desktop" }] })), "computer_observe", "a desktop brings its tools");
 });
 
 test("an MCP tool reads only by its pinned annotations: readOnlyHint and not destructive", () => {

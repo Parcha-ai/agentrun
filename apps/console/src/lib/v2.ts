@@ -45,9 +45,12 @@ export type SecretGrant = SecretGrants["grants"][number];
 export type Wrapped = Answer<"getWrapped">;
 /** GET /v2/agents/{id}'s `tools`: each tool the agent grants, with its permission and provider in force. */
 export type AgentTool = NonNullable<components["Agent"]["tools"]>[number];
-/** The computer an agent's runs are given (definition.computer): its kind and the provider that serves it, absent for
- *  none. The server keeps `place` as its v2 view and writes both from either; the console writes this one. */
-export type Computer = NonNullable<components["DefinitionInput"]["computer"]>;
+/** One computer an agent's runs are given (an entry of definition.computers): its kind and the provider that serves it. */
+export type ListedComputer = NonNullable<components["DefinitionInput"]["computers"]>[number];
+/** The run's computer as the console edits it: an entry of definition.computers (the sandbox, desktop or phone, else a
+ *  browser alone), or none, an empty list, with no provider. The server keeps `place` as its v2 view and writes both
+ *  from either; the console writes the list (computers.ts computersOf). */
+export type Computer = Omit<ListedComputer, "kind" | "provider"> & { kind: ListedComputer["kind"] | "none"; provider?: string };
 
 /** An agent's approvals (definition.approvals): "ask", the default, parks a call its tool gate says ask for the owner's
  *  answer; "never" runs it unattended (every tool it has granted; deny and pins still apply). */

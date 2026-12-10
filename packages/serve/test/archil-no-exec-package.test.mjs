@@ -1,6 +1,6 @@
 // A template package (agent.md) with bash and no computer, on a Mode 2 server whose Archil region has no serverless exec
 // (gcp-us-central1, as hosted servers run), is refused in a package's words: add `computer: [shell]` to agent.md, the
-// field a package names its computer in, never a definition's `{kind: sandbox, provider: ...}`, which agent.md's own
+// field a package names its computer in, never a definition's `computers: [{kind: sandbox, provider: ...}]`, which agent.md's own
 // check refuses. Its plan (dry_run), its apply, and its apply onto an agent it made say the same. POST /agents keeps a
 // definition's words, and `computer: [shell]`, taken as told, applies onto a sandbox that mounts Archil. A fake `docker`
 // first on PATH answers no start probe, and no Archil or sandbox call is made.
@@ -14,7 +14,7 @@ import { scratch, serve, withEnv } from "./support.mjs";
 const UNSET = ["AGENTRUN_SEAL_KEY", "AGENTRUN_BOXES", "DOCKER_HOST", "DOCKER_CONTEXT", "ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY", "AGENT37_API_KEY"];
 const NO_EXEC = /gcp-us-central1 has no serverless exec/;
 const PACKAGE_FIX = /Add computer: \[shell\] to agent\.md/;
-const DEFINITION_SHAPE = /set computer to \{kind: sandbox, provider:/;
+const DEFINITION_SHAPE = /set computers to \[\{kind: sandbox, provider:/;
 
 /** agent.md of a package named `name` at `version` with the front matter lines `front`. */
 const agentMd = (name, version, front) => `---\nname: ${name}\nversion: ${version}\ndescription: Runs a command.\n${front.join("\n")}\n---\nRun the command.\n`;
@@ -77,11 +77,11 @@ test("controls: POST /agents with bash and no computer keeps a definition's word
   const api = await hostedShape(t);
   const definition = await api("POST", "/agents", { definition: { id: "gcp-bash", version: 1, name: "gcp-bash", instructions: "Answer.", skills: [], tools: ["read", "bash"] } });
   assert.equal(definition.status, 422, JSON.stringify(definition.body));
-  assert.deepEqual(definition.body.error.fields.map((one) => one.field), ["definition.computer"]);
+  assert.deepEqual(definition.body.error.fields.map((one) => one.field), ["definition.computers"]);
   assert.match(definition.body.error.fields[0].message, DEFINITION_SHAPE);
   assert.match(definition.body.error.fields[0].message, NO_EXEC);
   assert.doesNotMatch(JSON.stringify(definition.body), /agent\.md/, "a definition is not a package");
   const shell = await api("POST", "/templates/bash-shell/apply", {});
   assert.equal(shell.status, 201, JSON.stringify(shell.body));
-  assert.deepEqual((await api("GET", `/agents/${shell.body.agent_id}`)).body.definition.computer, { kind: "sandbox", provider: "e2b" });
+  assert.deepEqual((await api("GET", `/agents/${shell.body.agent_id}`)).body.definition.computers, [{ kind: "sandbox", provider: "e2b" }]);
 });

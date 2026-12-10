@@ -224,7 +224,7 @@ export type Package = {
    *  and writes it as the agent's computer. Absent (or `default` in the manifest): where this server puts a new agent. */
   computer?: ComputerEntry[];
   /** The programs its sandbox must have on its PATH, or libraries its code loads (`needs`, beside `computer: [shell]` alone): apply writes them onto
-   *  the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before any model request
+   *  the sandbox it picks as its needs in the agent's `computers`, which each run checks in its box before any model request
    *  (computer-needs.ts); it names no image, which stays the server's (AGENTRUN_DOCKER_IMAGE). */
   needs?: string[];
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
@@ -1528,7 +1528,7 @@ export async function choiceUnrunnable(env: NodeJS.ProcessEnv, choice: ModelChoi
   return chosen === undefined ? `${choice.harness} does not run here` : "refused" in chosen ? chosen.refused : "why" in chosen ? chosen.why : undefined;
 }
 
-/** A computer setting as a definition names it (`definition.computer`). */
+/** A computer setting as a definition names it (one of `definition.computers`; kind none, an empty list). */
 export type PickedSetting = { kind: string; provider?: string; needs?: string[] };
 /** The shell this server can give an agent now (server.ts shellHere): the computer setting that gives it, the shell
  *  tools a run there has (tools.ts shellTools), and the shell in words; else, `none`, why it has none, and `fix`, what to
@@ -1666,7 +1666,7 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   const definition = {
     name: p.displayName ? filled(p.displayName, parameters) : p.name, description: p.description, instructions: filled(p.instructions, parameters),
     ...(chosen.harness ? { harness: chosen.harness } : {}), ...(chosen.model ? { model: chosen.model } : {}), ...(chosen.modelTiers && Object.keys(chosen.modelTiers).length ? { model_tiers: chosen.modelTiers } : {}), ...(p.effort ? { thinking: p.effort } : {}),
-    ...(pick ? { computer: pick.computer } : {}), ...(tools ? { tools } : {}), ...(Object.keys(settings).length ? { tool_settings: settings } : {}),
+    ...(pick ? { computers: pick.computer.kind === "none" ? [] : [pick.computer] } : {}), ...(tools ? { tools } : {}), ...(Object.keys(settings).length ? { tool_settings: settings } : {}),
     ...(p.learning !== undefined ? { learning: p.learning } : {}), ...(p.budget?.per_run_usd ? { max_cost_usd: p.budget.per_run_usd } : {}), ...(p.budget?.max_requests ? { max_requests: p.budget.max_requests } : {}), skills,
     // The apply's choice: unattended only when it says never (none given: the agent asks).
     ...(chosen.approvals === "never" ? { approvals: "never" } : {}),

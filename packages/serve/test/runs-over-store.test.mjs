@@ -1080,7 +1080,7 @@ test("a learning run on a disk its start names starts from nothing the server's 
 
 test("a pane that names an archil_disk while its workspace keeps panes on another disk is refused at its start, at archil_disk, never moved to the workspace's disk; nothing is made", async () => {
   const store = await freshStore();
-  const sandbox = { computer: { kind: "sandbox", provider: "e2b" } };
+  const sandbox = { computers: [{ kind: "sandbox", provider: "e2b" }] };
   const asked = [];
   const deps = (workspaceDisk) => startDeps({
     pinnedOf: async () => ({ revision: revisionOf(sandbox), version: 1 }),

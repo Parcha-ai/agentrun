@@ -79,7 +79,7 @@ async function desktopRun(t, { script = [], body = { tools: ["read", "write"] },
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: paired ? { kind: "desktop", provider: paired.row.id } : DESKTOP, ...body } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computers: [paired ? { kind: "desktop", provider: paired.row.id } : DESKTOP], ...body } });
   const model = cli ? { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" } } : { harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, ...model } });
   if (approvers !== undefined) await server.settings.put("approvers", { approvers });

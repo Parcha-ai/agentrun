@@ -147,7 +147,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "agents_revise", title: "Revise an agent", annotations: WRITE,
-    description: "Makes the agent's next revision from its current definition with these fields changed, and any other field in definition (GET /v2/agents/{agent_id}, then PUT /v2/agents/{agent_id}/definition on that revision): fields you leave out stay; null clears model or thinking. definition.computer and definition.place are one setting: give either one alone to change it (the other is set from it), or give both only when they name the same thing. definition.max_cost_usd sets the agent's default spend cap of each run started without one; 0 clears it (null is refused), and a revise that leaves it out keeps it. Its next run runs the new revision. A revision saved in between is refused (precondition_failed), never overwritten. Its name and description stay as it was created.",
+    description: "Makes the agent's next revision from its current definition with these fields changed, and any other field in definition (GET /v2/agents/{agent_id}, then PUT /v2/agents/{agent_id}/definition on that revision): fields you leave out stay; null clears model or thinking. definition.computers and definition.place are one setting: give either one alone to change it (the other is set from it), or give both only when they name the same thing. definition.max_cost_usd sets the agent's default spend cap of each run started without one; 0 clears it (null is refused), and a revise that leaves it out keeps it. Its next run runs the new revision. A revision saved in between is refused (precondition_failed), never overwritten. Its name and description stay as it was created.",
     inputSchema: { type: "object", required: ["agent_id"], properties: { agent_id: AGENT_ID, ...DEFINITION, note: { type: "string", description: "Optional: what this revision changes." } } },
     // Its PUT takes no Idempotency-Key, and a revise again reads the revision this one may have saved: read first.
     late: () => "Read the agent with agents_list: its current definition shows whether this revision was saved. Revise it again only if it was not, since a revise sent again on top of a saved one makes another revision.",
@@ -161,11 +161,11 @@ export const TOOLS: Tool[] = [
       // The revision's number is the server's to give, and new instructions make an agentic revision.
       delete merged.version;
       if ("instructions" in changes) delete merged.workflow;
-      // The computer and its place are one setting, and the read shows both (computer-setting.ts). A revise that names
+      // The computers and their place are one setting, and the read shows both (computer-setting.ts). A revise that names
       // only one replaces the setting: the other, as the old revision said it, is not carried beside it. Only a revise
       // that names both has the route check that they agree.
-      if ("place" in changes && !("computer" in changes)) delete merged.computer;
-      if ("computer" in changes && !("place" in changes)) delete merged.place;
+      if ("place" in changes && !("computers" in changes)) delete merged.computers;
+      if ("computers" in changes && !("place" in changes)) delete merged.place;
       // null clears model or thinking (the server's default then); any other null goes to the route, which checks it.
       for (const key of ["model", "thinking"]) if (merged[key] === null) delete merged[key];
       const etag = read.headers.etag;

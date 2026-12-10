@@ -1,7 +1,7 @@
 // A template states the programs its agent's sandbox must have (`needs` beside `computer` in agent.md), never which
 // image gives them: the image stays the server's (AGENTRUN_DOCKER_IMAGE for the Docker box). It is read only beside
 // `computer: [shell]`, so a template that needs them never falls back to no computer. Apply writes them onto the sandbox
-// it picks (`computer.needs`), which each run checks in its box before its first model request (computer-needs.ts);
+// it picks (its `computers` entry's `needs`), which each run checks in its box before its first model request (computer-needs.ts);
 // a template with needs asks for a sandbox alone (a pick of the computer's kind, never of an image), never Archil's
 // serverless exec; where no sandbox answers (Mode 2's Docker box can't mount Archil's workspaces, so none does there),
 // apply refuses in words naming the programs, why, and the image fix, and makes nothing. No Docker command runs here: a fake `docker` first on PATH answers the probe.
@@ -90,7 +90,7 @@ test("pickComputer writes a template's needs onto the sandbox it picks, and refu
   const picked = pickComputer(film, DOCKER);
   assert.deepEqual(picked, { entry: "shell", computer: { kind: "sandbox", provider: "docker", needs: NEEDS }, shell: "the docker sandbox", dropped: [], defaults: DOCKER.tools, note: null });
   // The definition apply makes carries them: each run checks them in its box (computer-for-claim.ts).
-  assert.deepEqual(compiled(film, {}, { mcp: [], defaultTools: [], grants: [], computer: picked }).agent.definition.computer, { kind: "sandbox", provider: "docker", needs: NEEDS });
+  assert.deepEqual(compiled(film, {}, { mcp: [], defaultTools: [], grants: [], computer: picked }).agent.definition.computers, [{ kind: "sandbox", provider: "docker", needs: NEEDS }]);
   for (const here of [EXEC, NONE]) {
     const refused = pickComputer(film, here);
     assert.match(refused.refused ?? "", NO_SANDBOX, JSON.stringify(refused));
@@ -101,7 +101,7 @@ test("pickComputer writes a template's needs onto the sandbox it picks, and refu
   assert.deepEqual(pickComputer({ ...film, needs: undefined }, DOCKER).computer, { kind: "sandbox", provider: "docker" });
 });
 
-test("Docker: GET /v2/templates shows a template's needs and the sandbox an apply would save them on; apply writes them as the agent's computer.needs", async (t) => {
+test("Docker: GET /v2/templates shows a template's needs and the sandbox an apply would save them on; apply writes them as the needs of the agent's computers entry", async (t) => {
   const { api, meets } = await filmServer(t, { docker: true });
   const listed = await api("GET", "/templates");
   meets("/templates", "get", "200", listed.body);
@@ -111,7 +111,7 @@ test("Docker: GET /v2/templates shows a template's needs and the sandbox an appl
   const applied = await api("POST", "/templates/film/apply", {});
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const made = (await api("GET", `/agents/${applied.body.agent_id}`)).body.definition;
-  assert.deepEqual([made.computer, made.tools], [{ kind: "sandbox", provider: "docker", needs: NEEDS }, ["read", "bash"]]);
+  assert.deepEqual([made.computers, made.tools], [[{ kind: "sandbox", provider: "docker", needs: NEEDS }], ["read", "bash"]]);
 });
 
 test("Mode 2 with Docker answering: a template with needs is refused, 409, saying Archil's exec is no sandbox and why the docker box can't be one in Mode 2; one without needs still takes the exec", async (t) => {
@@ -133,7 +133,7 @@ test("Mode 2 with Docker answering: a template with needs is refused, 409, sayin
   assert.equal((await api("GET", "/agents")).body.agents.length, before, "nothing made");
   const other = await api("POST", "/templates/plain/apply", {});
   assert.equal(other.status, 201, JSON.stringify(other.body));
-  assert.deepEqual((await api("GET", `/agents/${other.body.agent_id}`)).body.definition.computer, { kind: "none" });
+  assert.deepEqual((await api("GET", `/agents/${other.body.agent_id}`)).body.definition.computers, []);
 });
 
 test("Mode 2 without Docker: Archil's exec is no sandbox and none answers, so a template with needs is refused, 409, in words naming the programs, both shells and AGENTRUN_DOCKER_IMAGE, and nothing is made", async (t) => {

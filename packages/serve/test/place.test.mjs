@@ -115,7 +115,7 @@ test("a sandbox place this server can't run saves with a warning that names the 
   ]) {
     const made = await api("POST", "/agents", body);
     assert.equal(made.status, 201, JSON.stringify(made.body));
-    assert.deepEqual(made.body.warnings.map((w) => [w.field, w.reason, w.message]), [["definition.computer", "not_set_up_here", words]]);
+    assert.deepEqual(made.body.warnings.map((w) => [w.field, w.reason, w.message]), [["definition.computers", "not_set_up_here", words]]);
     const run = await api("POST", `/agents/${id}/runs`, { input: { content: "hi" } });
     assert.equal(run.status, 409, JSON.stringify(run.body));
     assert.equal(run.body.error.code, "agent_not_runnable");
@@ -136,7 +136,7 @@ test("an edit that names no place keeps the agent's; one that names another plac
   };
   const kept = await edit({ instructions: "Answer briefly." });
   assert.deepEqual(kept.definition.place, { mode: "sandbox", box: "docker" }, "absent on an edit: unchanged");
-  assert.deepEqual(kept.warnings.map((w) => w.field), ["definition.computer"], "and still warned of, as its computer setting");
+  assert.deepEqual(kept.warnings.map((w) => w.field), ["definition.computers"], "and still warned of, as its computers setting");
   const moved = await edit({ instructions: "Answer briefly.", place: { mode: "runner" } });
   assert.deepEqual(moved.definition.place, { mode: "runner" });
   assert.deepEqual(moved.warnings, []);

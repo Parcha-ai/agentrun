@@ -305,7 +305,7 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "low", 2, false, ["review"]], "definition.version is the revision number, never the package's");
   assert.equal(definition.checkout, "pull_request", "the checkout the platform makes before the first turn");
   // No shell here (no box): [shell, none] takes none, so the agent is made without bash, and the apply says so.
-  assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read", "subagent"], undefined], "no shell and no GitHub MCP server here: read for the skill's files, subagent for the reviewers");
+  assert.deepEqual([definition.computers, definition.tools, definition.tool_settings], [[], ["read", "subagent"], undefined], "no shell and no GitHub MCP server here: read for the skill's files, subagent for the reviewers");
   assert.equal(applied.body.warnings.filter((w) => w.field === "computer").length, 1, JSON.stringify(applied.body.warnings));
   assert.notEqual(definition.model, "openrouter/particle-ai/particle-1", "the server's fast model: particle-1 is a choice the owner picks");
   assert.match(definition.instructions, /the pull request is already checked out in\s+`repo\/`/);
@@ -735,7 +735,7 @@ test("every package this server ships applies on a server with nothing saved: no
     // without bash, and the apply says so and what to do.
     if (tools?.includes("bash")) {
       const made = (await api("GET", `/agents/${applied.body.agent_id}`)).body.definition;
-      assert.deepEqual([made.computer, made.tools.includes("bash")], [{ kind: "none" }, false], name);
+      assert.deepEqual([made.computers, made.tools.includes("bash")], [[], false], name);
       assert.match(applied.body.warnings.find((w) => w.field === "computer")?.message ?? "", /so the agent was made with the template's next choice, no computer, and without bash\./, JSON.stringify(applied.body.warnings));
     }
     const keyed = keyedWarnings(applied.body);
@@ -1037,12 +1037,12 @@ async function templatesOf(t, packages) {
   return dir;
 }
 
-/** `name` applied on `api`: the answer, the agent's computer, tools and bash setting, and the computer warnings. */
+/** `name` applied on `api`: the answer, the agent's computers, tools and bash setting, and the computer warnings. */
 async function appliedComputer(api, name) {
   const applied = await api("POST", `/templates/${name}/apply`, {});
   if (applied.status !== 201) return { applied };
   const made = (await api("GET", `/agents/${applied.body.agent_id}`)).body.definition;
-  return { applied, computer: made.computer, tools: made.tools, bash: made.tool_settings?.bash, warned: applied.body.warnings.filter((w) => w.field === "computer").map((w) => [w.reason, w.message]) };
+  return { applied, computers: made.computers, tools: made.tools, bash: made.tool_settings?.bash, warned: applied.body.warnings.filter((w) => w.field === "computer").map((w) => [w.reason, w.message]) };
 }
 
 test("a package's computer is default or a preference list of shell and none: the validator reads [shell, none] and refuses a list it can't pick from", async (t) => {
@@ -1093,9 +1093,9 @@ test("pickComputer takes the first entry this server meets: shell where it has o
   const shellPkg = { ...reader, tools: ["read", "bash"], toolPolicy: { bash: "read-only" }, computer: ["shell", "none"] };
   const parameters = { owner: "acme", repo: "widgets" };
   const fallback = compiled(shellPkg, parameters, { mcp: [], defaultTools: [], grants: [], computer: pickComputer(shellPkg, none) }).agent.definition;
-  assert.deepEqual([fallback.computer, fallback.tools, fallback.tool_settings], [{ kind: "none" }, ["read"], undefined]);
+  assert.deepEqual([fallback.computers, fallback.tools, fallback.tool_settings], [[], ["read"], undefined]);
   const shelled = compiled(shellPkg, parameters, { mcp: [], defaultTools: [], grants: [], computer: pickComputer(shellPkg, exec) }).agent.definition;
-  assert.deepEqual([shelled.computer, shelled.tools, shelled.tool_settings], [{ kind: "none" }, ["read", "bash"], { bash: { policy: "read-only" } }]);
+  assert.deepEqual([shelled.computers, shelled.tools, shelled.tool_settings], [[], ["read", "bash"], { bash: { policy: "read-only" } }]);
   // A package that names no tools is given the shell's tools, as a new agent in a box is given the box's.
   const bare = { ...reader, tools: undefined, toolPolicy: undefined, computer: ["shell", "none"] };
   assert.deepEqual(compiled(bare, parameters, { mcp: [], defaultTools: [], grants: [], computer: pickComputer(bare, docker) }).agent.definition.tools, docker.tools);
@@ -1114,7 +1114,7 @@ test("Mode 1 without Docker: a [shell, none] package's agent gets no computer an
   assert.match(listed["shell-reader"].computer_here.note, NO_SHELL);
   const said = await appliedComputer(api, "shell-reader");
   assert.equal(said.applied.status, 201, JSON.stringify(said.applied.body));
-  assert.deepEqual([said.computer, said.tools, said.bash], [{ kind: "none" }, ["read"], undefined]);
+  assert.deepEqual([said.computers, said.tools, said.bash], [[], ["read"], undefined]);
   assert.equal(said.warned.length, 1, JSON.stringify(said.applied.body.warnings));
   assert.equal(said.warned[0][0], "not_set_up_here");
   assert.match(said.warned[0][1], NO_SHELL);
@@ -1134,12 +1134,12 @@ test("Mode 2: a [shell, none] package's agent gets bash on the runner, on Archil
   assert.deepEqual(listed["shell-reader"].computer_here, { entry: "shell", computer: { kind: "none" }, shell: "Archil's serverless exec", dropped: [], note: null });
   const said = await appliedComputer(api, "shell-reader");
   assert.equal(said.applied.status, 201, JSON.stringify(said.applied.body));
-  assert.deepEqual([said.computer, said.tools, said.bash, said.warned], [{ kind: "none" }, ["read", "bash"], { policy: "read-only" }, []]);
+  assert.deepEqual([said.computers, said.tools, said.bash, said.warned], [[], ["read", "bash"], { policy: "read-only" }, []]);
   // Saved with bash on the runner, it is not refused for bash: Mode 2's runner has a shell (runnable.ts shellOf).
   assert.deepEqual(said.applied.body.warnings.filter((w) => /bash/.test(w.message ?? "")), [], JSON.stringify(said.applied.body.warnings));
   const background = await appliedComputer(api, "background-reader");
   assert.equal(background.applied.status, 201, JSON.stringify(background.applied.body));
-  assert.deepEqual([background.computer, background.tools, background.warned], [{ kind: "none" }, ["read", "bash"], [["not_an_option", "The shell here is Archil's serverless exec, which runs bash alone, so the agent was made without bash_background."]]]);
+  assert.deepEqual([background.computers, background.tools, background.warned], [[], ["read", "bash"], [["not_an_option", "The shell here is Archil's serverless exec, which runs bash alone, so the agent was made without bash_background."]]]);
 });
 
 test("Docker: a [shell, none] package's agent gets the Docker sandbox with bash and its read-only policy, no warning", async (t) => {
@@ -1148,7 +1148,7 @@ test("Docker: a [shell, none] package's agent gets the Docker sandbox with bash 
   assert.deepEqual(listed.computer_here, { entry: "shell", computer: { kind: "sandbox", provider: "docker" }, shell: "the docker sandbox", dropped: [], note: null });
   const said = await appliedComputer(api, "shell-reader");
   assert.equal(said.applied.status, 201, JSON.stringify(said.applied.body));
-  assert.deepEqual([said.computer, said.tools, said.bash, said.warned], [{ kind: "sandbox", provider: "docker" }, ["read", "bash"], { policy: "read-only" }, []]);
+  assert.deepEqual([said.computers, said.tools, said.bash, said.warned], [[{ kind: "sandbox", provider: "docker" }], ["read", "bash"], { policy: "read-only" }, []]);
 });
 
 test("a package with no computer list keeps today's place: GET /v2/templates shows computer and computer_here null, and apply writes no computer", async (t) => {
@@ -1156,7 +1156,7 @@ test("a package with no computer list keeps today's place: GET /v2/templates sho
   const listed = (await api("GET", "/templates")).body.templates.find((one) => one.name === "plain");
   assert.deepEqual([listed.computer, listed.computer_here], [null, null]);
   const said = await appliedComputer(api, "plain");
-  assert.deepEqual([said.applied.status, said.computer, said.tools, said.warned], [201, undefined, ["read"], []]);
+  assert.deepEqual([said.applied.status, said.computers, said.tools, said.warned], [201, undefined, ["read"], []]);
 });
 
 test("Docker stopped since the server's start is no shell: a [shell, none] package falls back to none, said, and [shell] alone is refused, 409", async (t) => {
@@ -1165,7 +1165,7 @@ test("Docker stopped since the server's start is no shell: a [shell, none] packa
   stopped.stop();
   const said = await appliedComputer(api, "shell-reader");
   assert.equal(said.applied.status, 201, JSON.stringify(said.applied.body));
-  assert.deepEqual([said.computer, said.tools, said.bash], [{ kind: "none" }, ["read"], undefined]);
+  assert.deepEqual([said.computers, said.tools, said.bash], [[], ["read"], undefined]);
   assert.equal(said.warned.length, 1, JSON.stringify(said.applied.body.warnings));
   assert.match(said.warned[0][1], NO_SHELL);
   const refused = await api("POST", "/templates/shell-only/apply", {});

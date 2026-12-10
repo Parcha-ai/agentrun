@@ -69,7 +69,7 @@ it("with no default place and the computers read, no kind is picked and Create w
   expect(form.create().disabled).toBe(false);
   await form.click(form.create());
   expect(form.writes).toHaveLength(1);
-  expect(form.writes[0].definition.computer).toEqual({ kind: "none" });
+  expect(form.writes[0].definition.computers).toEqual([]);
 });
 
 it("with no default place, a box picked in the Computer step is the box Create sends", async () => {
@@ -79,7 +79,7 @@ it("with no default place, a box picked in the Computer step is the box Create s
   expect(form.create().disabled).toBe(false);
   await form.click(form.create());
   expect(form.writes).toHaveLength(1);
-  expect(form.writes[0].definition.computer).toEqual({ kind: "sandbox", provider: "daytona" });
+  expect(form.writes[0].definition.computers).toEqual([{ kind: "sandbox", provider: "daytona" }]);
 });
 
 it("where the server has a default, the Computer step starts on it as before: Docker's box, or None on Mode 2's runner", async () => {

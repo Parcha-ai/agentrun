@@ -63,8 +63,8 @@ test("a script's shell, write and read are decided as the run's own bash, write 
 // The run's kind is its revision's computer setting (runGate reads it): a phone run's refusals and asks name phone, a
 // desktop run's desktop, for a top-level step tool and a script's nested computer_op alike. The permission is still the
 // stricter of the two keys.
-const PHONE_REVISION = { kind: "agentic", body: { computer: { kind: "phone", provider: "phone-harness" } } };
-const DESKTOP_REVISION = { kind: "agentic", body: { computer: { kind: "desktop", provider: "e2b" } } };
+const PHONE_REVISION = { kind: "agentic", body: { computers: [{ kind: "phone", provider: "phone-harness" }] } };
+const DESKTOP_REVISION = { kind: "agentic", body: { computers: [{ kind: "desktop", provider: "e2b" }] } };
 const gateOf = (revision, read, approvers = true) => runGate({ root: "/nonexistent/run", work: "/nonexistent/run", facts: undefined }, "r1", revision, typeof read === "function" ? read : () => storedSettings(read), approvers);
 const STEP_CALLS = [["computer_act", { steps: [{ press: "@e1" }] }], ["computer_observe", {}], ["computer_op", { op: "input.act", args: { actions: [] } }], ["computer_op", { op: "apps.open", args: { id: "com.android.settings" } }]];
 /** A run's first deny of its computer's own tools: `key`'s deny words, then that computer (`kind`) off for the run. Each

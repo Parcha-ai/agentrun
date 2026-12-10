@@ -57,7 +57,7 @@ async function heldRun(t, launchDesktop = FAUX.launch) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: { kind: "desktop", provider: "faux-desktop" }, harness: "opencode", tools: ["read"] } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computers: [{ kind: "desktop", provider: "faux-desktop" }], harness: "opencode", tools: ["read"] } });
   const launch = { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, hold: { minutes: 1 } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
 

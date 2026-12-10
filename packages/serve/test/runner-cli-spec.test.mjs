@@ -456,7 +456,7 @@ const DESKTOP = { kind: "desktop", provider: "e2b" };
 const WHERE = [["serves others", { serverFacts: () => ({ apiOnly: true }) }], ["has a public URL", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }], ["is told nothing of its server", { serverFacts: undefined }], ["serves its owner alone", {}]];
 for (const [where, given] of WHERE) {
   test(`a claude-agent run of a desktop agent on a runner whose server ${where}: its kind skill is the CLI's own skill, not in the system prompt`, async (t) => {
-    const { spec: built } = await specOn(t, "claude-agent", { body: { computer: DESKTOP }, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
+    const { spec: built } = await specOn(t, "claude-agent", { body: { computers: [DESKTOP] }, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
     const prompt = built.session.system.join("\n");
     assert.equal(/desktop-computer/.test(prompt), false, `the kind skill is not in the prompt: ${prompt.slice(0, 600)}`);
   });

@@ -115,7 +115,7 @@ async function parkedRun(t, { asks, views, turnOff } = {}) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, ...(asks?.body ?? { tools: ["read"], toolSettings: { desktop: { permission: "ask" } } }) } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computers: [DESKTOP], ...(asks?.body ?? { tools: ["read"], toolSettings: { desktop: { permission: "ask" } } }) } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
   // Someone can answer an ask (server-approvers.ts APPROVERS_KEY), so it parks.
   await server.settings.put("approvers", { approvers: true });

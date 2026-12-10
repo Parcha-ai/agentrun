@@ -129,7 +129,7 @@ test("a box this server does not enable names the setting that enables it: in ca
   assert.equal(made.status, 201, JSON.stringify(made.body));
   // A place is its computer setting's view: a Docker sandbox is refused in the Docker box's own reason, its fix.
   const said = `This agent's computer is a Docker sandbox, and this server cannot run it: ${ENABLE_DOCKER}.`;
-  assert.deepEqual(made.body.warnings, [{ field: "definition.computer", reason: "not_set_up_here", message: said }]);
+  assert.deepEqual(made.body.warnings, [{ field: "definition.computers", reason: "not_set_up_here", message: said }]);
   const run = await api("POST", "/agents/docked/runs", { input: { content: "hi" } });
   assert.deepEqual([run.status, run.body.error.code, run.body.error.message, run.body.error.details.box], [409, "agent_not_runnable", said, "docker"]);
 });

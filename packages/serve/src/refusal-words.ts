@@ -46,7 +46,7 @@ export const computerOffText = (kind: string, ran: "no" | "unknown" = "no"): str
 export const computerStillOffWords = (kind: string): string => `The ${kind} is off for this run: an earlier call of its tools was refused for a deny, so it is not started again.`;
 /** Why a run never starts the agent's computer: every tool it serves is set to deny (tool-gate.ts computerDenied). A
  *  save's warning says it, and the run's timeline. */
-export const computerDeniedWords = (kind: string): string => `Every tool for this agent's ${kind} is set to deny, so a run never starts it: allow one, or set the computer to none.`;
+export const computerDeniedWords = (kind: string): string => `Every tool for this agent's ${kind} is set to deny, so a run never starts it: allow one, or set its computers to [].`;
 /** Why an agent saved asking to learn learns nothing here: this server's learning switch is off (learning.ts learningOf).
  *  A save's warning at definition.learning says it (server.ts saveable), and every read of the agent's view after
  *  (its `learning.message`, server.ts learningOfAgent). */

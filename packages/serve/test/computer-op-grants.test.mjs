@@ -35,7 +35,7 @@ const GUI_REACH = "Input ops on a computer with a terminal app or a GUI file man
 const gateOf = async ({ tools = ["read", "write"], toolSettings = {}, shell = "none", approvals = "ask", approvers } = {}) => {
   const { server, runners } = await stores({ runners: 1 });
   if (approvers !== undefined) await server.settings.put("approvers", { approvers });
-  return adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals, computer: { kind: "desktop", provider: "faux-desktop" }, ...(tools === null ? {} : { tools }), toolSettings } }, root(), shell, { facts: undefined });
+  return adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals, computers: [{ kind: "desktop", provider: "faux-desktop" }], ...(tools === null ? {} : { tools }), toolSettings } }, root(), shell, { facts: undefined });
 };
 
 test("files.read, files.list and files.stat are refused to an agent not given read or naming no tools, on a desktop that mounts the run's folder and one that mounts none, whatever read's setting, in words that name read", async () => {

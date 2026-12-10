@@ -21,7 +21,7 @@ const plain = { callId: "c-plain", tool: "computer_screenshot", args: {} };
 const gateOf = async (toolSettings, { approvers = true, tools = ["read", "write"], shell = "none", approvals = "ask" } = {}) => {
   const { server, runners } = await stores({ runners: 1 });
   if (!approvers) await server.settings.put("approvers", { approvers: false });
-  return adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals, computer: { kind: "desktop", provider: "faux-desktop" }, ...(tools === null ? {} : { tools }), toolSettings } }, root(), shell, { facts: undefined });
+  return adapterRunGate(runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals, computers: [{ kind: "desktop", provider: "faux-desktop" }], ...(tools === null ? {} : { tools }), toolSettings } }, root(), shell, { facts: undefined });
 };
 const op = (name, args) => ({ callId: `c-${name}`, tool: "computer_op", args: { op: name, args } });
 const PNG_WRITE = { path: "/workspace/shots/x.png", data: "iVBORw0KGgo=", encoding: "base64" };

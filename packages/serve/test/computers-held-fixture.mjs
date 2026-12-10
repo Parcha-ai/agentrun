@@ -33,6 +33,7 @@ export function mcpClient(server) {
 }
 
 const { capacityEnd } = await import("../dist/computer-capacity.js");
+const { computerOfList } = await import("../dist/computer-setting.js");
 
 export const DAY_MS = 86_400_000;
 export const DESKTOP_HELLO = { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["files", "exec", "process", "screen"] };
@@ -54,7 +55,7 @@ export function claimSeam(root, { full = [], port } = {}) {
   const seam = { opened: {}, released: [], boxes: [] };
   seam.computerForClaim = async (launch, store) => {
     const revision = await store.agents.revision(launch.revisionId);
-    const setting = launch.computer ?? revision?.body?.computer;
+    const setting = launch.computer ?? computerOfList(revision?.body?.computers ?? []);
     if (full.includes(setting.provider)) throw new Error(capacityEnd(setting.provider === "faux-dial" ? "Faux dial" : "Faux desktop", setting.kind));
     const box = fakeComputer(root, { exec: ({ argv }) => ({ exitCode: 0, stdout: Buffer.from(`ran ${argv.join(" ")}\n`), stderr: new Uint8Array(0), timedOut: false, truncated: false }) });
     seam.boxes.push(box);

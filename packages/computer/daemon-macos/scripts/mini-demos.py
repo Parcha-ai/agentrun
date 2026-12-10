@@ -1496,7 +1496,7 @@ def agent_run(t, serve, model, prompt):
     agent = f"mac-demo-{RUN}-{secrets.token_hex(3)}"
     # The Mac its one computer: no box and no shell.
     definition = {"id": agent, "version": 1, "name": agent, "instructions": INSTRUCTIONS, "skills": [], "tools": [], "harness": "pi",
-                  "computer": {"kind": "desktop", "provider": serve.computer}}
+                  "computers": [{"kind": "desktop", "provider": serve.computer}]}
     if model != "faux":
         definition["model"] = model
     status, made = serve.api("POST", "/agents", {"definition": definition})

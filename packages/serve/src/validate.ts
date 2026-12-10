@@ -4,8 +4,8 @@ import { HARNESSES } from "./harness.js";
 import { THINKING_LEVELS } from "./model.js";
 import { likelyModel, modelShape } from "./model-form.js";
 import { placeIssues } from "./place.js";
-import { computerIssues, settingConflict } from "./computer-setting.js";
-import { settingsIssues } from "./tool-plane.js";
+import { computersIssues, settingConflict } from "./computer-setting.js";
+import { PROVIDERS, settingsIssues } from "./tool-plane.js";
 import { APPROVALS } from "./approvals.js";
 import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
 import { artifactProblem, X_ARTIFACT } from "./run-artifact.js";
@@ -42,7 +42,7 @@ export function runIdIssues(value: unknown, now: number): InputIssue[] {
   return [];
 }
 
-export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computer", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "max_requests", "input_schema", "output_schema", "checkout", "repo", "native", "sdk", "cli_learning"];
+export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computers", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "max_requests", "input_schema", "output_schema", "checkout", "repo", "native", "sdk", "cli_learning"];
 /** What an agentic definition may ask the server to check out in each run's folder before its first turn
  *  (runner/pr-checkout.ts): `pull_request`, the pull request the run's GitHub event names, at its head, read-only, in
  *  `repo/`; `none` clears it on an edit. */
@@ -82,6 +82,23 @@ function names(value: unknown, field: string, out: InputIssue[]): void {
 /** The skills a revision's files hold: each `<name>/SKILL.md`, by name, sorted. */
 export const skillNames = (files: Iterable<string>): string[] => [...files].filter((path) => path.endsWith(SKILL_FILE)).map((path) => path.slice(0, -SKILL_FILE.length)).sort();
 
+/** What is wrong with a browser `computers` names beside its shell, the run's browser tool (computer-setting.ts
+ *  browserBeside), with the agent's `toolSettings`: its provider is one the tool plane picks from (tool-plane.ts
+ *  PROVIDERS.browser), and the entry is the one place that says the browser's provider and that the agent has one, so
+ *  tool_settings.browser naming a provider, or a deny, beside it is two settings. An edit that names tool_settings and not
+ *  computers is checked again with the computers it keeps (agents-store.ts editAgent). */
+export function browserBesideIssues(computers: unknown, toolSettings: unknown, field: string): InputIssue[] {
+  if (!Array.isArray(computers) || computersIssues(computers, field).length) return [];
+  const index = computers.findIndex((one) => (one as { kind: string }).kind === "browser");
+  if (index < 0 || computers.length < 2) return [];
+  const { provider } = computers[index] as { provider: string };
+  if (!PROVIDERS.browser.includes(provider)) return [issue(`${field}[${index}].provider`, "not_an_option", `a browser beside a shell is the run's browser tool: its provider is one of ${PROVIDERS.browser.join(", ")}`)];
+  const own = isObject(toolSettings) && isObject(toolSettings.browser) ? toolSettings.browser : undefined;
+  if (own?.provider !== undefined) return [issue(`${field}[${index}].provider`, "invalid", "computers and tool_settings.browser both name the browser's provider: give it once, in computers", "Remove tool_settings.browser.provider.")];
+  if (own?.permission === "deny") return [issue(`${field}[${index}]`, "invalid", "computers names a browser that tool_settings.browser denies: give one", `Remove ${field}[${index}], or tool_settings.browser's deny.`)];
+  return [];
+}
+
 /**
  * A definition as `POST /agents` and `PUT .../definition` take it: what one revision of an agent keeps. `instructions`
  * makes an agentic revision, `workflow` (an agentrun-dsl workflow) a workflow revision. `creating` asks for a name.
@@ -91,7 +108,8 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
   if (!isObject(definition)) return [issue(at, definition === undefined ? "missing" : "wrong_type", `${at} is not an object`)];
   const out: InputIssue[] = [];
   for (const key of Object.keys(definition)) {
-    if (!DEFINITION_FIELDS.includes(key)) out.push(issue(`${at}.${key}`, "not_allowed", `The definition keeps no field ${key}.`, `Remove ${at}.${key}.`));
+    if (key === "computer") out.push(issue(`${at}.computer`, "not_allowed", "The definition keeps no field computer: its computers are a list, computers.", `Name it in ${at}.computers: [{kind, provider, ...}].`));
+    else if (!DEFINITION_FIELDS.includes(key)) out.push(issue(`${at}.${key}`, "not_allowed", `The definition keeps no field ${key}.`, `Remove ${at}.${key}.`));
   }
   const d = definition;
   if (creating && d.name === undefined) out.push(issue(`${at}.name`, "missing", `${at}.name is required`));
@@ -119,7 +137,7 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
   }
   if (d.harness !== undefined && !(harnesses as readonly unknown[]).includes(d.harness)) out.push(issue(`${at}.harness`, "not_an_option", `${at}.harness is one of ${harnesses.join(", ")}`));
   if (d.place !== undefined) out.push(...placeIssues(d.place, `${at}.place`));
-  if (d.computer !== undefined) out.push(...computerIssues(d.computer, `${at}.computer`), ...settingConflict(d.computer, d.place, at));
+  if (d.computers !== undefined) out.push(...computersIssues(d.computers, `${at}.computers`), ...settingConflict(d.computers, d.place, at), ...browserBesideIssues(d.computers, d.tool_settings, `${at}.computers`));
   if (d.thinking !== undefined) {
     if (d.workflow !== undefined) out.push(issue(`${at}.thinking`, "not_allowed", "A workflow revision keeps no thinking level: each model node carries its own.", `Remove ${at}.thinking.`));
     else if (!(THINKING_LEVELS as readonly unknown[]).includes(d.thinking)) out.push(issue(`${at}.thinking`, "not_an_option", `${at}.thinking is one of ${THINKING_LEVELS.join(", ")}: thinking is never off`));

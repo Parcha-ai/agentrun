@@ -115,7 +115,7 @@ test("two processes: a server with --no-runner and a runner apart that relays; a
   driver.start();
   await until(listed, (res) => pairedRow(res.body, computer)?.online === true, "the box is listed online, idle on the server");
 
-  const made = await server.api("POST", "/agents", agent("typist", { computer: { kind: "desktop", provider: computer } }));
+  const made = await server.api("POST", "/agents", agent("typist", { computers: [{ kind: "desktop", provider: computer }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await server.api("POST", "/agents/typist/runs", { input: { content: "Open a text editor and type." } });
   assert.equal(run.status, 202, `a run on a paired box starts while a runner apart relays: ${JSON.stringify(run.body)}`);

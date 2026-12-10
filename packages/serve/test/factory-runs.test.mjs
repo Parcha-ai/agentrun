@@ -101,7 +101,7 @@ test("active factory includes independently stored internal workers while ordina
 
 test("HTTP factory scope carries metadata and cursor; ordinary history keeps its prior response", async (t) => {
   const { api, store } = await serve(t, { runner: false });
-  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" } } });
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computers: [{ kind: "sandbox", provider: "docker" }] } });
   await make(store, "run-a");
   await make(store, "run-b");
   const scoped = await api("GET", "/runs?scope=active&limit=1");

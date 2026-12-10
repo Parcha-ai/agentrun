@@ -3,10 +3,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentEditor } from "./AgentEditor";
 import { type Agent, type AgentFields, type SaveProblem, editBody, toolOffers } from "@/lib/agentForm";
-import type { Computer } from "@/lib/v2";
+import type { ListedComputer } from "@/lib/v2";
 import { SERVED_AGENT } from "@/test/agent";
 
-// The Computer step's run video (`computer.record`, serve's README "A video of each run"): a switch of provider, or of
+// The Computer step's run video (an entry of `computers` with `record`, serve's README "A video of each run"): a switch of provider, or of
 // kind to another that records, keeps it; a kind with no screen drops it and says so; a Recording switch sets and
 // clears it; the switch follows each kind's served `record` (GET /v2/computers), disabled with the server's why where a
 // run of the kind can't record here; and a saved `record: true` survives an edit that never touches the computer.
@@ -30,10 +30,10 @@ const KINDS = [
 const NO_RECORDER = KINDS.map((k) => (k.record.available ? { ...k, record: { available: false, why: NO_FFMPEG } } : k));
 const capsOf = (computers: typeof KINDS) => ({ harnesses: [{ id: "pi", available: true }], thinking: ["low"], tools: toolOffers([{ name: "read", available: true, harnesses: ["pi"] }]), computers });
 const caps = capsOf(KINDS);
-const RECORDED: Computer = { kind: "desktop", provider: "orgo", record: true };
-const agent = (computer: Computer = RECORDED): Agent => ({
+const RECORDED: ListedComputer = { kind: "desktop", provider: "orgo", record: true };
+const agent = (computer: ListedComputer = RECORDED): Agent => ({
   ...SERVED_AGENT, agent_id: "filmed", kind: "agentic", revision: "rv1", revisions: 1, archived_at: null,
-  definition: { version: 1, name: "Filmed", instructions: "Probe.", harness: "pi", skills: [], tools: ["read"], computer },
+  definition: { version: 1, name: "Filmed", instructions: "Probe.", harness: "pi", skills: [], tools: ["read"], computers: [computer] },
 });
 
 function mount(a: Agent, step = "computer", answer: SaveProblem | null = null, served = caps) {
@@ -155,12 +155,12 @@ describe("AgentEditor, the Computer step's recording", () => {
       instructions.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await save();
-    expect(editBody(a, saved()!, "").definition.computer).toEqual(RECORDED);
+    expect(editBody(a, saved()!, "").definition.computers).toEqual([RECORDED]);
   });
 
   it("a server's 422 on record (no ffmpeg) shows its own words in the Computer step", async () => {
-    const words = "definition.computer.record needs ffmpeg, which records the video: ffmpeg is not on this server's PATH";
-    const { host, click, save, recording } = mount(agent({ kind: "desktop", provider: "orgo" }), "computer", { kind: "invalid", message: words, fields: { "definition.computer.record": words } });
+    const words = "definition.computers[0].record needs ffmpeg, which records the video: ffmpeg is not on this server's PATH";
+    const { host, click, save, recording } = mount(agent({ kind: "desktop", provider: "orgo" }), "computer", { kind: "invalid", message: words, fields: { "definition.computers[0].record": words } });
     click(recording());
     await save();
     expect(host.querySelector('[role="alert"]')!.textContent).toBe(words);

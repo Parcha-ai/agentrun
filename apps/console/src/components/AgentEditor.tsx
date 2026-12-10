@@ -31,7 +31,7 @@ import { CAP_NOTE, isPlanModel } from "@/lib/chatgpt";
 import type { McpServer } from "@/lib/mcp";
 import { isMonidName, monidFieldsOf, splitMonidWarnings } from "@/lib/monid";
 import { computerOfPlace, newAgentPlace, placeOf } from "@/lib/place";
-import { computerFields, runnerShellOf } from "@/lib/computers";
+import { computerFields, computerOfList, runnerShellOf } from "@/lib/computers";
 import type { ComputerKindView } from "@/lib/v2";
 import type { Places } from "@/lib/place";
 import type { FalModelsPage, FalModelsQuery, ToolSettings } from "@/lib/v2";
@@ -117,7 +117,7 @@ function stepOfField(field: string): Step | undefined {
   if (name === "skills") return "skills";
   if (["harness", "thinking", "model", "max_cost_usd"].includes(name)) return "settings";
   if (name === "learning") return "learning";
-  if (["place", "computer"].includes(name)) return "computer";
+  if (["place", "computers"].includes(name)) return "computer";
   if (name === "workflow") return "workflow";
   return undefined;
 }
@@ -464,7 +464,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                   default for a new agent), or none picked where the server has no default (choosePlace). A pick sets the place it is too, so a tool a box opens (bash) follows it. With no
                 tools listed yet (the capabilities not read, or their read failed), a pick for the runner can't tell which
                 tools to drop: it changes nothing and says so. */}
-              <ComputerSetting kinds={caps.computers} value={f.computer ?? (d?.computer as AgentFields["computer"]) ?? (choosePlace ? null : computerOfPlace(f.place ?? { mode: "runner" }))}
+              <ComputerSetting kinds={caps.computers} value={f.computer ?? computerOfList(d?.computers) ?? (choosePlace ? null : computerOfPlace(f.place ?? { mode: "runner" }))}
                 onChange={(computer) => {
                   const fields = computerFields(computer, f.tools ?? [], caps.tools, caps.computers);
                   setToolsUnread(!fields);
@@ -473,7 +473,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                   setShellOff(kept ? (f.tools ?? []).filter((tool) => !kept.includes(tool)) : []);
                   set(fields);
                   leavePlace(fields.place, runnerShellOf(computer, caps.computers));
-                }} error={(toolsUnread ? "The server's tools haven't been read, so which of this agent's tools run only in a box is unknown: the computer was not changed. Try again, or reload the page if this stays." : undefined) ?? fieldError("computer") ?? fieldError("place")} warning={fieldWarning("computer") ?? fieldWarning("place")} />
+                }} error={(toolsUnread ? "The server's tools haven't been read, so which of this agent's tools run only in a box is unknown: the computer was not changed. Try again, or reload the page if this stays." : undefined) ?? fieldError("computers") ?? fieldError("place")} warning={fieldWarning("computers") ?? fieldWarning("place")} />
               {/* Said, never done silently: the box-only tools this pick took off, which its run shell doesn't run here. */}
               {shellOff.length > 0 && <p className="text-small text-muted-foreground" role="status">{shellOffWords(shellOff)}</p>}
             </div>
@@ -483,14 +483,14 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
               {/* A pick is saved as the computer, the setting the server keeps place as a view of; the form's place still
                   decides which tools a box opens (bash). */}
               <PlaceSetting value={f.place} saved={d?.place} places={caps.places} creating={creating} tools={caps.tools} picked={f.tools ?? []}
-                onChange={(next) => { set({ ...next, ...(next.place ? { computer: computerOfPlace(next.place) } : {}) }); if (next.place) leavePlace(next.place, runnerShellOf(computerOfPlace(next.place), caps.computers)); }} error={fieldError("computer") ?? fieldError("place")} warning={fieldWarning("computer") ?? fieldWarning("place")} />
+                onChange={(next) => { set({ ...next, ...(next.place ? { computer: computerOfPlace(next.place) } : {}) }); if (next.place) leavePlace(next.place, runnerShellOf(computerOfPlace(next.place), caps.computers)); }} error={fieldError("computers") ?? fieldError("place")} warning={fieldWarning("computers") ?? fieldWarning("place")} />
             </div>
           )}
 
           {step === "tools" && (
             <div className="space-y-6">
               <Field group label="Tools" note="On by default: the tools this agent's harness runs on this server. Untick one to take it away." error={fieldError("tools")} warning={fieldWarning("tools")}>
-                <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
+                <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? computerOfList(d?.computers), caps.computers)} workflow={workflow}
                   mcp={!!caps.mcp} servers={mcpServers} mcpHarnesses={caps.mcpHarnesses} choices={providerChoices} gates={permissionGates} granted={agent?.tools} settings={f.tool_settings ?? d?.tool_settings ?? {}}
                   onRetry={onRetryMcp} onChange={(tools) => {
                     setToolsTouched(true);

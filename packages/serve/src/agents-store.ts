@@ -21,7 +21,7 @@ import {
 } from "./store/index.js";
 import { canonicalToolSettings, settingsIssues, type ToolSettingsMap } from "./tool-plane.js";
 import { settingOfDefinition } from "./computer-setting.js";
-import { type DefinitionBody, type Json, skillIssues, skillNames } from "./validate.js";
+import { browserBesideIssues, type DefinitionBody, type Json, skillIssues, skillNames } from "./validate.js";
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -100,9 +100,9 @@ function revisionInputOf(definition: Json, files: Record<string, string>): Revis
   // The default harness is never stored: naming pi and naming none are one revision.
   const stored = typeof definition.harness === "string" ? storedHarness(definition.harness) : undefined;
   const harness = stored ? { harness: stored } : {};
-  // The computer and its place are one setting (computer-setting.ts): naming either keeps both, and both given must agree.
+  // The computers and their place are one setting (computer-setting.ts): naming either keeps both, and both given must agree.
   const setting = settingOfDefinition(definition);
-  const place = setting ? { place: setting.place as RevisionPlace, computer: setting.computer as RevisionComputer } : {};
+  const place = setting ? { place: setting.place as RevisionPlace, computers: setting.computers as RevisionComputer[] } : {};
   // Tool settings go through the one copy (tool-plane.ts): settingsIssues checks them (providers, permissions, keys, and
   // an MCP tool's pin via pinIssues), then canonicalToolSettings makes the one form (sorted keys, empty tools dropped, a
   // pin's arguments sorted) so two revisions that say the same are one body. The store never reimplements it.
@@ -239,7 +239,7 @@ export async function createAgent(
   if (given !== undefined && !ID_PATTERN.test(given)) throw invalid([{ field: "definition.id", reason: "invalid", message: `definition.id does not match ${ID_PATTERN.source}` }]);
   if (given !== undefined && (await store.agents.get(given))) throw new ApiError("agent_exists", `an agent ${given} exists here`);
   // Stamped on the revision now, never resolved at run time: an agent saved with no place keeps running on the runner.
-  const placed = options.fresh && definition.place === undefined && definition.computer === undefined && !isObject(definition.workflow) && !isObject(definition.sdk) && !isObject(definition.cli_learning)
+  const placed = options.fresh && definition.place === undefined && definition.computers === undefined && !isObject(definition.workflow) && !isObject(definition.sdk) && !isObject(definition.cli_learning)
     ? { place: options.fresh.place, ...(definition.tools === undefined ? { tools: [...options.fresh.tools] } : {}) }
     : {};
   // A template's agent keeps the package it was applied from on its first revision (store `revisions.package`).
@@ -321,6 +321,12 @@ export async function commitAgent(
     if (tries > 1) entry = held((await getAgent(store, agent.id)) ?? entry);
     // A template applied onto the agent (apply with agent_id) keeps its package on the revision it writes, as a create does.
     const made = editOn(entry, definition, skills, note, fromPackage);
+    // Tool settings given with the computers an edit keeps (it names none): the validator saw only the definition, so the
+    // browser beside a kept shell and a tool_settings.browser naming its provider or a deny are checked together here.
+    if (definition.computers === undefined && definition.tool_settings !== undefined) {
+      const beside = browserBesideIssues((made.body as { computers?: unknown }).computers, definition.tool_settings, "definition.computers");
+      if (beside.length) throw invalid(beside);
+    }
     const edit = template ? { ...made, package: template } : made;
     const revision = stamped(edit, await check?.(edit, entry.revision));
     const base = entry.revision?.id ?? null;
@@ -378,8 +384,8 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
         // The agent's own repository is the host's binding (the CLI's), never a package's: an edit or an update that leaves
         // it out keeps it; null clears it.
         ...(definition.repo === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).repo !== undefined ? { repo: (currentBody as AgenticBody).repo } : {}),
-        // The computer and its place go together: an edit naming neither keeps both (the computer, else the place).
-        ...(definition.place === undefined && definition.computer === undefined ? (currentBody.computer ? { computer: currentBody.computer } : currentBody.place ? { place: currentBody.place } : {}) : {}),
+        // The computers and their place go together: an edit naming neither keeps both (the computers, else the place).
+        ...(definition.place === undefined && definition.computers === undefined ? (currentBody.computers ? { computers: currentBody.computers } : currentBody.place ? { place: currentBody.place } : {}) : {}),
       }
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
@@ -457,7 +463,7 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
   const common = { ...(body.maxCostUsd !== undefined ? { max_cost_usd: body.maxCostUsd } : {}), ...(body.maxRequests !== undefined ? { max_requests: body.maxRequests } : {}) };
   // A revision saved before the computer setting keeps its place alone; one that names neither has no computer here
   // (the host's default applies).
-  const computer = settingOfDefinition(body)?.computer;
+  const computers = settingOfDefinition(body)?.computers;
   const kindBody = revision.kind === "agentic"
     ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...common }
     : { workflow: (body as WorkflowBody).workflow, ...common };
@@ -474,7 +480,7 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
     approvals: approvalsOf((body as { approvals?: unknown }).approvals),
     harness: harnessOfBody(body),
     ...(body.place ? { place: body.place } : {}),
-    ...(computer ? { computer } : {}),
+    ...(computers ? { computers } : {}),
     skills: skillNames(Object.keys(body.skills ?? {})),
     tools: body.tools,
     ...(body.toolSettings ? { tool_settings: body.toolSettings } : {}),

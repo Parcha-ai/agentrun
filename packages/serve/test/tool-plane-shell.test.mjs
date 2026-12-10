@@ -48,7 +48,7 @@ test("an agent's read follows its computer setting and the folder mode now: Mode
   // Saved in Mode 1, each with the whole family. Neither box runs here (each saves with a warning), and the plane reads
   // the setting, as the claim does, never whether its box answers now.
   for (const [id, provider] of [["docked", "docker"], ["remote", "e2b"]]) {
-    const made = await api("POST", "/agents", agent(id, { computer: { kind: "sandbox", provider }, tools: SHELL }));
+    const made = await api("POST", "/agents", agent(id, { computers: [{ kind: "sandbox", provider }], tools: SHELL }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
   const read = async (id) => resolvedOf((await api("GET", `/agents/${id}`)).body.tools);

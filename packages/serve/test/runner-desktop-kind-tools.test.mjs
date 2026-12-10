@@ -1,5 +1,5 @@
-// A desktop computer brings its kind's tools to a run on the runner. An agent names its computer (definition.computer
-// {kind: "desktop", provider}), never the desktop's tools (definition.tools refuses them), so the run's spec binds,
+// A desktop computer brings its kind's tools to a run on the runner. An agent names its computer (definition.computers
+// [{kind: "desktop", provider}]), never the desktop's tools (definition.tools refuses them), so the run's spec binds,
 // beside what the revision grants, the tools the CLAIMED computer brings as its groups offer them: computer_observe,
 // computer_act, computer_screenshot, computer_op (a codemode script's other ops) and computer_request_handoff, by the
 // kernel registry's own list
@@ -51,7 +51,7 @@ const ctx = (callId) => ({ callId, signal: new AbortController().signal, attempt
 test("pi: a run of an agent whose computer is a desktop is handed computer_screenshot, computer_act and computer_request_handoff, each once, beside what it was granted; a computer_screenshot call runs and answers a screenshot", async (t) => {
   assert.deepEqual([...DESKTOP], ["computer_observe", "computer_act", "computer_screenshot", "computer_op", "computer_request_handoff"], "the registry's tools for the faux desktop's groups");
   // computer_screenshot is granted too (the store keeps a body the API would refuse): it is bound once.
-  const { spec } = await specFor(t, { body: { tools: ["read", "computer_screenshot"], computer: FAUX_DESKTOP }, computer: fauxComposer });
+  const { spec } = await specFor(t, { body: { tools: ["read", "computer_screenshot"], computers: [FAUX_DESKTOP] }, computer: fauxComposer });
   const names = toolNames(spec);
   for (const name of DESKTOP) assert.equal(names.filter((given) => given === name).length, 1, `${name} is handed once: ${JSON.stringify(names)}`);
   assert.ok(names.includes("read"), "what the revision grants is still handed");
@@ -71,7 +71,7 @@ test("pi: a run of an agent whose computer is a desktop is handed computer_scree
 });
 
 test("pi: the agent's computer_request_handoff asks the person through the claim's hold: the call waits for their answer, never refused at once, and a stop ends the wait", async (t) => {
-  const { spec } = await specFor(t, { body: { tools: ["read"], computer: FAUX_DESKTOP }, computer: fauxComposer });
+  const { spec } = await specFor(t, { body: { tools: ["read"], computers: [FAUX_DESKTOP] }, computer: fauxComposer });
   const stop = new AbortController();
   let settled = false;
   const call = callOf(spec, "computer_request_handoff").call({ instruction: "Sign in with your own password.", completion_condition: "The inbox shows." }, { callId: "h1", signal: stop.signal, attempt: 0 });
@@ -90,20 +90,20 @@ test("pi: the agent's computer_request_handoff asks the person through the claim
 const listedAndScripts = (spec) => [DESKTOP.filter((name) => callOf(spec, name) && !callOf(spec, name).deferred), DESKTOP.filter((name) => callOf(spec, name)?.deferred === true)];
 
 test("pi: an agent whose desktop's surface is tools is listed computer_observe, computer_act, computer_screenshot and the hand-over, computer_op bound for scripts alone, never computer_script", async (t) => {
-  const { spec } = await specFor(t, { body: { tools: ["read"], computer: { ...FAUX_DESKTOP, surface: "tools" } }, computer: fauxComposer });
+  const { spec } = await specFor(t, { body: { tools: ["read"], computers: [{ ...FAUX_DESKTOP, surface: "tools" }] }, computer: fauxComposer });
   const names = toolNames(spec);
   assert.deepEqual(listedAndScripts(spec), [["computer_observe", "computer_act", "computer_screenshot", "computer_request_handoff"], ["computer_op"]], JSON.stringify(names));
   assert.ok(!names.includes("codemode") && !names.includes("computer_script"), "no code mode among the session's tools (the loop adds the host's), no computer_script");
 });
 
 test("pi: an agent whose desktop's surface is code is listed the hand-over alone, as every harness is, its per-step tools and computer_op bound for scripts alone", async (t) => {
-  const { spec } = await specFor(t, { body: { tools: ["read"], computer: { ...FAUX_DESKTOP, surface: "code" } }, computer: fauxComposer });
+  const { spec } = await specFor(t, { body: { tools: ["read"], computers: [{ ...FAUX_DESKTOP, surface: "code" }] }, computer: fauxComposer });
   assert.deepEqual(listedAndScripts(spec), [["computer_request_handoff"], ["computer_observe", "computer_act", "computer_screenshot", "computer_op"]], JSON.stringify(toolNames(spec)));
 });
 
 test("pi: a desktop run's codemode is the host's: pi carries no code mode of its own, and under desktop set to deny codemode is allowed while each computer tool a script would call is refused, the first in desktop's deny words with the desktop off for the run, the next short", async (t) => {
   for (const surface of [undefined, "code"]) {
-    const { spec } = await specFor(t, { body: { tools: ["read"], computer: { ...FAUX_DESKTOP, ...(surface ? { surface } : {}) } }, settings: DENY_DESKTOP, computer: fauxComposer });
+    const { spec } = await specFor(t, { body: { tools: ["read"], computers: [{ ...FAUX_DESKTOP, ...(surface ? { surface } : {}) }] }, settings: DENY_DESKTOP, computer: fauxComposer });
     const own = (spec.adapter.ownTools ?? []).map((tool) => tool.name);
     assert.ok(!own.includes("codemode"), `surface ${surface}: no pi-native codemode beside the host's: ${JSON.stringify(own)}`);
     assert.equal(await spec.gate({ callId: "m1", tool: "codemode", args: { script: "return 1;" } }), "allow", `surface ${surface}: codemode is held to its own setting, not desktop's`);
@@ -119,7 +119,7 @@ test("pi: a run with no computer is handed none of the desktop's tools", async (
 });
 
 test("pi: desktop set to deny on this server starts no desktop and hands none of its tools; a call of one anyway is refused at the run's gate in the deny words naming desktop's setting, the desktop then off for the run", async (t) => {
-  const { spec } = await specFor(t, { body: { tools: ["read"], computer: FAUX_DESKTOP }, settings: DENY_DESKTOP, computer: fauxComposer });
+  const { spec } = await specFor(t, { body: { tools: ["read"], computers: [FAUX_DESKTOP] }, settings: DENY_DESKTOP, computer: fauxComposer });
   assert.deepEqual(DESKTOP.filter((name) => toolNames(spec).includes(name)), [], `no desktop tool is handed: ${JSON.stringify(toolNames(spec))}`);
   // The gate asks a kind's tool as its kind (tool-gate.ts askedAs), so its words name the setting the owner set: desktop.
   assert.deepEqual(await spec.gate({ callId: "d-act", tool: "computer_act", args: CLICK }), { deny: `${deniedText("desktop")} ${computerOffWords("desktop")}` }, "computer_act is refused in desktop's deny words");
@@ -187,7 +187,7 @@ async function codexCall(t, tool, args, settings, computer = FAUX_DESKTOP, compo
     rmSync(dir, { recursive: true, force: true });
     rmSync(kept, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Use the desktop.", harness: "codex", tools: ["read"], computer } });
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Use the desktop.", harness: "codex", tools: ["read"], computers: [computer] } });
   if (settings) await server.settings.put("tool-settings", settings);
   const launch = { input: { content: `call ${tool} ${JSON.stringify(args)}` }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: model } };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
@@ -253,7 +253,7 @@ test("codex: a phone run's CODEX_HOME/skills holds phone-computer, and the model
 });
 
 test("pi: phone set to deny refuses a phone run's computer_act in phone's words, the phone then off for the run, and a script's nested computer_op after it short", async (t) => {
-  const { spec } = await specFor(t, { body: { tools: ["read"], computer: { kind: "phone", provider: "phone-harness" } }, settings: { phone: { permission: "deny" } } });
+  const { spec } = await specFor(t, { body: { tools: ["read"], computers: [{ kind: "phone", provider: "phone-harness" }] }, settings: { phone: { permission: "deny" } } });
   assert.deepEqual(await spec.gate({ callId: "p-act", tool: "computer_act", args: CLICK }), { deny: `${deniedText("phone")} ${computerOffWords("phone")}` }, "computer_act is refused in phone's deny words");
   for (const args of [{ op: "apps.open", args: { id: "com.android.settings" } }, { op: "input.act", args: { actions: [] } }]) {
     assert.deepEqual(await spec.gate({ callId: `p-${args.op}`, tool: "computer_op", args }), { deny: computerOffText("phone") }, `${args.op} is refused short`);

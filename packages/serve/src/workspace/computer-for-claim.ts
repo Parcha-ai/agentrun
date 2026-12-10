@@ -61,7 +61,7 @@ import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage,
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
 import { epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
-import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
+import { computerKeptBefore, computerOfDefinition, computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
@@ -488,12 +488,13 @@ async function releaseOlderClaims(provider: ComputerProvider, claim: ClaimIdenti
   return older.value.released;
 }
 
-/** The agent's computer setting: the launch's, else its revision's (computer, else place), else the launch's place. The
- *  run's end reads it the same way (run-end-computers.ts). */
+/** The agent's computer setting: the launch's, else its revision's (its computers' run computer, else place), else the
+ *  launch's place. The run's end reads it the same way (run-end-computers.ts). */
 export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revisionId" | "place">, store: Pick<Store, "agents">): Promise<ComputerSetting | undefined> {
   if (launch.computer) return launch.computer;
-  const body = launch.revisionId ? ((await store.agents.revision(launch.revisionId))?.body as { computer?: RevisionComputer; place?: PlaceView } | undefined) : undefined;
-  if (body?.computer) return body.computer;
+  const body = launch.revisionId ? ((await store.agents.revision(launch.revisionId))?.body as { computers?: unknown; place?: PlaceView } | undefined) : undefined;
+  const listed = body ? computerOfDefinition(body) : undefined;
+  if (listed) return listed;
   if (body?.place) return computerOfPlace(body.place);
   return launch.place ? computerOfPlace(launch.place) : undefined;
 }
@@ -509,7 +510,7 @@ async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: 
   const server = await loadToolSettings({ settings: store.settings }).catch(() => undefined);
   if (!server || server.unreadable) return undefined;
   const toolSettings = withRunToolSettings((revision.body as { toolSettings?: unknown }).toolSettings, launch.toolSettings);
-  return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computer: setting } }, shell, server);
+  return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computers: [setting] } }, shell, server);
 }
 
 /** A phone's platform: what the phone says it is, else its provider's phone configuration's machine kind; android when
@@ -2227,6 +2228,11 @@ export async function computerForClaim(
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
+  // A run accepted before this server read `computers` whose revision keeps only `computer` (computerKeptBefore): its
+  // start was not refused, and its setting is not read here, so a claim would start it on its place alone, without its
+  // image, GPUs, size or needs (or with no computer for a desktop or a phone). Refused before anything is rented.
+  const unread = launch.computer || !launch.revisionId ? undefined : computerKeptBefore((await store.agents.revision(launch.revisionId))?.body);
+  if (unread) throw unavailable(unread);
   const setting = await settingOf(launch, store);
   // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
   // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).

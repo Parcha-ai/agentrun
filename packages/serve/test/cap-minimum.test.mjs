@@ -69,7 +69,7 @@ function desktopOrigin(sent, counted) {
 /** A pi desktop run on Sonnet under `capUsd`, its model at `origin`: the run's row, what the cap was asked, the requests
  *  sent and the counts asked. */
 async function desktopRun(t, capUsd, origin) {
-  const { spec } = await specFor(t, { body: { instructions: TASK, tools: ["read", "write", "edit"], computer: { kind: "desktop", provider: "faux-desktop" } }, computer: fauxComposer });
+  const { spec } = await specFor(t, { body: { instructions: TASK, tools: ["read", "write", "edit"], computers: [{ kind: "desktop", provider: "faux-desktop" }] }, computer: fauxComposer });
   const counted = [];
   const provider = { api: "anthropic-messages", origin, credential: () => `not-a-secret-${"x"}` };
   assert.ok(spec.computerFilesNote, "the faux desktop mounts no folder: the run is told where its files are");

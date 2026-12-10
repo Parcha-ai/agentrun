@@ -751,3 +751,18 @@ test("a computer made with no network opens no port: refused before its provider
     await answer.release();
   }
 });
+
+test("a run accepted before computers whose revision keeps only computer is refused at its claim in words, nothing made: never started on its place alone, without its image or GPUs", async () => {
+  const told = [];
+  const faux = fauxComputers();
+  const deps = { mode: 1, kinds: faux.kinds, keyTable: faux.keyTable, launch: faux.launch, providers: {}, spec: () => ({ image: "faux", lifetimeMs: 60_000, network: "open" }), check: { readBackOf }, workspace: localWorkspace(scratch()), onMade: (kind) => void told.push(kind) };
+  const store = memoryStore();
+  const bodies = { "old-1": { instructions: "Answer.", computer: { kind: "sandbox", provider: "docker", image: "big", gpu: { count: 1 } }, place: { mode: "sandbox", box: "docker" } } };
+  store.agents = { revision: async (id) => (bodies[id] ? { id, kind: "agentic", body: bodies[id] } : undefined) };
+  await assert.rejects(computerForClaim({ runId: "run-1", epoch: 1, ...WHOSE, revisionId: "old-1", place: { mode: "sandbox", box: "docker" } }, store, deps), (error) => {
+    assert.equal(error.code, "computer_unavailable");
+    assert.match(error.message, /saved with `computer`, which this server no longer reads: save the agent again with `computers`/);
+    return true;
+  });
+  assert.deepEqual(told, [], "nothing made");
+});

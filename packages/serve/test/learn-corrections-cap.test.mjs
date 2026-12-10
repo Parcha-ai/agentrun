@@ -129,7 +129,7 @@ const inline = (prompt) => ({
     tools: [],
     harness: "claude-agent",
     model: `anthropic/${MODEL}`,
-    computer: { kind: "none" },
+    computers: [],
     learning: { compile_after: 3 },
   },
   input: { content: "What is the harbor code? If you do not know it, answer exactly: UNKNOWN." },

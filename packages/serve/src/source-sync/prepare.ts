@@ -18,7 +18,7 @@ type Refused = { readonly blockers: readonly SourceSnapshotBlocker[] };
 type Guarded = { readonly guards?: readonly SettingsGuard[]; readonly mcpGuards?: readonly McpGuard[] };
 type ResolvedModel = Guarded & { readonly sourceModel: string | null; readonly model: string; readonly harness: string; readonly thinking?: string };
 type ResolvedTool = Guarded & { readonly source: SourceSnapshotTool; readonly tools: readonly string[] };
-type ResolvedPolicy = Guarded & Pick<AgenticBody, "approvals" | "place" | "computer"> & {
+type ResolvedPolicy = Guarded & Pick<AgenticBody, "approvals" | "place" | "computers"> & {
   readonly toolSettings?: ToolSettingsMap;
   /** The complete native policy handled by this mapping, not just its supported subset. */
   readonly source: Readonly<Record<string, unknown>>;
@@ -102,7 +102,7 @@ export async function prepareSource(snapshot: SourceSnapshot, deps: SourcePrepar
     ...(policy.toolSettings === undefined ? {} : { toolSettings: canonicalToolSettings(policy.toolSettings) }),
     ...(policy.approvals === undefined ? {} : { approvals: policy.approvals }),
     ...(policy.place === undefined ? {} : { place: policy.place }),
-    ...(policy.computer === undefined ? {} : { computer: policy.computer }),
+    ...(policy.computers === undefined ? {} : { computers: policy.computers }),
   });
   const revision: NewRevision = { id: uuidv7(), kind: "agentic", body: made.body, skills: made.skills };
   const checked = await deps.check(revision);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { computerFields, pickKind, runnerShellOf } from "./computers";
-import type { Computer, ComputerKindView } from "./v2";
+import { computerFields, computerOfList, computersOf, pickKind, runnerShellOf } from "./computers";
+import type { Computer, ComputerKindView, ListedComputer } from "./v2";
 
 // A switch of a computer's kind or provider carries what the old one set where the new one takes it, and says what it
 // drops. A sandbox's needs (the programs its box must have) are the sandbox's whichever provider serves it: a switch to
@@ -80,5 +80,28 @@ describe("computerFields to the runner, by the choice's served shell", () => {
       expect(computerFields(computer, ["bash", "read"], OFFERED, kinds)?.tools, computer.kind).toEqual(["read"]);
     }
     expect([...runnerShellOf({ kind: "desktop", provider: "e2b", exec: true } as Computer, kinds)]).toEqual(["bash"]);
+  });
+});
+
+// A definition's `computers` lists at most one of each kind: its sandbox, desktop or phone is the run's computer (its
+// place), a browser beside it is the run's browser tool, and a browser alone is the run's computer.
+describe("a definition's computers and the form's run computer", () => {
+  const SHELL: ListedComputer = { kind: "sandbox", provider: "docker" };
+  const BROWSER: ListedComputer = { kind: "browser", provider: "kernel" };
+  it("computerOfList: the shell over a browser beside it, a browser alone, [] none, no list undefined", () => {
+    expect(computerOfList([BROWSER, SHELL])).toEqual(SHELL);
+    expect(computerOfList([SHELL, BROWSER])).toEqual(SHELL);
+    expect(computerOfList([BROWSER])).toEqual(BROWSER);
+    expect(computerOfList([])).toEqual({ kind: "none" });
+    expect(computerOfList(undefined)).toBeUndefined();
+  });
+  it("computersOf: none is [], a shell keeps the previous list's browser after it, a browser alone is itself", () => {
+    expect(computersOf({ kind: "none" }, [SHELL, BROWSER])).toEqual([]);
+    expect(computersOf({ kind: "desktop", provider: "orgo" }, [SHELL, BROWSER])).toEqual([{ kind: "desktop", provider: "orgo" }, BROWSER]);
+    expect(computersOf(SHELL)).toEqual([SHELL]);
+    expect(computersOf({ kind: "browser", provider: "browserbase" }, [SHELL, BROWSER])).toEqual([{ kind: "browser", provider: "browserbase" }]);
+  });
+  it("computersOf: a shell after a browser alone does not carry that browser, the run's computer then, as a tool", () => {
+    expect(computersOf(SHELL, [BROWSER])).toEqual([SHELL]);
   });
 });

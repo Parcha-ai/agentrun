@@ -589,7 +589,7 @@ async function cliRun(t, prefix, { runnerOptions = {}, hooks = (registered) => r
   t.after(() => gw.close());
   // The turn's first request, then a hold with no request open (writing `<at>.held`) until `<at>` exists: never, here.
   const at = join(dir, "restart");
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: `Claude Code restarts before the note at ${at}.`, harness: "claude-agent", computer: { kind: "desktop", provider: "faux-desktop" }, tools: ["read"] } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: `Claude Code restarts before the note at ${at}.`, harness: "claude-agent", computers: [{ kind: "desktop", provider: "faux-desktop" }], tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
   await server.flush?.();
   const faux = fauxComputers();

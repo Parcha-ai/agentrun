@@ -162,7 +162,7 @@ test("pair a computer with a code; it is listed as its hello says, offline once 
 
   // A run whose agent's computer is the paired one claims it, takes a screenshot, types, and releases it at its end; while
   // it holds it, the list names the run and the deadline its hold ends by.
-  const made = await api("POST", "/agents", agent("typist", { computer: { kind: "desktop", provider: computer } }));
+  const made = await api("POST", "/agents", agent("typist", { computers: [{ kind: "desktop", provider: computer }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = Date.now();
   const run = await api("POST", "/agents/typist/runs", { input: { content: "Open a text editor and type." } });

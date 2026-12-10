@@ -31,7 +31,7 @@ const KINDS = [
 const caps = { harnesses: [{ id: "pi", available: true }], thinking: ["low"], tools: toolOffers([{ name: "read", available: true, harnesses: ["pi"] }]), computers: KINDS };
 const agent = (computer: Record<string, unknown>): Agent => ({
   ...SERVED_AGENT, agent_id: "set", kind: "agentic", revision: "rv1", revisions: 1, archived_at: null,
-  definition: { version: 1, name: "Set", instructions: "Probe.", harness: "pi", skills: [], tools: ["read"], computer: computer as NonNullable<Agent["definition"]["computer"]> },
+  definition: { version: 1, name: "Set", instructions: "Probe.", harness: "pi", skills: [], tools: ["read"], computers: [computer as NonNullable<Agent["definition"]["computers"]>[number]] },
 });
 const SANDBOX = { kind: "sandbox", provider: "modal", image: "py", persistent: true, gpu: { type: "T4", count: 1 } };
 const DESKTOP = { kind: "desktop", provider: "orgo", image: "windows", persistent: true, surface: "code", exec: false, record: true };

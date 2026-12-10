@@ -123,7 +123,7 @@ test("a runner closed while its run's start reads back what the run's computer m
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" }, tools: ["read", "write"] } });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computers: [{ kind: "sandbox", provider: "docker" }], tools: ["read", "write"] } });
   const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
@@ -161,7 +161,7 @@ test("Mode 2, a run's own process's runner attaching the run's folder for its MC
   const disk = new FakeArchilDisk();
   // Every read of the machine hangs.
   const run = await mode2Run(t, { disk, providerAttach: (ref, context) => hangingRead(hung, ref.id)(context) });
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write"], computer: { kind: "sandbox", provider: "e2b" } } };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write"], computers: [{ kind: "sandbox", provider: "e2b" }] } };
   const reads = { claim: { runId: MODE2_RUN, epoch: 1 }, run: { agentId: AGENT, revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "Do the thing." } }, revision, claimed: {} };
   const said = [];
   const side = host.heldFor(run.deps, reads, heldRedactor((text) => text), (line) => said.push(line));

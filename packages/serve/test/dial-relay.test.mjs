@@ -106,7 +106,7 @@ test("two processes: a server with --no-runner and a runner apart with the serve
   assert.equal(tested.body.ok, true, JSON.stringify(tested.body));
 
   // The run: its computer's machine dials the server, which relays the socket to the runner; a screenshot, then typing.
-  const made = await server.api("POST", "/agents", agent("typist", { computer: { kind: "desktop", provider: "faux-dial" } }));
+  const made = await server.api("POST", "/agents", agent("typist", { computers: [{ kind: "desktop", provider: "faux-dial" }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await server.api("POST", "/agents/typist/runs", { input: { content: "Open a text editor and type." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));

@@ -150,8 +150,9 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
     const id = agentIdOf(repo, taken);
     const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
-    const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
-    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
+    const sandbox = Array.isArray(base?.computers) ? base.computers.find((one) => one?.kind === "sandbox") : undefined;
+    const computers = [sandbox ?? { kind: "sandbox", provider: SANDBOX_PROVIDER }];
+    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computers, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
     const made = await call(cli, target, io, "POST", "/agents", { definition });
     if (made.refused?.code === "agent_exists") {
       taken.add(id);

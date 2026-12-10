@@ -116,7 +116,7 @@ Make an agent that grants its tools as `mcp:<server>/<action>`, and lets them ru
 ```sh
 curl -sS -X POST "$BASE/v2/agents" -H "authorization: Bearer $TOKEN" -H "content-type: application/json" -d '{"definition": {"id": "hn-scout", "version": 1, "name": "HN scout",
     "instructions": "Answer from Hacker News, using your Hacker News tools. Give titles and links.",
-    "skills": [], "computer": {"kind": "none"},
+    "skills": [], "computers": [],
     "tools": ["mcp:hackernews/HACKERNEWS_SEARCH_POSTS", "mcp:hackernews/HACKERNEWS_GET_ITEM_WITH_ID"],
     "tool_settings": {"mcp:hackernews/*": {"permission": "allow"}}}}'
 ```

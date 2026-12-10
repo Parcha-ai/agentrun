@@ -13,7 +13,7 @@ const UNSET = ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "PARALLEL_API_
 test("a pane run's plane resolves the web tools its pane offers, though its agent grants none", { timeout: 120_000 }, async (t) => {
   withEnv(t, MODE_2, UNSET);
   const server = await serve(t, { runner: false });
-  assert.equal((await server.api("POST", "/agents", agent("coder", { computer: { kind: "sandbox", provider: "e2b" } }))).status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("coder", { computers: [{ kind: "sandbox", provider: "e2b" }] }))).status, 201);
   const pane = await server.api("POST", "/agents/coder/runs", { input: { content: "" }, pane: "codex" });
   assert.equal(pane.status, 202, JSON.stringify(pane.body));
   const plain = await server.api("POST", "/agents/coder/runs", { input: { content: "Fix the build." } });

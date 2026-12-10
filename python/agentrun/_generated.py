@@ -242,14 +242,14 @@ __all__ = [
     "CreateTriggerResponseTarget2Input",
     "Definition",
     "DefinitionCliLearning",
-    "DefinitionComputer",
-    "DefinitionComputerGpu",
-    "DefinitionComputerImage",
+    "DefinitionComputersItem",
+    "DefinitionComputersItemGpu",
+    "DefinitionComputersItemImage",
     "DefinitionInput",
     "DefinitionInputCliLearning",
-    "DefinitionInputComputer",
-    "DefinitionInputComputerGpu",
-    "DefinitionInputComputerImage",
+    "DefinitionInputComputersItem",
+    "DefinitionInputComputersItemGpu",
+    "DefinitionInputComputersItemImage",
     "DefinitionInputLearning",
     "DefinitionInputModelTiers",
     "DefinitionInputNative",
@@ -1813,7 +1813,7 @@ class Definition(_DefinitionRequired, total=False):
     thinking: Literal["low", "medium", "high", "xhigh", "max"]
     harness: str
     place: DefinitionPlace1 | DefinitionPlace2
-    computer: DefinitionComputer
+    computers: list[DefinitionComputersItem]
     tool_settings: DefinitionToolSettings
     approvals: Literal["ask", "never"]
     learning: bool | DefinitionLearning
@@ -1901,14 +1901,14 @@ class DefinitionPlace2(TypedDict):
     box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
-class _DefinitionComputerRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
-
-
-class DefinitionComputer(_DefinitionComputerRequired, total=False):
+class _DefinitionComputersItemRequired(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone", "browser"]
     provider: str
-    image: str | DefinitionComputerImage
-    gpu: DefinitionComputerGpu
+
+
+class DefinitionComputersItem(_DefinitionComputersItemRequired, total=False):
+    image: str | DefinitionComputersItemImage
+    gpu: DefinitionComputersItemGpu
     cpus: float
     memory_mb: int
     persistent: bool
@@ -1919,15 +1919,15 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     needs: list[str]
 
 
-_DefinitionComputerImageRequired = TypedDict("_DefinitionComputerImageRequired", {"from": "str"})
-_DefinitionComputerImageOptional = TypedDict("_DefinitionComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+_DefinitionComputersItemImageRequired = TypedDict("_DefinitionComputersItemImageRequired", {"from": "str"})
+_DefinitionComputersItemImageOptional = TypedDict("_DefinitionComputersItemImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
 
 
-class DefinitionComputerImage(_DefinitionComputerImageRequired, _DefinitionComputerImageOptional):
+class DefinitionComputersItemImage(_DefinitionComputersItemImageRequired, _DefinitionComputersItemImageOptional):
     pass
 
 
-class DefinitionComputerGpu(TypedDict):
+class DefinitionComputersItemGpu(TypedDict):
     type: str
     count: int
 
@@ -2353,7 +2353,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     thinking: Literal["low", "medium", "high", "xhigh", "max"]
     harness: str
     place: DefinitionInputPlace1 | DefinitionInputPlace2
-    computer: DefinitionInputComputer
+    computers: list[DefinitionInputComputersItem]
     tool_settings: DefinitionInputToolSettings
     approvals: Literal["ask", "never"]
     learning: bool | DefinitionInputLearning
@@ -2438,14 +2438,14 @@ class DefinitionInputPlace2(TypedDict):
     box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
-class _DefinitionInputComputerRequired(TypedDict):
-    kind: Literal["none", "sandbox", "desktop", "phone", "browser"]
-
-
-class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
+class _DefinitionInputComputersItemRequired(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone", "browser"]
     provider: str
-    image: str | DefinitionInputComputerImage
-    gpu: DefinitionInputComputerGpu
+
+
+class DefinitionInputComputersItem(_DefinitionInputComputersItemRequired, total=False):
+    image: str | DefinitionInputComputersItemImage
+    gpu: DefinitionInputComputersItemGpu
     cpus: float
     memory_mb: int
     persistent: bool
@@ -2456,15 +2456,15 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     needs: list[str]
 
 
-_DefinitionInputComputerImageRequired = TypedDict("_DefinitionInputComputerImageRequired", {"from": "str"})
-_DefinitionInputComputerImageOptional = TypedDict("_DefinitionInputComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+_DefinitionInputComputersItemImageRequired = TypedDict("_DefinitionInputComputersItemImageRequired", {"from": "str"})
+_DefinitionInputComputersItemImageOptional = TypedDict("_DefinitionInputComputersItemImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
 
 
-class DefinitionInputComputerImage(_DefinitionInputComputerImageRequired, _DefinitionInputComputerImageOptional):
+class DefinitionInputComputersItemImage(_DefinitionInputComputersItemImageRequired, _DefinitionInputComputersItemImageOptional):
     pass
 
 
-class DefinitionInputComputerGpu(TypedDict):
+class DefinitionInputComputersItemGpu(TypedDict):
     type: str
     count: int
 

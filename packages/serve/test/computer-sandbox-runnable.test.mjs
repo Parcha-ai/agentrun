@@ -69,7 +69,7 @@ async function saveAndStart(api, id, setting) {
   const made = await api("POST", "/agents", { definition: { id, version: 1, name: id, instructions: "Answer.", skills: [], tools: [], ...setting } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await api("POST", `/agents/${id}/runs`, { input: { content: "Answer." } });
-  const ours = (one) => one.field === "definition.computer" || one.field === "definition.place";
+  const ours = (one) => one.field === "definition.computers" || one.field === "definition.place";
   return {
     saved: (made.body.warnings ?? []).filter(ours).map((one) => [one.field, one.reason, one.message]),
     refused: (started.body?.error?.fields ?? []).filter(ours).map((one) => [one.field, one.reason, one.message]),
@@ -83,7 +83,7 @@ for (const kind of ["sandbox", "desktop"]) {
     const saved = await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: "fake-test-key" });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
     assert.deepEqual([saved.body.ready, saved.body.why], [true, undefined], JSON.stringify(saved.body));
-    const said = await saveAndStart(api, `remote-e2b-${kind}`, { computer: { kind, provider: "e2b" } });
+    const said = await saveAndStart(api, `remote-e2b-${kind}`, { computers: [{ kind, provider: "e2b" }] });
     assert.deepEqual([said.saved, said.refused], [[], []], JSON.stringify(said));
     assert.doesNotMatch(said.started[2] ?? "", /E2B (sandbox|desktop) can't/, JSON.stringify(said));
     assert.doesNotMatch(said.started[2] ?? "", PLACE_WORDS, JSON.stringify(said));
@@ -95,7 +95,7 @@ test("Mode 2: an agent whose computer is a Modal sandbox, its keys saved, is rea
   const saved = await api("PUT", "/computers/modal/keys", { MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-key" });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.deepEqual([saved.body.ready, saved.body.why], [true, undefined], JSON.stringify(saved.body));
-  const said = await saveAndStart(api, "remote-modal", { computer: { kind: "sandbox", provider: "modal" } });
+  const said = await saveAndStart(api, "remote-modal", { computers: [{ kind: "sandbox", provider: "modal" }] });
   assert.deepEqual([said.saved, said.refused], [[], []], JSON.stringify(said));
   assert.doesNotMatch(said.started[2] ?? "", /Modal sandbox can't/, JSON.stringify(said));
   assert.doesNotMatch(said.started[2] ?? "", PLACE_WORDS, JSON.stringify(said));
@@ -108,7 +108,7 @@ test("Mode 2: an Archil sandbox needs no second save: Archil on (its account key
   const api = await server(t, { archil: true });
   const view = await archilSandbox(api);
   assert.deepEqual([view.ready, view.why, view.folder], [true, undefined, "archil"], JSON.stringify(view));
-  const said = await saveAndStart(api, "remote-archil", { computer: { kind: "sandbox", provider: "archil" } });
+  const said = await saveAndStart(api, "remote-archil", { computers: [{ kind: "sandbox", provider: "archil" }] });
   assert.deepEqual([said.saved, said.refused], [[], []], JSON.stringify(said));
   assert.doesNotMatch(said.started[2] ?? "", /Archil (sandbox )?(can't|needs)/, JSON.stringify(said));
   assert.doesNotMatch(said.started[2] ?? "", PLACE_WORDS, JSON.stringify(said));
@@ -116,14 +116,14 @@ test("Mode 2: an Archil sandbox needs no second save: Archil on (its account key
 
 test("an agent whose computer is an e2b sandbox with no key saved is refused in Mode 2 in words that name Settings → Computers", async (t) => {
   const api = await server(t, { archil: true });
-  const said = await saveAndStart(api, "remote-unkeyed", { computer: { kind: "sandbox", provider: "e2b" } });
+  const said = await saveAndStart(api, "remote-unkeyed", { computers: [{ kind: "sandbox", provider: "e2b" }] });
   const words = /E2B.* needs its key E2B_API_KEY saved: add it in Settings → Computers\./;
   // A setting this host fixes: a warning at the save, the run refused at its start (409), never for its place as a box.
   assert.equal(said.saved.length, 1, JSON.stringify(said));
-  assert.deepEqual(said.saved[0].slice(0, 2), ["definition.computer", "not_set_up_here"], JSON.stringify(said));
+  assert.deepEqual(said.saved[0].slice(0, 2), ["definition.computers", "not_set_up_here"], JSON.stringify(said));
   assert.match(said.saved[0][2], words);
   assert.equal(said.refused.length, 1, JSON.stringify(said));
-  assert.deepEqual(said.refused[0].slice(0, 2), ["definition.computer", "not_set_up_here"], JSON.stringify(said));
+  assert.deepEqual(said.refused[0].slice(0, 2), ["definition.computers", "not_set_up_here"], JSON.stringify(said));
   assert.match(said.refused[0][2], words);
   assert.equal(said.started[1], "agent_not_runnable", JSON.stringify(said));
   assert.doesNotMatch(said.started[2], PLACE_WORDS);
@@ -175,7 +175,7 @@ const ready = (said) => {
 test("Mode 2: a Daytona sandbox on hosted Daytona (no DAYTONA_ARCHIL_EGRESS), with GPUs or without, holds a synced folder: ready, warned of nothing at its save and never refused for its computer at its run's start", async (t) => {
   const api = await server(t, { archil: true });
   assert.equal((await api("PUT", "/computers/daytona/keys", { DAYTONA_API_KEY: "fake-test-key" })).status, 200);
-  for (const [name, gpu] of [["no-gpu", undefined], ["gpu", { type: "H100", count: 1 }]]) ready(await saveAndStart(api, name, { computer: { kind: "sandbox", provider: "daytona", ...(gpu ? { gpu } : {}) } }));
+  for (const [name, gpu] of [["no-gpu", undefined], ["gpu", { type: "H100", count: 1 }]]) ready(await saveAndStart(api, name, { computers: [{ kind: "sandbox", provider: "daytona", ...(gpu ? { gpu } : {}) }] }));
 });
 
 // A self-hosted Daytona target with an Archil egress relay mounts Archil (a run on one completed in Mode 2, 11-14). With
@@ -192,9 +192,9 @@ for (const snapshot of [SNAPSHOT, undefined]) {
     const saved = await api("PUT", "/computers/daytona/keys", { DAYTONA_API_KEY: DAYTONA_KEY, DAYTONA_ARCHIL_EGRESS: EGRESS });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
     assert.deepEqual([saved.body.ready, saved.body.why], [true, undefined], JSON.stringify(saved.body));
-    const said = await saveAndStart(api, "daytona-egress", { computer: { kind: "sandbox", provider: "daytona" } });
+    const said = await saveAndStart(api, "daytona-egress", { computers: [{ kind: "sandbox", provider: "daytona" }] });
     ready(said);
-    const gpu = await saveAndStart(api, "daytona-egress-gpu", { computer: { kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 } } });
+    const gpu = await saveAndStart(api, "daytona-egress-gpu", { computers: [{ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 } }] });
     ready(gpu);
     for (const text of [JSON.stringify(said), JSON.stringify(gpu), JSON.stringify(saved.body)]) assert.ok(!text.includes(DAYTONA_KEY), "no key in a save's, a start's or the view's words");
   });
@@ -209,7 +209,7 @@ test("Mode 2: a DAYTONA_ARCHIL_EGRESS of whitespace alone is refused at its save
   const view = await api("GET", "/computers");
   const daytona = view.body.kinds.find((one) => one.kind === "sandbox").providers.find((one) => one.id === "daytona");
   assert.deepEqual([daytona.ready, daytona.why], [true, undefined], JSON.stringify(daytona));
-  ready(await saveAndStart(api, "daytona-blank-egress", { computer: { kind: "sandbox", provider: "daytona" } }));
+  ready(await saveAndStart(api, "daytona-blank-egress", { computers: [{ kind: "sandbox", provider: "daytona" }] }));
 });
 
 // A computer that runs only on the vendor's own network (the cloud phone's provider declares network "open" alone): on a
@@ -225,12 +225,12 @@ for (const boxAllow of ["none", undefined, "pypi.org"]) {
     const api = await server(t, {});
     const saved = await api("PUT", "/computers/phone-harness/keys", { PHONE_HARNESS_API_KEY: "fake-test-key" });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
-    const said = await saveAndStart(api, `phone-${boxAllow ?? "unset"}`.replace(/\./g, "-"), { computer: { kind: "phone", provider: "phone-harness" } });
+    const said = await saveAndStart(api, `phone-${boxAllow ?? "unset"}`.replace(/\./g, "-"), { computers: [{ kind: "phone", provider: "phone-harness" }] });
     if (!refused) {
       assert.deepEqual(said.refused, [], `the run is refused for its computer: ${JSON.stringify(said)}`);
       return;
     }
-    assert.deepEqual(said.refused.map((one) => one.slice(0, 2)), [["definition.computer", "not_set_up_here"]], JSON.stringify(said));
+    assert.deepEqual(said.refused.map((one) => one.slice(0, 2)), [["definition.computers", "not_set_up_here"]], JSON.stringify(said));
     assert.equal(said.refused[0][2], NO_NETWORK_PHONE);
     assert.equal(said.started[1], "agent_not_runnable", JSON.stringify(said));
   });
@@ -247,8 +247,8 @@ test("a cloud phone on a server with no adb on its PATH is not ready in Settings
   assert.deepEqual([saved.body.ready, saved.body.why], [false, NO_ADB]);
   const listed = (await api("GET", "/computers")).body.kinds.find((one) => one.kind === "phone").providers.find((one) => one.id === "phone-harness");
   assert.deepEqual([listed.ready, listed.why], [false, NO_ADB]);
-  const said = await saveAndStart(api, "phone-no-adb", { computer: { kind: "phone", provider: "phone-harness" } });
-  assert.deepEqual(said.refused.map((one) => one.slice(0, 2)), [["definition.computer", "not_set_up_here"]], JSON.stringify(said));
+  const said = await saveAndStart(api, "phone-no-adb", { computers: [{ kind: "phone", provider: "phone-harness" }] });
+  assert.deepEqual(said.refused.map((one) => one.slice(0, 2)), [["definition.computers", "not_set_up_here"]], JSON.stringify(said));
   assert.equal(said.refused[0][2], `This agent's computer is a Phone harness phone, and this server cannot run it: ${NO_ADB}.`);
   assert.equal(said.started[1], "agent_not_runnable", JSON.stringify(said));
 });
@@ -256,15 +256,15 @@ test("a cloud phone on a server with no adb on its PATH is not ready in Settings
 // A computer every tool of which is set to deny is never started (computer-all-denied.test.mjs): its save warns in words,
 // on definition.computer, and its run's start asks nothing of it, so a phone with no adb or no key saved starts the run.
 // With its tools allowed, nothing is said of it at the save. The agent's own deny and the server's alike.
-const ALL_DENIED_PHONE = "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set the computer to none.";
+const ALL_DENIED_PHONE = "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set its computers to [].";
 for (const [where, setUp] of [["for this agent", async () => ({ tool_settings: { phone: { permission: "deny" } } })], ["on this server", async (api) => {
   assert.equal((await api("PUT", "/settings/tools", { phone: { permission: "deny" } })).status, 200);
   return {};
 }]]) {
   test(`a phone set to deny ${where} saves with a warning that a run never starts it, and its run is not refused for it, with no adb and no key saved`, async (t) => {
     const api = await server(t, { adb: false });
-    const said = await saveAndStart(api, `phone-denied-${where.replace(/ /g, "-")}`, { computer: { kind: "phone", provider: "phone-harness" }, ...(await setUp(api)) });
-    assert.deepEqual(said.saved, [["definition.computer", "not_allowed", ALL_DENIED_PHONE]], JSON.stringify(said));
+    const said = await saveAndStart(api, `phone-denied-${where.replace(/ /g, "-")}`, { computers: [{ kind: "phone", provider: "phone-harness" }], ...(await setUp(api)) });
+    assert.deepEqual(said.saved, [["definition.computers", "not_allowed", ALL_DENIED_PHONE]], JSON.stringify(said));
     assert.deepEqual(said.refused, [], `the run is not refused for its phone: ${JSON.stringify(said)}`);
   });
 }
@@ -272,15 +272,15 @@ for (const [where, setUp] of [["for this agent", async () => ({ tool_settings: {
 test("a phone allowed, its key saved, saves with no warning on its computer", async (t) => {
   const api = await server(t, {});
   assert.equal((await api("PUT", "/computers/phone-harness/keys", { PHONE_HARNESS_API_KEY: "fake-test-key" })).status, 200);
-  const said = await saveAndStart(api, "phone-allowed", { computer: { kind: "phone", provider: "phone-harness" }, tool_settings: { phone: { permission: "allow" } } });
+  const said = await saveAndStart(api, "phone-allowed", { computers: [{ kind: "phone", provider: "phone-harness" }], tool_settings: { phone: { permission: "allow" } } });
   assert.deepEqual([said.saved, said.refused], [[], []], JSON.stringify(said));
 });
 
 test("under --faux, a desktop set to deny saves with the warning, and one allowed with none", async (t) => {
   const api = await server(t, { faux: true });
-  const denied = await saveAndStart(api, "faux-desk-denied", { computer: { kind: "desktop", provider: "faux-desktop" }, tool_settings: { desktop: { permission: "deny" } } });
-  assert.deepEqual(denied.saved, [["definition.computer", "not_allowed", ALL_DENIED_PHONE.replace("phone", "desktop")]], JSON.stringify(denied));
-  const allowed = await saveAndStart(api, "faux-desk-allowed", { computer: { kind: "desktop", provider: "faux-desktop" } });
+  const denied = await saveAndStart(api, "faux-desk-denied", { computers: [{ kind: "desktop", provider: "faux-desktop" }], tool_settings: { desktop: { permission: "deny" } } });
+  assert.deepEqual(denied.saved, [["definition.computers", "not_allowed", ALL_DENIED_PHONE.replace("phone", "desktop")]], JSON.stringify(denied));
+  const allowed = await saveAndStart(api, "faux-desk-allowed", { computers: [{ kind: "desktop", provider: "faux-desktop" }] });
   assert.deepEqual(allowed.saved, [], JSON.stringify(allowed));
 });
 
@@ -292,12 +292,12 @@ for (const boxAllow of ["none", undefined, "pypi.org"]) {
   test(`a Local Chrome browser is ${refused ? "refused at its run's start in words" : "not refused for its network"} where AGENTRUN_BOX_ALLOW is ${boxAllow ?? "unset"}`, async (t) => {
     withEnv(t, boxAllow === undefined ? {} : { AGENTRUN_BOX_ALLOW: boxAllow }, ["AGENTRUN_BOX_ALLOW"]);
     const api = await server(t, {});
-    const said = await saveAndStart(api, `local-${boxAllow ?? "unset"}`.replace(/\./g, "-"), { computer: { kind: "browser", provider: "local-chrome" } });
+    const said = await saveAndStart(api, `local-${boxAllow ?? "unset"}`.replace(/\./g, "-"), { computers: [{ kind: "browser", provider: "local-chrome" }] });
     if (!refused) {
       assert.ok(!said.refused.some((one) => /AGENTRUN_BOX_ALLOW/.test(one[2])), `the run is not refused for its network: ${JSON.stringify(said)}`);
       return;
     }
-    assert.deepEqual(said.refused.map((one) => one.slice(0, 2)), [["definition.computer", "not_set_up_here"]], JSON.stringify(said));
+    assert.deepEqual(said.refused.map((one) => one.slice(0, 2)), [["definition.computers", "not_set_up_here"]], JSON.stringify(said));
     assert.equal(said.refused[0][2], noNetwork("Local Chrome browser"));
     assert.equal(said.started[1], "agent_not_runnable", JSON.stringify(said));
   });
@@ -309,10 +309,10 @@ test("Mode 1: an e2b sandbox is refused, as a sandbox there needs a bind mount o
   const api = await server(t, { archil: false });
   const saved = await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: "fake-test-key" });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
-  const said = await saveAndStart(api, "remote-mode1", { computer: { kind: "sandbox", provider: "e2b" } });
+  const said = await saveAndStart(api, "remote-mode1", { computers: [{ kind: "sandbox", provider: "e2b" }] });
   const words = /^Mode 1 runs a sandbox only on Docker: an E2B sandbox can't reach the run's folder on this machine\. Pick Docker for this agent's computer in Settings → Computers, or another kind of computer\.$/;
   assert.equal(said.refused.length, 1, JSON.stringify(said));
-  assert.deepEqual(said.refused[0].slice(0, 2), ["definition.computer", "not_set_up_here"], JSON.stringify(said));
+  assert.deepEqual(said.refused[0].slice(0, 2), ["definition.computers", "not_set_up_here"], JSON.stringify(said));
   assert.match(said.refused[0][2], words);
   assert.equal(said.started[1], "agent_not_runnable", JSON.stringify(said));
   assert.doesNotMatch(said.started[2], PLACE_WORDS);
@@ -320,7 +320,7 @@ test("Mode 1: an e2b sandbox is refused, as a sandbox there needs a bind mount o
 
 test("Mode 1: an agent whose computer is a Docker sandbox still runs where Docker answers (no refusal for its computer or place)", async (t) => {
   const api = await server(t, { archil: false, docker: true });
-  const said = await saveAndStart(api, "local-docker", { computer: { kind: "sandbox", provider: "docker" } });
+  const said = await saveAndStart(api, "local-docker", { computers: [{ kind: "sandbox", provider: "docker" }] });
   assert.deepEqual(said.saved, [], JSON.stringify(said));
   assert.deepEqual(said.refused, [], JSON.stringify(said));
   // What is left is the model key this test saves none of: nothing of its computer keeps it from running.
@@ -334,8 +334,8 @@ test("Mode 1: an agent saved with place {sandbox, docker} on a host where Docker
   const api = await server(t, { archil: false, docker: false });
   const said = await saveAndStart(api, "docker-down", { place: { mode: "sandbox", box: "docker" } });
   const words = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B, Agent37 or Archil) needs Archil turned on in Settings → Workspace.";
-  assert.deepEqual(said.saved, [["definition.computer", "not_set_up_here", words]], JSON.stringify(said));
-  assert.deepEqual(said.refused, [["definition.computer", "not_set_up_here", words]], JSON.stringify(said));
+  assert.deepEqual(said.saved, [["definition.computers", "not_set_up_here", words]], JSON.stringify(said));
+  assert.deepEqual(said.refused, [["definition.computers", "not_set_up_here", words]], JSON.stringify(said));
   assert.deepEqual(said.started.slice(0, 2), [409, "agent_not_runnable"], JSON.stringify(said));
   const view = await api("GET", "/computers");
   const docker = view.body.kinds.find((kind) => kind.kind === "sandbox").providers.find((one) => one.id === "docker");
@@ -378,7 +378,7 @@ test("Mode 1: a daemon that answers only after the server started is not taken: 
   }
 });
 
-test("an agent with only an old place {mode: sandbox, box: docker} keeps the box check; one with a computer setting is asked the readiness instead", async () => {
+test("an agent with only an old place {mode: sandbox, box: docker} keeps the box check; one with computers is asked the readiness instead", async () => {
   // A revision saved before the computer setting keeps its place alone: the API saves both now (computer-setting.ts), so it
   // is reached here, at runnable.ts, with the server's own options shape. No box is set up (boxes: none), so the box
   // check refuses it in the place words; the readiness is never asked for it.
@@ -386,14 +386,14 @@ test("an agent with only an old place {mode: sandbox, box: docker} keeps the box
   const computerReady = async (setting) => { asked.push(setting); return { ok: true }; };
   const options = { boxes: [], offers: [{ id: "pi", available: true }], computerReady };
   const place = { mode: "sandbox", box: "docker" };
-  const old = (await blockersOf({}, { kind: "agentic", instructions: "Answer.", place }, {}, options)).filter((one) => one.field === "definition.place" || one.field === "definition.computer");
+  const old = (await blockersOf({}, { kind: "agentic", instructions: "Answer.", place }, {}, options)).filter((one) => one.field === "definition.place" || one.field === "definition.computers");
   assert.deepEqual(old.map((one) => [one.field, one.reason, one.box]), [["definition.place", "not_set_up_here", "docker"]]);
   assert.match(old[0].message, /^This agent's place is sandbox on docker, and this server cannot run it there/);
   assert.deepEqual(asked, [], "an old place is never asked the computer readiness");
 
-  // The same place with its computer setting: the readiness answers, and the box check is not made.
+  // The same place with its computers: the readiness answers, and the box check is not made.
   const computer = { kind: "sandbox", provider: "docker" };
-  const set = (await blockersOf({}, { kind: "agentic", instructions: "Answer.", place, computer }, {}, options)).filter((one) => one.field === "definition.place" || one.field === "definition.computer");
+  const set = (await blockersOf({}, { kind: "agentic", instructions: "Answer.", place, computers: [computer] }, {}, options)).filter((one) => one.field === "definition.place" || one.field === "definition.computers");
   assert.deepEqual(set, []);
   assert.deepEqual(asked, [computer]);
 });
@@ -408,7 +408,7 @@ test("under --faux, a run's start and its claim answer alike: the faux desktop a
   for (const [id, computer, makes] of [["faux-desk", { kind: "desktop", provider: "faux-desktop" }, true], ["docker-desk", { kind: "desktop", provider: "docker" }, true], ["no-desk", { kind: "desktop", provider: "nowhere" }, false]]) {
     const claim = await resolveComputer(computer, 1, claimed, side);
     assert.equal(!("refused" in claim), makes, `the claim ${makes ? "makes" : "refuses"} ${computer.provider}'s desktop: ${JSON.stringify(claim)}`);
-    const said = await saveAndStart(api, id, { computer });
+    const said = await saveAndStart(api, id, { computers: [computer] });
     assert.deepEqual(said.refused.map((one) => one[2]), makes ? [] : [claim.refused], `the start answers as the claim does: ${JSON.stringify(said)}`);
   }
 });
@@ -439,7 +439,7 @@ for (const [provider, keys] of [["browserbase", { BROWSERBASE_API_KEY: "fake-tes
       const saved = await api("PUT", `/computers/${provider}/keys`, keys);
       assert.equal(saved.status, 200, JSON.stringify(saved.body));
     }
-    const said = await saveWithTools(api, `browser-on-${provider}`, { computer: { kind: "browser", provider } }, ["browser", "ask_person"]);
+    const said = await saveWithTools(api, `browser-on-${provider}`, { computers: [{ kind: "browser", provider }] }, ["browser", "ask_person"]);
     assert.equal(said.made.status, 201, JSON.stringify(said.made.body));
     assert.deepEqual(said.made.body.warnings, [], JSON.stringify(said.made.body.warnings));
     assert.equal(said.started.status, 202, JSON.stringify(said.started.body));
@@ -453,16 +453,16 @@ for (const [provider, keys] of [["browserbase", { BROWSERBASE_API_KEY: "fake-tes
 test("an agent whose computer is a Browserbase browser with no key saved is refused for its computer, naming Settings → Computers, never Tool keys", async (t) => {
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key" }, ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY"]);
   const api = await server(t, {});
-  const said = await saveWithTools(api, "browser-unkeyed", { computer: { kind: "browser", provider: "browserbase" } }, ["browser"]);
+  const said = await saveWithTools(api, "browser-unkeyed", { computers: [{ kind: "browser", provider: "browserbase" }] }, ["browser"]);
   assert.equal(said.made.status, 201, JSON.stringify(said.made.body));
   assert.equal(said.started.status, 409, JSON.stringify(said.started.body));
   const fields = said.started.body.error.fields;
-  assert.deepEqual(fields.map((one) => one.field), ["definition.computer"], JSON.stringify(fields));
+  assert.deepEqual(fields.map((one) => one.field), ["definition.computers"], JSON.stringify(fields));
   assert.match(fields[0].message, /Settings → Computers/);
   assert.doesNotMatch(JSON.stringify(said.started.body), /Tool keys/);
 });
 
-for (const setting of [{ computer: { kind: "none" } }, { place: { mode: "runner" } }]) {
+for (const setting of [{ computers: [] }, { place: { mode: "runner" } }]) {
   test(`Mode 2: an agent with ${JSON.stringify(setting)} and bash is saved and its run is not refused for bash: it runs on Archil's serverless exec`, async (t) => {
     const api = await server(t, { archil: true });
     const said = await saveWithTools(api, `exec-${Object.keys(setting)[0]}`, setting, ["read", "bash"]);
@@ -477,7 +477,7 @@ for (const setting of [{ computer: { kind: "none" } }, { place: { mode: "runner"
 
 test("Mode 2: a background tool on the runner is still refused, 422: Archil's serverless exec runs bash alone", async (t) => {
   const api = await server(t, { archil: true });
-  const said = await saveWithTools(api, "exec-background", { computer: { kind: "none" } }, ["bash", "bash_background"]);
+  const said = await saveWithTools(api, "exec-background", { computers: [] }, ["bash", "bash_background"]);
   assert.equal(said.made.status, 422, JSON.stringify(said.made.body));
   assert.deepEqual(said.made.body.error.fields.map((one) => [one.field, one.reason]), [["definition.tools[1]", "not_an_option"]]);
   assert.match(said.made.body.error.fields[0].message, /^bash_background runs only in a box, and this agent's place is the runner, whose shell here runs bash alone \(bash_background needs a sandbox computer\), /);
@@ -507,7 +507,7 @@ test("Mode 2 with no Docker is exempt from naming a box: a new agent with no pla
 
 test("Mode 1 with no Docker: an agent with no computer and bash is refused, 422, in the words it always had", async (t) => {
   const api = await server(t, { archil: false, docker: false });
-  const said = await saveWithTools(api, "no-shell", { computer: { kind: "none" } }, ["read", "bash"]);
+  const said = await saveWithTools(api, "no-shell", { computers: [] }, ["read", "bash"]);
   assert.equal(said.made.status, 422, JSON.stringify(said.made.body));
   assert.deepEqual(said.made.body.error.fields.map((one) => [one.field, one.reason, one.fix]), [["definition.tools[1]", "not_an_option", "Remove \"bash\" from definition.tools."]]);
   assert.equal(said.made.body.error.fields[0].message, "bash runs only in a box, and this agent's place is the runner, which has no shell (a shell needs a sandbox computer), and the docker box is unavailable here: Docker isn't running on this machine, or this user may not use it (docker version failed: exit 1): start Docker, or add this user to the docker group, then restart AgentRun. Do that, or keep this agent on the runner: name \"place\": {\"mode\": \"runner\"} and remove \"bash\" from definition.tools.");
@@ -531,7 +531,7 @@ test("a template that grants bash applies in Mode 2, its agent on the runner wit
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const made = (await mode2("GET", `/agents/${applied.body.agent_id}`)).body.definition;
   // It names no place: it runs where a new agent does, the runner here (no Docker).
-  assert.deepEqual([made.place, made.computer, made.tools], [undefined, undefined, ["read", "bash"]], JSON.stringify(made));
+  assert.deepEqual([made.place, made.computers, made.tools], [undefined, undefined, ["read", "bash"]], JSON.stringify(made));
   const mode1 = await server(t, { archil: false, templates });
   const refused = await mode1("POST", "/templates/shell-reader/apply", {});
   assert.equal(refused.status, 422, JSON.stringify(refused.body));
@@ -561,11 +561,11 @@ async function fakeSaved(t, api) {
   const saved = await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "none" }, toolkit: "fake" });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
 }
-/** The applied agent's place, computer and tools. */
+/** The applied agent's place, computers and tools. */
 const madeOf = async (api, applied) => {
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const made = (await api("GET", `/agents/${applied.body.agent_id}`)).body.definition;
-  return [made.place, made.computer, made.tools];
+  return [made.place, made.computers, made.tools];
 };
 /** A 422 at definition.place (missing), in the name-a-box words, with no agent made. */
 async function refusedForPlace(api, said) {
@@ -657,7 +657,7 @@ test("Mode 1 with no Docker: a package that names its tools ([] included) or its
   assert.deepEqual(await madeOf(mode1, await mode1("POST", "/templates/no-tools/apply", {})), [undefined, undefined, []]);
   assert.deepEqual(await madeOf(mode1, await mode1("POST", "/templates/file-tools/apply", {})), [undefined, undefined, ["read", "write"]]);
   const fallback = await mode1("POST", "/templates/shell-or-none/apply", {});
-  const [place, computer] = await madeOf(mode1, fallback);
-  assert.deepEqual([place, computer], [{ mode: "runner" }, { kind: "none" }], JSON.stringify(fallback.body));
+  const [place, computers] = await madeOf(mode1, fallback);
+  assert.deepEqual([place, computers], [{ mode: "runner" }, []], JSON.stringify(fallback.body));
   assert.deepEqual(fallback.body.warnings.filter((one) => one.field === "computer").map((one) => one.reason), ["not_set_up_here"], "its list's fallback is said, as before");
 });

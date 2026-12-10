@@ -200,7 +200,7 @@ test("on a run with rates, the start check prices its first request at its rate,
 test("a pane start of an agent whose pane of the same CLI is live joins it before any check of a new run's: a cap too short for agy's first request is not refused, nothing is priced or made", async (t) => {
   const env = await envOf(t);
   // An agy agent on a sandbox, as a pane's agent is.
-  const paneBody = { ...revisionOf().body, computer: { kind: "sandbox", provider: "docker" } };
+  const paneBody = { ...revisionOf().body, computers: [{ kind: "sandbox", provider: "docker" }] };
   const { store } = await storeOn(t, { clock: { now: Date.now() } });
   await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: paneBody });
   const paneEntry = () => ({ ...entryOf(), revision: { ...revisionOf(), body: paneBody } });

@@ -49,7 +49,7 @@ test("a take and a hand-back through the routes reach the viewer already open, t
   const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX, computers: { load: desktop.load }, childRuns: {} });
   const owner = await clientOwnerSession(server);
   const asOwner = (method, p, body) => call(server.port, { method, path: p, headers: { cookie: owner.cookie, origin: owner.origin, ...(body ? { "content-type": "application/json" } : {}) }, body });
-  assert.equal((await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "e2b" } }))).status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "e2b" }] }))).status, 201);
   const runId = (await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } })).body.run_id;
   const path = `/v2/runs/${runId}/computer`;
   await until(async () => (await asOwner("GET", path)).json?.state === "live", "the run's desktop went live");
@@ -89,7 +89,7 @@ test("a runner on another host that is not one of the server's runners: its view
   t.after(() => desktop.letGo());
   const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX, computers: { load: desktop.load } });
   const owner = await clientOwnerSession(server);
-  assert.equal((await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "e2b" } }))).status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "e2b" }] }))).status, 201);
   const runId = (await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } })).body.run_id;
   await desktop.inShot;
   await until(async () => (await server.store.liveViewers.of(runId)).length === 1, "the runner put its viewer's row");
@@ -109,7 +109,7 @@ async function desktopRun(t, env = {}) {
   t.after(() => desktop.letGo());
   const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX, computers: { load: desktop.load } });
   const owner = await clientOwnerSession(server);
-  const made = await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "e2b" } }));
+  const made = await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "e2b" }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -204,7 +204,7 @@ test("a desktop run parked on its question: GET /computer is none and closed, th
   const desktop = fakeDesktopProvider();
   const server = await serve(t, { accounts: true, openSetup: true, faux: LOOK_ASK, computers: { load: desktop.load } });
   const owner = await clientOwnerSession(server);
-  const made = await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "e2b" }, tools: ["ask_person"] }));
+  const made = await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "e2b" }], tools: ["ask_person"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const runId = (await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } })).body.run_id;
   const parkedAt = Date.now();
@@ -244,7 +244,7 @@ test("a parked desktop run whose viewer is still up (its park written, its view 
   t.after(() => desktop.letGo());
   const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX, computers: { load: desktop.load } });
   const owner = await clientOwnerSession(server);
-  assert.equal((await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "e2b" } }))).status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "e2b" }] }))).status, 201);
   const runId = (await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } })).body.run_id;
   const get = async () => (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie: owner.cookie } })).json;
   await until(async () => (await get())?.state === "live", "the run's desktop went live");
@@ -271,7 +271,7 @@ test("a desktop or phone run whose screen is not open reads none with its kind; 
     const runId = (await server.api("POST", `/agents/${id}/runs`, { input: { content: "Look." } })).body.run_id;
     return (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie: owner.cookie } })).json;
   };
-  assert.deepEqual(await read("desk", { computer: { kind: "desktop", provider: "e2b" } }), { state: "none", kind: "desktop", hold: "agent", session: "opening" }, "queued: its claim opens it");
+  assert.deepEqual(await read("desk", { computers: [{ kind: "desktop", provider: "e2b" }] }), { state: "none", kind: "desktop", hold: "agent", session: "opening" }, "queued: its claim opens it");
   assert.deepEqual(await read("plain", {}), { state: "off", hold: "agent", why: "this run's agent has no computer" });
 });
 
@@ -293,5 +293,5 @@ test("a sandbox run's GET /computer says a sandbox has no screen, never that its
     assert.ok(started.body.run_id, JSON.stringify(started.body));
     return (await call(server.port, { path: `/v2/runs/${started.body.run_id}/computer`, headers: { cookie: owner.cookie } })).json;
   };
-  assert.deepEqual(await read("box", { computer: { kind: "sandbox", provider: "docker" } }), { state: "off", hold: "agent", why: "A sandbox has no screen: what the agent runs in it is on the timeline." });
+  assert.deepEqual(await read("box", { computers: [{ kind: "sandbox", provider: "docker" }] }), { state: "off", hold: "agent", why: "A sandbox has no screen: what the agent runs in it is on the timeline." });
 });
