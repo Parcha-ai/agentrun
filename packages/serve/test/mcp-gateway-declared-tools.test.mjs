@@ -245,7 +245,7 @@ test("declared tools are checked: a list of 1 to the cap of objects, known keys,
   // Past the snapshot's bytes (more than a request body holds, so checked on the parser itself).
   const issues = [];
   assert.equal(declaredToolsOf([{ name: "big", input_schema: { type: "object" }, description: "x".repeat(MCP_MAX_SNAPSHOT_BYTES) }], "gateway", issues), undefined);
-  assert.deepEqual(issues.map((issue) => [issue.field, issue.reason]), [["tools", "too_large"]]);
+  assert.deepEqual(issues.map((issue) => [issue.field, issue.reason]), [["tools", "tools_too_large"]]);
 });
 
 test("API-only: the token's gateway save with declared tools and no headers is 200, and nothing is sent to the gateway", async (t) => {

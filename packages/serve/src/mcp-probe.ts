@@ -10,7 +10,8 @@ import { ApiError, invalid, type InputIssue } from "./errors.js";
 import type { ComposioBinding } from "./store/seal.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
-import { capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
+import { bareToken, capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
+import { MIN_SECRET } from "./learn/secrets.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
 import { MCP_SERVER_NAME } from "./tool-names.js";
 import { isObject, unknownFields } from "./validate.js";
@@ -253,7 +254,7 @@ export function declaredToolsOf(value: unknown, type: unknown, issues: InputIssu
   });
   if (issues.length > before) return undefined;
   const bytes = tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
-  if (bytes > MAX_SNAPSHOT_BYTES) return void issues.push({ field: "tools", reason: "too_large", message: `tools come to more than ${MAX_SNAPSHOT_BYTES / 2 ** 20} MiB of names, descriptions and schemas: a server is kept with at most ${MAX_SNAPSHOT_BYTES / 2 ** 20} MiB.` });
+  if (bytes > MAX_SNAPSHOT_BYTES) return void issues.push({ field: "tools", reason: "tools_too_large", message: `tools come to more than ${MAX_SNAPSHOT_BYTES / 2 ** 20} MiB of names, descriptions and schemas: a server is kept with at most ${MAX_SNAPSHOT_BYTES / 2 ** 20} MiB.` });
   return tools;
 }
 
@@ -525,9 +526,12 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
 }
 
 /** `listed` with every value in `sent` (the headers a listing sent) cut from each string in it, a key included (mcp-wire.ts
- *  scrub): as listed when none is there, the common case, read once whole. */
-function unechoed(listed: Listed, sent: readonly string[]): Listed {
-  if (!sent.some(Boolean) || scrub(JSON.stringify(listed), sent) === JSON.stringify(listed)) return listed;
+ *  scrub): as listed when none is there, the common case, read once whole. Only a value whose bare token (mcp-wire.ts
+ *  bareToken) is MIN_SECRET characters or more is cut: a shorter one (a static header's `add` or `eu`) is as likely a
+ *  tool's name or a word of its description, which a cut would garble, as a credential. An error cuts every value. */
+function unechoed(listed: Listed, values: readonly string[]): Listed {
+  const sent = values.filter((value) => [...bareToken(value)].length >= MIN_SECRET);
+  if (!sent.length || scrub(JSON.stringify(listed), sent) === JSON.stringify(listed)) return listed;
   const cut = (value: unknown): unknown => (typeof value === "string" ? scrub(value, sent) : Array.isArray(value) ? value.map(cut) : isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [scrub(key, sent), cut(inner)])) : value);
   return cut(listed) as Listed;
 }

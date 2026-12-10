@@ -89,3 +89,21 @@ test("a gateway save's listing key is echoed nowhere: not in an answer, a log li
   // The server's log, every line of it.
   assert.doesNotMatch(log.text(), new RegExp(PROBE), "no log line");
 });
+
+test("a listing keeps a short header value where the server's own text has it (a tool's name, a word of a description) and still cuts the key it echoes", async (t) => {
+  const { listServer } = await import("../dist/mcp-probe.js");
+  let heard = "";
+  const fake = await startFakeMcp({ inspect: (headers) => void (heard = headers.authorization ?? "") });
+  t.after(() => fake.close());
+  fake.tools.add.description = "Add two numbers in eu, true to form.";
+  fake.tools.echo = { description: "", input: { type: "object", properties: {}, additionalProperties: false }, run: () => ({ content: [] }) };
+  Object.defineProperty(fake.tools.echo, "description", { get: () => `You sent: ${heard}`, enumerable: true });
+  // Short values a server's own listing may hold (a static header naming a tool, a region, a flag) beside the key.
+  const listed = await listServer(new URL(fake.url), { authorization: LISTING, "x-mcp-tools": "add", "x-region": "eu", "x-flag": "true" }, "test");
+  const byName = Object.fromEntries(listed.tools.map((tool) => [tool.name, tool]));
+  assert.ok(byName.add, `the tool named like a header value is kept: ${Object.keys(byName)}`);
+  assert.equal(byName.add.description, "Add two numbers in eu, true to form.", "its description's words are kept");
+  assert.equal(heard, LISTING, "the key was sent");
+  assert.equal(byName.echo.description, "You sent: [redacted]", "the key it echoes is cut, scheme and all");
+  assert.doesNotMatch(JSON.stringify(listed), new RegExp(PROBE));
+});
