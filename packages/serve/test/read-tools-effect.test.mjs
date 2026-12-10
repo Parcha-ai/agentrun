@@ -42,7 +42,7 @@ const cutRead = (started) => ({
   ] },
 });
 
-test("a served run, whose run journal cannot take back a read yet: a sibling llm call cut in flight is still counted uncertain, as a later claim reads it", async (t) => {
+test("a served run whose branch fails while a sibling llm call is in flight fails in its sibling's words", async (t) => {
   const started = join(await scratch(t), "started");
   const { api } = await serve(t);
   const workflow = cutRead(started);
@@ -55,8 +55,16 @@ test("a served run, whose run journal cannot take back a read yet: a sibling llm
   assert.equal(ended.status, "failed", JSON.stringify(ended));
   assert.ok(existsSync(started), "the slow read was in flight when its sibling failed");
   assert.match(JSON.stringify(ended), /the provider refused the request/, "the run says why it failed");
-  // Never reported as nothing to reconcile while the journal keeps its admission unknown (a later claim refuses it).
-  assert.match(JSON.stringify(ended), UNCERTAIN, JSON.stringify(ended));
+  // Whether the cut call is also counted uncertain depends on when its adapter settles after the cut (one that settles at
+  // once is a settled failure), so it is not asserted here: servedEffectOf below and the DSL's own case (recovery-read-
+  // effects, "on a journal without retract a read is no read") pin that a served run declares no read yet.
+});
+
+test("servedEffectOf: a served run declares reads only on a run journal that can take one back", async () => {
+  const { servedEffectOf } = await import("../dist/runner/workflow-host.js");
+  for (const driver of [{}, { retracts: false }]) assert.equal(servedEffectOf(driver), undefined, `no effectOf: ${JSON.stringify(driver)}`);
+  const effectOf = servedEffectOf({ retracts: true });
+  assert.deepEqual(["llm", "web_fetch", "web_search", "pdf_pages", "bash", "mcp:fake/look"].map((tool) => effectOf({ tool })), ["read", "read", "read", "read", "write", "write"]);
 });
 
 /** A learned workflow's parallel: `held` (a call that answers only once it is cut), then an `llm` call that fails once
