@@ -172,7 +172,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
               const parsed = JSON.parse(line);
               for (const frame of Array.isArray(parsed) ? parsed : [parsed]) {
                 const sent = frame?.params;
-                if (sent && typeof sent === "object" && ["env", "envPolicy", "cwd", "argv"].some((field) => field in sent)) boxStarts.push({ method: frame.method, ...sent });
+                if (sent && typeof sent === "object" && ["env", "envPolicy", "cwd", "argv"].some((field) => field in sent)) boxStarts.push({ ...sent, method: frame.method });
               }
             } catch {
               unparsedToBox++;
@@ -400,10 +400,11 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY) and the
     // runner's folders (HOME, CODEX_HOME, TMPDIR); this session has no pane MCP server, so no pane token. Every frame
     // written to exec-server is read: its env and its policy's `set` by name and by value, its cwd and argv by value.
+    const before = boxStarts.length;
     const own = await ask("thread/start", { cwd: "/workspace" });
     ok(own, "thread/start");
     assert.equal((await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]))?.params.turn.status, "completed");
-    assert.ok(boxStarts.some((started) => started.method === "process/start"), "this case's command reached the box");
+    assert.ok(boxStarts.slice(before).some((started) => started.method === "process/start"), "this case's command reached the box");
     assert.equal(unparsedToBox, 0, "a line written to exec-server was not JSON");
 
     // app-server's own environment, as it holds it: the process whose CODEX_HOME is this session's home.
@@ -416,20 +417,27 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       } catch {
         continue;
       }
-      if (held.includes(`CODEX_HOME=${home}`) && held.some((kv) => kv.startsWith("AGENTRUN_SESSION_MODEL_KEY="))) {
+      let command = "";
+      try {
+        command = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      } catch {}
+      if (command.includes("app-server") && held.includes(`CODEX_HOME=${home}`) && held.some((kv) => kv.startsWith("AGENTRUN_SESSION_MODEL_KEY="))) {
         appServer = Object.fromEntries(held.map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]));
         break;
       }
     }
-    if (!appServer && process.env.AGENTRUN_PANE_JAIL) return t.skip("the real jail hides app-server's /proc environ: its values are checked under the stand-in jail");
-    assert.ok(appServer, "app-server's environment was read");
+    // Under the real jail its /proc environ may be hidden: then only the comparison with its values is skipped, in words,
+    // and every other check below still runs. The stand-in jail's run always compares them.
+    if (!appServer && !process.env.AGENTRUN_PANE_JAIL) assert.fail("app-server's environment was not read");
+    if (!appServer) t.diagnostic("the real jail hides app-server's /proc environ: its values are not compared here");
     // Every value it holds but PATH (the box has one of its own) and flags too short to be anything's (NO_COLOR=1).
-    const secrets = Object.entries(appServer).filter(([name, value]) => name !== "PATH" && value.length >= 8).map(([, value]) => value);
-    assert.ok(secrets.includes(appServer.AGENTRUN_SESSION_MODEL_KEY), "the model proxy's key is among the values checked");
+    const secrets = Object.entries(appServer ?? {}).filter(([name, value]) => name !== "PATH" && value.length >= 8).map(([, value]) => value);
+    if (appServer) assert.ok(secrets.includes(appServer.AGENTRUN_SESSION_MODEL_KEY), "the model proxy's key is among the values checked");
     const marks = [...new Set([...secrets, ENV_MARK, ...[home, join(root, "dir")].flatMap((dir) => [dir, realpathSync(dir)])])];
     const holding = (value) => marks.some((mark) => String(value).includes(mark));
     for (const started of boxStarts) {
       for (const [where, sent] of [["env", started.env], ["envPolicy.set", started.envPolicy?.set]]) {
+        assert.ok(sent === undefined || (sent && typeof sent === "object" && !Array.isArray(sent)), `${started.method}'s ${where} is not a map of names to values`);
         const entries = Object.entries(sent ?? {});
         assert.deepEqual(entries.filter(([name]) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME").map(([name]) => name), [], `${started.method}'s ${where} names: ${entries.map(([name]) => name).join(", ")}`);
         assert.deepEqual(entries.filter(([, value]) => holding(value)).map(([name]) => name), [], `${started.method}'s ${where} holds a value of app-server's environment`);
