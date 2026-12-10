@@ -574,7 +574,7 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     // renew can decide the claim, as a process paused at any point in its renew interval can.
     // After the first stale write is refused, the fixture renews that same epoch briefly. It deterministically models the
     // runner renewal that can land between the refused commit and the loop reporting its failure.
-    ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250 } : {}),
+    ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250, busyReviveOnce: true } : {}),
   };
   const launch = processLaunch(config, w.storeUrl);
   const child = spawn(process.execPath, launch.args, { env: childEnv(), stdio: ["pipe", "ignore", "pipe"] });
