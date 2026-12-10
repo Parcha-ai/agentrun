@@ -1339,6 +1339,7 @@ __all__ = [
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
+    "RunToolSettingsValue",
     "RunTrigger",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -7283,6 +7284,7 @@ class Run(_RunRequired, total=False):
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
+    tool_settings: dict[str, RunToolSettingsValue]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -7494,6 +7496,10 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
     ask: bool
     check: bool
     reason: str
+
+
+class RunToolSettingsValue(TypedDict):
+    permission: Literal["deny"]
 
 
 class RunPaidCallsRefusedItem(TypedDict):

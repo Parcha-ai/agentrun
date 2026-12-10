@@ -1138,6 +1138,9 @@ export interface components {
       reason?: string;
       used: number;
     }[];
+    tool_settings?: Record<string, {
+      permission: "deny";
+    }>;
     cap_pricing?: "expected";
     raises?: "never";
     paid_calls_refused?: {
