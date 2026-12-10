@@ -27,6 +27,8 @@
 // FAKE_OPENCODE_SLOW_START=<ms>: the first prompt is taken, then the event stream ends and the turn starts <ms> later: a
 //   stream opened again meanwhile finds the session idle, the prompt recorded, and no answer yet.
 // FAKE_OPENCODE_IGNORE_ABORT=1: `POST /session/:id/abort` answers 200 and the turn goes on: OpenCode does not end it.
+// FAKE_OPENCODE_PROMPT_REPLY_GATE=<url>: hold the first prompt reply until the test's gate answers. When used with
+// DROP_EVENTS_IN_TURN, send a diagnostic frame after reconnect so the test can observe when Serve parsed the stream.
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -44,6 +46,8 @@ let dropInTurn = process.env.FAKE_OPENCODE_DROP_EVENTS_IN_TURN === "1";
 let dropBusy = process.env.FAKE_OPENCODE_DROP_BUSY === "1";
 let slowStart = Number(process.env.FAKE_OPENCODE_SLOW_START ?? 0);
 const goneAfter = Number(process.env.FAKE_OPENCODE_EVENTS_GONE ?? 0);
+let promptReplyGate = process.env.FAKE_OPENCODE_PROMPT_REPLY_GATE;
+let markReconnect = false;
 let goneOpened = false;
 let goneWaited = false;
 /** While set, a new event-stream request waits for it before it is answered. */
@@ -190,6 +194,7 @@ async function loop(sid, user) {
   let release;
   if (dropInTurn) {
     dropInTurn = false;
+    markReconnect = Boolean(promptReplyGate);
     held = new Promise((resolve) => (release = resolve));
     for (const res of [...subscribers]) {
       subscribers.delete(res);
@@ -279,6 +284,10 @@ const server = createServer(async (req, res) => {
     if (held) await held;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     res.write(`data: ${JSON.stringify({ id: id("evt"), type: "server.connected", properties: {} })}\n\n`);
+    if (markReconnect) {
+      markReconnect = false;
+      res.write("data: fixture reconnect marker\n\n");
+    }
     subscribers.add(res);
     req.on("close", () => subscribers.delete(res));
     return;
@@ -351,7 +360,15 @@ const server = createServer(async (req, res) => {
         }
         note({ dropped: "/event", before: "the turn starts" });
         setTimeout(() => void loop(sid, user), ms);
-      } else void loop(sid, user);
+      } else {
+        const continuing = loop(sid, user);
+        if (promptReplyGate) {
+          const gate = promptReplyGate;
+          promptReplyGate = undefined;
+          await continuing;
+          await fetch(gate, { method: "POST" });
+        }
+      }
       return json(res, 204);
     }
   }
