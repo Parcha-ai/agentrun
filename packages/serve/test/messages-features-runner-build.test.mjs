@@ -79,8 +79,9 @@ test("a server with its runner beside it (no --no-runner): said and learn are tr
     await sleep(50);
   }
   assert.deepEqual((await store.runners.live(RUNNER_STALE_MS)).map((row) => row.version), [VERSION], "the one runner there says this build");
-  // A build between releases says the last release's version, below expect_mode's floor until the release that carries it.
-  assert.deepEqual(await messages(api), want(true, true, false));
+  // Its own build: expect_mode is offered once this build's version reaches expect_mode's floor (or it is a canary of it).
+  const { knowsExpectMode } = await import("../dist/runner/presence.js");
+  assert.deepEqual(await messages(api), want(true, true, knowsExpectMode(VERSION, VERSION)));
 });
 
 test("messageFieldsKnown: every runner seen within RUNNER_STALE_MS on the store's clock counts, and a row gone stale (a runner that died without its close) does not; a canary knows both only as the server's own build", async (t) => {
