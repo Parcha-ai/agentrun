@@ -49,6 +49,7 @@ let dropBusy = process.env.FAKE_OPENCODE_DROP_BUSY === "1";
 let slowStart = Number(process.env.FAKE_OPENCODE_SLOW_START ?? 0);
 const goneAfter = Number(process.env.FAKE_OPENCODE_EVENTS_GONE ?? 0);
 const turnGate = process.env.FAKE_OPENCODE_TURN_GATE_ORIGIN;
+const gateStartup = process.env.FAKE_OPENCODE_GATE_STARTUP === "1";
 const turnRouting = process.env.FAKE_OPENCODE_TURN_ROUTING;
 const gatedBusy = process.env.FAKE_OPENCODE_GATED_BUSY === "1";
 const gatedLateAnswer = process.env.FAKE_OPENCODE_GATED_LATE_ANSWER === "1";
@@ -337,6 +338,10 @@ const server = createServer(async (req, res) => {
     }
     if (held) await held;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    if (gateStartup) {
+      res.write("data: fixture stream marker\n\n");
+      await reachGate("/connected");
+    }
     res.write(`data: ${JSON.stringify({ id: id("evt"), type: "server.connected", properties: {} })}\n\n`);
     subscribers.add(res);
     if (markReconnect) {
@@ -396,6 +401,7 @@ const server = createServer(async (req, res) => {
     while (!existsSync(join(worktree, ".git")) && dirname(worktree) !== worktree) worktree = dirname(worktree);
     if (!existsSync(join(worktree, ".git"))) worktree = "/";
     if (path === "/path") return json(res, 200, { home: process.env.HOME ?? "", state: "", config: "", worktree, directory: process.cwd() });
+    if (gateStartup) await reachGate("/project");
     return json(res, 200, { directory: process.cwd(), project: { id: "global", directory: worktree } });
   }
   if (req.method === "GET" && path === "/session/status") {
