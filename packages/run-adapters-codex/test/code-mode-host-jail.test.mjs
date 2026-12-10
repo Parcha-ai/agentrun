@@ -274,7 +274,7 @@ test('required, a Codex the run user could change: a code-mode session and its r
   const pkg = dirname(dirname(codex));
   const jail = fakeJail();
   let asked = 0;
-  const adapterOn = (codeModeHostJail, model = 'gpt-6-sol') => codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: codex }, codeModeHostJail });
+  const adapterOn = (codeModeHostJail, model = 'gpt-6-sol', at = codex) => codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: at }, codeModeHostJail });
   const spec = { key: 'step:fail-closed', label: 'fail closed', system: [], tools: [], context: 'fresh' };
   const io = async () => ({ writer: await memorySessionStore().open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
   const required = adapterOn({ mode: 'required', binary: jail });
@@ -297,9 +297,9 @@ test('required, a Codex the run user could change: a code-mode session and its r
   const running = spawnSync('ps', ['--ppid', String(process.pid), '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(pkg));
   assert.deepEqual(running, [], 'no Codex, host or jail of the package is running');
   // An opened session starts its Codex while its host writes the first message (adapter.ts, warm): held open until it has.
-  const openUntilAppServer = async (adapter, seen) => {
+  const openUntilAppServer = async (adapter, seen, at = codex) => {
     const session = await adapter.open(spec, await io());
-    for (const until = Date.now() + 15_000; Date.now() < until && !seen.some((line) => line.includes(`${codex} app-server`)); ) await new Promise((resolve) => setTimeout(resolve, 50));
+    for (const until = Date.now() + 15_000; Date.now() < until && !seen.some((line) => line.includes(`${at} app-server`)); ) await new Promise((resolve) => setTimeout(resolve, 50));
     await session.close();
   };
   const classicAdapter = adapterOn({ mode: 'required', binary: jail }, 'gpt-5.5');
@@ -308,9 +308,11 @@ test('required, a Codex the run user could change: a code-mode session and its r
   assert.ok(appServer, `the classic session's app-server is counted: ${JSON.stringify(classic.started)}`);
   assert.ok(appServer.includes(`${HOST_JAIL_ENV}=unset`) && !appServer.includes(`${HOST_PATH_ENV}=`), `told no jail and no host: ${appServer}`);
   assert.ok(!classic.started.some((line) => line.includes(jail)), `no jail started: ${JSON.stringify(classic.started)}`);
-  const control = await startedDuring(async (seen) => openUntilAppServer(adapterOn({ mode: 'off' }), seen));
-  assert.equal(control.started[0], `${codex} --version`, `the jail off, the pin check's --version is counted first: ${JSON.stringify(control.started)}`);
-  assert.ok(control.started.some((line) => line.includes(`${codex} app-server`)), `the jail off, Codex's app-server is counted: ${JSON.stringify(control.started)}`);
+  // The control on a package of its own: the pin check keeps what it checked, so the same path would not run again.
+  const fresh = realPackage();
+  const control = await startedDuring(async (seen) => openUntilAppServer(adapterOn({ mode: 'off' }, 'gpt-6-sol', fresh), seen, fresh));
+  assert.equal(control.started[0], `${fresh} --version`, `the jail off, the pin check's --version is counted first: ${JSON.stringify(control.started)}`);
+  assert.ok(control.started.some((line) => line.includes(`${fresh} app-server`)), `the jail off, Codex's app-server is counted: ${JSON.stringify(control.started)}`);
 });
 
 // Codex, its wrapper, its real host and the jail laid out as root lays them out (CI's runas job, under
@@ -458,7 +460,8 @@ test('the adapter reads the setting from its process\'s environment when it is g
   process.env.AGENTRUN_SCRIPT_JAIL_PATH = fakeJail();
   try {
     const r = await openWith(codex, undefined);
-    assert.ok(r.refused?.startsWith(replaceable(codex)), r.refused);
+    assert.ok(r.refused?.includes("can't run here: this runner can't jail it (the run user could change Codex: "), r.refused);
+    assert.ok(r.logged.some((line) => line.startsWith(replaceable(codex))), JSON.stringify(r.logged));
   } finally {
     delete process.env.AGENTRUN_SCRIPT_JAIL;
     delete process.env.AGENTRUN_SCRIPT_JAIL_PATH;
