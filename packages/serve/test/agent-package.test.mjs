@@ -412,6 +412,32 @@ test("an agent with the fal tool exports its fal models as tool_policy.fal, ids 
   assert.equal(manifestOf(exported(["read"])).tool_policy, undefined, "never without the fal tool: a package reads tool_policy.fal only beside it");
 });
 
+test("an agent whose fal tool is held to its models (only_listed) exports tool_policy.fal.only_listed, and the package applied elsewhere holds it again", { timeout: 120_000 }, async (t) => {
+  const fal = { models: ["fal-ai/flux/schnell"], only_listed: true };
+  const manifestOf = (settings) => parseYaml(agentPackage({
+    agent: { id: "agent-fal", name: "Fal images", description: "Makes images on fal." },
+    definition: { version: 1, harness: "pi", model: "anthropic/claude-sonnet-4-6", tools: ["read", "fal"], tool_settings: { fal: settings }, instructions: "Make it." },
+    skills: {}, template: null, origin: undefined, servers: new Map(), triggers: [], signIns: [], now: Date.now(),
+  }).files.find((f) => f.path === "agent.md").content.split("---\n")[1]);
+  assert.deepEqual(manifestOf(fal).tool_policy, { fal }, "the export writes it beside the models");
+  assert.deepEqual(manifestOf({ models: fal.models }).tool_policy, { fal: { models: fal.models } }, "left out, as before: the models alone");
+  // Through the server: saved, read back, exported, and applied on another server.
+  const a = await serve(t);
+  const own = await a.api("POST", "/agents", { definition: { name: "Cheap images", description: "Makes one cheap image.", instructions: "Make the image you are asked for.", harness: "pi", tools: ["read", "fal"], tool_settings: { fal }, learning: false } });
+  assert.equal(own.status, 201, JSON.stringify(own.body));
+  assert.deepEqual((await agentOn(a.api, own.body.agent_id)).definition.tool_settings.fal, fal, "saved and read back held");
+  const exported = await a.api("GET", `/agents/${own.body.agent_id}/package`);
+  assert.equal(exported.status, 200, JSON.stringify(exported.body));
+  assert.deepEqual(parseYaml(exported.body.files.find((f) => f.path === "agent.md").content.split("---\n")[1]).tool_policy, { fal }, "the server's export writes it");
+  assert.deepEqual(asPackage(exported.body).toolPolicy, { fal }, "and the package reads it back");
+  const dir = await scratch(t);
+  writeOut(dir, exported.body);
+  const b = await serve(t, { templates: dir });
+  const applied = await b.api("POST", `/templates/${exported.body.name}/apply`, { grants: ["read", "fal"] });
+  assert.equal(applied.status, 201, JSON.stringify(applied.body));
+  assert.deepEqual((await agentOn(b.api, applied.body.agent_id)).definition.tool_settings.fal, fal, "applied there, its fal tool is held to its models again");
+});
+
 // An agent that names no model runs on its server's default, read at each run. Exported and applied on a server that
 // holds a model key, it still names none: the target's default, never the model that default was at the apply.
 test("an agent with no model, exported and applied on a server that holds a model key, still follows that server's default model", { timeout: 120_000 }, async (t) => {

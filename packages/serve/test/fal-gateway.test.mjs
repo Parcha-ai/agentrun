@@ -15,6 +15,8 @@ import { FAL_ANSWER_MAX_BYTES, FAL_PRICING, FAL_QUEUE_DIRECT, FAL_TOOL, falJob, 
 import { missingEnv, needsWords, toolOf } from "../dist/tools.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
+import { createAgent, getAgent } from "../dist/agents-store.js";
+import { storeOn } from "./store-helpers.mjs";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -641,4 +643,30 @@ test("gateway, only_listed: a model the agent does not list is refused unsent, f
   const listed = await callWith(bound({ models: [MODEL], only_listed: true }), { model: MODEL, input: { prompt: "a zebra" } });
   assert.equal(listed.answer.ok, true, JSON.stringify(listed.answer));
   assert.equal(listed.book.admits.length, 1);
+});
+
+// The run's host binds fal on the revision body's tool settings (adapter-run-spec.ts, cli-run-spec.ts: body.toolSettings),
+// so only_listed holds only where the save keeps it: an agent saved through the store, read back, still refuses a model it
+// does not list on the gateway, its fal tool never asking fal's catalog.
+test("gateway, only_listed saved on an agent: the stored revision's settings still hold its fal tool to its listed models", async (t) => {
+  const { store } = await storeOn(t);
+  await createAgent(store, { definition: { id: "held", name: "Held", instructions: "Make it.", tools: ["read", FAL_TOOL], tool_settings: { fal: { models: ["fal-ai/flux/dev"], only_listed: true } } } });
+  const read = await getAgent(store, "held");
+  const env = { AGENT_MODEL_BASE_URL: BASE, AGENT_FAL_PRICES: JSON.stringify({ [MODEL]: 0.003, "fal-ai/flux/dev": 0.025 }) };
+  layGatewayRunKey(env, { origin: BASE, key: () => KEY });
+  const tool = falToolOf({ env, toolSettings: read.revision.body.toolSettings }, () => work().ws, async () => png().guard);
+  const gw = gateway(completes());
+  const book = ledger();
+  const was = globalThis.fetch;
+  globalThis.fetch = gw.fetch;
+  let answer;
+  try {
+    answer = (await bookedIn({ call: "call-1", paid: book.paid }, () => tool.execute({ model: MODEL, input: { prompt: "a zebra" } }, undefined, {}))).details;
+  } finally {
+    globalThis.fetch = was;
+  }
+  assert.equal(answer.refused, `refused: ${MODEL} is not one of this agent's fal models: fal-ai/flux/dev. Nothing was sent.`, JSON.stringify(answer));
+  assert.equal(gw.calls.length, 0, "nothing sent, the catalog never asked");
+  assert.equal(book.admits.length, 0, "nothing booked");
+  assert.match(tool.description, /only these models/);
 });
