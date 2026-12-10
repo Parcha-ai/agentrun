@@ -247,14 +247,16 @@ export const lostEntry = (name: string) =>
 
 /**
  * Why a run cannot take this computer under claim, in words, or undefined when it can: a run's computer (no owner) is
- * its run's, never claimed; a claim of the same run and start below the epoch the computer carries is fenced. A claim of
- * another start (a run id freed and made again) is another run's, held to no earlier start's epoch. Nothing changes.
+ * its run's, never claimed; a claim of the same run below the stored epoch is fenced, including when either start is
+ * absent during a rolling upgrade. Two known different starts belong to separate runs.
  */
 export function claimProblem(name: string, ownerHash: string | undefined, entry: OrgoLedgerEntry | undefined, claim: ComputerClaim): string | undefined {
 	if (ownerHash === undefined) return `${name} is a run's computer, which belongs to its run: no other run takes it under a claim`;
 	const carried = entry?.labels ?? {};
 	const epoch = Number(carried[EPOCH_LABEL]);
-	if (carried[RUN_LABEL] === claim.run && sameStart(carried, claim) && Number.isSafeInteger(epoch) && claim.epoch < epoch) {
+	const sameRun = carried[RUN_LABEL] === claim.run &&
+		(carried[RUN_START_LABEL] === undefined || claim.start === undefined || sameStart(carried, claim));
+	if (sameRun && Number.isSafeInteger(epoch) && claim.epoch < epoch) {
 		return `fenced: ${name} is held by ${holderOf(carried)}, above this claim's ${claim.epoch}; nothing changed`;
 	}
 	return undefined;

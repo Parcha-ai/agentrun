@@ -239,14 +239,15 @@ test("Orgo Linux: an agent's computer's init takes the most this provider gives;
 	assert.ok(listed[0].detachedAt instanceof Date);
 	assert.equal((await provider.list({ "agentrun.owner": OWNER_VALUE, team: "b" })).value.length, 0);
 
-	const attached = await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 2 } });
+	const earlier = 1_764_547_200_000;
+	const attached = await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 2, start: earlier } });
 	assert.equal(attached.ok, true, JSON.stringify(attached));
 	assert.equal(calls(api, "resume").length, 1);
 	assert.deepEqual(attached.value.spec.owner, OWNER);
 	assert.equal(record.status, "running");
 	assert.equal(attached.value.spec.deadline, undefined);
 	assert.deepEqual([JSON.parse(box.labels).labels["agentrun.epoch"], ledger.rows.get(ref.id).labels["agentrun.run"], ledger.rows.get(ref.id).detachedAt], ["2", "run-2", undefined]);
-	assert.match((await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 1 } })).error.message, /fenced/);
+	assert.match((await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 1, start: earlier } })).error.message, /fenced/);
 	// run-2 removed and made again under its id (another start): its claim at epoch 1 is another run's, never fenced by
 	// the earlier run's epoch 2; it takes the computer under its start, and a claim of that start below it is fenced.
 	const LATER = 1_764_547_260_000;

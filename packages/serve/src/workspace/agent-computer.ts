@@ -150,9 +150,9 @@ export interface AgentComputerHold {
  * that claim at once never both make one. The hold is one settings row per agent naming its holder and the claim's
  * epoch, taken with the store's putIfAbsent (of two writers the first wins). A hold of another run still going
  * (`isLive`), or any hold letting go (until its time: its holder is detaching or deleting the computer), refuses this
- * one in words naming it. A hold of `run`'s own (of its start, `started`) at a higher epoch refuses this claim (fenced);
- * one at this epoch or below (a claim this one resumes) is taken over, as is a hold of a run that ended, and a hold of
- * `run`'s id under another start, which was a run removed before this one was made under its id, at any epoch: with the
+ * one in words naming it. A hold of `run`'s own at a higher epoch refuses this claim (fenced), including when a start is
+ * absent during a rolling upgrade. The run's hold at this epoch or below can be taken over. The same applies to a hold
+ * of an ended run or of `run`'s ID under a different known start. A takeover uses the
  * store's replaceIf on the
  * row as read, so of two that find the same holder only one replaces it, and one that finds the row changed (taken, or
  * let go) reads it again. Each take is its own row, so a hold taken over is no longer the old take's: its cleanup
@@ -201,7 +201,8 @@ export async function holdAgentComputer(
     const holder = typeof held?.run === "string" ? held.run : undefined;
     // This take's own row is in the store with the bytes of the value just supplied.
     if (held?.id === mine.id) return hold;
-    const own = holder === run && held?.started === started;
+    // During a rolling upgrade, an absent start is not evidence of a different run.
+    const own = holder === run && (held?.started === undefined || started === undefined || held.started === started);
     if (own && epoch !== undefined && typeof held?.epoch === "number" && held.epoch > epoch) throw fencedBy(run, held.epoch, epoch);
     if (holder !== undefined && typeof held?.until === "string" && Date.parse(held.until) > Date.now()) throw lettingGo(holder);
     if (holder !== undefined && holder !== run && (await isLive(holder))) throw heldBy(holder);

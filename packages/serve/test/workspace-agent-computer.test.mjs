@@ -229,6 +229,22 @@ test("a run made again under a freed id: the old run's hold of the agent's compu
   await third.release();
 });
 
+test("a hold keeps its epoch fence when a runner or the stored row lacks the run start", async () => {
+  for (const [heldStart, nextStart] of [[undefined, STARTED], [STARTED, undefined]]) {
+    const store = memoryStore();
+    const key = "agent_computer_hold:agent-1";
+    const live = async () => true;
+    const held = await holdAgentComputer(store, "agent-1", "run-1", live, { epoch: 3, started: heldStart });
+    const row = store.rows.get(key);
+    await assert.rejects(holdAgentComputer(store, "agent-1", "run-1", live, { epoch: 2, started: nextStart }), /epoch 3/);
+    assert.deepEqual(store.rows.get(key), row, "the hold remains with its current claim");
+    const next = await holdAgentComputer(store, "agent-1", "run-1", live, { epoch: 4, started: nextStart });
+    await held.letGo();
+    assert.equal(store.rows.get(key).epoch, 4, "a later claim can still resume the run");
+    await next.letGo();
+  }
+});
+
 test("the agent's own computer is not kept by a run's park (computer-kept.ts): its park detaches it as the run's end does, with no kept row", async () => {
   const { store, computers, calls, claim } = await setup();
   const first = await claim("run-1", 2);
