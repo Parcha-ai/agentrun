@@ -74,7 +74,7 @@ export interface OpenCodeServer {
   readonly url: string;
   readonly pid: number | undefined;
   /** A request to the server: its status and its JSON body (undefined when empty or not JSON). */
-  request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<{ status: number; body: unknown; text: string }>;
+  request(method: string, path: string, body?: unknown, signal?: AbortSignal, progress?: () => void): Promise<{ status: number; body: unknown; text: string }>;
   /** The server's event stream: each event's JSON, until the stream ends or `signal` aborts. */
   events(signal: AbortSignal): AsyncIterable<{ type?: string; properties?: Record<string, unknown> }>;
   readonly exited: Promise<{ code: number | null; signal: string | null }>;
@@ -153,11 +153,17 @@ export async function startOpenCodeServer(options: OpenCodeServerOptions): Promi
     sent.once("error", reject);
     sent.end(payload);
   });
-  const request: OpenCodeServer["request"] = async (method, path, body, signal) => {
+  const request: OpenCodeServer["request"] = async (method, path, body, signal, progress) => {
     const response = await call(method, path, body, "application/json", signal ? AbortSignal.any([signal, options.signal]) : options.signal);
+    progress?.();
     let text = "";
-    response.setEncoding("utf8");
-    for await (const chunk of response) text += chunk;
+    const decoder = progress && new TextDecoder("utf-8", { ignoreBOM: true });
+    if (!decoder) response.setEncoding("utf8");
+    for await (const chunk of response) {
+      progress?.();
+      text += decoder ? decoder.decode(chunk, { stream: true }) : chunk;
+    }
+    if (decoder) text += decoder.decode();
     let parsed: unknown;
     try {
       parsed = text ? JSON.parse(text) : undefined;
