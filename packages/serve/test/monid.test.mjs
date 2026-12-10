@@ -233,19 +233,19 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const pace = monidPace({ windowMs: 1_000, limit: 3 });
   const waits = [];
-  const sleep = async (ms) => void waits.push(ms);
+  const sleep = async (ms) => { waits.push(ms); t.mock.timers.tick(ms); };
   const end = 1_000_000 + 10_000;
   for (let n = 0; n < 5; n++) assert.equal(await pace.slot(end, sleep), true);
-  assert.deepEqual(waits, [1_000, 1_000], "three at once, then the window's first two a window on");
+  assert.deepEqual(waits, [1_000], "three at once, then two together in the next window");
   waits.length = 0;
   t.mock.timers.setTime(1_000_000 + 3_000);
   pace.hold(500);
-  for (let n = 0; n < 4; n++) assert.equal(await pace.slot(end, sleep), true);
-  assert.deepEqual(waits, [500, 500, 500, 1_500], "none before monid's hold ends, then three, then a window on");
+  for (let n = 0; n < 3; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [500], "all three slots are due as soon as the hold ends");
   waits.length = 0;
   assert.equal(await pace.slot(1_000_000 + 4_500, sleep), false, "due at the save's end: not sent");
-  assert.equal(await pace.slot(end, sleep), true, "a read refused for its time reserved nothing");
-  assert.deepEqual(waits, [1_500]);
+  for (let n = 0; n < 3; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000], "the refusal leaves all three slots free in the next window");
   // A read's own wait (a 5xx, an unanswered read) is waited first.
   waits.length = 0;
   t.mock.timers.setTime(1_000_000 + 8_000);
@@ -296,7 +296,8 @@ test("a ticking clock preserves the retry delay and full-window wait", async (t)
   assert.deepEqual(waits, [999], "one millisecond of the window has elapsed");
 });
 
-test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async () => {
+test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
   for (const headers of [{ status: 429, headers: { "retry-after": "30" } }, { status: 200, headers: { "ratelimit-remaining": "0", "ratelimit-reset": "30" } }]) {
     const shared = monidReads();
     let first = true;
@@ -307,12 +308,12 @@ test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-
       return new Response(headers.status === 429 ? JSON.stringify({ message: "Rate limited." }) : await res.text(), headers);
     };
     const waits = [];
-    const sleep = async (ms) => void waits.push(ms);
+    const sleep = async (ms) => { waits.push(ms); t.mock.timers.tick(ms); };
     const pinned = await pinMonid([ENRICH], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
     assert.ok("pin" in pinned, JSON.stringify(pinned));
     const after = await pinMonid(["monid:apollo/people/match"], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
     assert.ok("pin" in after);
-    assert.ok(waits.length >= 1 && waits.every((ms) => ms > 29_000 && ms <= 30_000), `${headers.status}: ${waits}`);
+    assert.deepEqual(waits, [30_000], `hold from ${headers.status}`);
     // A save whose time ends inside the hold is refused at once, unsent.
     const short = await pinMonid(["monid:apollo/organizations/enrich"], { key: KEY, fetch: async () => assert.fail("sent inside monid's hold"), shared: (shared.paces.forEach((pace) => pace.hold(30_000)), shared), sleep, budgetMs: 1_000 });
     assert.deepEqual(short.refused, [{ tool: "monid:apollo/organizations/enrich", message: "monid:apollo/organizations/enrich could not be pinned: monid's listing of it could not be read (not sent: the key's reads under monid's rate are spent for this save's time; saved again in 30 s or later, it reads on from what this save read).", cause: "unread" }]);
@@ -324,12 +325,21 @@ test("a read waiting its turn that another read's 429 holds waits out the hold t
   const pace = monidPace({ windowMs: 1_000, limit: 3 });
   const waits = [];
   // While this read waits its 2 s (a 503's), another read on the key is answered 429 with Retry-After 5.
-  const sleep = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(5_000));
+  const sleep = async (ms) => {
+    waits.push(ms);
+    if (waits.length === 1) pace.hold(5_000);
+    t.mock.timers.tick(ms);
+  };
   assert.equal(await pace.slot(3_000_000 + 10_000, sleep, undefined, 2_000), true);
-  assert.deepEqual(waits, [2_000, 5_000], "woken inside the hold, it waits for the hold's end");
+  assert.deepEqual(waits, [2_000, 3_000], "woken inside the hold, it waits for the hold's end");
   waits.length = 0;
-  const sooner = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(20_000));
-  assert.equal(await pace.slot(3_000_000 + 10_000, sooner), false, "the hold runs past the save's time: not sent");
+  const tooLate = async (ms) => {
+    waits.push(ms);
+    pace.hold(20_000);
+    t.mock.timers.tick(ms);
+  };
+  assert.equal(await pace.slot(3_000_000 + 10_000, tooLate, undefined, 2_000), false, "the hold runs past the save's time: not sent");
+  assert.deepEqual(waits, [2_000]);
 });
 
 test("a grant a save could not pin says why as monid's read of it did: `unread` (its words: could not be read) for no answer, 408, 429 or a 5xx; `refused`, never in those words, for 401, 402, 403, another 4xx or one monid does not list", async (t) => {

@@ -455,7 +455,10 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;
         sends.splice(i, 0, at);
-        if (at > now) await sleep(at - now, signal);
+        // Keep this reservation while waiting out an early wake.
+        for (let left = at - now; left > 0 && !signal?.aborted && heldUntil <= at; left = at - Date.now()) {
+          await sleep(left, signal);
+        }
         // A hold that came while this read waited (another read's 429) moves it past the hold: its place is given back,
         // and it waits again, or is not sent when the hold runs past its save's time.
         if (!signal?.aborted && heldUntil <= at) return true;
