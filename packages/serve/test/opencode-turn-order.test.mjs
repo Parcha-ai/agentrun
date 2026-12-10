@@ -153,6 +153,7 @@ async function start(t, {
       return resume;
     },
     paid() { return { sent, admitted, booked: booked.map(({ turn }) => turn) }; },
+    historyReads() { return requests().filter(({ method, path }) => method === "POST" && path === "/sync/history").length; },
     aborts() { return requests().filter(({ method, path }) => method === "POST" && /^\/session\/[^/]+\/abort$/.test(path)).length; },
     prompts() { return requests().filter(({ method, path }) => method === "POST" && /^\/session\/[^/]+\/prompt_async$/.test(path)).length; },
     reads() {
@@ -222,17 +223,21 @@ test("a completed prompt is recovered when the stream reconnects before the prom
   assert.deepEqual(s.paid(), onePayment);
 });
 
-test("managed close mirrors while the child is still alive", options, async (t) => {
+test("closing a halted drive kills the child once without reading or writing history", options, async (t) => {
   const s = await start(t, { busy: true, gateHistory: 3 });
   await s.providerStarted;
   const pid = s.childPid();
+  const before = await s.mirror();
+  const reads = s.historyReads();
+  const kill = process.kill;
+  const signals = t.mock.method(process, "kill", (target, signal) => kill.call(process, target, signal));
   const closing = s.session.close();
-  const release = await Promise.race([s.history, closing.then(() => undefined)]);
-  assert.equal(typeof release, "function", "managed close must start a final mirror");
-  assert.equal(process.kill(pid, 0), true);
-  release();
+  assert.ok(signals.mock.calls.some(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL"), "close kills before waiting on history");
   await closing;
+  assert.equal(signals.mock.calls.filter(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL").length, 1);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.equal(s.historyReads(), reads);
+  assert.deepEqual(await s.mirror(), before);
   assert.equal((await s.transcript()).filter((entry) => entry.type === "turn").length, 0);
 });
 
@@ -453,16 +458,18 @@ test("a refused abort stops the child once and leaves the next prompt queued", o
 });
 
 test("an abort acknowledgement without idle retires the child before another prompt", options, async (t) => {
-  const s = await start(t, { reconnect: true, busy: true, statusRefused: true, gatedAbort: true, ignoreAbort: true });
+  const s = await start(t, { reconnect: true, busy: true, statusRefused: true, gatedAbort: true, ignoreAbort: true, gateHistory: 3, abortTail: true });
   (await s.heldReply())();
-  const release = await s.abortRequest;
+  const [release, releaseSnapshot] = await Promise.all([s.abortRequest, s.history]);
   await s.drive.submit({ id: "next", kind: "prompt", text: "Stay queued." });
+  releaseSnapshot();
   release();
   assert.equal(await endWithin(s), undefined);
   assert.equal(s.prompts(), 1);
   assert.equal(s.aborts(), 1);
   assert.deepEqual(s.drive.pending().map(({ id }) => id), ["next"]);
   assert.throws(() => process.kill(s.childPid(), 0), { code: "ESRCH" });
+  assert.deepEqual((await s.mirror()).filter(({ data }) => data.info?.finish === "stop").map(({ data }) => data.info.role), ["assistant"]);
 });
 
 test("a normal finished read-back clears a stale stream cut", options, async (t) => {

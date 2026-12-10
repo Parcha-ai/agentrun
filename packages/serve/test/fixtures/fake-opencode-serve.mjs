@@ -432,6 +432,10 @@ const server = createServer(async (req, res) => {
       if (gatedAbort) await reachGate("/abort");
       if (process.env.FAKE_OPENCODE_ABORT_REFUSED === "1") return json(res, 503);
       if (process.env.FAKE_OPENCODE_IGNORE_ABORT !== "1") running.get(sid)?.abort();
+      else if (abortTail) {
+        const info = s.messages.at(-1).info;
+        record(sid, "message.updated", { sessionID: sid, info: { ...info, time: { ...info.time, completed: Date.now() }, finish: "stop" } });
+      }
       return json(res, 200, true);
     }
     if (action === "prompt_async" && req.method === "POST" && process.env.FAKE_OPENCODE_REJECT_PROMPT === "1") {
