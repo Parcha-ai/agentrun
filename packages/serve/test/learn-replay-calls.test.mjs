@@ -109,3 +109,18 @@ test("the hint names the tools, the first two and how many more past three", () 
   assert.equal(toolWord("mcp:web/browse"), "browse");
   assert.equal(toolWord("bash"), "bash");
 });
+
+test("a read cut before it answers is not shared: its retry runs live again, never getting the cut attempt's late answer or its abort", async () => {
+  const replay = replayCalls(new Map(), (tool) => toolClassOf(tool));
+  const node = { label: "fetch", tool: "web_fetch" };
+  const cut = new AbortController();
+  let late;
+  const first = replay.call(node, { url: "u" }, () => new Promise((resolve) => { late = resolve; }), cut.signal);
+  cut.abort();
+  const retry = replay.call(node, { url: "u" }, async () => "FRESH", new AbortController().signal);
+  late("LATE");
+  assert.equal(await retry, "FRESH", "the retry ran live, not the cut attempt's promise");
+  assert.equal(await first, "LATE", "the cut attempt still settles for its own caller");
+  assert.equal(replay.live, 2);
+  assert.equal(await replay.call(node, { url: "u" }, async () => "THIRD"), "FRESH", "an uncut read is still shared");
+});
