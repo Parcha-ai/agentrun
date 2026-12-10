@@ -415,24 +415,27 @@ the same on each. `npx @parcha/agentrun server capabilities` says which harnesse
 Signed in with ChatGPT and no key, Codex and pi agents run on your plan. Claude Code, OpenCode, Jev decisions and paid
 tools need their own keys.
 
-**Computers.** An agent gets a computer with one setting. It gets the tools for that kind and nothing else, and changing
-the computer changes nothing else about the agent.
+**Computers.** An agent gets its computers with one setting, a list. It gets the tools for each kind and nothing else,
+and changing them changes nothing else about the agent.
 
 ```yaml
-computer:
-  kind: sandbox        # none, sandbox, desktop, phone or browser
-  provider: daytona    # one you connected in Settings → Computers (none takes no provider)
+computers:
+  - kind: sandbox      # sandbox, desktop, phone or browser; [] for none
+    provider: daytona  # one you connected in Settings → Computers
 ```
+
+The list holds at most one of each kind. One sandbox, desktop or phone is the run's computer and holds its shell. A
+browser beside it is the run's browser tool, on the provider it names. A browser alone is the run's computer.
 
 | Kind | What the agent can do | Providers |
 | --- | --- | --- |
-| `none` | Read and write files in its run folder; no shell (with Archil in an AWS region, `bash` runs on Archil's exec; Archil's GCP region has no exec) | none needed |
+| `[]` (none) | Read and write files in its run folder; no shell (with Archil in an AWS region, `bash` runs on Archil's exec; Archil's GCP region has no exec) | none needed |
 | `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Archil (with Archil on, in an AWS region), Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
 | `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), and on dial Daytona, Modal, Cloudflare and Fly Machines (the box image's desktop) |
 | `phone` | Tap, swipe, type, open apps and read the screen on Android | phone harness (a rented cloud Android) |
 | `browser` | Browse the web, and hand the controls to you at any point | Browserbase, Kernel |
 
-Every kind but `none` names its provider. An agent with no computer setting gets the Docker sandbox where the server
+Each entry names its provider. An agent with no computer setting gets the Docker sandbox where the server
 has Docker, and no computer otherwise. Remote computers bill through your own account with the vendor.
 
 <details>

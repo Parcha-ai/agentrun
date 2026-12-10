@@ -20,7 +20,7 @@ const STATE = await scratch();
 process.env.AGENTRUN_TEST_EVAL_COUNTER = join(STATE, "counter");
 process.env.AGENTRUN_TEST_EVAL_GRADER_LOG = join(STATE, "graders.jsonl");
 
-const AGENT = { version: 1, name: "The owner's own", description: "An agent the owner made before the eval.", instructions: "Answer.", skills: [], tools: [], computer: { kind: "none" }, learning: false };
+const AGENT = { version: 1, name: "The owner's own", description: "An agent the owner made before the eval.", instructions: "Answer.", skills: [], tools: [], computers: [], learning: false };
 
 /** A data folder a server set up and stopped, with an agent of the owner's on it: the folder and that agent's id. */
 async function ownersFolder(t, before = async () => undefined, { runner = true } = {}) {

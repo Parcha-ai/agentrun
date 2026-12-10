@@ -34,7 +34,7 @@ test("computers_start reports the named provider's capacity failure after its ho
   const runs = async ({ method, path, body }) => {
     if (method === "GET" && path === "/computers") return answer(200, { kinds: [{ kind: "desktop", providers: [{ id: provider, ready: true, runs_refused: null }] }] });
     if (method === "POST" && path === "/runs") {
-      assert.equal(body.definition.computer.provider, provider);
+      assert.equal(body.definition.computers[0].provider, provider);
       made = body;
       return answer(202, { run_id: body.run_id });
     }

@@ -1,6 +1,6 @@
 import { Globe, Monitor, Smartphone, Terminal } from "lucide-react";
 import { type Place, shellToolsOf } from "./place";
-import type { Computer, ComputerHold, ComputerKindView, ComputerProvider, RunMachine } from "./v2";
+import type { Computer, ComputerHold, ComputerKindView, ComputerProvider, ListedComputer, RunMachine } from "./v2";
 
 /** Each kind's name and what it gives a run, in the console's words. A kind the console doesn't know yet reads as its id. */
 const KIND_WORDS = {
@@ -90,6 +90,25 @@ export function carry(next: Computer, from: Computer | undefined, kind: Computer
 export function recorded(computer: Computer, on: boolean): Computer {
   const { record: _record, ...rest } = computer;
   return on ? { ...rest, record: true } : rest;
+}
+
+/** The kinds that hold the run's shell and set its place (serve's SHELL_KINDS): a definition names at most one. */
+const SHELL_KINDS: ReadonlySet<string> = new Set(["sandbox", "desktop", "phone"]);
+
+/** The run's computer of a definition's `computers` (serve's computerOfList): its sandbox, desktop or phone, else a
+ *  browser alone, else none; undefined where the definition names no list. A browser beside a shell is the run's
+ *  browser tool, which the form keeps as it is (computersOf). */
+export function computerOfList(computers: readonly ListedComputer[] | undefined): Computer | undefined {
+  if (!computers) return undefined;
+  return computers.find((one) => SHELL_KINDS.has(one.kind)) ?? (computers.length === 1 && computers[0]!.kind === "browser" ? computers[0] : { kind: "none" });
+}
+
+/** The `computers` the form's run computer makes: none is the empty list; a sandbox, desktop or phone keeps the browser
+ *  the agent's `previous` list names beside its shell, after it; a browser alone is itself. */
+export function computersOf(computer: Computer, previous?: readonly ListedComputer[]): ListedComputer[] {
+  if (computer.kind === "none") return [];
+  const beside = SHELL_KINDS.has(computer.kind) && previous?.some((one) => SHELL_KINDS.has(one.kind)) ? previous.filter((one) => one.kind === "browser") : [];
+  return [computer as ListedComputer, ...beside];
 }
 
 /** The place a computer is, as the server keeps place as its view: a sandbox is that provider's box; any other computer

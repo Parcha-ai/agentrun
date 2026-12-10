@@ -42,7 +42,7 @@ export async function waitUp(x, runId, limitMs = x.T.coldUp) {
   return { upMs, status, transitions: seen };
 }
 
-const agentDef = (x, id, extra = {}) => ({ definition: { id, name: x.o.repo ?? id, instructions: "autoqa throwaway agent", harness: x.k.harness, computer: JSON.parse(x.o.computer), ...(x.o.repo ? { repo: x.o.repo } : {}), ...(x.k.model(x.o) ? { model: x.k.model(x.o) } : {}), ...extra } });
+const agentDef = (x, id, extra = {}) => ({ definition: { id, name: x.o.repo ?? id, instructions: "autoqa throwaway agent", harness: x.k.harness, computers: JSON.parse(x.o.computers), ...(x.o.repo ? { repo: x.o.repo } : {}), ...(x.k.model(x.o) ? { model: x.k.model(x.o) } : {}), ...extra } });
 
 /** Makes an agent of this kind; its id, or undefined (checked). */
 export async function makeAgent(x, sc, id, extra) {

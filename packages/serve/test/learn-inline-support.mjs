@@ -42,7 +42,7 @@ export const inline = ({ harness, version, prompt, tools, keyed }) => ({
     harness,
     model: `anthropic/${MODEL}`,
     input_schema: INPUT_SCHEMA,
-    computer: { kind: "none" },
+    computers: [],
     learning: { compile_after: 3 },
   },
   input: { content: ASK, date: "Today's date is 2026-11-26." },

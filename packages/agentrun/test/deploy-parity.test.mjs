@@ -54,7 +54,7 @@ function fixtureDescribed() {
     learning: true,
     input_schema: { type: "object", additionalProperties: false, required: ["topic"], properties: { topic: { type: "string", description: "what the digest covers, in a few words" } } },
     output_schema: JSON.parse(readFileSync(join(FIXTURE, "answer.schema.json"), "utf8")),
-    computer: { kind: "none" },
+    computers: [],
     budget: { max_cost_usd: 2.5, max_requests: 40 },
     skills: ["digest", "triage"],
     tools: { "monid:apollo/people/match": null, read: null, web_fetch: null },

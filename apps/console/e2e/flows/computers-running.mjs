@@ -19,7 +19,7 @@ export default {
     return { faux: "faux-desktop-look-hold-ask.mjs", env: { FAUX_HOLD_DIR: hold } };
   },
   async run({ page, api, origin }) {
-    const made = await api("POST", "/agents", { definition: { id: "desk", name: "Desk", instructions: "Look, then ask.", skills: [], tools: ["ask_person"], computer: { kind: "desktop", provider: "faux-desktop" } } });
+    const made = await api("POST", "/agents", { definition: { id: "desk", name: "Desk", instructions: "Look, then ask.", skills: [], tools: ["ask_person"], computers: [{ kind: "desktop", provider: "faux-desktop" }] } });
     check(made.status === 201, `creating the agent answered ${made.status}: ${JSON.stringify(made.body)}`);
 
     // Nothing is going yet.

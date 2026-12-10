@@ -21,7 +21,7 @@ function destination(overrides = {}) {
   return {
     model: async s => ({ sourceModel: s.configuration.model, model: "openai/fixture-model", harness: "pi", guards: [guard] }),
     tool: async source => ({ source, tools: ["mcp:tracker/read_issue"], guards: [guard] }),
-    policy: async s => ({ source: s.configuration.permissions, tools: ["read", "write", "edit", "bash"], computer: { kind: "container" }, toolSettings: { bash: { permission: "ask" } } }),
+    policy: async s => ({ source: s.configuration.permissions, tools: ["read", "write", "edit", "bash"], computers: [{ kind: "container" }], toolSettings: { bash: { permission: "ask" } } }),
     credentials: async names => ({ resolved: names, guards: [guard] }),
     check: async () => ({ warnings: [], stamp: { mcpPin: { fixture: "validated destination pin" } } }), ...overrides,
   };
@@ -36,7 +36,7 @@ test("prepare keeps original instructions, authored skill metadata and exact sup
   assert.equal(made.revision.body.model, "openai/fixture-model");
   assert.deepEqual(made.revision.body.tools, ["read", "write", "edit", "bash", "mcp:tracker/read_issue"]);
   assert.deepEqual(made.revision.body.toolSettings, { bash: { permission: "ask" } });
-  assert.deepEqual(made.revision.body.computer, { kind: "container" });
+  assert.deepEqual(made.revision.body.computers, [{ kind: "container" }]);
   assert.equal(made.revision.skills["inspect/SKILL.md"], Buffer.from(s.blobs[s.entries[1].sha256], "base64").toString());
   assert.equal(made.revision.body.skills["inspect/SKILL.md"], s.entries[1].sha256);
   assert.equal(made.revision.body.maxCostUsd, undefined, "Move invents no spending cap");
@@ -68,8 +68,8 @@ test("unsupported permissions, unresolved aliases and missing destination creden
 });
 
 test("Move treats ordinary host setup warnings as blockers and preserves their actionable field", async () => {
-  await assert.rejects(prepareSource(snapshot(), destination({ check: async () => ({ warnings: [{ field: "definition.computer", reason: "not_set_up_here", message: "Configure a destination executor." }], stamp: {} }) })), error => {
-    assert.deepEqual(error.blockers, [{ code: "not_set_up_here", path: "definition.computer", message: "Configure a destination executor." }]); return true;
+  await assert.rejects(prepareSource(snapshot(), destination({ check: async () => ({ warnings: [{ field: "definition.computers", reason: "not_set_up_here", message: "Configure a destination executor." }], stamp: {} }) })), error => {
+    assert.deepEqual(error.blockers, [{ code: "not_set_up_here", path: "definition.computers", message: "Configure a destination executor." }]); return true;
   });
 });
 

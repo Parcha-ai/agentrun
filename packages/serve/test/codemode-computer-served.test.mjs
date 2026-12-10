@@ -16,7 +16,7 @@ const FAUX = new URL("./fixtures/faux-desktop-codemode.mjs", import.meta.url).pa
 for (const [hold, exec] of [[false, true], [true, true], [true, false]]) {
   test(`a code-mode run in its own process on a desktop${hold ? ", held as the bench holds it," : ""}${exec ? "" : " with exec off,"} keeps each nested computer call's protocol calls on its own row`, { timeout: 120_000 }, async (t) => {
     const server = await serve(t, { faux: FAUX, childRuns: {} });
-    const made = await server.api("POST", "/agents", agent("desk", { tools: ["read", "write"], computer: { kind: "desktop", provider: "faux-desktop", surface: "code", ...(exec ? {} : { exec: false }) } }));
+    const made = await server.api("POST", "/agents", agent("desk", { tools: ["read", "write"], computers: [{ kind: "desktop", provider: "faux-desktop", surface: "code", ...(exec ? {} : { exec: false }) }] }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const started = await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop, then move the pointer." }, ...(hold ? { hold: true } : {}) });
     assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -53,7 +53,7 @@ for (const [hold, exec] of [[false, true], [true, true], [true, false]]) {
 
 test("a run in its own process on a desktop whose surface is tools keeps its computer tool call's protocol calls on its row", { timeout: 120_000 }, async (t) => {
   const server = await serve(t, { faux: FAUX, childRuns: {} });
-  const made = await server.api("POST", "/agents", agent("desk", { tools: ["read", "write"], computer: { kind: "desktop", provider: "faux-desktop", surface: "tools" } }));
+  const made = await server.api("POST", "/agents", agent("desk", { tools: ["read", "write"], computers: [{ kind: "desktop", provider: "faux-desktop", surface: "tools" }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await server.api("POST", "/agents/desk/runs", { input: { content: DIRECT } });
   assert.equal(started.status, 202, JSON.stringify(started.body));

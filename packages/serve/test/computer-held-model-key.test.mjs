@@ -219,7 +219,7 @@ async function cliClaim(t, hold, extra = {}, host = {}) {
 test("served, no model key: a held run opens and holds its computer, its start and messages are refused in the create's own words, and its release lets the computer go", async (t) => {
   const seam = claimSeam();
   const { api } = await keylessServer(t, seam);
-  const saved = await api("POST", "/agents", agent("bench", { model: MODEL, computer: SANDBOX }));
+  const saved = await api("POST", "/agents", agent("bench", { model: MODEL, computers: [SANDBOX] }));
   assert.equal(saved.status, 201, `a save does not check the model's key: ${JSON.stringify(saved.body)}`);
 
   // (b) The control: without hold the create is refused, as before, in the key's words.
@@ -264,7 +264,7 @@ test("served, no model key: a held run opens and holds its computer, its start a
 
 test("served, no model key: a held run that a non-model blocker keeps from running is still refused at its create", async (t) => {
   const { api } = await keylessServer(t);
-  const saved = await api("POST", "/agents", agent("searcher", { model: MODEL, computer: SANDBOX, tools: ["web_search"], tool_settings: { web_search: { provider: "parallel" } } }));
+  const saved = await api("POST", "/agents", agent("searcher", { model: MODEL, computers: [SANDBOX], tools: ["web_search"], tool_settings: { web_search: { provider: "parallel" } } }));
   assert.equal(saved.status, 201, `the searcher agent saves, its tool's key unchecked at a save: ${JSON.stringify(saved.body)}`);
   const held = await api("POST", "/agents/searcher/runs", { input: { content: "Find it." }, hold: true });
   assert.deepEqual([held.status, held.body.error?.code], [409, "agent_not_runnable"], `a hold defers the model's refusal only: ${JSON.stringify(held.body)}`);
@@ -292,7 +292,7 @@ test("run check (blockersOf): a CLI harness unavailable here for want of a model
 test("served, no model key: a held run of opencode, a CLI harness that runs here but for want of a model key, opens and holds its computer, its start refused in the create's words; the same run not held is refused at its create in the key's words", async (t) => {
   const seam = claimSeam();
   const { api } = await keylessServer(t, seam, { [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [OPENCODE_STAND_IN] }) });
-  const saved = await api("POST", "/agents", agent("coder", { harness: "opencode", model: "openai/gpt-6.1-sol", computer: SANDBOX }));
+  const saved = await api("POST", "/agents", agent("coder", { harness: "opencode", model: "openai/gpt-6.1-sol", computers: [SANDBOX] }));
   assert.equal(saved.status, 201, `the opencode agent saves, its harness's missing key a warning at a save: ${JSON.stringify(saved.body)}`);
   const input = { content: "Do the task." };
 
@@ -322,7 +322,7 @@ test("served, no model key: a held run of opencode unavailable here for a reason
   withEnv(t, {}, [OPENCODE_STANDIN_ENV]);
   const missing = join(await scratch(t), "no-opencode-here");
   const { api } = await keylessServer(t, undefined, { OPENCODE_BIN: missing });
-  const saved = await api("POST", "/agents", agent("coder", { harness: "opencode", model: "openai/gpt-6.1-sol", computer: SANDBOX }));
+  const saved = await api("POST", "/agents", agent("coder", { harness: "opencode", model: "openai/gpt-6.1-sol", computers: [SANDBOX] }));
   assert.equal(saved.status, 201, `the opencode agent saves, its harness not set up a warning at a save: ${JSON.stringify(saved.body)}`);
   const held = await api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, hold: true });
   assert.deepEqual([held.status, held.body.error?.code], [409, "agent_not_runnable"], `a hold defers a model's blocker only, never a harness no model key sets up: ${JSON.stringify(held.body)}`);
@@ -336,7 +336,7 @@ test("served, no model key: a held run of opencode unavailable here for a reason
  *  and its model's resolution (StartDeps.modelOf) counted. */
 function createDeps(keyless) {
   const count = { modelOf: 0 };
-  const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", model: MODEL, computer: SANDBOX, tools: [] } };
+  const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", model: MODEL, computers: [SANDBOX], tools: [] } };
   const deps = {
     runBodyIssues: () => [],
     pinnedOf: async () => ({ revision, version: 1 }),
@@ -379,7 +379,7 @@ test("served, a model gateway with no key here: a held run whose model was refus
   // A gateway on loopback that nothing listens on: nothing here asks it. No price is set, so its model has none.
   withEnv(t, {}, ["AGENT_MODEL_PRICE"]);
   const { api } = await keylessServer(t, seam, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" });
-  assert.equal((await api("POST", "/agents", agent("gw", { model: "agent-model/not-a-catalog-model", computer: SANDBOX }))).status, 201, "the gateway agent saves");
+  assert.equal((await api("POST", "/agents", agent("gw", { model: "agent-model/not-a-catalog-model", computers: [SANDBOX] }))).status, 201, "the gateway agent saves");
   const input = { content: "Do the task." };
 
   // A held run whose model is fine (uncapped, the gateway's model runs unpriced) is refused for the key alone.
@@ -503,7 +503,7 @@ test("pi (adapter-run-spec), no model key here: a claim of a run whose hold carr
   };
   const phone = phoneOn(root);
   // The revision's model, unpinned (the launch pins none), as the create read it.
-  const body = { model: MODEL, computer: PHONE };
+  const body = { model: MODEL, computers: [PHONE] };
   const failsInKeyWords = (error) => (assert.match(error.message, KEY_WORDS, `the claim fails in the key's words: ${error.message}`), true);
   await assert.rejects(specFor(t, { body, launch: { model: undefined }, routeOf: counted, computer: phone }), failsInKeyWords, "a run that is not held chooses its model at its claim, and fails with no key for it");
   await assert.rejects(specFor(t, { body, launch: { model: undefined, hold: { minutes: 5 } }, routeOf: counted, computer: phone }), failsInKeyWords, "so does a held run whose hold carries no refusal: only the deferred refusal takes the stand-in");
@@ -525,7 +525,7 @@ test("pi (adapter-run-spec), subagent tiers: a held run its model kept from runn
   };
   // The host's fast model, and a key that reaches it: a claim that routes the tier chooses that model and reads that key.
   const env = { AGENT_MODEL_FAST: "openrouter/anthropic/claude-haiku-5.5", OPENROUTER_API_KEY: HOST_MODEL_KEY };
-  const { spec } = await specFor(t, { body: { model: MODEL, computer: PHONE, tools: ["subagent"] }, launch: { model: undefined, hold: { minutes: 5, refused: REFUSAL } }, env, routeOf: counted, computer: phoneOn(root) })
+  const { spec } = await specFor(t, { body: { model: MODEL, computers: [PHONE], tools: ["subagent"] }, launch: { model: undefined, hold: { minutes: 5, refused: REFUSAL } }, env, routeOf: counted, computer: phoneOn(root) })
     .catch((error) => assert.fail(`a held run granted subagent opens its claim: ${error.message}`));
   assert.equal(routed, 0, "the held claim routed none of its subagent tiers: no tier's model is chosen, and no saved model key is opened for one");
   assert.deepEqual(spec.held, { minutes: 5 }, "the spec holds the computer for its owner");
@@ -546,7 +546,7 @@ test("pi (adapter-run-spec), learning steps: a held run its model kept from runn
     return routeOf(...args);
   };
   const env = { AGENT_MODEL_FAST: "openrouter/anthropic/claude-haiku-5.5", OPENROUTER_API_KEY: HOST_MODEL_KEY };
-  const { spec } = await specFor(t, { body: { model: MODEL, computer: PHONE }, launch: { model: undefined, hold: { minutes: 5, refused: REFUSAL }, replay: REPLAY }, env, routeOf: counted, computer: phoneOn(root) })
+  const { spec } = await specFor(t, { body: { model: MODEL, computers: [PHONE] }, launch: { model: undefined, hold: { minutes: 5, refused: REFUSAL }, replay: REPLAY }, env, routeOf: counted, computer: phoneOn(root) })
     .catch((error) => assert.fail(`the held claim took no learning step (a replay's claim check would refuse it): ${error.message}`));
   assert.equal(routed, 0, "the held replay's claim routed no grader and no learned tier: no fast model is chosen for it, and no saved model key is opened for one");
   assert.deepEqual(spec.held, { minutes: 5 }, "the spec holds the computer for its owner");
@@ -922,7 +922,7 @@ test("pi (adapter-run-spec), end of run: a held refused run that learns carries 
   withEnv(t, {}, KEYLESS);
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-end-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const body = { model: MODEL, computer: PHONE, learning: true };
+  const body = { model: MODEL, computers: [PHONE], learning: true };
   // The control's route is specFor's stub: no key is needed for a claim that is not held to open.
   const control = spendOffReads();
   const { spec: unheld } = await specFor(t, { body, env: GATEWAY_ENV, launch: { model: undefined, learning: LEARNS }, computer: phoneOn(root), watch: control.watch });
@@ -969,7 +969,7 @@ test("pi (adapter-run-spec), MCP: a held run its model kept from running, grante
   withEnv(t, {}, KEYLESS);
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-model-key-mcp-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const body = { model: MODEL, computer: PHONE, tools: [FAL_GRANT] };
+  const body = { model: MODEL, computers: [PHONE], tools: [FAL_GRANT] };
   const before = async (server) => {
     await saveFal(server);
     await server.agents.pinOnce("rev-1", FAL_PIN);

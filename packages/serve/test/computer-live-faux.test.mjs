@@ -53,7 +53,7 @@ test("under --faux, a run on the faux desktop starts, its live view is published
   const owner = await clientOwnerSession(server);
   const asOwner = (method, path, body) => call(server.port, { method, path, headers: { cookie: owner.cookie, origin: owner.origin, ...(body ? { "content-type": "application/json" } : {}) }, body });
 
-  const made = await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "faux-desktop" } }));
+  const made = await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "faux-desktop" }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } });
   assert.equal(started.status, 202, `the faux desktop is a computer this server knows: ${JSON.stringify(started.body)}`);

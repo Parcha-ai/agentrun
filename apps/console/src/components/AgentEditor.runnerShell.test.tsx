@@ -98,9 +98,9 @@ describe("AgentEditor, bash on a runner-placed computer (Mode 2)", () => {
     { kind: "sandbox", offered: true, groups: ["exec"], tools: ["read", "bash"], settings: [], record: { available: false, why: "fixture: no screen" }, providers: [provider("docker", "computer")] },
     { kind: "desktop", offered: true, groups: ["screen"], tools: ["read", "screen.shot"], settings: ["surface", "exec", "record"], record: { available: false, why: "fixture: no ffmpeg" }, providers: [provider("e2b", "computer"), provider("unmounted", "local"), provider("unmounted2", "local")] },
   ];
-  const agent = (computer: Record<string, unknown>): Agent => ({
+  const agent = (computers: Record<string, unknown>[]): Agent => ({
     ...SERVED_AGENT, agent_id: "shelly", kind: "agentic", revision: "rv1", revisions: 1, archived_at: null,
-    definition: { version: 1, name: "Shelly", instructions: "Probe.", harness: "pi", skills: [], tools: ["read", "bash"], computer: computer as NonNullable<Agent["definition"]["computer"]> },
+    definition: { version: 1, name: "Shelly", instructions: "Probe.", harness: "pi", skills: [], tools: ["read", "bash"], computers: computers as NonNullable<Agent["definition"]["computers"]> },
   });
   function open(a: Agent, places = MODE2) {
     let saved: Record<string, unknown> | undefined;
@@ -115,7 +115,7 @@ describe("AgentEditor, bash on a runner-placed computer (Mode 2)", () => {
   }
 
   it("a move from no computer to a desktop that mounts the run's folder drops bash, says why, and its card is not offered", async () => {
-    const form = open(agent({ kind: "none" }));
+    const form = open(agent([]));
     form.click(form.input('input[name="computer-kind"][value="desktop"]'));
     expect(form.input('input[name="computer-provider"][value="e2b"]')!.checked).toBe(true);
     expect(form.host.textContent).toMatch(/Bash is turned off/);
@@ -132,7 +132,7 @@ describe("AgentEditor, bash on a runner-placed computer (Mode 2)", () => {
   // Mode 2 with Docker answering: the server gives new agents Docker's box (default_place), yet its no-computer choice's
   // run shell is still Archil's exec ("local"), which runs bash.
   it("Mode 2 with Docker answering: a move from Docker's box to no computer keeps bash and says nothing", async () => {
-    const form = open(agent({ kind: "sandbox", provider: "docker" }), DOCKER);
+    const form = open(agent([{ kind: "sandbox", provider: "docker" }]), DOCKER);
     form.click(form.input('input[name="computer-kind"][value="none"]'));
     expect(form.host.textContent).not.toMatch(/turned off/);
     form.step(/Tools/);
@@ -145,7 +145,7 @@ describe("AgentEditor, bash on a runner-placed computer (Mode 2)", () => {
   });
 
   it("an agent saved on that desktop is not offered bash on its card: a tick it has says why, and once off it stays off", () => {
-    const form = open(agent({ kind: "desktop", provider: "e2b" }));
+    const form = open(agent([{ kind: "desktop", provider: "e2b" }]));
     form.step(/Tools/);
     const bash = () => form.input('input[type="checkbox"][value="bash"]')!;
     expect(bash().closest("label")!.textContent).toContain("Sandbox-only");
@@ -155,7 +155,7 @@ describe("AgentEditor, bash on a runner-placed computer (Mode 2)", () => {
   });
 
   it("a desktop that mounts nothing, whose run shell is the runner's own, keeps bash and says nothing", async () => {
-    const form = open(agent({ kind: "none" }));
+    const form = open(agent([]));
     form.click(form.input('input[name="computer-kind"][value="desktop"]'));
     form.click(form.input('input[name="computer-provider"][value="unmounted"]'));
     expect(form.host.textContent).not.toMatch(/Bash is turned off/);
@@ -172,7 +172,7 @@ describe("AgentEditor, bash on a runner-placed computer (Mode 2)", () => {
   // serve's runShellOf: a computer set to run no programs of its own (exec: false) has no shell anywhere, not its
   // computer's and not Archil's exec, though its provider serves the runner's own shell ("local").
   it("a desktop set to run no programs (exec: false) whose provider's shell is the runner's own: a provider change drops bash, and its card is not offered", async () => {
-    const form = open(agent({ kind: "desktop", provider: "unmounted", exec: false }));
+    const form = open(agent([{ kind: "desktop", provider: "unmounted", exec: false }]));
     form.click(form.input('input[name="computer-provider"][value="unmounted2"]'));
     expect(form.host.textContent).toMatch(/Bash is turned off/);
     form.step(/Tools/);

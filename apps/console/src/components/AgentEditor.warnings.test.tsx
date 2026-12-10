@@ -35,7 +35,7 @@ describe("AgentEditor, a save's warnings", () => {
   });
 
   it("lists a warning a run goes on under (a computer every tool of which is set to deny, which no run starts) apart from what refuses a run", () => {
-    const DENIED: SaveWarning = { field: "definition.computer", reason: "not_allowed", message: "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set the computer to none." };
+    const DENIED: SaveWarning = { field: "definition.computers", reason: "not_allowed", message: "Every tool for this agent's phone is set to deny, so a run never starts it: allow one, or set the computer to none." };
     // As the static markup writes it (an apostrophe escaped).
     const said = DENIED.message.replace(/'/g, "&#x27;");
     const alone = renderToStaticMarkup(createElement(AgentEditor, { agent: agentAt("r2", [DENIED]), caps, step: "settings" }));

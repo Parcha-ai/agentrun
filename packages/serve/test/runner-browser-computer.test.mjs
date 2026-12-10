@@ -130,7 +130,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
   const page = await fakeAxPage();
   t.after(() => page.close());
   const record = { created: [], released: [], connects: 0 };
-  const opened = await storeWith(t, { tools: ["read"], computer: BROWSER_COMPUTER }, PI_LAUNCH);
+  const opened = await storeWith(t, { tools: ["read"], computers: [BROWSER_COMPUTER] }, PI_LAUNCH);
   const requests = [];
   const script = [{ call: "snapshot" }, { call: "run", args: { actions: [{ op: "click", id: "0-11" }] } }, { call: "run", args: { actions: [{ op: "fill", id: "0-10", value: "Bern" }, { op: "click", id: "0-11" }] } }, { say: "done" }];
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
@@ -196,7 +196,7 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
   const gw = await startFauxGateway();
   t.after(() => gw.close());
   const { model, env: gatewayEnv } = CLI_HARNESSES[harness];
-  const computer = options.computer === null ? {} : { computer: options.computer ?? BROWSER_COMPUTER };
+  const computer = options.computer === null ? {} : { computers: [options.computer ?? BROWSER_COMPUTER] };
   const opened = await storeWith(t, { harness, instructions, tools, ...computer, ...options.body }, { ...PI_LAUNCH, harness, model, ...(options.plane ? { plane: options.plane } : {}) }, options.keys);
   const handed = join(opened.dir, "handed.jsonl");
   const env = { ...gatewayEnv(gw.url), AGENTRUN_HARNESS_TABLE: table, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TEST_FAUX_HARNESS_OPENED: handed, ...options.env };
@@ -288,8 +288,8 @@ test("the adapter harnesses driven here are every one the table has: the browser
     const { model, env: gatewayEnv } = CLI_HARNESSES[harness];
     const env = { ...gatewayEnv("http://127.0.0.1:9"), ...table };
     const named = `${model.provider}/${model.modelId}`;
-    const blockers = await blockersOf(env, { kind: "agentic", instructions: "Browse.", harness, tools: ["read", "browser"], computer: BROWSER_COMPUTER, model: named }, {}, { computerReady: async () => ({ ok: true }) });
-    assert.deepEqual(blockers.filter((one) => one.tool === "browser" || one.field === "definition.computer"), [], `${harness}: ${JSON.stringify(blockers)}`);
+    const blockers = await blockersOf(env, { kind: "agentic", instructions: "Browse.", harness, tools: ["read", "browser"], computers: [BROWSER_COMPUTER], model: named }, {}, { computerReady: async () => ({ ok: true }) });
+    assert.deepEqual(blockers.filter((one) => one.tool === "browser" || one.field === "definition.computers"), [], `${harness}: ${JSON.stringify(blockers)}`);
     for (const tool of ["subagent", "pdf_pages", "llm"]) {
       assert.equal(adapterBinds(tool), false, `${tool} is no tool a CLI harness binds`);
       const refused = await blockersOf(env, { kind: "agentic", instructions: "Work.", harness, tools: [tool], model: named }, {}, {});

@@ -36,7 +36,7 @@ export type RunnerShell = boolean | { readonly noExec: string };
  *  list of `shell` and `none` (templates.ts), adds `computer: [shell]`, which its apply makes a sandbox computer
  *  (pickComputer). */
 const NO_EXEC_FIX = {
-  definition: "Give the agent a sandbox computer (a box): set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.",
+  definition: "Give the agent a sandbox computer (a box): set computers to [{kind: sandbox, provider: <a sandbox provider in Settings → Computers>}]; or leave bash out of its tools.",
   package: "Add computer: [shell] to agent.md, and its apply gives the agent a sandbox computer (a box) that mounts Archil, from a sandbox provider in Settings → Computers; or leave bash out of its tools.",
 } as const;
 
@@ -47,7 +47,7 @@ export type NoExecAsker = keyof typeof NO_EXEC_FIX;
  *  region `region` has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box, in the
  *  shape `asker` writes one, at the field it writes it in (a package's is agent.md's `computer`). */
 export const noExecIssue = (region: string, asker: NoExecAsker = "definition"): InputIssue => ({
-  field: asker === "package" ? "computer" : "definition.computer",
+  field: asker === "package" ? "computer" : "definition.computers",
   reason: "missing",
   message: `bash needs a box (a sandbox computer): ${noExecWords(region)}, so a run with no computer has no shell, and the docker box can't mount Archil. ${NO_EXEC_FIX[asker]}`,
   fix: NO_EXEC_FIX[asker],

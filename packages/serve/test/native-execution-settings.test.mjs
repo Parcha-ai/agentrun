@@ -16,14 +16,14 @@ const cases=[
  ['tools',['bash']],
  ['approvals','never'],
  ['model_tiers',{fast:'openai/gpt-6.1-sol'},'modelTiers'],
- ['computer',{kind:'sandbox',provider:'docker'}],
+ ['computers',[{kind:'sandbox',provider:'docker'}]],
  ['place',{mode:'sandbox',box:'docker'}],
  ['harness','opencode'],
  ['checkout','pull_request'],
  ['max_cost_usd',1,'maxCostUsd'],
  ['skills',['guard'],'skills',{'guard/SKILL.md':skillHash}],
 ];
-const defaults={tools:[],tool_settings:{},skills:[],approvals:'ask',computer:{kind:'none'},place:{mode:'runner'},checkout:'none',max_cost_usd:0};
+const defaults={tools:[],tool_settings:{},skills:[],approvals:'ask',computers:[],place:{mode:'runner'},checkout:'none',max_cost_usd:0};
 async function setup(t,runtime){
  const f=await nativeFixture(t),names=['PATH','HOME','CODEX_HOME','CLAUDE_CONFIG_DIR','NATIVE_TEST_LOG'];
  const before=Object.fromEntries(names.map(name=>[name,process.env[name]]));
@@ -46,9 +46,9 @@ function refused(response,field,status=422){
 async function seed(s,id,good,label,field,value,stored=field,storedValue=value){
  const revision=await s.store.agents.revision(good);
  const body={...revision.body,[stored]:storedValue};
- // Old revisions could name place alone; avoid manufacturing a contradictory modern computer/place pair.
- if(field==='place')delete body.computer;
- if(field==='computer')body.place={mode:'sandbox',box:'docker'};
+ // Old revisions could name place alone; avoid manufacturing a contradictory modern computers/place pair.
+ if(field==='place')delete body.computers;
+ if(field==='computers')body.place={mode:'sandbox',box:'docker'};
  await s.store.agents.addRevision({agentId:id,id:label,kind:revision.kind,body,...(field==='skills'?{skills:{'guard/SKILL.md':skillText}}:{})});
  return revision;
 }

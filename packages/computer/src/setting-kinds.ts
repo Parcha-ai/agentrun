@@ -1,6 +1,6 @@
-// The setting kinds: what an agent is given in Settings, `computer: { kind, provider? }`, as machine kinds and capability
-// groups. A leaf of types and data alone, so a descriptor's check (descriptor.ts) reads the one list the kind registry
-// (kinds.ts) serves from, though kinds.ts loads the descriptors.
+// The setting kinds: what an agent is given in Settings, each entry of its `computers: [{ kind, provider? }]` (none, an
+// empty list), as machine kinds and capability groups. A leaf of types and data alone, so a descriptor's check
+// (descriptor.ts) reads the one list the kind registry (kinds.ts) serves from, though kinds.ts loads the descriptors.
 import type { ComputerKind, Group } from "./protocol.js";
 
 /**

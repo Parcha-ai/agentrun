@@ -86,9 +86,9 @@ describe("editBody", () => {
   });
 
   it("converts agentic to workflow by trimming agentic prompt fields from the requested workflow, keeping common settings", () => {
-    const saved = { ...agent.body, definition: { ...agent.body.definition, thinking: "high", harness: "codex", computer: { kind: "desktop", provider: "e2b" } } } as never;
+    const saved = { ...agent.body, definition: { ...agent.body.definition, thinking: "high", harness: "codex", computers: [{ kind: "desktop", provider: "e2b" }] } } as never;
     const result = editBody(saved, { workflow: WORKFLOW_STARTER }, "Convert");
-    expect(result.definition).toMatchObject({ workflow: WORKFLOW_STARTER, harness: "codex", computer: { kind: "desktop", provider: "e2b" }, tools: agent.body.definition.tools, version: agent.body.revisions + 1 });
+    expect(result.definition).toMatchObject({ workflow: WORKFLOW_STARTER, harness: "codex", computers: [{ kind: "desktop", provider: "e2b" }], tools: agent.body.definition.tools, version: agent.body.revisions + 1 });
     for (const key of ["instructions", "model", "thinking"]) expect(result.definition).not.toHaveProperty(key);
     expect(result.unchanged).toBe(false);
   });
@@ -137,13 +137,13 @@ describe("the agent's default spend cap per run (definition.max_cost_usd)", () =
   });
 });
 
-describe("the agent's computer (definition.computer)", () => {
-  // The server keeps `place` as computer's view and writes both from either: the console writes computer, never place.
-  const placed = { ...(agent.body as object), definition: { ...agent.body.definition, place: { mode: "sandbox", box: "docker" }, computer: { kind: "sandbox", provider: "docker" } } } as never;
+describe("the agent's computer (definition.computers)", () => {
+  // The server keeps `place` as computers' view and writes both from either: the console writes computers, never place.
+  const placed = { ...(agent.body as object), definition: { ...agent.body.definition, place: { mode: "sandbox", box: "docker" }, computers: [{ kind: "sandbox", provider: "docker" }] } } as never;
   it("a new agent's first revision carries the computer picked, and no place", () => {
     const f = { name: "A", description: "", instructions: "Do it.", harness: "pi", tools: [] };
     const body = createBody({ ...f, computer: { kind: "desktop", provider: "orgo" } }).definition;
-    expect(body.computer).toEqual({ kind: "desktop", provider: "orgo" });
+    expect(body.computers).toEqual([{ kind: "desktop", provider: "orgo" }]);
     expect(body).not.toHaveProperty("place");
   });
   it("a new agent's first revision never carries a place, whatever the form held: the computer is the setting", () => {
@@ -152,20 +152,26 @@ describe("the agent's computer (definition.computer)", () => {
   });
   it("a new agent with no computer picked sends none: the server gives it its default", () => {
     const body = createBody({ name: "A", description: "", instructions: "Do it.", harness: "pi", tools: [] }).definition;
-    expect(body).not.toHaveProperty("computer");
+    expect(body).not.toHaveProperty("computers");
     expect(body).not.toHaveProperty("place");
   });
   it("a starter (a workflow agent) never carries a computer", () => {
-    expect(createBody({ name: "A", description: "", instructions: "", harness: DECISION, tools: [], decisionProvider: "jev", computer: { kind: "sandbox", provider: "docker" } }).definition).not.toHaveProperty("computer");
+    expect(createBody({ name: "A", description: "", instructions: "", harness: DECISION, tools: [], decisionProvider: "jev", computer: { kind: "sandbox", provider: "docker" } }).definition).not.toHaveProperty("computers");
   });
   it("an edit that changes the computer sends the new one and drops the old place, which would say the old one", () => {
     const body = editBody(placed, { computer: { kind: "none" } }, "");
-    expect(body.definition.computer).toEqual({ kind: "none" });
+    expect(body.definition.computers).toEqual([]);
     expect(body.definition).not.toHaveProperty("place");
     expect(body.unchanged).toBe(false);
   });
   it("an edit that keeps the computer is unchanged, whatever place the read carried beside it", () => {
     expect(editBody(placed, { computer: { kind: "sandbox", provider: "docker" } }, "").unchanged).toBe(true);
+  });
+  it("an edit of the run's computer keeps the browser the definition names beside its shell, after it", () => {
+    const tooled = { ...(agent.body as object), definition: { ...agent.body.definition, computers: [{ kind: "sandbox", provider: "docker" }, { kind: "browser", provider: "kernel" }] } } as never;
+    const body = editBody(tooled, { computer: { kind: "desktop", provider: "orgo" } }, "");
+    expect(body.definition.computers).toEqual([{ kind: "desktop", provider: "orgo" }, { kind: "browser", provider: "kernel" }]);
+    expect(body.unchanged).toBe(false);
   });
 });
 

@@ -21,7 +21,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
-import { settingOfDefinition } from "./computer-setting.js";
+import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { ApiError } from "./errors.js";
 import { FINAL_STATES, RunFinal, type Command, type Store } from "./store/index.js";
 import { runEntries } from "./store-reads/journal.js";
@@ -269,7 +269,7 @@ export async function runComputerKind(store: Pick<Store, "runs" | "agents">, run
   const run = await store.runs.get(runId);
   const revision = run ? await store.agents.revision(run.revisionId) : undefined;
   const body = revision?.body;
-  const setting = body && typeof body === "object" ? settingOfDefinition(body as { computer?: unknown; place?: unknown }) : undefined;
+  const setting = body && typeof body === "object" ? settingOfDefinition(body as Definition) : undefined;
   return setting?.computer.kind;
 }
 

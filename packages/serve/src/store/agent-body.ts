@@ -81,14 +81,14 @@ export function learningSettingForBody(body: unknown): LearningSetting | undefin
   return learningSettingIssue(body.learning, "learning") === undefined ? body.learning as LearningSetting : undefined;
 }
 export type { SdkBinding } from "../sdk/runtimes.js";
-export type AgenticBody = { sourceSync?: SourceSyncBinding; cli_learning?: CliLearningBinding; sdk?: SdkBinding; native?: NativeBinding; instructions: string; skills: Record<string, string>; tools: string[]; model?: string; modelTiers?: ModelTiers; thinking?: string; prompts?: Record<string, PromptVariant>; harness?: string; place?: RevisionPlace; computer?: RevisionComputer; learning?: LearningSetting; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never"; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown>; checkout?: "pull_request" | "repository"; repo?: string };
-export type WorkflowBody = { workflow: Record<string, unknown>; skills: Record<string, string>; tools: string[]; harness?: string; place?: RevisionPlace; computer?: RevisionComputer; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never" };
+export type AgenticBody = { sourceSync?: SourceSyncBinding; cli_learning?: CliLearningBinding; sdk?: SdkBinding; native?: NativeBinding; instructions: string; skills: Record<string, string>; tools: string[]; model?: string; modelTiers?: ModelTiers; thinking?: string; prompts?: Record<string, PromptVariant>; harness?: string; place?: RevisionPlace; computers?: RevisionComputer[]; learning?: LearningSetting; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never"; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown>; checkout?: "pull_request" | "repository"; repo?: string };
+export type WorkflowBody = { workflow: Record<string, unknown>; skills: Record<string, string>; tools: string[]; harness?: string; place?: RevisionPlace; computers?: RevisionComputer[]; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never" };
 
 /** The input a revision's body is built from (the control plane's, in the store's own shape). `toolSettings` is already
  *  checked and canonical (agents-store.ts via tool-plane's one copy); this validator keeps it as given. */
 export type RevisionBodyInput =
-  | { kind: "agentic"; sourceSync?: SourceSyncBinding; cli_learning?: CliLearningBinding; sdk?: SdkBinding; native?: NativeBinding; instructions: string; skills?: Record<string, string>; tools?: string[]; model?: string; modelTiers?: ModelTiers; thinking?: string; prompts?: Record<string, PromptVariant>; harness?: string; place?: unknown; computer?: unknown; learning?: LearningSetting; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never"; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown>; checkout?: "pull_request" | "repository"; repo?: string }
-  | { kind: "workflow"; workflow: unknown; skills?: Record<string, string>; tools?: string[]; harness?: string; place?: unknown; computer?: unknown; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never" };
+  | { kind: "agentic"; sourceSync?: SourceSyncBinding; cli_learning?: CliLearningBinding; sdk?: SdkBinding; native?: NativeBinding; instructions: string; skills?: Record<string, string>; tools?: string[]; model?: string; modelTiers?: ModelTiers; thinking?: string; prompts?: Record<string, PromptVariant>; harness?: string; place?: unknown; computers?: unknown; learning?: LearningSetting; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never"; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown>; checkout?: "pull_request" | "repository"; repo?: string }
+  | { kind: "workflow"; workflow: unknown; skills?: Record<string, string>; tools?: string[]; harness?: string; place?: unknown; computers?: unknown; toolSettings?: ToolSettings; maxCostUsd?: number; maxRequests?: number; approvals?: "ask" | "never" };
 
 /** A place as a body keeps it: `{mode, box?}`, nothing else. */
 function placeOf(place: unknown): RevisionPlace {
@@ -132,6 +132,14 @@ function computerOf(computer: unknown): RevisionComputer {
   return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}), ...(volumes !== undefined ? { volumes: { ...(volumes as Record<string, string>) } } : {}) };
 }
 
+/** A revision's computers as a body keeps them: a list of computers (computerOf), at most one of each kind. */
+function computersOf(computers: unknown): RevisionComputer[] {
+  if (!Array.isArray(computers)) invalid("the computers are not a list of computers");
+  const kept = (computers as unknown[]).map(computerOf);
+  if (new Set(kept.map((one) => one.kind)).size !== kept.length) invalid("the computers name a kind twice: at most one of each");
+  return kept;
+}
+
 /** The body of a new revision and the text of each skill it names (path to text), everything checked here, before any
  *  write. The body keeps each skill path to its text's SHA-256; `skills` is the texts, for the revision's row. */
 export function bodyOf(input: RevisionBodyInput): { body: AgenticBody | WorkflowBody; skills: Record<string, string> } {
@@ -158,7 +166,7 @@ export function bodyOf(input: RevisionBodyInput): { body: AgenticBody | Workflow
   const host = {
     ...(input.harness !== undefined ? { harness: input.harness } : {}),
     ...(input.place !== undefined ? { place: placeOf(input.place) } : {}),
-    ...(input.computer !== undefined ? { computer: computerOf(input.computer) } : {}),
+    ...(input.computers !== undefined ? { computers: computersOf(input.computers) } : {}),
     ...(toolSettings ? { toolSettings } : {}),
   };
 

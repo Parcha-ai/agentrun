@@ -621,14 +621,16 @@ function revisionServer(initial: Agent) {
     if (!workflow && stored.kind === "agentic") for (const key of ["learning", "input_schema", "output_schema", "checkout"] as const) {
       if (definition[key] === undefined && stored.definition[key] !== undefined) definition[key] = stored.definition[key] as never;
     }
-    if (definition.computer === undefined && definition.place === undefined) {
-      if (stored.definition.computer !== undefined) definition.computer = stored.definition.computer;
+    if (definition.computers === undefined && definition.place === undefined) {
+      if (stored.definition.computers !== undefined) definition.computers = stored.definition.computers;
       if (stored.definition.place !== undefined) definition.place = stored.definition.place;
     }
-    const computer = definition.computer as { kind: string; provider?: string } | undefined;
+    const computers = definition.computers as { kind: string; provider?: string }[] | undefined;
     const place = definition.place as { mode: string; box?: string } | undefined;
-    if (computer) definition.place = computer.kind === "sandbox" ? { mode: "sandbox", box: computer.provider } as Agent["definition"]["place"] : { mode: "runner" };
-    else if (place) definition.computer = place.mode === "sandbox" ? { kind: "sandbox", provider: place.box } : { kind: "none" };
+    // The place is the view of the list's sandbox; any other list (none, a desktop, a browser) is the runner.
+    const box = computers?.find(one => one.kind === "sandbox");
+    if (computers) definition.place = box ? { mode: "sandbox", box: box.provider } as Agent["definition"]["place"] : { mode: "runner" };
+    else if (place) definition.computers = place.mode === "sandbox" ? [{ kind: "sandbox", provider: place.box! }] : [];
     if (definition.checkout === "none") delete definition.checkout;
     if (definition.max_cost_usd === 0) delete definition.max_cost_usd;
     const nextFiles = body.skills ?? files;
@@ -712,22 +714,22 @@ describe("AgentRequest complete JSON API carry and reset contract", () => {
     expect(button("Send request").disabled).toBe(true);
   });
 
-  it.each(["harness", "computer/place", "native", "sdk", "skills"] as const)("explains an ambiguous or source-owned %s removal while leaving it dirty", async field => {
+  it.each(["harness", "computers/place", "native", "sdk", "skills"] as const)("explains an ambiguous or source-owned %s removal while leaving it dirty", async field => {
     const extra: Partial<Agent["definition"]> = field === "harness" ? { harness: "codex" }
-      : field === "computer/place" ? { computer: { kind: "desktop", provider: "orgo" }, place: { mode: "runner" } }
+      : field === "computers/place" ? { computers: [{ kind: "desktop", provider: "orgo" }], place: { mode: "runner" } }
       : field === "native" ? { native: { runtime: "claude-code", machine_id: "source-machine", project: "/workspace/project", selector: { kind: "project" }, state: "ready" } as NonNullable<Agent["definition"]["native"]> }
       : field === "sdk" ? { sdk: { runtime: "codex-sdk" } } : {};
     const server = revisionServer(contractAgent(extra));
     await mount({ operation: "edit-agent", agentId: existing.agent_id }, server.answer);
     await editJSON(definition => {
-      if (field === "computer/place") { delete definition.computer; delete definition.place; }
+      if (field === "computers/place") { delete definition.computers; delete definition.place; }
       else delete definition[field];
       definition.instructions = "A separate edit must not disguise a retained setting.";
     });
     await send();
     expect(writes()).toHaveLength(0);
     expect(button("Send request").disabled).toBe(true);
-    expect(host.textContent).toContain(field === "computer/place" ? "definition.computer" : `definition.${field}`);
+    expect(host.textContent).toContain(field === "computers/place" ? "definition.computers" : `definition.${field}`);
     expect(unloadAsks()).toBe(true);
     if (field === "native" || field === "sdk") expect(button("Use your agent").disabled).toBe(false);
   });
@@ -758,29 +760,29 @@ describe("AgentRequest complete JSON API carry and reset contract", () => {
   });
 
   it.each([
-    [{ kind: "desktop", provider: "orgo" }, { mode: "runner" }, { kind: "none" }],
-    [{ kind: "sandbox", provider: "docker", image: "large", gpu: { type: "T4", count: 1 }, persistent: true }, { mode: "sandbox", box: "docker" }, { kind: "sandbox", provider: "docker" }],
-  ] as const)("sends a place-only replacement of full computer %j, then accepts its canonical computer readback", async (computer, place, expected) => {
-    const server = revisionServer(contractAgent({ computer, place: computer.kind === "sandbox" ? { mode: "sandbox", box: "docker" } : { mode: "runner" } }));
+    [{ kind: "desktop", provider: "orgo" }, { mode: "runner" }, []],
+    [{ kind: "sandbox", provider: "docker", image: "large", gpu: { type: "T4", count: 1 }, persistent: true }, { mode: "sandbox", box: "docker" }, [{ kind: "sandbox", provider: "docker" }]],
+  ] as const)("sends a place-only replacement of full computer %j, then accepts its canonical computers readback", async (computer, place, expected) => {
+    const server = revisionServer(contractAgent({ computers: [computer], place: computer.kind === "sandbox" ? { mode: "sandbox", box: "docker" } : { mode: "runner" } }));
     await mount({ operation: "edit-agent", agentId: existing.agent_id }, server.answer);
-    await editJSON(definition => { delete definition.computer; definition.place = place; });
+    await editJSON(definition => { delete definition.computers; definition.place = place; });
     expect(button("Send request").disabled).toBe(false);
     await send();
     expect(writes()).toHaveLength(1);
     expect(server.outcomes).toEqual([200]);
-    expect(server.current().definition.computer).toEqual(expected);
+    expect(server.current().definition.computers).toEqual(expected);
     expect(button("Send request").disabled).toBe(true);
     await send(); expect(writes()).toHaveLength(1);
   });
 
   it("allows deleting only a derived place while preserving the full computer", async () => {
     const computer = { kind: "sandbox" as const, provider: "docker", image: "large", gpu: { type: "T4", count: 1 } };
-    const server = revisionServer(contractAgent({ computer, place: { mode: "sandbox", box: "docker" } }));
+    const server = revisionServer(contractAgent({ computers: [computer], place: { mode: "sandbox", box: "docker" } }));
     await mount({ operation: "edit-agent", agentId: existing.agent_id }, server.answer);
     await editJSON(definition => { delete definition.place; definition.instructions = "Keep the rich computer."; });
     await send();
     expect(server.outcomes).toEqual([200]);
-    expect(server.current().definition.computer).toEqual(computer);
+    expect(server.current().definition.computers).toEqual([computer]);
     expect(button("Send request").disabled).toBe(true);
   });
 
@@ -796,7 +798,7 @@ describe("AgentRequest complete JSON API carry and reset contract", () => {
   });
 
   it.each([false, true])("lets canonical managed settings become a workflow without forbidden resets, then read back unchanged (Form %s)", async form => {
-    const server = revisionServer(contractAgent({ harness: "codex", thinking: "high", model_tiers: { fast: "anthropic/example-model" }, max_cost_usd: 2.5, computer: { kind: "desktop", provider: "e2b" }, place: { mode: "runner" } }));
+    const server = revisionServer(contractAgent({ harness: "codex", thinking: "high", model_tiers: { fast: "anthropic/example-model" }, max_cost_usd: 2.5, computers: [{ kind: "desktop", provider: "e2b" }], place: { mode: "runner" } }));
     await mount({ operation: "edit-agent", agentId: existing.agent_id }, server.answer);
     await editJSON(definition => {
       for (const key of ["instructions", "model", "model_tiers", "thinking", "learning", "input_schema", "output_schema", "checkout"]) delete definition[key];
@@ -808,7 +810,7 @@ describe("AgentRequest complete JSON API carry and reset contract", () => {
     for (const key of ["learning", "input_schema", "output_schema", "checkout"]) expect(sent).not.toHaveProperty(key);
     expect(server.outcomes).toEqual([200]);
     expect(server.current().kind).toBe("workflow");
-    expect(sent).toMatchObject({ harness: "codex", computer: { kind: "desktop", provider: "e2b" }, tools: existing.definition.tools, max_cost_usd: 2.5, version: 6 });
+    expect(sent).toMatchObject({ harness: "codex", computers: [{ kind: "desktop", provider: "e2b" }], tools: existing.definition.tools, max_cost_usd: 2.5, version: 6 });
     expect(server.current().definition.skills).toEqual(["support"]);
     expect(button("Send request").disabled).toBe(true);
     await send(); expect(writes()).toHaveLength(1);
@@ -849,7 +851,7 @@ describe("AgentRequest complete JSON API carry and reset contract", () => {
 describe("AgentRequest requested revision kind", () => {
 
   it.each([false, true])("converts a canonical workflow to agentic and continues with its new model, thinking and ETag (Form %s)", async form => {
-    const initial = contractAgent({ workflow: workflowStarter(), harness: "codex", max_cost_usd: 2.5, computer: { kind: "desktop", provider: "e2b" }, place: { mode: "runner" } });
+    const initial = contractAgent({ workflow: workflowStarter(), harness: "codex", max_cost_usd: 2.5, computers: [{ kind: "desktop", provider: "e2b" }], place: { mode: "runner" } });
     initial.kind = "workflow";
     for (const key of ["instructions", "model", "model_tiers", "thinking", "learning", "input_schema", "output_schema", "checkout"]) delete initial.definition[key];
     const server = revisionServer(initial);
@@ -861,7 +863,7 @@ describe("AgentRequest requested revision kind", () => {
     if (form) await act(async () => button("Form").click());
     await send();
     expect(server.outcomes, JSON.stringify(writes()[0]?.body)).toEqual([200]);
-    expect(writes()[0].body).toMatchObject({ definition: { version: 6, instructions: "Investigate the ticket.", model: "anthropic/example-model-next", thinking: "high", harness: "codex", learning: { compile_after: 5 }, checkout: "pull_request", computer: { kind: "desktop", provider: "e2b" }, max_cost_usd: 2.5 } });
+    expect(writes()[0].body).toMatchObject({ definition: { version: 6, instructions: "Investigate the ticket.", model: "anthropic/example-model-next", thinking: "high", harness: "codex", learning: { compile_after: 5 }, checkout: "pull_request", computers: [{ kind: "desktop", provider: "e2b" }], max_cost_usd: 2.5 } });
     expect(server.current().kind).toBe("agentic");
     expect(server.current().definition).not.toHaveProperty("workflow");
     expect(button("Send request").disabled).toBe(true);
@@ -887,7 +889,7 @@ describe("AgentRequest requested revision kind", () => {
   });
 
   it.each([false, true])("keeps a same-kind workflow's common settings in JSON or Form (Form %s)", async form => {
-    const initial = contractAgent({ workflow: workflowStarter(), harness: "codex", max_cost_usd: 2.5, computer: { kind: "desktop", provider: "e2b" }, place: { mode: "runner" } });
+    const initial = contractAgent({ workflow: workflowStarter(), harness: "codex", max_cost_usd: 2.5, computers: [{ kind: "desktop", provider: "e2b" }], place: { mode: "runner" } });
     initial.kind = "workflow";
     for (const key of ["instructions", "model", "model_tiers", "thinking", "learning", "input_schema", "output_schema", "checkout"]) delete initial.definition[key];
     const server = revisionServer(initial);
@@ -896,7 +898,7 @@ describe("AgentRequest requested revision kind", () => {
     if (form) await act(async () => button("Form").click());
     await send();
     expect(server.outcomes).toEqual([200]);
-    expect(server.current().definition).toMatchObject({ workflow: workflowStarter(), harness: "codex", tools: ["read"], max_cost_usd: 2.5, computer: { kind: "desktop", provider: "e2b" } });
+    expect(server.current().definition).toMatchObject({ workflow: workflowStarter(), harness: "codex", tools: ["read"], max_cost_usd: 2.5, computers: [{ kind: "desktop", provider: "e2b" }] });
     expect(server.current().kind).toBe("workflow");
     expect(button("Send request").disabled).toBe(true);
   });

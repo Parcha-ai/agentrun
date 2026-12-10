@@ -176,7 +176,7 @@ describe("AgentEditor: what a switch holds, and what counts as a change", () => 
       { kind: "none", offered: true, groups: [], tools: ["read", "bash"], settings: [], record: { available: false, why: "fixture: no computer" }, providers: [], shell: "local" },
       { kind: "sandbox", offered: true, groups: ["exec"], tools: ["read", "bash"], settings: [], record: { available: false, why: "fixture: no screen" }, providers: [{ id: "modal", name: "modal", secrets: [], required: [], ready: true, metered: false, shell: "computer" }] },
     ] as unknown as EditorCaps["computers"];
-    const t = mountWith(agent({ definition: { version: 1, name: "boxed", instructions: "Do it.", harness: "pi", skills: [], tools: ["read", "bash"], computer: { kind: "sandbox", provider: "modal" } } }), { ...boxed, computers });
+    const t = mountWith(agent({ definition: { version: 1, name: "boxed", instructions: "Do it.", harness: "pi", skills: [], tools: ["read", "bash"], computers: [{ kind: "sandbox", provider: "modal" }] } }), { ...boxed, computers });
     await pickOption(picker(t.host, "Runtime")!, "claude-agent");
     t.step("Computer");
     t.click('input[name="computer-kind"][value="none"]');

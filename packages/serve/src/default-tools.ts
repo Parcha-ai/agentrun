@@ -7,6 +7,7 @@
 // a run where it cannot run). A run's own denies (RunCreate `tool_settings`, run-tool-settings.ts) reach every one of those
 // readers the same way: runRevision lays them over the definition's tool settings, and the start's decision here reads them.
 import { browserPrice } from "./browser-cost.js";
+import { settingOfDefinition, withBrowserPick } from "./computer-setting.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { onAdapter } from "./harness-table.js";
 import { permissionOf } from "./tool-gate.js";
@@ -26,7 +27,7 @@ export type LeftOut = { readonly tool: string; readonly why: string };
 export type DefaultTools = { readonly granted: readonly string[]; readonly leftOut: readonly LeftOut[] };
 
 /** The revision as the decision reads it: its kind and the fields of its body that say whether it has a tool. */
-export type DefaultOf = { readonly kind: string; readonly body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly computer?: unknown; readonly harness?: string; readonly model?: string; readonly approvals?: string } };
+export type DefaultOf = { readonly kind: string; readonly body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly computers?: unknown; readonly place?: unknown; readonly harness?: string; readonly model?: string; readonly approvals?: string } };
 
 /** Why a run of `revision` in `place` does not get `tool` by default, or undefined when it does. The same checks an
  *  explicit grant is held to (runnable.ts blockersOf), in the same order: the place (placeRefusal, the one place rule),
@@ -38,7 +39,8 @@ function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, p
   if (onAdapter(env, harness) && !adapterBinds(tool)) return `${tool} runs on pi here; on ${harness} it is not bound yet`;
   if (!(PICKABLE as readonly string[]).includes(tool)) return undefined;
   const { body } = revision;
-  const resolved = planeFor(env, { tools: [...(body.tools ?? []), tool], harness, ...(body.model ? { model: body.model } : {}), ...(body.toolSettings ? { overrides: body.toolSettings as ToolSettingsMap } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
+  const overrides = withBrowserPick(body.toolSettings as ToolSettingsMap | undefined, body);
+  const resolved = planeFor(env, { tools: [...(body.tools ?? []), tool], harness, ...(body.model ? { model: body.model } : {}), ...(overrides ? { overrides } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
   if (isUnavailable(resolved)) return whyUnavailable(resolved);
   // Under a dollar cap, a browser whose session time has no price is refused at its first call, for good, which ends the
   // run (browser-cost.ts capped): a run that did not ask for it starts without it instead.
@@ -60,7 +62,9 @@ export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { 
   const revision = runRevision(given, { ...(runSettings ? { toolSettings: runSettings } : {}) });
   const { body } = revision;
   const named = body.tools ?? [];
-  const computerKind = (body.computer as { kind?: unknown } | undefined)?.kind;
+  // The run's computer (computer-setting.ts computerOfList): a browser alone is that computer, which its tool drives; a
+  // browser beside a shell is this default, on the provider it names (withBrowserPick).
+  const computerKind = settingOfDefinition(body)?.computer.kind;
   const granted: string[] = [];
   const leftOut: LeftOut[] = [];
   for (const tool of BY_DEFAULT) {

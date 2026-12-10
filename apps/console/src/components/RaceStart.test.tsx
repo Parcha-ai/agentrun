@@ -147,7 +147,7 @@ describe("RaceStart", () => {
     expect(definitions.map((d) => [d.harness, d.tools])).toEqual([["pi", ["read", "write", "bash", "web_search"]], ["codex", ["read", "write"]]]);
     // With a computer named, codex's lane would be put in the box, where a new codex agent never runs (no shell), and a
     // Claude Code login (the runner's alone) could not run a claude-agent lane.
-    for (const d of definitions) expect(Object.keys(d).filter((k) => k === "computer" || k === "place"), String(d.harness)).toEqual([]);
+    for (const d of definitions) expect(Object.keys(d).filter((k) => k === "computer" || k === "computers" || k === "place"), String(d.harness)).toEqual([]);
   });
 
   // Mode 2: the runner is a new agent's place, and GET /v2/computers serves the no-computer choice's run shell as the

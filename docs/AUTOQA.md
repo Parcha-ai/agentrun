@@ -175,7 +175,7 @@ same ground with no key.
 | Run directory | `DIR/disk/agents/<agent>/runs/<id>/work/`; the run's record is in the store, not its folder. The run's claim is its row in `runs` (`epoch`, `runner`, `claimed_until`), and a message, stop, cancel, raise or approval is a row of `commands` that its runner reads |
 | Adapters it calls | `dispatch.ts` reads the run's launch record and picks its loop (`harness-loops.ts` `resolveRunnerLoop`); `adapter-loop.ts` drives an `AgentAdapter` (`check`, `open`) for a `SessionSpec`: pi is `runner/adapters/pi.ts`, the others are `packages/run-adapters-*`. The cap is the loop's `beforeRequest` on the run's model port (`modelPortFor`), the one ledger for every harness; a CLI harness's requests reach it through `startModelProxy` under a `ProviderPolicy` |
 | Takes from the tool plane | `TOOLS` (`ToolEntry`, `tools.ts`); a run's session carries `HostTool[]`, each with its `replay` class (tool-list.ts) (`safe` or `never`), which the loop's side-effect rule (`runner/side-effects.ts`) reads before a call |
-| Takes from places | The run's Workspace and its computer, both opened at the claim (`workspace/run-workspace.ts`, `workspace/computer-for-claim.ts`), from the revision's `computer` setting (`definition.place` is its API view); see Places below |
+| Takes from places | The run's Workspace and its computer, both opened at the claim (`workspace/run-workspace.ts`, `workspace/computer-for-claim.ts`), from the revision's `computers` setting (`definition.place` is its API view); see Places below |
 | Gives the console | The routes above, and `GET /v2/stats` `analytics`, summed from the `RunMetrics` each run's end writes to its row |
 | Gives the learning loop | Not wired into serve yet. |
 
@@ -311,8 +311,8 @@ Code: `packages/serve/src/workspace/` (the Workspace and where a run's tools run
 `computer-setting.ts`, `computer-routes.ts` and `faux-computers.ts`, and `packages/computer` (the computer protocol, its
 daemon and its providers).
 
-**Seam.** It takes the agent's `computer` setting (`{kind, provider?}` on the revision, `computer-setting.ts`) and the
-run's claim from the kernel. It gives back:
+**Seam.** It takes the agent's `computers` setting (a list of `{kind, provider?}` on the revision, at most one of each
+kind, `computer-setting.ts`) and the run's claim from the kernel. It gives back:
 
 - The Workspace (`workspace/workspace.ts`): one root folder, paths relative to it only (`workspace/paths.ts`). Two
   backends: the local folder (`local.ts`, Mode 1: `<data>/disk/agents/<agent>/runs/<id>/work`) and the owner's Archil disk
@@ -321,9 +321,9 @@ run's claim from the kernel. It gives back:
   server's mode against the computer package's kind registry (`resolve-computer.ts`), started for the run under its
   claim (labels `agentrun.run` and `agentrun.epoch`; the run's folder mounted only where the provider mounts it), and
   released once at the run's end. A sandbox starts at the run's first tool call that uses it, not at the claim, so a
-  run whose model never calls it rents none; a held run, a checkout, `computer.needs`, a persistent setting, a paired
-  computer and one kept at a park start at the claim, as a desktop or a phone does. A computer that cannot be had is refused in words with `computer_unavailable`; kind
-  `none` is no computer. Providers are made from `@parcha/agentrun-computer` with the keys the store holds
+  run whose model never calls it rents none; a held run, a checkout, a computer's `needs`, a persistent setting, a paired
+  computer and one kept at a park start at the claim, as a desktop or a phone does. A computer that cannot be had is refused in words with `computer_unavailable`; an
+  empty list, `[]`, is no computer. Providers are made from `@parcha/agentrun-computer` with the keys the store holds
   (`workspace/computer-providers.ts`). A desktop or phone has a hold on who drives it, the agent or its owner
   (`workspace/computer-hold.ts`).
 - The run's tools on its Workspace (`workspace/run-tools.ts`). The shell is in the computer when there is one (the folder
@@ -334,9 +334,9 @@ run's claim from the kernel. It gives back:
   (`archil-routes.ts`): `GET`, `PUT` and `DELETE /v2/workspace/archil` and `POST /v2/workspace/archil/test`. `GET
   /v2/capabilities` answers `computers` and `places`.
 - Serve, an agent's place (`place.ts`, `computer-setting.ts`): `definition.place` is `{mode: "runner"}` or
-  `{mode: "sandbox", box}`, the API view of the computer setting (`runner` is kind `none`, `sandbox` a sandbox on that
-  provider; a desktop, phone or browser reads `runner`). A setting this server cannot serve saves with a warning at
-  `definition.computer` (a place saves as the computer setting it stands for), and its run is `409 agent_not_runnable`
+  `{mode: "sandbox", box}`, the API view of the computer setting (`runner` is no computer, `[]`, `sandbox` a sandbox on
+  that provider; a desktop, phone or browser reads `runner`). A setting this server cannot serve saves with a warning at
+  `definition.computers` (a place saves as the computer setting it stands for), and its run is `409 agent_not_runnable`
   in the same words.
 - Serve, a run's files: `GET /v2/runs/{id}/files` and `GET /v2/runs/{id}/files/{path}`; and what a run is told of them
   (`packages/serve/src/run-manifest.ts`): `firstMessage` adds one line to an agentic run's first message, `Files for this
@@ -369,7 +369,7 @@ pnpm --filter @parcha/agentrun-computer run test:docker` (without the variable, 
 
 1. **Place and computer setting**: `place.test.mjs` and `computer-setting.test.mjs` pass. Each wrong shape is a 422 at
    `definition.place`, and nothing is saved; a setting this server cannot serve saves with a warning at
-   `definition.computer`, and its run is 409
+   `definition.computers`, and its run is 409
    `agent_not_runnable` in the same words; an edit with no place keeps the agent's; a place and a computer that disagree
    are refused.
 2. **Computers and keys**: `computers.test.mjs` and `computers-route.test.mjs` pass. A kind no provider can serve here is
@@ -401,7 +401,7 @@ pnpm --filter @parcha/agentrun-computer run test:docker` (without the variable, 
    - No live session on the account before the case (`GET https://api.phone-harness.com/sessions`, the key as a bearer:
      none `provisioning` or `ready`), so the run's phone is the account's one live session.
 
-   The case: an agent whose computer is `{ "kind": "phone", "provider": "phone-harness" }` (an Android: the provider
+   The case: an agent whose `computers` is `[{ "kind": "phone", "provider": "phone-harness" }]` (an Android: the provider
    makes no iPhone yet), with instructions to use its phone, and a run whose input is "Open the Settings app on your phone,
    find which Android version the phone runs (Settings → About phone), and answer with that version number alone."
    Once the phone is connected, the run's timeline (`GET /v2/runs/{id}/timeline`) has a `phase` row with the phone's own

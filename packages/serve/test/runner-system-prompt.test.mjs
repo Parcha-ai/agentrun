@@ -24,7 +24,7 @@ test("a run on a computer is told its folder by its absolute name, since the com
     const mount = await deps.workspace.mountSpec();
     return { computer: { kind: "sandbox", computer: fakeComputer(mount.path), check: { readBackOf } }, release: async () => {} };
   } });
-  const { spec } = await specFor(t, { body: { instructions: "Do it.", tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } }, computer: sandbox });
+  const { spec } = await specFor(t, { body: { instructions: "Do it.", tools: ["bash"], computers: [{ kind: "sandbox", provider: "docker" }] }, computer: sandbox });
   assert.equal(spec.session.system[0], environmentLine(undefined, undefined, "/workspace"));
   assert.match(spec.session.system[0], /your working directory, \/workspace, .*save what the run keeps there, not in your home directory\./);
   const local = await specFor(t, { body: { instructions: "Do it.", tools: ["bash"] } });

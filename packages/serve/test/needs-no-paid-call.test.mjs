@@ -81,7 +81,7 @@ async function filmRun(t, has) {
   fake.tools.run_model = { description: "Run a fal model.", input: { type: "object", properties: {} }, run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ status: "completed", submission_replayed: false, endpoint_id: args.endpoint_id, request_id: "r1", result: { images: [{ url: "https://v3.fal.media/1.png" }] }, has_result: true }) }] }) };
   const saved = await api("PUT", "/settings/mcp-servers/fal", { url: fake.url, auth: { type: "none" }, toolkit: "fal" });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
-  const made = await api("POST", "/agents", agent("film", { tools: ["bash", RUN_MODEL], tool_settings: { [RUN_MODEL]: { permission: "allow" } }, computer: { kind: "sandbox", provider: "docker", needs: ["hyperframes"] } }));
+  const made = await api("POST", "/agents", agent("film", { tools: ["bash", RUN_MODEL], tool_settings: { [RUN_MODEL]: { permission: "allow" } }, computers: [{ kind: "sandbox", provider: "docker", needs: ["hyperframes"] }] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await api("POST", "/agents/film/runs", { input: { content: JOB }, max_cost_usd: 1 });
   assert.equal(run.status, 202, JSON.stringify(run.body));

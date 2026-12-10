@@ -244,7 +244,7 @@ test("a Claude Code pane's start is priced on the model its launch runs, at the 
   assert.equal(await shareShortOf(ENV, CLAUDE_HARNESS, { ...AGENT, model: "openrouter/acme/no-such-model" }, 0.1, "", undefined, "claude"), undefined);
 });
 
-const body = { instructions: AGENT.instructions, harness: CLAUDE_HARNESS, model: OPUS, tools: [], skills: {}, computer: { kind: "sandbox", provider: "docker" } };
+const body = { instructions: AGENT.instructions, harness: CLAUDE_HARNESS, model: OPUS, tools: [], skills: {}, computers: [{ kind: "sandbox", provider: "docker" }] };
 const revision = { id: "r1", agentId: "a1", kind: "agentic", body, createdAt: 0 };
 const entry = { agent: { id: "a1", name: "Agent one", description: null, currentRevision: "r1", createdAt: 0, archivedAt: null }, revision, version: 1, revisions: 1, sizes: new Map() };
 const deps = (asked) => ({

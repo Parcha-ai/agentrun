@@ -45,7 +45,7 @@ for (const docker of [true, false]) {
     t.diagnostic(`save refusal ${made.status} ${JSON.stringify(made.body)}`);
     assert.equal(made.status, 422, JSON.stringify(made.body));
     const fields = made.body.error.fields;
-    assert.deepEqual(fields.map((one) => one.field), ["definition.computer"], JSON.stringify(fields));
+    assert.deepEqual(fields.map((one) => one.field), ["definition.computers"], JSON.stringify(fields));
     assert.match(fields[0].message, SANDBOX);
     assert.match(fields[0].message, NO_EXEC);
     assert.doesNotMatch(JSON.stringify(made.body), /"box":"docker"/, "never told to take Docker's box");
@@ -64,27 +64,27 @@ for (const docker of [true, false]) {
     const made = await api("POST", "/agents", fresh("gcp-unnamed"));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const saved = (await api("GET", "/agents/gcp-unnamed")).body.definition;
-    assert.deepEqual([saved.place, saved.computer, (saved.tools ?? []).filter((tool) => tool.startsWith("bash"))], [undefined, undefined, []], JSON.stringify(saved));
+    assert.deepEqual([saved.place, saved.computers, (saved.tools ?? []).filter((tool) => tool.startsWith("bash"))], [undefined, undefined, []], JSON.stringify(saved));
     const planned = await api("POST", "/templates/plain-reader/apply", { dry_run: true });
     assert.equal(planned.status, 200, JSON.stringify(planned.body));
     assert.equal(planned.body.plan.action, "create", JSON.stringify(planned.body));
     const applied = await api("POST", "/templates/plain-reader/apply", {});
     assert.equal(applied.status, 201, JSON.stringify(applied.body));
     const fromTemplate = (await api("GET", `/agents/${applied.body.agent_id}`)).body.definition;
-    assert.deepEqual([fromTemplate.place, fromTemplate.computer, fromTemplate.tools], [undefined, undefined, []], JSON.stringify(fromTemplate));
+    assert.deepEqual([fromTemplate.place, fromTemplate.computers, fromTemplate.tools], [undefined, undefined, []], JSON.stringify(fromTemplate));
   });
 
-  test(`Mode 2 on gcp-us-central1, ${label}: a new agent with several shell tools and no computer is refused once at definition.computer, not once per tool`, async (t) => {
+  test(`Mode 2 on gcp-us-central1, ${label}: a new agent with several shell tools and no computer is refused once at definition.computers, not once per tool`, async (t) => {
     const api = await server(t, { region: "gcp-us-central1", docker });
     const made = await api("POST", "/agents", fresh("gcp-shells", ["read", "bash", "bash_background", "bash_output"]));
     assert.equal(made.status, 422, JSON.stringify(made.body));
-    assert.deepEqual(made.body.error.fields.map((one) => one.field), ["definition.computer"], JSON.stringify(made.body.error.fields));
+    assert.deepEqual(made.body.error.fields.map((one) => one.field), ["definition.computers"], JSON.stringify(made.body.error.fields));
     assert.match(made.body.error.fields[0].message, NO_EXEC);
   });
 
   test(`Mode 2 on gcp-us-central1, ${label}: an agent that names no computer and bash on the runner is refused for bash, in words that name the region and a sandbox computer`, async (t) => {
     const api = await server(t, { region: "gcp-us-central1", docker });
-    for (const setting of [{ computer: { kind: "none" } }, { place: { mode: "runner" } }]) {
+    for (const setting of [{ computers: [] }, { place: { mode: "runner" } }]) {
       const made = await api("POST", "/agents", { definition: { ...fresh(`gcp-${Object.keys(setting)[0]}`, ["read", "bash"]).definition, ...setting } });
       assert.equal(made.status, 422, JSON.stringify(made.body));
       const bash = made.body.error.fields.find((one) => one.field === "definition.tools[1]");
@@ -122,7 +122,7 @@ for (const docker of [true, false]) {
     const made = await api("POST", "/agents", fresh("aws-bash", ["read", "write", "bash"]));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     assert.equal("place" in made.body.definition, false, "no place stamped: the runner");
-    assert.equal("computer" in made.body.definition, false);
+    assert.equal("computers" in made.body.definition, false);
   });
 
   test(`Mode 2 on gcp-us-central1, ${label}: a template whose computer list asks for a shell first ([shell, none], as code-review and agent-scout ask, each with a checkout) gets a sandbox that mounts Archil where one is ready here, so its runs have a shell and their checkout; with none ready, no computer, saying why; aws-us-east-1 keeps Archil's exec`, async (t) => {
@@ -139,18 +139,18 @@ for (const docker of [true, false]) {
     const listed = (await ready.api("GET", "/templates")).body.templates?.find((one) => one.name === "pr-reader");
     t.diagnostic(`computer_here ${JSON.stringify(listed?.computer_here)}`);
     const withSandbox = await apply(ready.api);
-    assert.deepEqual(withSandbox.definition.computer, { kind: "sandbox", provider: "e2b" }, JSON.stringify(withSandbox));
+    assert.deepEqual(withSandbox.definition.computers, [{ kind: "sandbox", provider: "e2b" }], JSON.stringify(withSandbox));
     assert.equal(withSandbox.definition.checkout, "pull_request");
     assert.ok(withSandbox.definition.tools.includes("bash"), JSON.stringify(withSandbox.definition.tools));
     await ready.stop();
     // None ready: no computer, saying why and to give it a sandbox computer.
     const none = await apply(await server(t, { region: "gcp-us-central1", docker, templates }));
-    assert.deepEqual(none.definition.computer, { kind: "none" }, JSON.stringify(none.definition));
+    assert.deepEqual(none.definition.computers, [], JSON.stringify(none.definition));
     assert.ok(!none.definition.tools.includes("bash"), JSON.stringify(none.definition.tools));
     assert.match(JSON.stringify(none.applied), NO_EXEC);
     // A region with exec: the runner's shell, Archil's exec, as before, with the same key set.
     const aws = await apply(await server(t, { region: "aws-us-east-1", docker, templates, env: { E2B_API_KEY: "fake-test-key" } }));
-    assert.deepEqual(aws.definition.computer, { kind: "none" }, JSON.stringify(aws.definition));
+    assert.deepEqual(aws.definition.computers, [], JSON.stringify(aws.definition));
     assert.ok(aws.definition.tools.includes("bash"), "bash on Archil's exec");
   });
 
@@ -169,7 +169,7 @@ for (const docker of [true, false]) {
     assert.equal(run.body.error.code, "agent_not_runnable", JSON.stringify(run.body));
     assert.match(run.body.error.message, NO_EXEC);
     assert.match(run.body.error.message, SANDBOX);
-    assert.deepEqual(run.body.error.fields.map((one) => one.field), ["definition.computer"], JSON.stringify(run.body.error.fields));
+    assert.deepEqual(run.body.error.fields.map((one) => one.field), ["definition.computers"], JSON.stringify(run.body.error.fields));
     assert.match(run.body.error.fields[0].message, NO_EXEC);
     assert.deepEqual((await api("GET", "/runs")).body.runs, [], "no run started");
   });

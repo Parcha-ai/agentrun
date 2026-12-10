@@ -1516,7 +1516,7 @@ test("a scoped run is its agent's workspace's through its agent alone: its row k
 test("a scoped request starts its own held run: W1's run started with hold: true waits on its computer until W1's start, which answers started, and its agent then runs to its end", { timeout: 120_000 }, async (t) => {
   // --faux's desktop (made at the claim), its model the held fixture's, which never waits unless a test asks it to.
   const server = await scopedServer(t, { runner: true, faux: new URL("./fixtures/faux-desktop-held.mjs", import.meta.url).pathname });
-  const desk = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 desk", instructions: "Look at the desktop.", skills: [], tools: [], computer: { kind: "desktop", provider: "faux-desktop" } } } });
+  const desk = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 desk", instructions: "Look at the desktop.", skills: [], tools: [], computers: [{ kind: "desktop", provider: "faux-desktop" }] } } });
   assert.equal(desk.status, 201, desk.text);
   const held = await inW1(server, "POST", `/v2/agents/${desk.body.agent_id}/runs`, { body: { input: { content: "Look at the desktop." }, hold: true, hold_minutes: 5 } });
   assert.equal(held.status, 202, held.text);
@@ -1535,21 +1535,21 @@ async function pairPhone(server, id) {
   assert.equal(await server.store.pairedComputers.pair(`code-${id}`, { id, name: "Pixel", hello, labels: {}, tokenSha256: `token-${id}` }), true);
 }
 
-test("an agent in a workspace never names a paired computer: a scoped create or edit naming one is 422 at definition.computer, nothing written; on a server with no workspaces the owner's agent names it", { timeout: 120_000 }, async (t) => {
+test("an agent in a workspace never names a paired computer: a scoped create or edit naming one is 422 at definition.computers, nothing written; on a server with no workspaces the owner's agent names it", { timeout: 120_000 }, async (t) => {
   const server = await scopedServer(t);
   await pairPhone(server, "cmp-pixel");
-  const definition = (name, computer) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [], ...(computer ? { computer } : {}) } });
+  const definition = (name, computer) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [], ...(computer ? { computers: [computer] } : {}) } });
   const phone = { kind: "phone", provider: "cmp-pixel" };
   const refused = await inW1(server, "POST", "/v2/agents", { body: definition("W1 phone", phone) });
   assert.equal(refused.status, 422, refused.text);
-  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);
+  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computers", reason: "not_an_option" }]);
   assert.ok(refused.body.error.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), refused.text);
   assert.deepEqual(TABLE.listAgents.list((await inW1(server, "GET", "/v2/agents")).body), [], "nothing written");
   const made = await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") });
   assert.equal(made.status, 201, made.text);
   const edit = await inW1(server, "PUT", `/v2/agents/${made.body.agent_id}/definition`, { body: definition("W1 agent", phone) });
   assert.equal(edit.status, 422, edit.text);
-  assert.equal(edit.body.error.fields[0].field, "definition.computer");
+  assert.equal(edit.body.error.fields[0].field, "definition.computers");
   assert.ok(edit.body.error.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), edit.text);
   assert.equal((await inW1(server, "GET", `/v2/agents/${made.body.agent_id}`)).body.version, made.body.version, "no revision written");
   // A server that is not API-only keeps no workspaces: its owner's agent names the phone paired with it.
@@ -1559,14 +1559,14 @@ test("an agent in a workspace never names a paired computer: a scoped create or 
   assert.equal(owner.status, 201, JSON.stringify(owner.body));
 });
 
-test("the save check of a revision is its agent's workspace's, whoever asks: called with no request scope, W1's agent's revision naming a paired computer is refused at definition.computer; an agent in no workspace's takes it", { timeout: 120_000 }, async (t) => {
+test("the save check of a revision is its agent's workspace's, whoever asks: called with no request scope, W1's agent's revision naming a paired computer is refused at definition.computers; an agent in no workspace's takes it", { timeout: 120_000 }, async (t) => {
   const server = await scopedServer(t);
   await pairPhone(server, "cmp-pixel");
-  const revision = makeRevision({ version: 1, name: "W1 phone", instructions: "Answer.", skills: [], tools: [], computer: { kind: "phone", provider: "cmp-pixel" } }, {}, undefined);
+  const revision = makeRevision({ version: 1, name: "W1 phone", instructions: "Answer.", skills: [], tools: [], computers: [{ kind: "phone", provider: "cmp-pixel" }] }, {}, undefined);
   assert.equal(workspaceNow(), undefined, "no request scope");
   await assert.rejects(server.saveable(revision, null, { workspace: W1 }), (error) => {
     assert.equal(error.code, "input_invalid");
-    assert.deepEqual(error.extra.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);
+    assert.deepEqual(error.extra.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computers", reason: "not_an_option" }]);
     assert.ok(error.extra.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), error.message);
     return true;
   }, "W1's agent never names the operator's phone");
@@ -1575,17 +1575,17 @@ test("the save check of a revision is its agent's workspace's, whoever asks: cal
   await inWorkspace(W1, () => server.saveable(revision, null, { workspace: null }));
 });
 
-test("an inline run's new version is checked in its agent's workspace: an external agent a backfill put in W1, run unscoped at a version naming a paired computer, is refused at definition.computer with no version written; its version naming none runs", { timeout: 120_000 }, async (t) => {
+test("an inline run's new version is checked in its agent's workspace: an external agent a backfill put in W1, run unscoped at a version naming a paired computer, is refused at definition.computers with no version written; its version naming none runs", { timeout: 120_000 }, async (t) => {
   const server = await scopedServer(t);
   await pairPhone(server, "cmp-pixel");
-  const inline = (version, computer) => ({ external: { source: "grep", kind: "expert", id: "w1-expert", version }, definition: { name: "W1 expert", instructions: "Answer.", skills: [], tools: [], ...(computer ? { computer } : {}) }, input: { content: "What is six times seven?" } });
+  const inline = (version, computer) => ({ external: { source: "grep", kind: "expert", id: "w1-expert", version }, definition: { name: "W1 expert", instructions: "Answer.", skills: [], tools: [], ...(computer ? { computers: [computer] } : {}) }, input: { content: "What is six times seven?" } });
   const first = await unscoped(server, "POST", "/v2/runs", { body: inline("1") });
   assert.equal(first.status, 202, first.text);
   const agent = first.body.agent_id;
   assert.deepEqual((await backfillWorkspaces(server.store, { [agent]: W1 }, true)).map((one) => one.outcome), ["set"]);
   const refused = await unscoped(server, "POST", "/v2/runs", { body: inline("2", { kind: "phone", provider: "cmp-pixel" }) });
   assert.equal(refused.status, 422, refused.text);
-  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computer", reason: "not_an_option" }]);
+  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "definition.computers", reason: "not_an_option" }]);
   assert.ok(refused.body.error.fields[0].message.startsWith(scopedPairedWords("cmp-pixel")), refused.text);
   assert.equal(await server.store.agents.hasExternalVersion(agent, "2"), false, "no version written");
   const next = await unscoped(server, "POST", "/v2/runs", { body: inline("3") });
@@ -1626,7 +1626,7 @@ test("a workspace never sees a paired computer in Settings → Computers: its li
 test("a workspace's refusal of a paired computer points at what the workspace is served: the kinds its capabilities offer, and any provider of the kind but a paired one", { timeout: 120_000 }, async (t) => {
   const server = await scopedServer(t);
   await pairPhone(server, "cmp-pixel");
-  const refused = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 phone", instructions: "Answer.", skills: [], tools: [], computer: { kind: "phone", provider: "cmp-pixel" } } } });
+  const refused = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 phone", instructions: "Answer.", skills: [], tools: [], computers: [{ kind: "phone", provider: "cmp-pixel" }] } } });
   assert.equal(refused.status, 422, refused.text);
   const { message } = refused.body.error.fields[0];
   assert.ok(message.startsWith(scopedPairedWords("cmp-pixel")), message);

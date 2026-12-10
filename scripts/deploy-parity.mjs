@@ -5,11 +5,11 @@
 // A description is `{fields, unread}`. `fields` holds every field of the agent's definition but the few HOST_SET names,
 // so a field serve adds is compared by default, each by a name that means the same on any host: an MCP tool by its
 // server's source and toolkit (mcp:<source>:<toolkit>/<tool>), never the name an owner saved the server under, and one
-// the instructions name by its toolkit, as the export writes it; the computer by its kind and needs; a skill by its
+// the instructions name by its toolkit, as the export writes it; each computer by its kind and needs; a skill by its
 // files' content hashes, read from the agent's package (whose texts name MCP tools by toolkit too); a trigger by its
 // name, without its id, times, hook or the agent it names. `unread` lists each field the install did not serve, with
 // why: such a field is never compared, and a pass needs none (unreadFields). What a deploy legitimately changes (ids,
-// revisions, timestamps, links, the place a host picks, every setting of the computer but its kind and needs (its
+// revisions, timestamps, links, the place a host picks, every setting of a computer but its kind and needs (its
 // provider, image, gpu, persistence, surface, exec and record, which the target sets again), the pins of a host's
 // listings) is not in a description at all.
 
@@ -28,7 +28,7 @@ export const HOST_SET = {
   place: "where that install runs the agent: its own pick",
 };
 /** The definition's fields read into the description under another form: the rest go by their own names. */
-const MAPPED = new Set(["instructions", "thinking", "max_cost_usd", "max_requests", "computer", "skills", "tools", "tool_settings"]);
+const MAPPED = new Set(["instructions", "thinking", "max_cost_usd", "max_requests", "computers", "skills", "tools", "tool_settings"]);
 /** What a composio trigger's source holds of the server it runs on, which never travels (agent-package.ts). */
 const COMPOSIO_HOST = ["instance_id", "hook", "sealed_config"];
 const SEALED_MASK = "[sealed]";
@@ -140,7 +140,9 @@ export function describeAgent({ agent, triggers = null, servers = null, template
     }));
   }
 
-  const computer = isObject(definition.computer) ? { kind: definition.computer.kind, ...(definition.computer.needs !== undefined ? { needs: definition.computer.needs } : {}) } : definition.computer;
+  // The list holds at most one of each kind, so its order says nothing: by kind, each by its kind and needs.
+  const portableComputer = (one) => (isObject(one) ? { kind: one.kind, ...(one.needs !== undefined ? { needs: one.needs } : {}) } : one);
+  const computers = Array.isArray(definition.computers) ? definition.computers.map(portableComputer).sort((a, b) => { const [x, y] = [stable(a?.kind), stable(b?.kind)]; return x < y ? -1 : x > y ? 1 : 0; }) : definition.computers;
   const budget = { ...(definition.max_cost_usd !== undefined ? { max_cost_usd: definition.max_cost_usd } : {}), ...(definition.max_requests !== undefined ? { max_requests: definition.max_requests } : {}) };
   const text = definition.instructions;
   const mapped = {
@@ -148,7 +150,7 @@ export function describeAgent({ agent, triggers = null, servers = null, template
     instructions: typeof text === "string" ? (byName ? byToolkit(text, byName) : text).trim() : text,
     effort: definition.thinking,
     budget,
-    computer,
+    computers,
     skills: Array.isArray(definition.skills) ? [...definition.skills].sort() : definition.skills,
     tools,
     mcp_tools: mcpTools,

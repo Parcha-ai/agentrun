@@ -46,7 +46,7 @@ function memoryStore(setting = PERSISTENT) {
   const keys = new Map();
   const rows = new Map();
   const agents = new Map([["agent-1", { id: "agent-1", archivedAt: null, currentRevision: "rev-1" }]]);
-  const revisions = new Map([["rev-1", { id: "rev-1", body: { computer: setting } }]]);
+  const revisions = new Map([["rev-1", { id: "rev-1", body: { computers: [setting] } }]]);
   const runs = new Map();
   return {
     rows,
@@ -56,7 +56,7 @@ function memoryStore(setting = PERSISTENT) {
       get: async (id) => agents.get(id),
       revision: async (id) => revisions.get(id),
       archive: (id) => void (agents.get(id).archivedAt = 1),
-      setComputer: (computer) => revisions.set("rev-1", { id: "rev-1", body: { computer } }),
+      setComputer: (computer) => revisions.set("rev-1", { id: "rev-1", body: { computers: [computer] } }),
     },
     settings: {
       get: async (key) => rows.get(key),
@@ -463,7 +463,7 @@ const HOLD_KEY = "agent_computer_hold:agent-1";
 
 async function publishFixture(t) {
   const { store, file, clock } = await storeOn(t);
-  await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { computer: PERSISTENT } });
+  await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { computers: [PERSISTENT] } });
   const { store: other } = await storeOn(t, { file, clock, role: "runner" });
   const reader = await raw(file);
   t.after(() => reader.close());

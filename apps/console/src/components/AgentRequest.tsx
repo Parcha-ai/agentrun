@@ -107,8 +107,8 @@ export function AgentRequest({ v2, origin, operation, agentId, draft, harnesses 
       if (removedKeys.includes(key)) invalid = `Cannot remove definition.${key}: the API keeps an omitted schema. Restore it or supply a replacement schema.`;
     }
     if (!invalid && removedKeys.includes("harness")) invalid = 'Cannot remove definition.harness: the API keeps it. Select an explicit harness, such as "pi" for the default.';
-    if (!invalid && (source.definition.computer !== undefined || source.definition.place !== undefined)
-      && !Object.hasOwn(prepared.definition, "computer") && !Object.hasOwn(prepared.definition, "place")) invalid = 'Cannot remove definition.computer and definition.place together: the API keeps the setting. Set computer to {"kind":"none"} or place to {"mode":"runner"} explicitly.';
+    if (!invalid && (source.definition.computers !== undefined || source.definition.place !== undefined)
+      && !Object.hasOwn(prepared.definition, "computers") && !Object.hasOwn(prepared.definition, "place")) invalid = 'Cannot remove definition.computers and definition.place together: the API keeps the setting. Set computers to [] or place to {"mode":"runner"} explicitly.';
     const emptySkillFiles = isObject(prepared.skills) && Object.keys(prepared.skills).length === 0;
     if (!invalid && !Object.hasOwn(prepared.definition, "skills") && !emptySkillFiles
       && (source.definition.skills.length > 0 || (isObject(prepared.skills) && Object.keys(prepared.skills).length > 0))) invalid = 'Cannot remove definition.skills while skill files are retained or supplied. Give their skill names, or use definition.skills: [] with skills: {} to clear them.';

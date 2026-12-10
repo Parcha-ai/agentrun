@@ -58,10 +58,10 @@ test("agentrun claude's pane: in a GitHub checkout the repo's one agent (whichev
   assert.match(one.said, /agentrun claude: run run-7\n/);
 
   // None bound: one made for Claude Code, on the default claude agent's sandbox and model.
-  const bare = await projectServer(t, TOKEN, { agents: [{ agent_id: "claude", definition: { id: "claude", model: "anthropic/claude-sonnet-5-5", computer: { kind: "sandbox", provider: "archil" } } }] });
+  const bare = await projectServer(t, TOKEN, { agents: [{ agent_id: "claude", definition: { id: "claude", model: "anthropic/claude-sonnet-5-5", computers: [{ kind: "sandbox", provider: "archil" }] } }] });
   const made = await of(bare.base, ["--effort", "high", "--max-cost-usd", "3"], env, git);
   assert.equal(made.code, 0, made.said);
-  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "claude-agent", computer: { kind: "sandbox", provider: "archil" }, model: "anthropic/claude-sonnet-5-5", repo: "acme/widget" } }]);
+  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "claude-agent", computers: [{ kind: "sandbox", provider: "archil" }], model: "anthropic/claude-sonnet-5-5", repo: "acme/widget" } }]);
   assert.deepEqual(bare.seen.runs, [{ agent: "widget", body: { input: { content: "Claude Code · acme/widget" }, pane: "claude", effort: "high", max_cost_usd: 3 } }]);
 
   // The agent's pane live: joined, its last conversation gone on with.

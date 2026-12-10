@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { type ComputerOwner, type ComputerProvider, type ComputerSettingKind, configurationOf, PROVIDERS, type Result, serves } from "@parcha/agentrun-computer";
 import { agentComputerHoldKey as holdKey, agentComputerRecordKey as recordKey, type AgentComputerRecordChange, type Store } from "../store/store.js";
 import { asOwnWords, ownWords } from "./provider-error-words.js";
+import { computerOfDefinition } from "../computer-setting.js";
 
 export { agentComputerHoldKey } from "../store/store.js";
 
@@ -282,8 +283,9 @@ export function agentComputerSize(computer: { readonly cpus?: unknown; readonly 
 async function wantedSetting(store: Agents, agentId: string): Promise<({ readonly provider: string; readonly image?: string } & AgentComputerSize) | undefined> {
   const agent = await store.agents.get(agentId);
   if (!agent || agent.archivedAt != null || agent.currentRevision === null) return undefined;
-  const body = (await store.agents.revision(agent.currentRevision))?.body as { computer?: { kind?: string; provider?: string; image?: string; persistent?: boolean; cpus?: number; memory_mb?: number } } | undefined;
-  const computer = body?.computer;
+  const body = (await store.agents.revision(agent.currentRevision))?.body as { computers?: unknown } | undefined;
+  // The run's computer (computer-setting.ts computerOfList): a browser beside a shell is the run's browser tool, kept by none.
+  const computer = body ? (computerOfDefinition(body) as { kind?: string; provider?: string; image?: string; persistent?: boolean; cpus?: number; memory_mb?: number } | undefined) : undefined;
   if (computer?.persistent !== true || typeof computer.provider !== "string" || typeof computer.kind !== "string" || computer.kind === "none") return undefined;
   const image = configurationImage(computer.provider, computer.kind, computer.image);
   return { provider: computer.provider, ...(image === undefined ? {} : { image }), ...agentComputerSize(computer) };

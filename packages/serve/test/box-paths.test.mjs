@@ -135,12 +135,12 @@ test("the server in a container with no named data volume: a run naming a Docker
   const offer = await docker(api);
   assert.deepEqual([offer.available, offer.state, offer.reason], [false, "unavailable", IN_COMPOSE], JSON.stringify(offer));
 
-  const made = await api("POST", "/agents", { definition: { id: "boxed-computer", name: "boxed", instructions: "Probe.", computer: { kind: "sandbox", provider: "docker" } } });
+  const made = await api("POST", "/agents", { definition: { id: "boxed-computer", name: "boxed", instructions: "Probe.", computers: [{ kind: "sandbox", provider: "docker" }] } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await api("POST", "/agents/boxed-computer/runs", { input: { content: "Probe." } });
   assert.equal(started.status, 409, JSON.stringify(started.body));
   assert.equal(started.body.error.code, "agent_not_runnable");
-  const field = started.body.error.fields.find((one) => one.field === "definition.computer");
+  const field = started.body.error.fields.find((one) => one.field === "definition.computers");
   assert.equal(field?.message, `This agent's computer is a Docker sandbox, and this server cannot run it: ${IN_COMPOSE}.`, JSON.stringify(started.body));
 
   // An agent that names no place, computer or tools is refused, as where there is no Docker: it names a box or the runner.
@@ -480,12 +480,12 @@ test("a server with no computerd build for its Docker's architecture: Docker isn
   assert.ok(versions()[0].some((arg) => arg.includes("{{.Server.Arch}}")), JSON.stringify(versions()));
 
   // A run naming a Docker computer is refused at its start, in those words, never at its create; a new agent gets the runner.
-  const made = await api("POST", "/agents", { definition: { id: "boxed-computer", name: "boxed", instructions: "Probe.", computer: { kind: "sandbox", provider: "docker" } } });
+  const made = await api("POST", "/agents", { definition: { id: "boxed-computer", name: "boxed", instructions: "Probe.", computers: [{ kind: "sandbox", provider: "docker" }] } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await api("POST", "/agents/boxed-computer/runs", { input: { content: "Probe." } });
   assert.equal(started.status, 409, JSON.stringify(started.body));
   assert.equal(started.body.error.code, "agent_not_runnable");
-  const field = started.body.error.fields.find((one) => one.field === "definition.computer");
+  const field = started.body.error.fields.find((one) => one.field === "definition.computers");
   assert.equal(field?.message, `This agent's computer is a Docker sandbox, and this server cannot run it: ${NO_DAEMON(builds)}.`, JSON.stringify(started.body));
   // So is one placed in the Docker box.
   const placed = await api("POST", "/agents", { definition: { id: "boxed-place", name: "boxed", instructions: "Probe.", place: { mode: "sandbox", box: "docker" } } });

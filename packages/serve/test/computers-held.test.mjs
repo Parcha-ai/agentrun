@@ -42,8 +42,8 @@ test("a held Daytona type joins the setting identity and launches its pinned sna
   assert.equal(make(small, "retry").external.id, first.external.id);
   assert.notEqual(first.external.id, second.external.id);
   assert.notEqual(first.external.id, make({ image: small.image }, "untyped").external.id);
-  assert.deepEqual(first.definition.computer, { kind: "sandbox", provider: "daytona", image: small.image });
-  assert.deepEqual(second.definition.computer, { kind: "sandbox", provider: "daytona", image: build.image });
+  assert.deepEqual(first.definition.computers, [{ kind: "sandbox", provider: "daytona", image: small.image }]);
+  assert.deepEqual(second.definition.computers, [{ kind: "sandbox", provider: "daytona", image: build.image }]);
   assert.equal(make({}, "default").external.id, "sandbox-daytona");
 });
 
@@ -182,7 +182,7 @@ test("POST /computers/held with an Idempotency-Key, retried, answers the same co
 
 test("a start's Idempotency-Key and a plain POST /runs under the same key are two keys, in either order: neither answers, releases or cancels the other's run", { timeout: 240_000 }, async (t) => {
   const { server, seam } = await heldServer(t);
-  const plainBody = { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true };
+  const plainBody = { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computers: [{ kind: "desktop", provider: "faux-desktop" }] }, input: { content: "hold it" }, hold: true };
   const upHeld = async (runId) => {
     for (let at = Date.now(); (await server.api("GET", `/runs/${runId}`)).body.computer?.held?.state !== "waiting";) {
       assert.ok(Date.now() - at < 60_000, `${runId}'s computer came up held`);
@@ -252,7 +252,7 @@ test("POST /computers/held with wait: false answers 202 at once, and each GET of
 test("the /computers/held/{id} routes answer 404 for any run that is not a computer they started: an agent's run, a held run of its own (with their label too); nothing of it is touched", { timeout: 120_000 }, async (t) => {
   const { server } = await heldServer(t);
   const agentRun = (await startRun(server.api, "writer", "Write hi.")).run_id;
-  const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true, labels: { "agentrun.mcp": "computer" } });
+  const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computers: [{ kind: "desktop", provider: "faux-desktop" }] }, input: { content: "hold it" }, hold: true, labels: { "agentrun.mcp": "computer" } });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
   for (const id of [agentRun, plain.body.run_id, "no-such-run"]) {
     for (const [method, path, body] of [["GET", `/computers/held/${id}`], ["DELETE", `/computers/held/${id}`], ["POST", `/computers/held/${id}/call`, { method: "ping" }], ["POST", `/computers/held/${id}/exec`, { argv: ["true"] }]]) {
@@ -305,7 +305,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   const byKey = new Map();
   const walks = memoryWalks();
   const readOf = (runId, run, step) => {
-    const { computer: setting } = run.body.definition;
+    const [setting] = run.body.definition.computers;
     const base = { run_id: runId, created_at: new Date(run.created).toISOString(), labels: run.body.labels, cost: { cap_usd: run.body.max_cost_usd ?? null }, computer: { ...setting, held: { minutes: run.body.hold_minutes ?? 30, ...(run.agentless ? { agent: false } : {}) } } };
     if (run.cancelled) return merged(base, { status: "cancelled", computer: { held: { state: "released" } } });
     const reads = script[setting.provider];
@@ -480,13 +480,13 @@ test("POST /computers/held with needs: they pick the provider, go into the run's
   const got = (await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { gpu: { type: "H100", count: 2 } } } })).body;
   assert.equal(got.provider, "modal", JSON.stringify(got));
   assert.deepEqual([got.gpu, got.image], [{ type: "H100", count: 2 }, null], "as GET /runs/{id} reads them");
-  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 2 } });
+  assert.deepEqual(routes.bodies[0].definition.computers, [{ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 2 } }]);
   assert.match(routes.bodies[0].external.id, /^sandbox-modal-[0-9a-f]{12}$/, "an agent of its own for each computer setting");
   assert.equal(routes.calls.filter((one) => one === "POST /runs").length, 1, "Daytona (one GPU) and E2B (none) were never tried");
 
   const plain = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
   await plain.route("startHeldComputer", { body: { kind: "sandbox" } });
-  assert.deepEqual([plain.bodies[0].external.id, plain.bodies[0].definition.computer], ["sandbox-modal", { kind: "sandbox", provider: "modal" }], "no needs: the agent as before");
+  assert.deepEqual([plain.bodies[0].external.id, plain.bodies[0].definition.computers], ["sandbox-modal", [{ kind: "sandbox", provider: "modal" }]], "no needs: the agent as before");
 
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { gpu: { type: "H100", count: 1 }, isolation: "vm" } } }), (error) => {
     assert.equal(error.code, "computer_unavailable");
@@ -550,7 +550,7 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] });
   const got = (await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 8, memory_gb: 16 } } })).body;
   assert.deepEqual([got.provider, got.size], ["modal", { via: "range", cpus: 8, memory_gb: 16 }], JSON.stringify(got));
-  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", cpus: 8, memory_mb: 16384 });
+  assert.deepEqual(routes.bodies[0].definition.computers, [{ kind: "sandbox", provider: "modal", cpus: 8, memory_mb: 16384 }]);
   assert.match(routes.bodies[0].external.id, /^sandbox-modal-[0-9a-f]{12}$/, "an agent of its own for each size");
   assert.equal(routes.bodies[0].labels[WALK.size], '{"cpus":8,"memory_gb":16}');
   const read = (await routes.route("getHeldComputer", { id: got.id })).body;
@@ -558,7 +558,7 @@ test("POST /computers/held with a size: the router picks a provider that holds i
 
   const t4 = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] });
   await t4.route("startHeldComputer", { body: { kind: "sandbox", needs: { gpu: { type: "T4", count: 1 }, cpus: 4, memory_gb: 16 } } });
-  assert.deepEqual(t4.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 }, cpus: 4, memory_mb: 16384 }, "a GPU and a size together");
+  assert.deepEqual(t4.bodies[0].definition.computers, [{ kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 }, cpus: 4, memory_mb: 16384 }], "a GPU and a size together");
 
   const before = routes.calls.length;
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { cpus: 8 } } }), (error) => {
@@ -573,7 +573,7 @@ test("POST /computers/held with a size: the router picks a provider that holds i
 
   const daytona = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
   const medium = (await daytona.route("startHeldComputer", { body: { kind: "sandbox", needs: { size: "daytona-medium" } } })).body;
-  assert.deepEqual(daytona.bodies[0].definition.computer, { kind: "sandbox", provider: "daytona", image: "daytona-medium" }, "an exact type's size: its pinned snapshot, no CPUs sent");
+  assert.deepEqual(daytona.bodies[0].definition.computers, [{ kind: "sandbox", provider: "daytona", image: "daytona-medium" }], "an exact type's size: its pinned snapshot, no CPUs sent");
   assert.deepEqual(medium.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 });
   // A size asked, not an image: the type's pinned snapshot is how the size is made, said under size alone.
   assert.equal(medium.image, null, "no image asked: the kind's default, as the answer says it, never the sized type's snapshot");
@@ -586,7 +586,7 @@ test("POST /computers/held with a size: the router picks a provider that holds i
 
   const desk = fakeRoutes({ script: { modal: [UP] }, kind: "desktop", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
   const sized = (await desk.route("startHeldComputer", { body: { kind: "desktop", needs: { cpus: 4, memory_gb: 8 } } })).body;
-  assert.deepEqual(desk.bodies[0].definition.computer, { kind: "desktop", provider: "modal", cpus: 4, memory_mb: 8192 }, "a desktop's size, asked of its create");
+  assert.deepEqual(desk.bodies[0].definition.computers, [{ kind: "desktop", provider: "modal", cpus: 4, memory_mb: 8192 }], "a desktop's size, asked of its create");
   assert.deepEqual(sized.size, { via: "range", cpus: 4, memory_gb: 8 });
 });
 
@@ -639,7 +639,7 @@ test("a start that asks no size, on a provider whose catalog says the size it gi
   const t4 = await gpu.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { gpu: { type: "T4", count: 1 } } } });
   const modalDefault = { via: "default", name: "default", cpus: 2, memory_gb: 4 };
   assert.deepEqual([t4.status, t4.body.gpu, t4.body.size, t4.body.size_file], [201, { type: "T4", count: 1 }, modalDefault, SIZE_FILE], `a Modal GPU computer: ${JSON.stringify(t4.body)}`);
-  assert.deepEqual(gpu.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 } }, "nothing asked of its create: the default is what it makes");
+  assert.deepEqual(gpu.bodies[0].definition.computers, [{ kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 } }], "nothing asked of its create: the default is what it makes");
   assert.deepEqual(gpu.computerCalls.map((one) => JSON.parse(Buffer.from(one.params.data, "base64").toString())), [modalDefault], "its default size, written");
   // Daytona's GPU computer keeps the size its GPU snapshot fixes (per_gpu), not the sandbox default.
   const daytonaGpu = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
@@ -775,7 +775,7 @@ test("a walk keeps the size asked: each next provider gets its own fit of it, an
   const modal = PROVIDERS.find((one) => one.id === "modal");
   const routes = fakeRoutes({ script: { atyped: [FAILED], modal: [UP] }, kind: "sandbox", ready: ["atyped", "modal"], providers: async () => [typed, modal], table: [] });
   const got = (await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 3 } } })).body;
-  assert.deepEqual(routes.bodies.map((one) => one.definition.computer), [{ kind: "sandbox", provider: "atyped", image: "snap-build" }, { kind: "sandbox", provider: "modal", cpus: 3 }]);
+  assert.deepEqual(routes.bodies.map((one) => one.definition.computers), [[{ kind: "sandbox", provider: "atyped", image: "snap-build" }], [{ kind: "sandbox", provider: "modal", cpus: 3 }]]);
   assert.deepEqual(routes.bodies.map((one) => JSON.parse(one.labels[WALK.sized])), [{ via: "configuration", name: "cpu-4x8", cpus: 4, memory_gb: 8 }, { via: "range", cpus: 3 }]);
   assert.deepEqual([got.provider, got.size, got.image], ["modal", { via: "range", cpus: 3 }, null]);
 });
@@ -799,7 +799,7 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
 
   const named = (await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "e2b", needs: { image: "my-template" } } })).body;
   assert.deepEqual([named.provider, named.image, named.why], ["e2b", { ref: "my-template", id: "my-template" }, "named"], JSON.stringify(named));
-  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider: "e2b", image: "my-template" }, "the run's setting names it, as an agent's may");
+  assert.deepEqual(routes.bodies[0].definition.computers, [{ kind: "sandbox", provider: "e2b", image: "my-template" }], "the run's setting names it, as an agent's may");
   const auto = (await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "my-snapshot" } } })).body;
   assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", { ref: "my-snapshot", id: "my-snapshot" }, null], "the snapshot selects the default configuration");
 
@@ -828,7 +828,7 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   assert.deepEqual(own.picks.map((one) => one.provider), ["daytona", "e2b", "modal"]);
   const taken = (await raw.route("startHeldComputer", { body: { kind: "sandbox", provider: "e2b", needs: { image: "my-template" } } })).body;
   assert.deepEqual([taken.provider, taken.image], ["e2b", { ref: "my-template", id: "my-template" }]);
-  assert.deepEqual(raw.bodies.map((one) => one.definition.computer), [{ kind: "sandbox", provider: "e2b", image: "my-template" }]);
+  assert.deepEqual(raw.bodies.map((one) => one.definition.computers), [[{ kind: "sandbox", provider: "e2b", image: "my-template" }]]);
 });
 
 test("a run found under a start's key that is no walk's first (an ordinary job, a hold of another caller's, a labelled run that holds none, a later attempt, an agent's held run with a walk's labels) is refused, never released or cancelled; the keys are in a space no header can name", async () => {
@@ -1113,8 +1113,8 @@ test("needs.volumes: only providers that keep named volumes are picks, the first
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } } }), refusedWith("computer_unavailable"));
   assert.equal(routes.bodies.length, 1, "no other provider is tried: a volume made on one is not on the next");
   const [body] = routes.bodies;
-  assert.deepEqual(body.definition.computer.volumes, { "/data": "cache-1" });
-  assert.equal((await routes.walks.get(volumeRow("cache-1"))).provider, body.definition.computer.provider);
+  assert.deepEqual(body.definition.computers[0].volumes, { "/data": "cache-1" });
+  assert.equal((await routes.walks.get(volumeRow("cache-1"))).provider, body.definition.computers[0].provider);
 });
 
 test("needs.volumes: a name kept before pins the start to its provider (why volumes); a provider named that is not its, two providers' volumes at once, a path not allowed or a desktop are 422 with no run made", async () => {
@@ -1126,7 +1126,7 @@ test("needs.volumes: a name kept before pins the start to its provider (why volu
   assert.equal(got.body.provider, "daytona");
   assert.equal(got.body.why, "volumes");
   assert.equal((await routes.walks.get(volumeRow("fresh"))).provider, "daytona", "a new name with it is kept on the same provider");
-  assert.deepEqual(routes.bodies[0].definition.computer.volumes, { "/cache": "fresh", "/data": "on-daytona" });
+  assert.deepEqual(routes.bodies[0].definition.computers[0].volumes, { "/cache": "fresh", "/data": "on-daytona" });
 
   const made = routes.bodies.length;
   const refusal = async (body, field) => {
@@ -1199,7 +1199,7 @@ test("a volume outlives the computer that mounted it: once that one ended, the v
   const next = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/mnt/again": "kept" } } } });
   assert.equal(next.status, 201, JSON.stringify(next.body));
   assert.deepEqual([next.body.provider, next.body.why], ["daytona", "volumes"], "on the provider that has it");
-  assert.deepEqual(routes.bodies.at(-1).definition.computer.volumes, { "/mnt/again": "kept" });
+  assert.deepEqual(routes.bodies.at(-1).definition.computers[0].volumes, { "/mnt/again": "kept" });
   await assert.rejects(routes.route("deleteComputerVolume", { id: "kept" }), (error) => (assert.deepEqual(error.extra.details.ids, [next.body.id]), true));
 });
 
@@ -1418,7 +1418,7 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   const started = await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false, needs: { image: spec } } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   assert.deepEqual(started.body.image, { ref: "python:3.12-slim", id: null }, "not built yet");
-  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", image: spec });
+  assert.deepEqual(routes.bodies[0].definition.computers, [{ kind: "sandbox", provider: "modal", image: spec }]);
   assert.equal(routes.bodies[0].labels[WALK.image], builtImageName(spec));
   // A pin alone (another account's build, or another run's) is not this computer's image: id stays null.
   await pinImage(routes.walks, "modal", spec, { id: "im-other", account: "0123456789abcdef" }, undefined);
@@ -1431,7 +1431,7 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   // Reused by its id: a name, as it is.
   const again = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { image: "im-built1" } } });
   assert.deepEqual(again.body.image, { ref: "im-built1", id: "im-built1" });
-  assert.deepEqual(routes.bodies.at(-1).definition.computer, { kind: "sandbox", provider: "modal", image: "im-built1" });
+  assert.deepEqual(routes.bodies.at(-1).definition.computers, [{ kind: "sandbox", provider: "modal", image: "im-built1" }]);
 
   // A retry under a start's key matches its needs.image as it matches its name and max_seconds: the same spec (its env
   // in another order) is the same start, replayed; another spec, or the built image's id, is another computer, 409.

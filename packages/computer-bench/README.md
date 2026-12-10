@@ -32,7 +32,7 @@ check ids are unique, regexes compile, `exit` only on `exec.run`, a task whose c
 | `params` | per-seed perturbations: `{pick: [...]}` (scalars, or objects read as `{{name.field}}`) or `{int: [lo, hi]}`; each param is picked from sha256(task, seed, name), so every arm sees the same values |
 | `setup`, `teardown`, `oracle` | protocol calls: `{method, params, why, allow (error kinds that count as done), exit (exec.run's good exit codes)}` |
 | `instruction` | what the agent is told |
-| `exec` | `allow` (default) or `deny`: a task done through the UI. The agent gets no `exec` or `processes` group and no shell (on serve, its own agent with `computer.exec: false`). Every "In the X app, ..." task says deny |
+| `exec` | `allow` (default) or `deny`: a task done through the UI. The agent gets no `exec` or `processes` group and no shell (on serve, its own agent whose computer has `exec: false`). Every "In the X app, ..." task says deny |
 | `budget` | `steps` (computer calls, not tool calls: a code-mode script of six calls spends six), `usd`, `wall_s` |
 | `checks` | stage 1 (below) |
 | `sufficient` | default true: the checks decide alone. False: the grader decides a run whose checks pass (a failing check still fails it), and `rubric` is required |
@@ -118,8 +118,8 @@ call; a code-mode agent's script of six calls is six steps and one turn; a tool 
 search) is a turn and no step, recorded with phase `tool`. The step budget counts computer calls. Each result has
 `steps` and `tool_calls`, and each agent step its `turn`.
 
-Surfaces. The arm's `surface` is what its agent is given, not a label. On serve it is the agent's `computer.surface`
-(see [Arms](#arms)). On the fake backend the tap is the surface: `tools` makes every call its own tool call, and `code`
+Surfaces. The arm's `surface` is what its agent is given, not a label. On serve it is the `surface` of the agent's
+computer (see [Arms](#arms)). On the fake backend the tap is the surface: `tools` makes every call its own tool call, and `code`
 offers `wire.script(fn)`, one tool call however many calls `fn` makes, and refuses a bare call (a code-mode agent has no
 per-step tool). The fake agents play a task as one script when given code, and call by call when given tools.
 
@@ -216,13 +216,15 @@ reason. `port-osworld.mjs sums` fetches the sha256 of each file the cache keeps 
 
 `arms.json` is a list of `{id, harness, surface, model, effort?, options?}`, in the order the report compares them: the
 first is the baseline. On serve, the arm is an agent definition: `harness` and `model` as they are, `effort` as its
-`thinking` level, `computer: {kind, provider?, surface, exec?}` (`kind` from the task, `provider` from
+`thinking` level, `computers: [{kind, provider?, surface, exec?}]` (`kind` from the task, `provider` from
 `options.provider`, `surface` the arm's: "code", the harness's script tool alone; "tools", the per-step computer tools
 alone; and `exec: false` for a task that denies exec), `tools: ["read", "write"]`, which the computer's file ops
 (`computer.files`) need among the agent's tools (serve offers none of them without; the run's own `read` and `write`
 come with them), and `options.definition` any other field of the definition as it is, its `tools` included. Its
-`computer` may pin more (a provider, say) but never `kind`, `surface` or `exec`: the bench sets those. One agent per bench run, arm, kind and exec: its id is
-`<bench>-<arm>-<kind>-<surface>[-ui]`, `-ui` where exec is denied.
+`computers` entry of the task's kind may pin more (a provider, say) but never `kind`, `surface` or `exec`: the bench
+sets those. Its browser goes beside a task of another kind, as the run's browser tool. Its entries of other kinds are
+for tasks of those kinds: a definition holds one sandbox, desktop or phone at most. One agent per bench run, arm, kind
+and exec: its id is `<bench>-<arm>-<kind>-<surface>[-ui]`, `-ui` where exec is denied.
 
 ```json
 [
@@ -264,8 +266,8 @@ missing.
 6. Budgets: the money budget is the run's `max_cost_usd`. The step budget is computer calls: on every harness the bench
    counts the computer calls on the Timeline's tool rows and cancels the run past it, which lets the computer go, so the
    checks after a cancel find it gone. Labels are gone: the bench's agent ids say which bench run made them.
-7. An agent's computer takes `surface` ("code" or "tools") and `exec: false` (no exec or processes group, no shell),
-   which the bench sets from the arm and the task.
+7. An agent's computer (its entry in `computers`) takes `surface` ("code" or "tools") and `exec: false` (no exec or
+   processes group, no shell), which the bench sets from the arm and the task.
 
 When serve lacks one, `--backend serve` stops before it claims any computer, with one error that names each route serve
 lacks (a 404 "no route" or a 405), what its OpenAPI document leaves out (`RunCreate.hold`, `Run.computer.held`), and

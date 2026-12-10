@@ -288,7 +288,7 @@ test("on a server whose operator names E2B's template and Daytona's snapshot: co
 test("a plain POST /runs under the same Idempotency-Key as a start's is left as it is: the start under that idempotency_key gets a computer of its own, and its retry answers that one", { timeout: 240_000 }, async (t) => {
   const { server, mcp, seam } = await onServer(t);
   // Another caller's run under "job-7": a desktop held for its own owner, with no MCP label.
-  const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true }, { "idempotency-key": "job-7" });
+  const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computers: [{ kind: "desktop", provider: "faux-desktop" }] }, input: { content: "hold it" }, hold: true }, { "idempotency-key": "job-7" });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
   const plainId = plain.body.run_id;
   for (let at = Date.now(); (await server.api("GET", `/runs/${plainId}`)).body.computer?.held?.state !== "waiting";) {

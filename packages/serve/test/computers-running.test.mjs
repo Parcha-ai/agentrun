@@ -38,7 +38,7 @@ test("a going run with a desktop is listed as its run read; one with no computer
   assert.equal((await call(server.port, { method: "GET", path: "/v2/computers/running" })).status, 401);
   assert.deepEqual((await server.api("GET", "/computers/running")).body, { runs: [] });
 
-  assert.equal((await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "faux-desktop" } }))).status, 201);
+  assert.equal((await server.api("POST", "/agents", agent("desk", { computers: [{ kind: "desktop", provider: "faux-desktop" }] }))).status, 201);
   assert.equal((await server.api("POST", "/agents", agent("plain"))).status, 201);
   const desk = await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } });
   assert.equal(desk.status, 202, JSON.stringify(desk.body));
@@ -74,13 +74,13 @@ const storeOf = (rows, revisions) => ({
   agents: { revision: async (id) => revisions[id] },
 });
 const row = (id, state, revisionId, workspace) => ({ id, state, revisionId, agentId: "a", ...(workspace === undefined ? {} : { workspace }) });
-const DESKTOP = { body: { computer: { kind: "desktop", provider: "e2b" } } };
+const DESKTOP = { body: { computers: [{ kind: "desktop", provider: "e2b" }] } };
 const going = (created_at, state = "ready") => ({ status: "working", created_at, computer: { kind: "desktop", provider: "e2b", state } });
 
 test("only going runs whose agent has a computer are read, and the list is newest first", async () => {
   const store = storeOf(
     [row("r1", "running", "desk"), row("r2", "queued", "desk"), row("r3", "parked", "desk"), row("r4", "running", "none"), row("r5", "running", "plain"), row("r6", "ended", "desk")],
-    { desk: DESKTOP, none: { body: { computer: { kind: "none" } } }, plain: { body: {} } },
+    { desk: DESKTOP, none: { body: { computers: [] } }, plain: { body: {} } },
   );
   const reads = { r1: going("2026-11-05T09:00:00.000Z"), r2: going("2026-11-05T09:02:00.000Z", "starting"), r3: going("2026-11-05T09:01:00.000Z") };
   const asked = [];

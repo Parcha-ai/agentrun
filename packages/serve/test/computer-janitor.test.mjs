@@ -112,7 +112,7 @@ function sharedAccount(id, foreignEpoch = 1, options) {
       ...base,
       settings: settingsFor(server),
       runs: { ...base.runs, launch: async () => ({ body: {} }) },
-      agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: id } } }) },
+      agents: { revision: async () => ({ body: { computers: [{ kind: "desktop", provider: id }] } }) },
     };
   };
   const here = ownStore(HERE, { ...RUNS[run], revisionId: "rev" });
@@ -645,7 +645,7 @@ for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep reco
   };
   const log = [];
   await runEndComputers({
-    store: { ...deps.store, runs: { ...deps.store.runs, launch: async () => ({ body: {} }) }, agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "daytona" } } }) } },
+    store: { ...deps.store, runs: { ...deps.store.runs, launch: async () => ({ body: {} }) }, agents: { revision: async () => ({ body: { computers: [{ kind: "desktop", provider: "daytona" }] } }) } },
     computers: { ...deps.computers, launch() {}, launches: () => false },
     log: (line) => log.push(line), retryMs: 1,
   })({ runId: "run-mine", epoch: 1, startedAt: START });

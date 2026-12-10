@@ -310,7 +310,7 @@ import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, noExecRegionOf, noExecWords, runDiskKept, runDiskKey } from "./archil-settings.js";
 import { learningWorkKey } from "./learning-work.js";
-import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
+import { computerOfDefinition, computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals, settingsComputerRoute } from "./computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
@@ -1166,7 +1166,7 @@ const SANDBOX_NO_SCREEN = "A sandbox has no screen: what the agent runs in it is
 async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptBrowser; leftOut?: string }> {
   const runRow = await store.runs.get(runId);
   const revision = runRow ? await store.agents.revision(runRow.revisionId) : undefined;
-  const body = revision?.body as { tools?: readonly string[]; computer?: { kind?: string } } | undefined;
+  const body = revision?.body as { tools?: readonly string[]; computers?: unknown } | undefined;
   const row = await store.runs.launch(runId).catch(() => undefined);
   const launch = row ? readLaunchBody(row.body) : undefined;
   // The run's tools are its definition's and its start's defaults (default-tools.ts runTools); one it was not given by
@@ -1176,7 +1176,7 @@ async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptB
   // A browser its definition names that the run's own start denied (RunCreate tool_settings): its gate refuses every call
   // of it, and a browser computer it is the only tool of is never started, so the run has none, in the deny's words.
   if (granted && launch?.toolSettings && Object.hasOwn(launch.toolSettings, "browser")) return { kept: undefined, leftOut: leftOut ?? runDeniedWords("browser") };
-  if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
+  if (granted && body && computerOfDefinition(body)?.kind === "browser") return { kept: ON_COMPUTER };
   const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
   if (kept !== undefined) return { kept, ...(leftOut ? { leftOut } : {}) };
@@ -4594,7 +4594,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const mcpPin = listing.pin();
     // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
     const denied = await deniedComputer(shape, settings.get(), shellOf);
-    const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
+    const off: InputIssue[] = denied ? [{ field: "definition.computers", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
     // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
     const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
     // fal's models: held to its listed models (only_listed) with none listed, on a revision that grants fal (grantedTools:
@@ -4628,7 +4628,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const unlearned: InputIssue[] = learning === "off" && revision.kind === "agentic" && learnsOf(learningSettingForBody(body)) ? [{ field: "definition.learning", reason: "not_allowed", message: learningOffWords }] : [];
     // An agent in a workspace never names a paired computer; its run's claim refuses one too (computer-for-claim.ts).
     const setting = workspace === null ? undefined : settingOfDefinition(body)?.computer;
-    if (setting && namesPaired(setting)) throw invalid([{ field: body.computer !== undefined ? "definition.computer" : "definition.place", reason: "not_an_option", message: scopedPairedWords(setting.provider) }]);
+    if (setting && namesPaired(setting)) throw invalid([{ field: body.computers !== undefined ? "definition.computers" : "definition.place", reason: "not_an_option", message: scopedPairedWords(setting.provider) }]);
     if (nativeOf(body)) {
       const overrides = nativeModelOverrides(body);
       if (overrides.length) throw invalid(overrides.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_MODEL_SETTINGS_UNSUPPORTED })));
@@ -4698,7 +4698,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function noPlaceOf(revision: NewRevision, toolsUnnamed: boolean, asker: NoExecAsker): Promise<InputIssue | undefined> {
     const body = revision.body as AgenticBody;
     if (revision.kind !== "agentic" || nativeOf(body) || cliLearningOf(body) || sdkOf(body)) return undefined;
-    if (body.place !== undefined || body.computer !== undefined) return undefined;
+    if (body.place !== undefined || body.computers !== undefined) return undefined;
     return noBoxRefusal(toolsUnnamed ? undefined : body.tools ?? [], boxOffers, toolOf, await runnerShellNow(), asker);
   }
 

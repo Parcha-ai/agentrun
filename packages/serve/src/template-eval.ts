@@ -2000,7 +2000,7 @@ export async function evalTemplate(options: EvalOptions): Promise<Report> {
     graderAgent: async () => {
       if (grader) return grader;
       // No computer: a grader reads, it never runs a command, and a server with no sandbox would fail its run at the start.
-      const agent = expectOk("making the grader agent", await api("POST", "/agents", { definition: { version: 1, name: GRADER_NAME, description: "Grades a template eval's runs against a rubric: answers {pass, reason}.", instructions: GRADER_INSTRUCTIONS, skills: [], tools: [], computer: { kind: "none" }, learning: false, max_cost_usd: GRADER_CAP_USD, ...(options.graderModel ? { model: options.graderModel } : {}) } }));
+      const agent = expectOk("making the grader agent", await api("POST", "/agents", { definition: { version: 1, name: GRADER_NAME, description: "Grades a template eval's runs against a rubric: answers {pass, reason}.", instructions: GRADER_INSTRUCTIONS, skills: [], tools: [], computers: [], learning: false, max_cost_usd: GRADER_CAP_USD, ...(options.graderModel ? { model: options.graderModel } : {}) } }));
       grader = String(agent.agent_id);
       made.agents.push(grader);
       return grader;

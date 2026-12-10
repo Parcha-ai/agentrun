@@ -46,7 +46,7 @@ it.each(["decision", "workflow"])("creates a %s from the shared editor without s
   expect(createAgent).toHaveBeenCalledOnce();
   const body = createAgent.mock.calls[0]![0] as unknown as { definition: Record<string, unknown> };
   expect(body.definition).toMatchObject({ name: "Review", workflow: { v: 2 }, tools: [] });
-  for (const field of ["harness", "instructions", "model", "thinking", "computer", "learning"]) expect(body.definition).not.toHaveProperty(field);
+  for (const field of ["harness", "instructions", "model", "thinking", "computer", "computers", "learning"]) expect(body.definition).not.toHaveProperty(field);
   if (kind === "decision") expect(JSON.stringify(body.definition.workflow)).toContain('"provider":"parallel"');
 });
 

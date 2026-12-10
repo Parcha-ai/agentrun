@@ -80,7 +80,7 @@ async function setup(t, { hold = { minutes: 1 } } = {}) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { computer: { kind: "desktop", provider: "e2b" } } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { computers: [{ kind: "desktop", provider: "e2b" }] } });
   const body = { input: { content: "Do the task." }, title: "Do the task.", place: { mode: "runner" }, ...(hold ? { hold } : {}) };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body });
   /** A route's answer, or its refusal as { status, code, message }. */
@@ -824,7 +824,7 @@ test("the run read's computer field reads the run's journal at most once, and ne
     rmSync(dir, { recursive: true, force: true });
   });
   const runOf = async (id, computer, hold) => {
-    await store.agents.create({ id: `agent-${id}`, name: id }, { id: `rev-${id}`, kind: "agentic", body: { computer } });
+    await store.agents.create({ id: `agent-${id}`, name: id }, { id: `rev-${id}`, kind: "agentic", body: { computers: [computer] } });
     await store.runs.create({ id, agentId: `agent-${id}`, revisionId: `rev-${id}` }, { body: { input: { content: "x" }, title: "x", place: { mode: "runner" }, ...(hold ? { hold: { minutes: 5 } } : {}) } });
   };
   await runOf("box", { kind: "sandbox", provider: "docker" });
@@ -860,9 +860,9 @@ test("served: hold on a run's create, the run read's computer.held, and the thre
   await writeFile(join(bin, "docker"), "#!/bin/sh\nif [ \"$1\" = version ]; then echo 27.0.0-fake; fi\nexit 0\n", { mode: 0o755 });
   withEnv(t, { PATH: [bin, process.env.PATH ?? ""].join(delimiter) }, ["AGENTRUN_BOXES"]);
   const { api } = await serve(t, { runner: false });
-  const desk = await api("POST", "/agents", { definition: { id: "desk", name: "desk", instructions: "Do it.", computer: { kind: "sandbox", provider: "docker" } } });
+  const desk = await api("POST", "/agents", { definition: { id: "desk", name: "desk", instructions: "Do it.", computers: [{ kind: "sandbox", provider: "docker" }] } });
   assert.equal(desk.status, 201, JSON.stringify(desk.body));
-  assert.equal((await api("POST", "/agents", { definition: { id: "plain", name: "plain", instructions: "Do it.", computer: { kind: "none" } } })).status, 201);
+  assert.equal((await api("POST", "/agents", { definition: { id: "plain", name: "plain", instructions: "Do it.", computers: [] } })).status, 201);
   const fields = (answer) => [answer.status, answer.body.error?.fields?.map((one) => [one.field, one.reason])];
 
   assert.deepEqual(fields(await api("POST", "/agents/plain/runs", { input: { content: "x" }, hold: true })), [422, [["hold", "not_an_option"]]], "an agent with no computer holds none");
@@ -870,7 +870,7 @@ test("served: hold on a run's create, the run read's computer.held, and the thre
   assert.deepEqual(fields(await api("POST", "/agents/desk/runs", { input: { content: "x" }, hold: "yes" })), [422, [["hold", "wrong_type"]]]);
   assert.deepEqual(fields(await api("POST", "/agents/desk/runs", { input: { content: "x" }, hold_minutes: 5 })), [422, [["hold_minutes", "not_an_option"]]]);
   // A workflow's loop opens no held computer and takes no start or release: its run holds none, whatever its computer.
-  const flow = await api("POST", "/agents", { definition: { id: "flow", name: "flow", workflow: answerFlow(), computer: { kind: "desktop", provider: "e2b" } } });
+  const flow = await api("POST", "/agents", { definition: { id: "flow", name: "flow", workflow: answerFlow(), computers: [{ kind: "desktop", provider: "e2b" }] } });
   assert.equal(flow.status, 201, JSON.stringify(flow.body));
   const refused = await api("POST", "/agents/flow/runs", { input: { question: "x" }, hold: true });
   assert.deepEqual(fields(refused), [422, [["hold", "not_an_option"]]], JSON.stringify(refused.body));

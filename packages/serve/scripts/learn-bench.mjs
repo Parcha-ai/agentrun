@@ -264,8 +264,8 @@ async function agentFor(ctx, job, harness, learns) {
   for (const tool of job.deny) settings[tool] = { ...(settings[tool] ?? {}), permission: "deny" };
   const definition = { ...agent.definition, harness, learning: learns ? learningFor(agent.definition.learning, job) : false, place: { mode: "runner" }, ...(job.deny.length ? { tool_settings: settings } : {}), ...(model ? { model } : {}) };
   delete definition.version;
-  // `place` and `computer` say one setting two ways: the runner place alone.
-  delete definition.computer;
+  // `place` and `computers` say one setting two ways: the runner place alone.
+  delete definition.computers;
   ok(`setting ${agentId}'s definition`, await api("PUT", `/agents/${q(agentId)}/definition`, { definition }));
   return agentId;
 }

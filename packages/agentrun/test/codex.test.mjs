@@ -406,7 +406,7 @@ test("in a GitHub checkout, agentrun codex runs the agent whose repo it is, read
   const cwd = checkout(dir, "https://github.com/acme/widget.git", base0);
   const { seen, base } = await projectServer(t, {
     agents: [
-      { agent_id: "codex", definition: { id: "codex", computer: { kind: "sandbox", provider: "e2b" } } },
+      { agent_id: "codex", definition: { id: "codex", computers: [{ kind: "sandbox", provider: "e2b" }] } },
       { agent_id: "gadget", definition: { id: "gadget", repo: "acme/gadget" } },
       { agent_id: "widget-new", definition: { id: "widget-new", repo: "acme/widget" } },
       { agent_id: "widget-dev", definition: { id: "widget-dev", repo: "Acme/Widget" } },
@@ -425,7 +425,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const cwd = checkout(dir, "git@github.com:acme/Widget.js.git", base0);
   const { seen, base } = await projectServer(t, {
     agents: [
-      { agent_id: "codex", definition: { id: "codex", model: "openai/gpt-6.1-sol", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] } } },
+      { agent_id: "codex", definition: { id: "codex", model: "openai/gpt-6.1-sol", computers: [{ kind: "browser", provider: "auto" }, { kind: "sandbox", provider: "daytona", needs: ["rg"] }] } },
       { agent_id: "Widget-js", definition: { id: "Widget-js", repo: "acme/other" } },
     ],
     // An archived agent holds the next id: not listed, refused at its creation.
@@ -435,8 +435,8 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents", "GET /v2/agents?limit=100", "POST /v2/agents", "POST /v2/agents/Widget-js-3/runs"], "an id taken meanwhile: the list read again (another may have made the repo's agent), the next id tried");
-  const definition = { id: "Widget-js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "daytona", needs: ["rg"] }, model: "openai/gpt-6.1-sol", repo: "acme/Widget.js" };
-  assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget-js-2" } }, { definition }], "the default codex agent's computer and model, which a pane needs");
+  const definition = { id: "Widget-js-3", name: "acme/Widget.js", instructions: "You work on the GitHub repository acme/Widget.js, checked out in /workspace.", harness: "codex", computers: [{ kind: "sandbox", provider: "daytona", needs: ["rg"] }], model: "openai/gpt-6.1-sol", repo: "acme/Widget.js" };
+  assert.deepEqual(seen.agents, [{ definition: { ...definition, id: "Widget-js-2" } }, { definition }], "the default codex agent's sandbox and model, which a pane needs, and not its browser");
   assert.match(out.err, /agentrun codex: made agent Widget-js-3 for acme\/Widget\.js\n/);
   assert.deepEqual(seen.runs, [{ agent: "Widget-js-3", body: { input: { content: "Codex · acme/Widget.js" }, pane: "codex" } }]);
 
@@ -447,7 +447,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   const two = codexIn(dir2, env2);
   const made = await cli(two.env, ["codex", "--base-url", bare.base, "--codex", two.codex], { cwd: cwd2 });
   assert.equal(made.code, 0, made.err);
-  assert.deepEqual(bare.seen.agents, [{ definition: { id: "gadget", name: "acme/gadget", instructions: "You work on the GitHub repository acme/gadget, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "e2b" }, repo: "acme/gadget" } }]);
+  assert.deepEqual(bare.seen.agents, [{ definition: { id: "gadget", name: "acme/gadget", instructions: "You work on the GitHub repository acme/gadget, checked out in /workspace.", harness: "codex", computers: [{ kind: "sandbox", provider: "e2b" }], repo: "acme/gadget" } }]);
 });
 
 test("a pane start the server answers with the agent's live pane (existing: true) joins its session at the conversation left; --new opens one beside it", { timeout: 60_000 }, async (t) => {

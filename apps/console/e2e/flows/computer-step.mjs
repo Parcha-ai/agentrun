@@ -2,7 +2,7 @@
 // comes after General and before Tools; Faux sandbox needs FAUX_SANDBOX_KEY, so it is not ready until the key is saved (from
 // the signed-in page, as Settings → Computers saves it: a secret write takes the owner's session, never the token); then
 // the sandbox kind and that provider are picked in the step, the tools its loop gets are shown as served, and the save
-// carries the computer, which the agent read then has.
+// carries the computer, which the agent read then lists in its `computers`.
 import { randomBytes } from "node:crypto";
 import { check } from "../harness.mjs";
 
@@ -52,7 +52,7 @@ export default {
 
     // The agent read carries the computer picked.
     const agent = await api("GET", `/agents/${encodeURIComponent(id)}`);
-    check(JSON.stringify(agent.body.definition.computer) === JSON.stringify({ kind: "sandbox", provider: "faux-sandbox" }), `the agent's computer is ${JSON.stringify(agent.body.definition.computer)}`);
+    check(JSON.stringify(agent.body.definition.computers) === JSON.stringify([{ kind: "sandbox", provider: "faux-sandbox" }]), `the agent's computers are ${JSON.stringify(agent.body.definition.computers)}`);
     check(!(await page.content()).includes(fake), "the key's value is in the page");
   },
 };

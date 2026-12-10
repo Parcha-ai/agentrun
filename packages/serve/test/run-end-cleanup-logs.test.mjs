@@ -19,7 +19,7 @@ const RUN = "run-1";
 const optionsFor = (provider) => ({ kinds: KINDS, providers: { e2b: async () => provider }, keyOf: async (name) => name === "E2B_API_KEY" ? KEY : undefined });
 
 async function endedRun(store, { browser = false } = {}) {
-  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", ...(browser ? { tools: ["browser"] } : {}), computer: { kind: "desktop", provider: "e2b" } } });
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", ...(browser ? { tools: ["browser"] } : {}), computers: [{ kind: "desktop", provider: "e2b" }] } });
   await store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
   const claim = await store.claim(RUN, "runner", { leaseMs: 60_000 });
   await store.runs.update(claim, { state: "stopped", outcome: "stopped" });

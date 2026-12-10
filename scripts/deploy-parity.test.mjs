@@ -33,7 +33,7 @@ function agentOn({ id = "agt_a1", at = "2026-11-24T08:00:00.000Z", slack = "slac
       model: SOL, model_tiers: { ...TIERS }, thinking: "high", learning: true,
       input_schema: { type: "object", properties: { topic: { type: "string" } }, required: ["topic"], additionalProperties: false },
       output_schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
-      approvals: "never", harness: "codex", place: { mode: "local" }, computer: { kind: "none", provider: `prov-${id}` },
+      approvals: "never", harness: "codex", place: { mode: "local" }, computers: [{ kind: "sandbox", provider: `prov-${id}`, needs: ["rg"] }],
       skills: ["digest", "triage"],
       tools: ["read", "web_fetch", "monid:apollo/people/match", `mcp:${slack}/SLACK_SEND_MESSAGE`, `mcp:${github}/get_file_contents`, `mcp:${docs}/search_docs`],
       tool_settings: { [`mcp:${slack}/SLACK_SEND_MESSAGE`]: { channel: "C0PARITY01" } },
@@ -99,7 +99,7 @@ test("the same agent on two hosts is [] once each host's ids, times, links, plac
 test("the description holds every field a deploy carries, by its portable name", () => {
   const { fields } = describeAgent(pair().readA());
   // Every field the definition sets but HOST_SET's (id, version, place), and what else the install answered for it.
-  assert.deepEqual(Object.keys(fields).sort(), ["approvals", "budget", "computer", "description", "effort", "harness", "input_schema", "instructions", "learning", "mcp_tools", "model", "model_tiers", "name", "output_schema", "secrets", "skill_files", "skills", "tool_settings", "tools", "triggers"]);
+  assert.deepEqual(Object.keys(fields).sort(), ["approvals", "budget", "computers", "description", "effort", "harness", "input_schema", "instructions", "learning", "mcp_tools", "model", "model_tiers", "name", "output_schema", "secrets", "skill_files", "skills", "tool_settings", "tools", "triggers"]);
   assert.deepEqual(fields.harness, "codex");
   assert.deepEqual(fields.effort, "high");
   assert.deepEqual(fields.tools, { "monid:apollo/people/match": null, read: null, web_fetch: null });
@@ -109,7 +109,7 @@ test("the description holds every field a deploy carries, by its portable name",
   assert.deepEqual(fields.secrets, ["MONID_API_KEY", "PARALLEL_API_KEY"]);
   assert.deepEqual(Object.keys(fields.triggers), ["inbound", "weekday-digest"], "the other agent's trigger is not this one's");
   assert.deepEqual(fields.triggers.inbound, { enabled: true, source: { kind: "webhook" }, target: { kind: "start_run", input: { content: "Triage what arrived." } }, catchup_window_s: 3600, max_active_runs: 2 });
-  assert.deepEqual(fields.computer, { kind: "none" });
+  assert.deepEqual(fields.computers, [{ kind: "sandbox", needs: ["rg"] }], "each computer by its kind and needs, never its provider");
   assert.deepEqual(fields.budget, { max_cost_usd: 2.5, max_requests: 40 });
   assert.equal(fields.instructions, "Digest the day.", "trimmed, as a package's body is read");
 });

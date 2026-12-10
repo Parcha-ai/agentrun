@@ -188,7 +188,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp,
   });
   // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
   const { body: more = {}, ...pinned } = revised ? await revised(server) : {};
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computers: [{ kind: "sandbox", provider: "e2b" }], ...more }, ...pinned });
   // The run's resolved tool plane, as the server lays it at launch: its web tools on keyless Firecrawl (a fake of it here).
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane, ...launched };

@@ -41,7 +41,7 @@ export function nativeExecutionOverrides(value: unknown, registrationRuntime?: u
  check('skills',v=>emptyObject(v)||(Array.isArray(v)&&v.length===0));
  check('approvals',v=>v==='ask');
  check('model_tiers',emptyObject,'modelTiers');
- check('computer',v=>only(v,'kind','none'));
+ check('computers',v=>Array.isArray(v)&&v.length===0);
  check('place',v=>only(v,'mode','runner'));
  const runtime=registrationRuntime??(object(body.native)?body.native.runtime:undefined);
  // An explicit managed-to-native connection adopts the selected source harness. An already native definition may

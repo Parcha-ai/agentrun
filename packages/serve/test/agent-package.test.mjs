@@ -264,7 +264,7 @@ test("nothing of this host is in a package: no box, no computer provider, no pla
   const { api } = server;
   const mcpPin = { docs: { url: "https://docs.example/mcp", tools: [{ name: "search", inputSchema: { type: "object" } }] } };
   const monidPin = { "apollo/people/match": { description: "Match a person.", input: { type: "object" }, usd: 0.1 } };
-  await server.store.agents.create({ id: "boxed", name: "Boxed" }, { id: "boxed-rev", kind: "agentic", body: { instructions: "Build it.", tools: ["read", "bash"], computer: { kind: "sandbox", provider: "box-provider-here", needs: ["ffmpeg"] }, place: { mode: "sandbox", box: "box-provider-here" }, maxCostUsd: 1 }, mcpPin, monidPin });
+  await server.store.agents.create({ id: "boxed", name: "Boxed" }, { id: "boxed-rev", kind: "agentic", body: { instructions: "Build it.", tools: ["read", "bash"], computers: [{ kind: "sandbox", provider: "box-provider-here", needs: ["ffmpeg"] }], place: { mode: "sandbox", box: "box-provider-here" }, maxCostUsd: 1 }, mcpPin, monidPin });
   // A revision saved before the computer setting keeps its place alone: the computer the API shows is the place's.
   await server.store.agents.create({ id: "placed", name: "Placed" }, { id: "placed-rev", kind: "agentic", body: { instructions: "Build it.", tools: ["read", "bash"], place: { mode: "sandbox", box: "box-provider-here" } } });
   for (const id of ["boxed", "placed"]) {
@@ -295,7 +295,7 @@ test("what cannot travel is named: a local or unsaved MCP server and one with it
   assert.equal((await api("PUT", "/settings/mcp-servers/keyed", { url: keyed.url, auth: { type: "bearer", token: `not-a-secret-${"agent-package-bearer"}` } })).status, 200);
   const paired = "cmp-abcdefghijkmnpqr";
   // `mcp:stdio-tools/run`: a server saved nowhere here, as a local process the agent was given on its own machine is.
-  await server.store.agents.create({ id: "watcher", name: "Watcher" }, { id: "watcher-rev", kind: "agentic", body: { instructions: "Watch the desktop.", tools: ["read", "mcp:local/add", "mcp:keyed/add", "mcp:stdio-tools/run"], computer: { kind: "desktop", provider: paired }, maxCostUsd: 1 } });
+  await server.store.agents.create({ id: "watcher", name: "Watcher" }, { id: "watcher-rev", kind: "agentic", body: { instructions: "Watch the desktop.", tools: ["read", "mcp:local/add", "mcp:keyed/add", "mcp:stdio-tools/run"], computers: [{ kind: "desktop", provider: paired }], maxCostUsd: 1 } });
   const hook = await api("POST", "/triggers", { name: "Inbound", source: { kind: "webhook" }, target: { kind: "start_run", agent_id: "watcher", input: { content: "A new event." } } });
   assert.equal(hook.status, 201, JSON.stringify(hook.body));
   // A browser sign-in the agent saved: its session is this server's, sealed here.
@@ -377,7 +377,7 @@ test("what the agent may not do here, it may not do from the package: a tool its
 
   // Bash's read-only policy holds a background shell tool granted without bash; a package writes the policy only beside
   // bash, so the export is blocked rather than let the target run what is refused here.
-  await server.store.agents.create({ id: "backgrounded", name: "Backgrounded" }, { id: "backgrounded-rev", kind: "agentic", body: { instructions: "Watch the build.", tools: ["read", "bash_background"], toolSettings: { bash: { policy: "read-only" } }, computer: { kind: "sandbox" }, maxCostUsd: 1 } });
+  await server.store.agents.create({ id: "backgrounded", name: "Backgrounded" }, { id: "backgrounded-rev", kind: "agentic", body: { instructions: "Watch the build.", tools: ["read", "bash_background"], toolSettings: { bash: { policy: "read-only" } }, computers: [{ kind: "sandbox" }], maxCostUsd: 1 } });
   const background = await api("GET", "/agents/backgrounded/package");
   assert.equal(background.status, 200, JSON.stringify(background.body));
   assert.match(background.body.report.blocked.find((entry) => entry.kind === "tool_policy" && entry.name === "bash")?.reason ?? "", /read-only.*bash_background/, JSON.stringify(background.body.report));

@@ -1,9 +1,9 @@
 // The kind registry: the computer an agent is given, its setting kind, and the providers Settings offers for it. Two
 // axes: the machine kind is the protocol's (capabilities().kind, KIND_SHAPES); the setting kind is what an agent is
-// given in Settings, `computer: { kind, provider? }`, as machine kinds and capability groups. Whether a provider serves
-// a setting kind is computed from its capabilities alone (serves), never kept beside them: a provider that drops a
-// group stops serving the kind. The model's tools are not here: they live in the kernel's tool registry, keyed by
-// these groups.
+// given in Settings, an entry of `computers: [{ kind, provider? }]`, as machine kinds and capability groups. Whether a
+// provider serves a setting kind is computed from its capabilities alone (serves), never kept beside them: a provider
+// that drops a group stops serving the kind. The model's tools are not here: they live in the kernel's tool registry,
+// keyed by these groups.
 // The providers Settings offers (PROVIDERS) are derived from the providers' descriptors (descriptor.ts), each declared
 // once in its descriptor module: loading this loads descriptors (data) alone, never a provider module or a vendor SDK.
 // The setting kinds themselves (SETTING_KINDS) are a leaf of their own, setting-kinds.ts, which descriptor.ts reads too.

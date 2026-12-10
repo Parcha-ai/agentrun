@@ -136,7 +136,7 @@ async function opened(t, { on = "sonnet", replaced = false, maxCostUsd, env = {}
   });
   const { model, route, answering } = ROUTES[on];
   const launch = { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model, ...(maxCostUsd === undefined ? {} : { max_cost_usd: maxCostUsd }) };
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, tools: ["read"] } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computers: [DESKTOP], tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const start = async (name, options, bodies) => {

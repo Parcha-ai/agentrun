@@ -87,7 +87,7 @@ async function apart(t) {
   });
   const api = client(server.baseUrl, server.token);
   const runOf = async (id) => {
-    const saved = await whenFree(() => api("POST", "/agents", agent(id, { tools: ["read", "write"], computer: { kind: "sandbox", provider: "e2b" } })));
+    const saved = await whenFree(() => api("POST", "/agents", agent(id, { tools: ["read", "write"], computers: [{ kind: "sandbox", provider: "e2b" }] })));
     assert.equal(saved.status, 201, JSON.stringify(saved.body));
     // A read (faux-model.mjs "Read these paths"): the run's first tool call that uses its sandbox, which makes it.
     const started = await whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: 'Read these paths: ["notes.md"]' } }));

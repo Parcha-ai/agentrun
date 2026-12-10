@@ -21,8 +21,8 @@ async function until(check, what, ms = 30_000) {
   }
 }
 const next = async (ws, type) => JSON.parse((await ws.until((m) => m.type === "text" && JSON.parse(m.data).type === type, 10_000)).item?.data ?? "null");
-/** An inline run (the only way an API-only server's backend starts one), its agent's computer `computer`. */
-const inline = (id, computer) => ({ external: { source: "grep", kind: "expert", id, version: 1 }, definition: { name: `Expert ${id}`, instructions: "Answer.", skills: [], tools: [], ...(computer ? { computer } : {}) }, input: { content: "Look at the desktop." } });
+/** An inline run (the only way an API-only server's backend starts one), its agent's computers `[computer]` (none without one). */
+const inline = (id, computer) => ({ external: { source: "grep", kind: "expert", id, version: 1 }, definition: { name: `Expert ${id}`, instructions: "Answer.", skills: [], tools: [], ...(computer ? { computers: [computer] } : {}) }, input: { content: "Look at the desktop." } });
 /** A request with `token` as its bearer (none when undefined). */
 const asToken = (server, method, path, token, body) =>
   call(server.port, { method, path, headers: { ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...(body === undefined ? {} : { "content-type": "application/json" }) }, body });

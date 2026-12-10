@@ -139,7 +139,7 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), its computer moun
   const disk = new FakeArchilDisk();
   const run = await mode2Run(t, { disk, mcp: MCP(fake, register) });
   strayFolder(run.data, AGENT, RUN);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...GRANTS], computer: { kind: "sandbox", provider: "e2b" }, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...GRANTS], computers: [{ kind: "sandbox", provider: "e2b" }], toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   const reads = { claim: { runId: RUN, epoch: 1 }, run: { agentId: AGENT, revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "Do the thing." } }, revision, claimed: {} };
   const side = host.heldFor(run.deps, reads, heldRedactor((text) => text), () => {});
   t.after(() => side.release());

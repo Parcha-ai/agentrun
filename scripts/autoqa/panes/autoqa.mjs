@@ -23,7 +23,7 @@ const { values: o } = parseArgs({ options: {
   base: { type: "string" }, "token-file": { type: "string" }, "token-var": { type: "string", default: "AGENTRUN_TOKEN" }, "token-env": { type: "string" },
   kinds: { type: "string", default: "codex,pi,claude,agy" }, only: { type: "string" }, skip: { type: "string" }, reps: { type: "string", default: "3" },
   out: { type: "string" }, tag: { type: "string" }, ledger: { type: "string" }, repo: { type: "string", default: "octocat/Spoon-Knife" },
-  computer: { type: "string", default: '{"kind":"sandbox","provider":"e2b"}' }, "max-cost-usd": { type: "string", default: "2" },
+  computers: { type: "string", default: '[{"kind":"sandbox","provider":"e2b"}]' }, "max-cost-usd": { type: "string", default: "2" },
   "codex-model": { type: "string", default: "openrouter/openai/gpt-6.1-terra" }, "pi-model": { type: "string" }, "claude-model": { type: "string" }, "agy-model": { type: "string" },
   "mcp-url": { type: "string" }, "mcp-name": { type: "string", default: "qamcp" }, "expect-web-search": { type: "boolean" },
   "park-run": { type: "string", multiple: true }, "no-tui": { type: "boolean" }, cli: { type: "string" }, node: { type: "string", default: process.execPath }, "tmux-prefix": { type: "string", default: "autoqa-" },

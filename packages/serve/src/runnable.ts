@@ -17,6 +17,7 @@ import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceI
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
 import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
+import { computerOfDefinition, type Definition, withBrowserPick } from "./computer-setting.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
@@ -34,9 +35,9 @@ import type { ShellPlace } from "@parcha/agentrun-kernel/kernel";
 export type RevisionComputer = { kind: string; provider?: string; image?: string; gpu?: { type: string; count: number } };
 
 /** A revision's body as it is saved or stored. `unnamed`: its `place` is the one a revision that names none resolves to
- *  (place.ts defaultPlaceOf), not one it names. `computer`: its computer setting (computer-setting.ts), when it has one. */
+ *  (place.ts defaultPlaceOf), not one it names. `computers`: its computer settings (computer-setting.ts), when it names them. */
 export type RevisionShape =
-  | { kind: "agentic"; instructions: string; tools?: readonly string[]; model?: string; thinking?: string; harness?: string; place?: { mode: string; box?: string }; computer?: RevisionComputer; unnamed?: true; toolSettings?: ToolSettingsMap; approvals?: "never" }
+  | { kind: "agentic"; instructions: string; tools?: readonly string[]; model?: string; thinking?: string; harness?: string; place?: { mode: string; box?: string }; computers?: readonly RevisionComputer[]; unnamed?: true; toolSettings?: ToolSettingsMap; approvals?: "never" }
   | { kind: "workflow"; workflow: unknown; tools?: readonly string[]; harness?: string; place?: { mode: string; box?: string }; unnamed?: true; toolSettings?: ToolSettingsMap; approvals?: "never" };
 
 /** One thing that keeps a revision from running here. `host`: a setting of this host could fix it. `tool` (one it does
@@ -98,8 +99,9 @@ const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead
  *  starts that computer (computer-for-claim.ts), so blockersOf asks nothing of it, and a save warns (server.ts saveable).
  *  Undefined for one with no computer setting, or with no `shellOf` to place its shell. */
 export async function deniedComputer(revision: RevisionShape, settings: ToolSettingsMap, shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>): Promise<string | undefined> {
-  if (revision.kind !== "agentic" || !revision.computer || !shellOf) return undefined;
-  return computerDenied({ kind: revision.kind, body: revision }, await shellOf(revision.computer), { settings, problems: [] });
+  const computer = revision.kind === "agentic" ? (computerOfDefinition(revision) as RevisionComputer | undefined) : undefined;
+  if (revision.kind !== "agentic" || !computer || !shellOf) return undefined;
+  return computerDenied({ kind: revision.kind, body: revision }, await shellOf(computer), { settings, problems: [] });
 }
 
 /** What keeps `revision` from running in `env` under the server's tool `settings` (tool-plane.ts). `boxes`: what this
@@ -115,10 +117,14 @@ export async function deniedComputer(revision: RevisionShape, settings: ToolSett
  *  its own (`short`, cap-short.ts); a run's check never names one. */
 export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
   const out: Blocker[] = [];
+  // The run's computer (computer-setting.ts computerOfList): its shell kind's, else a browser alone; the browser a
+  // definition names beside its shell picks the browser tool's provider (withBrowserPick).
+  const computer = revision.kind === "agentic" ? (computerOfDefinition(revision) as RevisionComputer | undefined) : undefined;
+  const overrides = withBrowserPick(revision.toolSettings, revision as Definition);
   /** A web tool its run would resolve unavailable (tool-plane.ts): a warning at save, a 409 at a run, never another
    *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
   const unavailable = (field: string, tools: readonly string[], tool: string) => {
-    const resolved = planeFor(env, { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
+    const resolved = planeFor(env, { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(overrides ? { overrides } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
     if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}) });
   };
   /** A bound tool whose variables this host does not set: a warning at save, a 409 at a run. */
@@ -140,9 +146,9 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   // An agent with a computer setting is checked by the claim's own answers (resolve-computer.ts computerReadiness: the
   // provider and its kind, the mode's mount, its keys), not as a box; one with only an old place keeps the box check. One
   // every tool of whose computer is set to deny is not: its runs never start it (deniedComputer).
-  else if (revision.kind === "agentic" && revision.computer && computerReady) {
-    const ready = (await deniedComputer(revision, settings, shellOf)) ? { ok: true as const } : await computerReady(revision.computer);
-    if ("refused" in ready) out.push({ field: "definition.computer", reason: NOT_SET_UP, message: ready.refused, host: true, ...(ready.box ? { box: ready.box } : {}) });
+  else if (revision.kind === "agentic" && computer && computerReady) {
+    const ready = (await deniedComputer(revision, settings, shellOf)) ? { ok: true as const } : await computerReady(computer);
+    if ("refused" in ready) out.push({ field: "definition.computers", reason: NOT_SET_UP, message: ready.refused, host: true, ...(ready.box ? { box: ready.box } : {}) });
   } else if (place && place.mode !== "runner") {
     const box = boxAvailability(boxes).find((b) => b.id === place.box);
     // A box's reason says what to do, with no full stop of its own: the sentence ends in one, whatever the reason ends in.
@@ -153,7 +159,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   // shell. A computer that mounts the folder from a runner place (a desktop) is not let here: a runner place's shell tools
   // are the runner's own shell alone, and a shell in a computer is a sandbox place's.
   const onRunner = revision.kind === "agentic" && shellOf && (place?.mode ?? "runner") === "runner";
-  const runnerShell = onRunner && (await shellOf(revision.computer ?? { kind: "none" })) === "local" ? shellTools("local") : new Set<string>();
+  const runnerShell = onRunner && (await shellOf(computer ?? { kind: "none" })) === "local" ? shellTools("local") : new Set<string>();
   /** A shell tool the runner does not run. One that names no place, on a runner with no shell (Mode 1), is there only
    *  because Docker's box, its default, is not here (place.ts defaultPlaceOf): it names a box or the runner, in the words
    *  its create is refused in (nameABox), never given another box. One whose place is the runner: a box this server runs in is the fix; with none, why
@@ -220,7 +226,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     return first !== undefined && first !== tool ? refused(sameWireWords(tool, first, wireName(tool))) : undefined;
   };
   if (revision.kind === "agentic") {
-    const browserComputer = revision.computer?.kind === "browser";
+    const browserComputer = computer?.kind === "browser";
     if (!revision.instructions.trim()) out.push({ field: "definition.instructions", reason: "too_short", message: "definition.instructions is empty: an agentic revision needs instructions.", host: false });
     (revision.tools ?? []).forEach((tool, index) => {
       if (isCatalogName(tool)) {

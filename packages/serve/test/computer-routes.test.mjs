@@ -24,13 +24,13 @@ const routes = { "take-over": "takeOverRunComputer", "hand-back": "handBackRunCo
 const dirs = [];
 after(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-/** A run in a real store, its revision asking for `computer`, and its journal the test's own list. */
+/** A run in a real store, its revision asking for `computer` (its computers: [computer]), and its journal the test's own list. */
 async function world(t, computer = { kind: "desktop", provider: "e2b" }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-computer-view-"));
   dirs.push(dir);
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(() => store.close().catch(() => {}));
-  await store.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: computer ? { computer } : {} });
+  await store.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: computer ? { computers: [computer] } : {} });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const entries = [];
   const options = { entries: async () => entries, now: () => NOW };

@@ -74,7 +74,7 @@ async function handed(t, surface) {
   // mode), so it would read as the others do. codemode-computer.test.mjs runs a desktop under Codex's id.
   for (const id of ["claude-agent", "opencode"]) {
     const computer = { kind: "desktop", provider: "faux-desktop", ...(surface ? { surface } : {}) };
-    const made = await api("POST", "/agents", agent(`desk-${id}`, { harness: id, tools: ["read"], computer }));
+    const made = await api("POST", "/agents", agent(`desk-${id}`, { harness: id, tools: ["read"], computers: [computer] }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const before = readOpened(opened).length;
     const started = await api("POST", `/agents/desk-${id}/runs`, { input: { content: "Look at the desktop." } });

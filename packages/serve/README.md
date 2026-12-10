@@ -1068,8 +1068,8 @@ end to end. The [published image](#in-the-published-image) hosts Docker boxes th
 ### Place
 
 A definition may name where its runs execute: `{"mode": "runner"}` or `{"mode": "sandbox", "box": ...}`, the box one of
-the providers under [Computers](#computers). `place` is the v2 view of the agent's computer setting: `runner` is kind
-`none`, and `sandbox` a sandbox on that provider. On the runner a run has no shell where its folder is on this
+the providers under [Computers](#computers). `place` is the v2 view of the agent's computer setting: `runner` is no
+computer (`computers: []`), and `sandbox` a sandbox on that provider. On the runner a run has no shell where its folder is on this
 server's disk (Mode 1), and `bash` on Archil's serverless exec where it is on Archil (Mode 2), except on an Archil
 region with no serverless exec (`gcp-us-central1`), where bash needs a box ([where `bash` runs](#computers)). In a sandbox the agent's `bash` runs in the named box and its
 file tools (`read`, `write`, `edit`) work on the `work/` the box has ([a run in a Docker box](#a-run-in-a-docker-box)),
@@ -1109,7 +1109,7 @@ Where a new agent with no place goes, by mode:
   still runs in a box alone, so naming one with no place is refused at the tool.
 - **Mode 2 on an Archil region with no serverless exec (`gcp-us-central1`), Docker or not: bash needs a box.** The
   runner has no shell there and Docker's box can't mount Archil, so a new agent with a shell tool and no computer is
-  refused at `definition.computer`, "bash needs a box (a sandbox computer): …", and `default_place` is `null` with
+  refused at `definition.computers`, "bash needs a box (a sandbox computer): …", and `default_place` is `null` with
   those words in `default_reason` ([where `bash` runs](#computers)).
 
 A definition that names its place, the runner included, a workflow, and one whose tools need no shell save as before in
@@ -1441,8 +1441,8 @@ AGENTRUN_DOCKER_IMAGE=$tag AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
 The tag is the recipe's hash, so an edit to the recipe is a new tag, and a tag already on this machine is used as it is
 (nothing is pulled). Its Debian packages come from snapshot.debian.org (over https) at one instant, and the CLI's npm
 dependencies from the registry as it stood at that instant (by date, not by content), so two builds of one tag install
-the same Debian packages. It is about 2.7 GB on disk. An agent that needs it says so with
-[`computer.needs`](#computers), so a server on another image fails its runs in words instead of running them.
+the same Debian packages. It is about 2.7 GB on disk. An agent that needs it says so with its
+sandbox's [`needs`](#computers), so a server on another image fails its runs in words instead of running them.
 
 **The documents image.** For an agent that writes decks, documents and sheets, `packages/computer/documents` is the
 default image plus the Python and Node libraries that write Office files (python-pptx, python-docx and openpyxl for
@@ -1458,8 +1458,8 @@ AGENTRUN_DOCKER_IMAGE=$tag AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
 
 On Daytona, `python3 packages/computer/box/build-daytona.py --documents` builds the box
 image with the same layer on top as the snapshot `agentrun-documents-<hash>` (the box recipe's snapshot,
-`agentrun-box-<hash>`, is unchanged); name it in `AGENTRUN_DAYTONA_SNAPSHOT`. An agent that needs them says so in
-`computer.needs` (`["python-pptx", "pptxgenjs"]`), and a box without them ends its runs before any model request; on
+`agentrun-box-<hash>`, is unchanged); name it in `AGENTRUN_DAYTONA_SNAPSHOT`. An agent that needs them says so in its
+sandbox's `needs` (`["python-pptx", "pptxgenjs"]`), and a box without them ends its runs before any model request; on
 Docker, the words name this image's build. Neither is published, and no agent setting picks one: a server's Docker image, or its
 Daytona snapshot, is one for every agent.
 
@@ -1513,20 +1513,29 @@ has the Docker client (Docker's static build of the CLI) and no daemon; `group_a
 
 ### Computers
 
-An agent's computer is one setting, `computer: {kind, provider}` in its definition, set in the console under
-Settings → Computers. The kind says what the agent is given, and the provider who runs it:
+An agent's computers are one setting, `computers: [{kind, provider}]` in its definition, set in the console under
+Settings → Computers. Each entry's kind says what the agent is given, and its provider who runs it:
 
 | Kind | What the agent gets | Providers |
 |---|---|---|
-| `none` | The run's folder alone: no computer, and no provider (`{"kind": "none"}`) | |
 | `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
 | `desktop` | The computer's tools (`computer_observe`, `computer_act`, `computer_screenshot`), the computer as `codemode`'s `computer`, and a shell where its provider mounts the run's folder | `docker` (with an image that has an X server), `e2b`, `orgo`, `boxd`, `groundbox`, or [a paired computer](#a-persons-own-computer) by its id |
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
-An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
+The list holds at most one of each kind. At most one sandbox, desktop or phone: that one is the run's computer, which
+holds its shell and sets its [place](#place). A browser beside it is the run's browser tool on that provider, `auto` or
+a browser vendor's id (`{"kind": "browser", "provider": "kernel"}`). It takes only `kind` and `provider`, the server
+opens it at the run's first browser call, and it never sets the place. It is the one place the definition names the
+browser's provider, so `tool_settings.browser` naming a provider, or denying the browser, beside it is refused. A
+browser alone is the run's computer. `[]` is no computer: the run's folder alone, and no provider. A definition that
+sends `computer`, the single setting the list replaced, is `422 not_allowed` at `definition.computer`. A 422 or a save
+warning about an entry names it by its place in the list, as `definition.computers[0].record`.
+
+An agent's computers are not the only way it gets a browser: every agentic run gets the `browser` tool by default,
 beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
-([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
+([the browser is on by default](#tools)). That default is decided at each run's start and never written into the
+definition: only a browser the agent names is in its `computers`. An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
 and what it files (its evidence, a screenshot's `save_as`, its downloads) lands in the run's folder, which the sandbox
 holds at `/workspace`, so the agent's shell and file tools read it there.
 
@@ -1616,8 +1625,8 @@ computer, so this is the one read of the computers up across runs and agents; th
 it as Running now. An agent's own computer kept between runs is on the agent's read (`own_computer`), and a paired
 computer under `paired` in `GET /v2/computers`.
 The vendors bill their computers by time on their own pages: this server meters no
-computer time. The older [`place`](#place) is this setting's v2 view: `{"mode": "runner"}` is kind `none`, and
-`{"mode": "sandbox", "box": X}` is a sandbox on provider X. Writing either sets both.
+computer time. The older [`place`](#place) is this setting's v2 view: `{"mode": "runner"}` is no computer
+(`computers: []`), and `{"mode": "sandbox", "box": X}` is a sandbox on provider X. Writing either sets both.
 
 **A Docker computer's size.** A Docker computer, a sandbox or a desktop, may use 2 CPUs' time, 4 GiB of memory with swap
 included, and 1,024 processes and threads, unless the server's environment says otherwise: `AGENTRUN_BOX_CPUS` (at least
@@ -1635,7 +1644,7 @@ connection); the claim gives it to the Docker provider as `egress.maxTunnels`, w
 value stops the server's start, in words naming the setting.
 
 **What a sandbox needs.** A sandbox may list the programs its agent's work needs on the box's PATH:
-`"computer": {"kind": "sandbox", "provider": "docker", "needs": ["chrome", "ffmpeg", "ffprobe", "hyperframes"]}`, 1 to
+`"computers": [{"kind": "sandbox", "provider": "docker", "needs": ["chrome", "ffmpeg", "ffprobe", "hyperframes"]}]`, 1 to
 32 names (letters, digits, `.`, `_`, `+` and `-`; no path), each once. A name may also be a library the agent's code
 loads: a Python package by the name pip installs it by (`python-pptx`), which the box's `python3` has installed, or a
 Node package (`pptxgenjs`), which a script of the box's `node` requires (from `node_modules` of the folder the check
@@ -1692,8 +1701,8 @@ setting, API or Settings page names an APK, and the server downloads nothing. Ea
 (`pm install -r`) before the agent starts on it. A file that is not there, or whose bytes are not its pin, refuses the
 claim in words before a phone is rented; a value that is not such a list refuses every phone, naming the entry.
 
-**GPUs.** A sandbox may ask for GPUs: `computer: {"kind": "sandbox", "provider": "daytona", "gpu": {"type": "H100",
-"count": 1}}`. `GET /v2/computers` shows each sandbox provider's `gpu`: the types it gives, by the vendor's own names, the
+**GPUs.** A sandbox may ask for GPUs: `computers: [{"kind": "sandbox", "provider": "daytona", "gpu": {"type": "H100",
+"count": 1}}]`. `GET /v2/computers` shows each sandbox provider's `gpu`: the types it gives, by the vendor's own names, the
 most one computer gets, and where a GPU computer differs from its others. A provider whose GPU computers cannot hold
 this server's run folder says why there. The save checks the shape, and only a sandbox takes one. The run's start (409)
 and the claim refuse a type or a count the provider does not give, in the computer package's `checkGpu` words, and the
@@ -1709,7 +1718,7 @@ computer is made with the GPUs asked.
 - **Modal** declares its GPUs, but a Modal GPU sandbox runs on gVisor, and the Archil mount the run's folder needs is not
   proven there. So this server refuses a Modal sandbox with a `gpu` for now. A Modal GPU is also preemptible.
 
-**An agent's own computer.** `computer: {"kind": "desktop", "provider": "orgo", "persistent": true}` gives the agent
+**An agent's own computer.** `computers: [{"kind": "desktop", "provider": "orgo", "persistent": true}]` gives the agent
 one computer that it keeps between runs, instead of a fresh one for each run:
 
 - Its first run makes it. Each run's end detaches it rather than deleting it (an Orgo Linux desktop is suspended, with
@@ -1726,7 +1735,7 @@ one computer that it keeps between runs, instead of a fresh one for each run:
 - The computer is owned by this server's id (kept in its store) and the agent's id, so two servers on one vendor
   account never take each other's. The janitor deletes an agent's computer only once its agent no longer wants it.
 
-**A video of each run.** `computer: {"kind": "desktop", "provider": "e2b", "record": true}` records the computer's
+**A video of each run.** `computers: [{"kind": "desktop", "provider": "e2b", "record": true}]` records the computer's
 screen during each of the agent's runs. Off by default; a desktop, a phone or a browser (a sandbox is 422). A browser's is
 each session's page, one file per session (its computer), from the live view's own screencast of it, which the viewer
 shares: frames come as the page changes. `GET /v2/computers` says per kind whether its runs can record here, in
@@ -1878,7 +1887,7 @@ passes the binding's conformance cases (below) needs no change here.
   `agentrun.computer.0.2`, and dials again when the connection drops. `GET /v2/computers` lists it under `paired` as its
   hello says, online or offline, with the run that holds it and the time that hold ends by, and as a provider, named by
   its name and os, of each kind its hello serves (`desktop`, `phone`), ready while it is online.
-- **An agent uses it.** `computer: {"kind": "desktop", "provider": "cmp-8f2k3jq7m4xw9tnb"}` names it by its id. A run
+- **An agent uses it.** `computers: [{"kind": "desktop", "provider": "cmp-8f2k3jq7m4xw9tnb"}]` names it by its id. A run
   claims it at its start (one run at a time: another is refused while one holds it) and releases it at its end, or at
   its lifetime, released or not; it is never made, stopped or deleted. A run of an agent whose computer is offline is
   refused at its start, saying to open its driver. A run uses what the hello's groups and features allow.
@@ -2014,7 +2023,7 @@ saved in Settings → Computers as the keys are, and none a secret:
   login, query or fragment, since the key goes to it; another is refused, naming the setting, before any call. Unset,
   `https://api.<domain>`.
 - `AGENTRUN_E2B_TEMPLATE`: the template every E2B computer starts from, sandbox or desktop, in place of the box template,
-  as `AGENTRUN_DAYTONA_SNAPSHOT` names Daytona's snapshot. An agent's `computer.image` may name it. A Mode 2 folder is an
+  as `AGENTRUN_DAYTONA_SNAPSHOT` names Daytona's snapshot. An agent's computer may name it in its `image`. A Mode 2 folder is an
   Archil mount in it, so it needs `box/Dockerfile`'s Archil client (`box/build-e2b.mjs` builds one).
 
 `E2B_API_KEY` holds the key of whichever cloud the domain names, and the proxy (`HTTPS_PROXY`, `NO_PROXY`) is decided for
@@ -2060,7 +2069,7 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
 
 - A computer that mounts the run's folder runs `bash` and the background tools (`bash_background`, `bash_output`,
   `bash_input`, `bash_signal`, `bash_list`). A call with no timeout runs 120 s, and none runs past 600 s.
-- With no computer that mounts it (kind `none`, a phone, a browser, or a desktop that does not mount), in **Mode 1** the
+- With no computer that mounts it (no computer, a phone, a browser, or a desktop that does not mount), in **Mode 1** the
   run has no shell at all: the folder is one of this server's own, and a command there would run on the server, able
   to read its data and its keys. The run gets `read`, `write` and `edit`, confined to its folder; `bash` and the
   background tools are not offered, and a `bash` call answers "bash is not available in this run: it has no computer to
@@ -2079,8 +2088,8 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
   exec above; `gcp-us-central1` has none, so in Mode 2 there a run with no computer that mounts its folder has no shell,
   as in Mode 1, and Docker's box can't mount Archil. Give the agent a sandbox computer, or leave `bash` out of its
   tools. A new agent with `bash` (or another shell tool) and no computer is refused at its save or its `agentrun
-  deploy`, `422 input_invalid` at `definition.computer`: "bash needs a box (a sandbox computer): this server's Archil
-  region gcp-us-central1 has no serverless exec, …". One that names the runner (or computer kind `none`) is refused at
+  deploy`, `422 input_invalid` at `definition.computers`: "bash needs a box (a sandbox computer): this server's Archil
+  region gcp-us-central1 has no serverless exec, …". One that names the runner (or no computer, `computers: []`) is refused at
   the tool: "bash runs only in a box, …". An agent saved with `bash` and no computer before is refused at each run,
   `409 agent_not_runnable`, in the first words, and no run starts. `capabilities.places.default_place` is `null` there, with
   those words in `default_reason`, and `bash` shows unavailable.
@@ -2092,7 +2101,7 @@ until its release, so Archil refuses the server's own deletes there until then; 
 before they answer. If that computer no longer answers, a Mode 2 run's scratch stays and the release logs why. A park
 that keeps the computer removes neither.
 
-**An agent with no setting.** With no `computer` and no `place`, the server decides at each run's start: in Mode 1, the
+**An agent with no setting.** With no `computers` and no `place`, the server decides at each run's start: in Mode 1, the
 Docker sandbox where this server's Docker answers, else no computer; in Mode 2, no computer. A workflow always runs with
 no computer.
 
@@ -5345,7 +5354,7 @@ workspaces named, or of a workspace and of none, is refused to every caller: `42
 reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
 
 A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
-in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
+in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computers` (or
 `definition.place`), nothing written; a run of an agent in a workspace whose revision names one fails its claim with
 `computer_unavailable`, in the same words. `features.computers` in a workspace's `GET /capabilities` counts no kind a
 paired computer alone offers.

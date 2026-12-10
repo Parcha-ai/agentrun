@@ -7,7 +7,7 @@ import { SERVED_AGENT } from "@/test/agent";
 import { placesOf } from "@/lib/place";
 
 // The editor's Computer step: where the agent's runs execute and what they drive. It comes before Tools (the
-// computer decides the tools), and a pick there is saved as definition.computer, the setting the server keeps place as
+// computer decides the tools), and a pick there is saved as definition.computers, the setting the server keeps place as
 // a view of.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -57,7 +57,7 @@ describe("AgentEditor, the Computer step", () => {
   });
 
   it("the server picked is saved as the computer none", async () => {
-    const { click, input, save, saved } = mount({ agent: agent({ place: { mode: "sandbox", box: "docker" }, computer: { kind: "sandbox", provider: "docker" }, tools: ["read", "bash"] }), caps, step: "computer" });
+    const { click, input, save, saved } = mount({ agent: agent({ place: { mode: "sandbox", box: "docker" }, computers: [{ kind: "sandbox", provider: "docker" }], tools: ["read", "bash"] }), caps, step: "computer" });
     click(input('input[name="place"][value="runner"]'));
     await save();
     expect(saved()).toMatchObject({ computer: { kind: "none" } });
@@ -157,7 +157,7 @@ describe("AgentEditor, the Computer step", () => {
   });
 
   it("none is saved with no provider, and shows no provider list", async () => {
-    const { host, click, save, saved } = mount({ agent: agent({ computer: { kind: "sandbox", provider: "docker" }, place: { mode: "sandbox", box: "docker" } }), caps: listed, step: "computer" });
+    const { host, click, save, saved } = mount({ agent: agent({ computers: [{ kind: "sandbox", provider: "docker" }], place: { mode: "sandbox", box: "docker" } }), caps: listed, step: "computer" });
     expect(kindRadio(host, "sandbox")!.checked).toBe(true);
     expect(providerRadio(host, "docker")!.checked).toBe(true);
     click(kindRadio(host, "none"));
@@ -170,7 +170,7 @@ describe("AgentEditor, the Computer step", () => {
   // Before the capabilities answer, or after their read failed, the editor has no tools listed: a pick that puts the
   // agent on the runner can't tell which of its tools to drop, so it changes nothing and says so.
   it("the capabilities not read: none picked for an agent in a box with bash is refused in words, and nothing puts it on the runner with bash", async () => {
-    const { host, click, save, saved } = mount({ agent: agent({ computer: { kind: "sandbox", provider: "docker" }, place: { mode: "sandbox", box: "docker" }, tools: ["read", "bash"] }), caps: { ...listed, tools: [] }, step: "computer" });
+    const { host, click, save, saved } = mount({ agent: agent({ computers: [{ kind: "sandbox", provider: "docker" }], place: { mode: "sandbox", box: "docker" }, tools: ["read", "bash"] }), caps: { ...listed, tools: [] }, step: "computer" });
     click(kindRadio(host, "none"));
     await save();
     const sent = saved() as { computer?: { kind: string }; tools?: string[] } | undefined;

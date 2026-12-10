@@ -697,10 +697,10 @@ test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever C
   assert.match(one.said, /agentrun pi: run run-7\n/);
 
   // None bound: one made for pi, on the default pi agent's sandbox and model.
-  const bare = await projectServer(t, { agents: [{ agent_id: "pi", definition: { id: "pi", model: "openai/gpt-6.1-sol", computer: { kind: "sandbox", provider: "archil" } } }] });
+  const bare = await projectServer(t, { agents: [{ agent_id: "pi", definition: { id: "pi", model: "openai/gpt-6.1-sol", computers: [{ kind: "sandbox", provider: "archil" }] } }] });
   const made = await piPaneOf(bare.base, ["--effort", "high"], env, git);
   assert.equal(made.code, 0, made.said);
-  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "pi", computer: { kind: "sandbox", provider: "archil" }, model: "openai/gpt-6.1-sol", repo: "acme/widget" } }]);
+  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "pi", computers: [{ kind: "sandbox", provider: "archil" }], model: "openai/gpt-6.1-sol", repo: "acme/widget" } }]);
   assert.deepEqual(bare.seen.runs, [{ agent: "widget", body: { input: { content: "pi · acme/widget" }, pane: "pi", effort: "high" } }]);
   assert.match(made.said, /agentrun pi: made agent widget for acme\/widget\n/);
 

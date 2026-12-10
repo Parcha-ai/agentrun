@@ -126,7 +126,7 @@ test("K1: a desktop's kind skill the box rewrote in claim 1 is never what claim 
   };
   const { spec, workFolder } = await specFor(t, {
     skills: SKILLS,
-    body: { tools: ["read"], computer: { kind: "desktop", provider: "faux-desktop" } },
+    body: { tools: ["read"], computers: [{ kind: "desktop", provider: "faux-desktop" }] },
     computer: ({ store, sealKey }) => computerDepsFrom({ env: {}, store, sealKey, faux: fauxComputers() }),
     before: async (_s, _k, dir) => rewrite(runFolder(dir, "agent-1", "run-1")),
   });

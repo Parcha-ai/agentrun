@@ -50,10 +50,10 @@ test("agentrun agy's pane: in a GitHub checkout the repo's one agent, else one m
   assert.deepEqual(bound.seen.runs, [{ agent: "widget", body: { input: { content: "agy · acme/widget" }, pane: "agy" } }]);
   assert.match(one.said, /agentrun agy: run run-7\n/);
 
-  const bare = await projectServer(t, TOKEN, { agents: [{ agent_id: "agy", definition: { id: "agy", model: "agent-model/gemini-4-neon", computer: { kind: "sandbox", provider: "archil" } } }] });
+  const bare = await projectServer(t, TOKEN, { agents: [{ agent_id: "agy", definition: { id: "agy", model: "agent-model/gemini-4-neon", computers: [{ kind: "sandbox", provider: "archil" }] } }] });
   const made = await of(bare.base, ["--effort", "low"], env, git);
   assert.equal(made.code, 0, made.said);
-  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "agy", computer: { kind: "sandbox", provider: "archil" }, model: "agent-model/gemini-4-neon", repo: "acme/widget" } }]);
+  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "agy", computers: [{ kind: "sandbox", provider: "archil" }], model: "agent-model/gemini-4-neon", repo: "acme/widget" } }]);
   assert.deepEqual(bare.seen.runs, [{ agent: "widget", body: { input: { content: "agy · acme/widget" }, pane: "agy", effort: "low" } }]);
 
   const live = await projectServer(t, TOKEN, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true });

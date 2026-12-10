@@ -138,18 +138,23 @@ export function serveBackend(options: ServeBackendOptions): Backend {
 	const agents = new Map<string, Promise<string>>();
 
 	/** One agent per bench run, arm, kind and exec, made once: its definition is the arm's, and a
-	 *  new bench run makes new ones, so an arm's definition is never edited under runs that used it. Its computer has the
-	 *  arm's surface ("code" or "tools"), and for a task that denies exec, `exec: false` (its id ends -ui). The bench counts
-	 *  the computer calls on the Timeline's tool rows and stops the run past the step budget. */
+	 *  new bench run makes new ones, so an arm's definition is never edited under runs that used it. Its computer, the
+	 *  first of its `computers`, is of the task's kind, with the arm's surface ("code" or "tools"), and for a task that
+	 *  denies exec, `exec: false` (its id ends -ui). The bench counts the computer calls on the Timeline's tool rows and
+	 *  stops the run past the step budget. */
 	const agentFor = (bench: string, arm: Arm, kind: string, exec: "allow" | "deny"): Promise<string> => {
 		const id = `${bench}-${arm.id}-${kind}-${arm.surface}${exec === "deny" ? "-ui" : ""}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
 		let made = agents.get(id);
 		if (!made) {
-			// The arm's own definition may pin the computer (its provider, say), never its kind, its surface or its exec: those
-			// are the task's and the arm's, and the record says them.
+			// The arm's own definition may pin the computer (its provider, say) by its entry of the task's kind in `computers`,
+			// never its kind, its surface or its exec: those are the task's and the arm's, and the record says them. Its
+			// browser beside a task of another kind is the run's browser tool; its entries of other kinds are for tasks of
+			// those kinds, since a definition holds one sandbox, desktop or phone at most.
 			const own = (arm.options?.definition as JsonObject | undefined) ?? {};
-			const ownComputer = own.computer && typeof own.computer === "object" && !Array.isArray(own.computer) ? own.computer : {};
+			const ownComputers = (Array.isArray(own.computers) ? own.computers : []).filter((one): one is JsonObject => one !== null && typeof one === "object" && !Array.isArray(one));
+			const ownComputer = ownComputers.find((one) => one.kind === kind) ?? {};
 			const pinned = Object.fromEntries(Object.entries(ownComputer).filter(([key]) => key !== "kind" && key !== "surface" && key !== "exec"));
+			const browser = kind === "browser" ? undefined : ownComputers.find((one) => one.kind === "browser");
 			const definition = {
 				id,
 				name: `computer-bench ${arm.id} (${kind})`,
@@ -163,7 +168,7 @@ export function serveBackend(options: ServeBackendOptions): Backend {
 				// offers a computer with the files group none of them.
 				tools: ["read", "write"],
 				...own,
-				computer: { kind, ...(typeof arm.options?.provider === "string" ? { provider: arm.options.provider } : {}), ...pinned, surface: arm.surface, ...(exec === "deny" ? { exec: false } : {}) },
+				computers: [{ kind, ...(typeof arm.options?.provider === "string" ? { provider: arm.options.provider } : {}), ...pinned, surface: arm.surface, ...(exec === "deny" ? { exec: false } : {}) }, ...(browser ? [browser] : [])],
 			};
 			made = api("POST", "/agents", { definition }).then(({ status, value }) => {
 				if (status >= 300) throw Object.assign(new Error(`the agent ${id} was not saved: ${status} ${errorOf(value).message ?? ""}`), { code: "refused" });
@@ -415,7 +420,7 @@ const runBody = (content: string, usd: number, holdMinutes: number | undefined) 
  *  needs each for, and the item of README.md's "What serve needs" that asks for it (0: serve has it without a hold). */
 export const SERVE_CONTRACT: readonly { method: string; path: string; body?: Json; answers: string; need: string; item: number }[] = [
 	{ method: "GET", path: "/openapi.json", answers: "serve's OpenAPI document", need: "reads whether a run's create takes hold and its read has computer.held", item: 0 },
-	{ method: "POST", path: "/agents", body: { definition: "{id, name, instructions, harness, model, thinking (arm.effort)?, approvals, skills, tools, ...arm.options.definition, computer {kind, provider?, ...arm.options.definition.computer, surface (arm.surface), exec: false (a task's exec deny)?}}" }, answers: "the saved agent", need: "saves an agent per arm, kind and exec", item: 0 },
+	{ method: "POST", path: "/agents", body: { definition: "{id, name, instructions, harness, model, thinking (arm.effort)?, approvals, skills, tools, ...arm.options.definition, computers [{kind, provider?, ...arm.options.definition.computers' entry of the kind, surface (arm.surface), exec: false (a task's exec deny)?}, its browser beside another kind?]}" }, answers: "the saved agent", need: "saves an agent per arm, kind and exec", item: 0 },
 	{ method: "POST", path: "/agents/{agent_id}/runs", body: { input: "{content}", max_cost_usd: "budget.usd", hold: true, hold_minutes: "options.holdMinutes?" }, answers: "{run_id, status, computer {state, held {state}}}; with hold, the agent waits for /start", need: "claims a run's computer and holds it, its agent not started", item: 1 },
 	{ method: "GET", path: "/runs/{run_id}", answers: "{status, computer {state, provider, why, held {state starting|waiting|started|ended|released, why}}, cost {usd, so_far_usd}, result {final_answer}, error {code, message}}", need: "reads where the hold is, and how the run ended", item: 5 },
 	{ method: "POST", path: "/runs/{run_id}/computer/call", body: { method: "a protocol method", params: "its params" }, answers: "{ok, value} | {ok: false, error {code, message}}: the computer's answer, verbatim", need: "reaches the held computer through it, for setup, frames, checks and teardown", item: 2 },

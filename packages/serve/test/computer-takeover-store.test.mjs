@@ -40,7 +40,7 @@ const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const WAIT_MS = 15_000;
 after(closeOpenSessions);
 
-async function setup(t, { computer = { kind: "desktop", provider: "e2b" } } = {}) {
+async function setup(t, { computers = [{ kind: "desktop", provider: "e2b" }] } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-computer-takeover-"));
   let server = await openSqliteStore({ dataDir: dir, role: "server" });
   const runners = [];
@@ -51,7 +51,7 @@ async function setup(t, { computer = { kind: "desktop", provider: "e2b" } } = {}
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { computer } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { computers } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const until = async (check, what) => {
     const deadline = Date.now() + WAIT_MS;
@@ -452,7 +452,7 @@ test("a change a run's own process committed (Held.computerHold) is signalled on
 });
 
 test("a browser ask answered through /computer/hand-back is the one answer the /browser path reads: the agent's hand-over entry says done, and /browser's different answer is 409", async (t) => {
-  const world = await setup(t, { computer: { kind: "browser", provider: "browserbase" } });
+  const world = await setup(t, { computers: [{ kind: "browser", provider: "browserbase" }] });
   const ask = {
     state: "waiting", id: `ask${"1".padStart(29, "0")}`, session: "ar-run-1-1", instruction: "Sign in to the site", completion_condition: "the account shows",
     asked_at: new Date(Date.now() - 1000).toISOString(), expires_at: new Date(Date.now() + 14 * 60_000).toISOString(), reason: "Sign in to the site",

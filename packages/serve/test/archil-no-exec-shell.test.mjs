@@ -90,7 +90,7 @@ test("placesOf, defaultPlaceOf and noBoxRefusal in Mode 2 with no exec: never Do
       assert.deepEqual(place.defaultPlaceOf("agentic", tools, boxes, flags, noExec), { mode: "runner" }, `${label}: never Docker's box for ${JSON.stringify(tools)}`);
       const refused = place.noBoxRefusal(tools, boxes, flags, noExec);
       assert.ok(refused, `${label}: ${JSON.stringify(tools)} is refused`);
-      assert.equal(refused.field, "definition.computer");
+      assert.equal(refused.field, "definition.computers");
       assert.equal(refused.message, places.default_reason, "the refusal is default_reason's words");
     }
     // An agent with no shell tool runs on the runner, refused nothing.
@@ -123,12 +123,12 @@ test("the start's Boxes line says a new agent with bash names a sandbox computer
   assert.equal(place.boxesLine(noDocker, new Set(), "none", true, true), "Boxes: none, so new agents run on the runner. Docker isn't running on this machine.");
 });
 
-test("a run's check on a no-exec region: an agent saved with several shell tools and no place or computer is refused once at definition.computer, not once per tool", async () => {
+test("a run's check on a no-exec region: an agent saved with several shell tools and no place or computers is refused once at definition.computers, not once per tool", async () => {
   // As a run of it resolves (server.ts runnable): no place named, so the runner (defaultPlaceOf), `unnamed`.
   const shape = { kind: "agentic", instructions: "Answer.", tools: ["read", "bash", "bash_background", "bash_output"], place: { mode: "runner" }, unnamed: true };
   for (const boxes of [docker, noDocker]) {
     const blockers = await blockersOf({}, shape, {}, { boxes, offers: [{ id: "pi", available: true }], shellOf: async () => "none", noExec: GCP });
-    const computer = blockers.filter((one) => one.field === "definition.computer");
+    const computer = blockers.filter((one) => one.field === "definition.computers");
     assert.equal(computer.length, 1, JSON.stringify(computer));
     // The refusal leads with the rule: bash needs a box here.
     assert.match(computer[0].message, /^bash needs a box \(a sandbox computer\): this server's Archil region gcp-us-central1 has no serverless exec/);

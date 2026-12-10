@@ -73,7 +73,7 @@ test("a deny that turns the phone off, its journal write failing (a fenced claim
     written.push(kind);
     if (fails-- > 0) throw new Error("the claim is fenced");
   };
-  const revision = { kind: "agentic", body: { approvals: "never", computer: { kind: "phone", provider: "phone-harness" }, toolSettings: { phone: { permission: "deny" } } } };
+  const revision = { kind: "agentic", body: { approvals: "never", computers: [{ kind: "phone", provider: "phone-harness" }], toolSettings: { phone: { permission: "deny" } } } };
   const gate = await adapterRunGate(runners[0], { runId: "run-1" }, revision, root(), "none", { facts: undefined, onComputerOff });
   const act = (n) => gate({ callId: `p${n}`, tool: "computer_act", args: { actions: [{ type: "click", x: 1, y: 1 }] } });
   const first = await act(1);

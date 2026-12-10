@@ -80,7 +80,8 @@ On a terminal kind whose markers are `calibrated: false`, every check read from 
 - `--idle-wait-s S`: runs the idle scenario. Every session is closed, and the pane must park and let its claim go within
   S seconds. With an Archil key, the run's sandbox must then be gone: a FAIL on the computers provider, which releases
   an idle pane's sandbox, and a WARN on an earlier pane server, which pauses it. Without the flag the scenario is a SKIP.
-- `--computer JSON` (default `{"kind":"sandbox","provider":"e2b"}`) and `--repo owner/name`.
+- `--computers JSON`, the agents' `computers` list (default `[{"kind":"sandbox","provider":"e2b"}]`), and
+  `--repo owner/name`.
 - `--max-cost-usd 2` (per run).
 - `--codex-model`, `--pi-model`, `--claude-model`, `--agy-model`.
 - `--mcp-url URL --mcp-name PREFIX` (the agent MCP scenario) and `--expect-web-search`. The server is saved as
