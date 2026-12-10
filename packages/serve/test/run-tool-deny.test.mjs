@@ -15,11 +15,14 @@ import { agent, builtConsole, call, cookieOf, follow, serve, whenFree, withEnv }
 
 const { defaultTools, runRevision } = await import("../dist/default-tools.js");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
-const { readRunToolSettings, runToolSettingsIssues, runToolSettingsOf, withRunToolSettings } = await import("../dist/run-tool-settings.js");
+const { readRunToolSettings, runDeniedWords, runToolSettingsIssues, runToolSettingsOf, withRunToolSettings } = await import("../dist/run-tool-settings.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { deniedText } = await import("../dist/refusal-words.js");
+const { permissionOf } = await import("../dist/tool-gate.js");
 const presence = await import("../dist/runner/presence.js");
 const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+const { prepareLaunch } = await import("../dist/runs-over-store.js");
+const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 /** Test keys, no real ones. */
@@ -168,6 +171,25 @@ test("through the API: a run that denies the browser starts without it, its reco
   await follow(api, inline.body.run_id, ["completed", "failed"]);
   const inlineLaunch = (await store.runs.launch(inline.body.run_id)).body;
   assert.deepEqual([inlineLaunch.tool_settings, inlineLaunch.default_tools, inlineLaunch.tools_left_out], [DENY_BROWSER, undefined, [{ tool: "browser", why: RUN_DENIED }]]);
+
+  // The run read serves its denies, as its tool quotas are served; a run with none has no field.
+  assert.deepEqual((await api("GET", `/runs/${started.body.run_id}`)).body.tool_settings, DENY_BROWSER, "the run read serves its denies");
+  assert.equal(Object.hasOwn((await api("GET", `/runs/${next.body.run_id}`)).body, "tool_settings"), false, "none for a run with none");
+
+  // An agent that names the browser, on this server where it has a key: the run that denies it has no browser either, and
+  // its browser route says so in the deny's words, never a vendor.
+  assert.equal((await api("POST", "/agents", agent("named-browser", { instructions: "Answer.", tools: ["read", "browser"] }))).status, 201);
+  const named = await api("POST", "/agents/named-browser/runs", { input: { content: "Say hello." }, tool_settings: DENY_BROWSER });
+  assert.equal(named.status, 202, JSON.stringify(named.body));
+  await follow(api, named.body.run_id, ["completed"]);
+  const namedBrowser = await call(port, { path: `/v2/runs/${named.body.run_id}/browser`, headers: { cookie: cookieOf(made) } });
+  assert.equal(namedBrowser.status, 200, namedBrowser.text);
+  assert.deepEqual(namedBrowser.json, { state: "off", reason: runDeniedWords("browser") }, "a named browser the run denied is off, in the deny's words");
+  const plainNamed = await api("POST", "/agents/named-browser/runs", { input: { content: "Say hello." } });
+  assert.equal(plainNamed.status, 202, JSON.stringify(plainNamed.body));
+  await follow(api, plainNamed.body.run_id, ["completed"]);
+  const plainBrowser = await call(port, { path: `/v2/runs/${plainNamed.body.run_id}/browser`, headers: { cookie: cookieOf(made) } });
+  assert.notEqual(plainBrowser.json?.state, "off", `without the deny the named browser is the run's: ${plainBrowser.text}`);
 });
 
 test("through the API: an agent that names the browser on a server with no browser key is refused (409), and starts under the run's deny, as under its definition's", { timeout: 90_000 }, async (t) => {
@@ -179,7 +201,10 @@ test("through the API: an agent that names the browser on a server with no brows
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   const started = await api("POST", "/agents/named/runs", { input: { content: "Say hello." }, tool_settings: DENY_BROWSER });
   assert.equal(started.status, 202, JSON.stringify(started.body));
-  await follow(api, started.body.run_id, ["completed", "failed"]);
+  // It runs to its end: no browser or key refusal fails it.
+  const ended = await follow(api, started.body.run_id, ["completed", "failed"]);
+  const read = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  assert.equal(ended.last.status, "completed", JSON.stringify(read.error ?? read));
   const { body } = await store.runs.launch(started.body.run_id);
   assert.deepEqual(body.tool_settings, DENY_BROWSER);
   assert.equal(body.tools_left_out, undefined, "a named tool is no default: its gate refuses it instead");
@@ -205,6 +230,40 @@ test("validation through the API: another permission, another field, another sha
   assert.deepEqual(create.additionalProperties.properties.permission.enum, ["deny"]);
   assert.ok(doc.components.schemas.RunCreateInline.properties.tool_settings, "POST /runs takes it too");
   assert.equal(doc.components.schemas.Features?.properties?.run_tool_denies?.["x-agentrun-serve"], "runtooldenies/1");
+});
+
+// Review: the run is blamed only where its deny decides. A default its definition or this server denies is turned off as
+// before, with no record; the run's words are only for one nothing else denied.
+test("the start's decision blames the run only where its deny is the deciding one: a default its definition or the server denies is left out silently, as before", () => {
+  const ownDeny = { ...PLAIN, body: { ...PLAIN.body, toolSettings: { browser: { permission: "deny" } } } };
+  assert.deepEqual(defaultTools(BB, ownDeny, RUNNER, {}, { runSettings: DENY_BROWSER }), { granted: [], leftOut: [] }, "the definition's deny decides");
+  assert.deepEqual(defaultTools(BB, ownDeny, RUNNER, {}), { granted: [], leftOut: [] }, "as without the run's");
+  assert.deepEqual(defaultTools(BB, PLAIN, RUNNER, { browser: { permission: "deny" } }, { runSettings: DENY_BROWSER }), { granted: [], leftOut: [] }, "the server's deny decides");
+  assert.deepEqual(defaultTools(BB, PLAIN, RUNNER, {}, { runSettings: DENY_BROWSER }), { granted: [], leftOut: [{ tool: "browser", why: RUN_DENIED }] }, "the run's alone: its words");
+});
+
+// Review: within one layer the gate reads a tool's own key before its server's wildcard, so a definition's exact allow
+// would stand past a run's wildcard deny merged into the same layer. A run's deny always wins.
+test("a run's wildcard deny wins over its definition's exact allow under it; another server's keys and the definition's other fields are kept", () => {
+  const stored = { kind: "agentic", body: { instructions: "Answer.", tools: ["mcp:fake/note", "mcp:fake/add", "mcp:other/note"], toolSettings: { "mcp:fake/note": { permission: "allow", pin: { to: "a@example.com" } }, "mcp:fake/add": { permission: "bogus" }, "mcp:other/note": { permission: "allow" }, "monid:acme/lookup": { permission: "allow" } } } };
+  const asRun = runRevision(stored, { toolSettings: { "mcp:fake/*": { permission: "deny" }, "monid:acme/*": { permission: "deny" } } });
+  const own = asRun.body.toolSettings;
+  assert.equal(permissionOf("mcp:fake/note", {}, stored.body.toolSettings), "allow", "the definition alone allows it");
+  assert.equal(permissionOf("mcp:fake/note", {}, own), "deny", "the run's wildcard deny wins over the definition's exact allow");
+  assert.equal(permissionOf("mcp:fake/add", {}, own), "deny", "and over a value that is no permission (read as ask)");
+  assert.equal(permissionOf("mcp:fake/other", {}, own), "deny", "a tool the definition sets nothing for");
+  assert.equal(permissionOf("monid:acme/lookup", {}, own), "deny", "a monid provider's wildcard too");
+  assert.equal(permissionOf("mcp:other/note", {}, own), "allow", "another server's tool is not the run's to deny");
+  assert.deepEqual(own["mcp:fake/note"], { permission: "deny", pin: { to: "a@example.com" } }, "its pin kept");
+  assert.deepEqual(runRevision(asRun, { toolSettings: { "mcp:fake/*": { permission: "deny" }, "monid:acme/*": { permission: "deny" } } }).body, asRun.body, "applied twice, the same");
+  assert.deepEqual(stored.body.toolSettings["mcp:fake/note"], { permission: "allow", pin: { to: "a@example.com" } }, "the stored revision is not changed");
+});
+
+// Review asked whether a shell tool other than bash validates and denies nothing: none of them is a settings key (each is
+// held to bash's), so each is 422 already.
+test("a shell tool other than bash is no settings key, and is refused in a run's tool settings; bash itself is taken", () => {
+  for (const key of ["bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]) assert.deepEqual(runToolSettingsIssues({ [key]: { permission: "deny" } }).map((issue) => [issue.field, issue.reason]), [[`tool_settings.${key}`, "bad_format"]], key);
+  assert.deepEqual(runToolSettingsIssues({ bash: { permission: "deny" } }), []);
 });
 
 // Review: a runner of a build before this field reads the launch without tool_settings and runs the tools it denies. The
@@ -243,4 +302,37 @@ test("through the API: while a runner of an earlier build is there, a start that
   assert.equal((await api("GET", "/capabilities")).body.features.run_tool_denies, true, "every runner knows it");
   const taken = await api("POST", "/agents/rolled/runs", { input: { content: "hi" }, tool_settings: DENY_BROWSER });
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
+});
+
+// Review: a native job refuses only a deny it could not keep: `{}` denies nothing.
+test("a native job refuses tool_settings that deny anything (422 not_allowed), and takes {} as none", async () => {
+  const native = { runtime: "codex", project: "/srv/native-project", machine_id: "machine-1", selector: { kind: "project" }, connected: true, fingerprint: "f", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true } };
+  const revision = { id: "rev-native", kind: "agentic", body: { instructions: "Answer.", native, tools: [] } };
+  const entry = { agent: { id: "native", name: "native" }, revision, version: 1 };
+  // Past the field checks, the start stops at the first dep these fakes leave out: any refusal but tool_settings' will do.
+  const deps = { runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error, readyFiles: async () => {} };
+  const fieldOf = async (body) => {
+    try {
+      await prepareLaunch(deps, entry, { input: { content: "hi" }, ...body });
+      return undefined;
+    } catch (error) {
+      return /takes no tool_settings/.test(error.message) ? "tool_settings" : error.message;
+    }
+  };
+  assert.equal(await fieldOf({ tool_settings: DENY_BROWSER }), "tool_settings", "a deny is refused");
+  assert.notEqual(await fieldOf({ tool_settings: {} }), "tool_settings", "{} denies nothing, and is not refused");
+  assert.notEqual(await fieldOf({}), "tool_settings");
+});
+
+// Review: as for tool quotas, a launch that holds denies and runs past the gate (an SDK run, a connected CLI's capture, a
+// native job) is never run: its denies would deny nothing.
+test("a launch with its own denies on a loop past the run's gate (sdk, cli_learning, native) is not run at its claim", async (t) => {
+  const { server: store } = await stores({ runners: 0 });
+  await store.runs.create({ id: "sdk-run", agentId: "agent-1", revisionId: "rev-1" });
+  const deps = { env: {}, data: mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-tool-deny-claim-")), journal: () => { throw new Error("not read"); }, store, sealKey: Buffer.alloc(32), routeOf: async () => { throw new Error("not routed"); } };
+  t.after(() => rmSync(deps.data, { recursive: true, force: true }));
+  const base = { input: {}, title: "t", place: RUNNER, toolSettings: DENY_BROWSER };
+  for (const loop of [{ sdk: { runtime: "fixture", instructions: "a" } }, { cli_learning: { runtime: "codex-cli", connection_id: "c", connection_generation: "g", session_id: "s", turn_id: "t", instructions: "a", policy_complete: true } }, { native: { runtime: "codex" } }]) {
+    await assert.rejects(resolveRunnerLoop(deps, { keysCounted: true })("pi", { ...base, ...loop }, "sdk-run"), /own tool denies are kept by its gate/, Object.keys(loop)[0]);
+  }
 });

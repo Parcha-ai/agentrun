@@ -60,12 +60,14 @@ export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { 
   const leftOut: LeftOut[] = [];
   for (const tool of BY_DEFAULT) {
     if (named.includes(tool) || computerKind === tool) continue;
-    // Denied by the run's own start: left out, and its record says so (its launch's tools_left_out, the browser's read).
+    // Denied by its definition or this server, whatever the run's start says: the way a default is turned off, as before.
+    if (permissionOf(tool, settings, (given.body.toolSettings ?? {}) as ToolSettingsMap, body.approvals === "never" ? "never" : "ask") === "deny") continue;
+    // Else denied by the run's own start, the deciding deny: left out, and its record says so (its launch's
+    // tools_left_out, the browser's read).
     if (runSettings && Object.hasOwn(runSettings, tool)) {
       leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its start denied it (tool_settings.${tool})` });
       continue;
     }
-    if (permissionOf(tool, settings, (body.toolSettings ?? {}) as ToolSettingsMap, body.approvals === "never" ? "never" : "ask") === "deny") continue;
     const why = leftOutWhy(env, revision, tool, place, settings, capped);
     if (why === undefined) granted.push(tool);
     else leftOut.push({ tool, why: `${tool} is on by default, and this run has none: ${why}` });

@@ -6,6 +6,7 @@
 // (default-tools.ts runRevision): its start's default tools and plane, its claim's gate, plane and computer. Nothing is
 // written into the stored definition, and no revision is made.
 import type { InputIssue } from "./errors.js";
+import { permissionKeys } from "./tool-gate.js";
 import { isSettingsKey } from "./tool-plane.js";
 
 /** A run's own tool settings as its launch keeps them (RunCreate.tool_settings): settings key to a deny. */
@@ -15,6 +16,10 @@ export type RunToolSettings = Readonly<Record<string, { readonly permission: "de
 export const MAX_RUN_TOOL_SETTINGS = 64;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Why a run has none of `tool`, a tool its definition names, where its own start denied it: GET /runs/{run_id}/browser's
+ *  `reason` for a named browser. (A tool on by default that the start denied is left out in default-tools.ts's words.) */
+export const runDeniedWords = (tool: string): string => `${tool} is named by this run's agent, and this run has none: its start denied it (tool_settings.${tool})`;
 
 /** A create body's `tool_settings`, key by key (tool_settings.<key>, tool_settings.<key>.<field>); absent is none. */
 export function runToolSettingsIssues(value: unknown): InputIssue[] {
@@ -54,9 +59,13 @@ export function readRunToolSettings(value: unknown): RunToolSettings | null | un
 }
 
 /** An agent's own tool settings (a revision's body.toolSettings) with the run's denies over them: each key the run denies
- *  set to deny, whatever else that key holds kept (a pin, a policy). `agent` as it is where the run denies nothing. */
+ *  set to deny, whatever else that key holds kept (a pin, a policy). A run's deny always wins: within one layer the gate
+ *  reads a tool's own key before its group's wildcard (tool-gate.ts permissionKeys), so where the run denies a wildcard
+ *  (`mcp:<server>/*`, `monid:<provider>/*`) each key of the agent's own under it is set to deny too, or the agent's exact
+ *  allow would stand past the run's deny. `agent` as it is where the run denies nothing. */
 export function withRunToolSettings(agent: unknown, run: RunToolSettings | undefined): unknown {
   if (!run || Object.keys(run).length === 0) return agent;
   const own = isObject(agent) ? agent : {};
-  return { ...own, ...Object.fromEntries(Object.keys(run).map((key) => [key, { ...(isObject(own[key]) ? own[key] : {}), permission: "deny" }])) };
+  const covered = Object.keys(own).filter((key) => !Object.hasOwn(run, key) && permissionKeys(key).some((wider) => wider !== key && Object.hasOwn(run, wider)));
+  return { ...own, ...Object.fromEntries([...Object.keys(run), ...covered].map((key) => [key, { ...(isObject(own[key]) ? own[key] : {}), permission: "deny" }])) };
 }

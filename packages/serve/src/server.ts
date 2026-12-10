@@ -167,7 +167,7 @@ import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from 
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelFilter, labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
-import { runToolSettingsIssues } from "./run-tool-settings.js";
+import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { observationOf } from "./factory-activity.js";
 import { factoryRunsPage } from "./factory-runs.js";
@@ -1167,6 +1167,9 @@ async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptB
   // default keeps why.
   const granted = runTools(body?.tools, launch).includes("browser");
   const leftOut = launch?.toolsLeftOut?.find((one) => one.tool === "browser")?.why;
+  // A browser its definition names that the run's own start denied (RunCreate tool_settings): its gate refuses every call
+  // of it, and a browser computer it is the only tool of is never started, so the run has none, in the deny's words.
+  if (granted && launch?.toolSettings && Object.hasOwn(launch.toolSettings, "browser")) return { kept: undefined, leftOut: leftOut ?? runDeniedWords("browser") };
   if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
   const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
