@@ -18,7 +18,7 @@ import { after, test } from "node:test";
 import { computerNameFor, PROVIDERS, providerFor, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { archilClaim, archilWorkspace, computerForClaim, computerProviderMakers } from "../dist/workspace/index.js";
+import { archilClaim, archilWorkspace, computerForClaim, computerProviderMakers, serverIdOf } from "../dist/workspace/index.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
@@ -92,7 +92,6 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
       value: listed && Object.entries(labels).every(([key, value]) => listed.labels[key] === value) ? [listed] : [],
     }),
     create: async (spec) => {
-      assert.equal(listed, undefined, "the older computer was released before create");
       record.created.push(spec);
       const problems = real ? real.check(spec) : [];
       if (problems.length > 0) return { ok: false, error: { code: "invalid", message: problems.map((one) => one.message).join("; ") } };
@@ -117,9 +116,10 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
   });
   // The run's row as the claim's own (epoch 3, its runner), which fences the claim's writes of the run's folder.
   const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
+  const server = await serverIdOf(store);
   // The claim makes no sandbox: it starts at the run's first tool call that uses it, made here as that call makes it.
   const run = async () => {
-    const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider } }, claimStore, {
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, server, startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider } }, claimStore, {
       mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
@@ -128,7 +128,7 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
     await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
-  return { run, record, control, controller, store };
+  return { run, record, control, controller, server };
 }
 
 /** Waits (bounded) for the remove on its way to land: the fake's users to come to `size`. */
@@ -145,15 +145,15 @@ async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], name
   process.env.DATABASE_URL = "postgres://sentinel-db-credential@db.invalid/app";
   process.env.REDIS_URL = ["redis", "://:sentinel-redis-credential@redis.invalid:6379"].join("");
   t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
-  const { run, record, control, store } = await archilSandbox(t, provider, { saved: keyed, named });
+  const { run, record, control, server } = await archilSandbox(t, provider, { saved: keyed, named });
   const answer = await run();
   assert.deepEqual(record.loaded, [[provider, keyed.options]], `built by providerFor('${provider}') from its saved keys`);
   const spec = record.created[0];
   // The mount's exact shape (the computer package's archil mount, #1994): the per-run minted token goes only here.
   assert.deepEqual(spec.mount, { kind: "archil", disk: SETTINGS.diskId, region: SETTINGS.region, folder: "agents/a/runs/run-1/work", token: "fake-minted-token-1" });
-  const identity = await store.settings.get("server_id");
-  assert.match(identity?.id ?? "", /^[a-f0-9]{12}$/);
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": identity.id });
+  // The labels are the run's, the claim epoch's, the server's and the run's start (runLabels), and never agentrun.mount, which the provider
+  // writes itself.
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": server, "agentrun.run.start": "1764547200000" });
   assert.ok(!Object.hasOwn(spec.labels, "agentrun.mount"), "agentrun.mount is the provider's own label");
   assert.equal(spec.env, undefined, "the box is given no environment of ours");
   // Modal and E2B start from the image their prepareImage() answers; Daytona from the one the server names (spec()).
@@ -235,15 +235,13 @@ test("a Mode 2 Modal run whose machines dial this server (modalConnect dial) get
   assert.deepEqual(record.released, [["d1", "delete"]]);
 });
 
-test("a restarted runner releases the legacy computer before the new claim makes its own", async (t) => {
+test("a restarted runner leaves a legacy computer without a run scope and starts its own", async (t) => {
   const name = computerNameFor("run-1#2");
   const older = { ref: { id: name, name }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2" }, state: "running", network: "none" };
-  const { run, record, store } = await archilSandbox(t, "daytona", { older });
+  const { run, record, server } = await archilSandbox(t, "daytona", { older });
   const answer = await run();
-  assert.deepEqual(record.released, [[name, "delete"]]);
-  const identity = await store.settings.get("server_id");
-  assert.match(identity?.id ?? "", /^[a-f0-9]{12}$/);
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": identity.id });
+  assert.deepEqual(record.released, []);
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": server, "agentrun.run.start": "1764547200000" });
   await answer.release();
 });
 

@@ -2830,10 +2830,14 @@ which serves fal's submit under `/fal-submit`, its request routes under `/fal-re
 holds the fal key, charges the run's key for the job, and bills it beside the run's model requests. A run with no model key of its own makes no job, and no key of the server's
 is used in its place.
 
-- **The agent's models.** An agent lists the models it may use in its own tool settings,
-  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). A model not listed is refused unsent. Each
-  id reaches its own route alone (`/fal-submit/<model>`): an id with `%`, a dot or empty segment, a query or a trailing
-  slash is refused.
+- **The agent's models.** An agent lists its models in its own tool settings,
+  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). On the gateway, a model not listed makes a
+  job when fal's catalog has it as one this server can price; anything else is refused unsent. An agent that sets
+  `definition.tool_settings.fal.only_listed: true` holds its fal tool to the listed models alone, on the gateway too: a
+  model it does not list is refused unsent and fal's catalog is never asked. A save keeps it, and an export writes it
+  as the package's `tool_policy.fal.only_listed`. On a server's own `FAL_KEY` the listed models are the only ones either
+  way. Each id reaches its own route alone (`/fal-submit/<model>`): an id with `%`, a dot or empty segment, a query or a
+  trailing slash is refused.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
   run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
@@ -2891,7 +2895,8 @@ is used in its place.
   own.
 
 Only an agent that names `fal` has it; no workflow node or call node may name it. A package names its models in
-`tool_policy.fal.models` ([templates](templates/README.md)), which apply writes as the agent's `tool_settings.fal.models`.
+`tool_policy.fal.models` ([templates](templates/README.md)), which apply writes as the agent's `tool_settings.fal.models`,
+and `tool_policy.fal.only_listed` beside them as `tool_settings.fal.only_listed`.
 
 On another harness, every host tool's result reaches the model within the host's bound of 120,000 characters
 (`HOST_RESULT_MAX_CHARS`, `@parcha/agentrun-kernel`): the kernel's tool bridge cuts a longer one, its start with a line
@@ -2963,6 +2968,16 @@ them. None of them goes around the run's tool settings:
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
   none. Unset or `off` (the default) runs scripts in the run's process, as before.
+  The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
+  run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under
+  `agentrun-jail` with no environment, no socket but one AF_UNIX pair, and Landlock to the host alone. With the setting
+  required, a session on a code-mode model opens only when the wrapper and the jail are there, and when the run user
+  can't change Codex, the wrapper, the host or the jail (none its own or writable by it, nor any folder or link on the
+  way to them, walked link by link; the jail and the host then run by the real paths checked, not their names). A
+  Codex the run user could change runs no code-mode model: each such session is refused before Codex starts. Its
+  classic models still run (Codex runs as the run user, so a swapped one runs nothing the run user can't already). A run
+  that shares the server's uid runs code-mode models only from a root-owned install, baked into the image, not the
+  first-use install under the data. With Codex out of reach, a classic model's session still opens. With it off, the host runs as Codex starts it, and the run logs that once.
 
 A paid call made through `tools_call` or a script is held at its price before it is sent and settled once, as a direct
 call is, so the cap holds it. A run with a desktop or a phone has this same `codemode`, its computer's tools among
@@ -4300,8 +4315,10 @@ route with no token. Its view carries that address as `hook_url`, at the server'
 with, so a sender uses any of its libraries: `webhook-id` (1 to 255 printable ASCII characters, no space), `webhook-timestamp` (Unix seconds, within 5 minutes of this
 server's clock either way) and `webhook-signature: v1,<base64 HMAC-SHA256 of "{id}.{timestamp}.{body}">` under the
 secret's bytes (several, space-separated, and any one may match). The signature is checked on the raw body, as sent and whatever its content type, before
-anything else. A bad signature, a stale timestamp, an unknown trigger, one that is off and one that is not a webhook's all
-answer the same `401`, so no trigger id can be found by asking; a body past 256 KiB is `413`.
+anything else. A bad signature, a stale timestamp, an unknown trigger, one that is off signed by any secret but its own, and
+one that is not a webhook's all answer the same `401`, so no trigger id can be found by asking; a body past 256 KiB is `413`.
+A request signed by the secret of a trigger that is off answers `409 trigger_off`, which says how to turn it on, and fires
+nothing: only a sender that holds the secret learns that the trigger is off.
 
 The secret, `whsec_` and 32 random bytes in base64, is made with the trigger and shown in the `201` once; no `GET`
 shows it. It is kept sealed under `AGENTRUN_SEAL_KEY` in the server's store, with each trigger source's other sealed settings.
@@ -5060,11 +5077,12 @@ serves these routes alone:
   (`GET /triggers/{id}`), its firings (`GET /triggers/{id}/firings`), and its turn on or off
   (`PATCH /triggers/{id}` with `{"enabled": true}` or `{"enabled": false}`; from the CLI,
   `agentrun triggers update <id> --enabled` or `--no-enabled`). A trigger whose firings failed 5 times in
-  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. The PATCH
-  takes `enabled` alone (any other field is `422 not_allowed`), and turns on only a schedule, a feed or a webhook
-  (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start runs on this
-  server's keys or wait on a hook this profile refuses). Turning one off always works. Making, deleting or firing a
-  trigger, and its secret, stay refused;
+  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. With this
+  token and no workspace, the PATCH takes `enabled` alone (any other field is `422 not_allowed`; a request in a
+  workspace changes any field, [below](#workspaces)), and turns on only a schedule, a feed or a
+  webhook (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start
+  runs on this server's keys or wait on a hook this profile refuses). Turning one off always works. Making, deleting or
+  firing a trigger, and its secret, stay refused to it;
 - a Composio server's save (a new name, or a server the token saved) and the delete of a server the token saved, for a
   backend that grants its runs Composio tools. The token here never writes a secret, so the save keeps none:
   - a Composio server (`PUT /settings/mcp-servers/{name}/composio`) names its key with
@@ -5137,9 +5155,9 @@ serves these routes alone:
     it), and keeps an account it found there, which was never its own.
 
   The names route above is the listing: there is no list or read of a server's address, auth or tools here. The
-  generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at,
-  so by default the token saves no server at an address or with headers of its own. The preview is a `404` on the same
-  terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
+  generic save (`PUT /settings/mcp-servers/{name}`) is a `404` unless the operator names the MCP origins it may save at
+  or the server names a model gateway (below), so by default the token saves no server at an address or with headers of
+  its own. The preview is a `404` on the same terms. The refresh, sign-in, Composio tool listing and every other MCP settings route stay refused. On the full server the token's `api_key_env`
   is `403`, as `api_key` is: the owner's session saves a Composio server there either way;
 - a per_run MCP server's save at an origin the operator names: `AGENTRUN_API_ONLY_MCP_ORIGINS`, comma-separated
   http(s) origins (`https://mcp.example.com`), a plain setting. With it, the token's `PUT /settings/mcp-servers/{name}`
@@ -5155,6 +5173,16 @@ serves these routes alone:
   session with API-only off; the start names the servers off the list in one log line (`api_only_mcp_off_list`), never
   their addresses. A server the owner's session saved is not governed by the list, and its runs' `mcp_auth` still
   goes there;
+- an MCP server on the model gateway, when the server names one (`AGENT_MODEL_BASE_URL`): the token's
+  `PUT /settings/mcp-servers/{name}` saves `"auth": {"type": "gateway"}` with its path on the gateway as `url`
+  (`/mcp/<server>`), and the preview lists the same body, whatever `AGENTRUN_API_ONLY_MCP_ORIGINS` lists. Its url can
+  only be a path on the operator's own gateway, which already carries every model request, and it keeps no
+  credential: `auth.headers` only list its tools at the save, and each run calls it with its own model key. A save may
+  declare the server's tools instead (`tools`, each `{name, input_schema, ...}` by its own name): with no
+  `auth.headers` nothing is sent to the gateway and the declared tools are kept as a listing's, except over a server
+  at the same `url` a listing filled, whose listed tools it declares are kept as listed; with headers the listing is
+  kept and a tool it lists that is not declared refuses the save. A server with no gateway refuses such a save, `422`
+  under `url`;
 - a workspace's `per_run` MCP server at any public https origin: `AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1`
   (off by default; `1` or `true` on, `0`, `false` or unset off, any other value stops the start). With it, a
   workspace's token (the `AgentRun-Workspace` header) saves and previews `"auth": {"type": "per_run"}` at an https
@@ -5228,8 +5256,14 @@ source or target, or no hook, is `422` and nothing is made. A webhook's signing 
 `signing_secret`: a replay under the same `Idempotency-Key`, a read and a list show none, and the key's record keeps
 none. `POST /triggers/{id}/secret` in the workspace makes a new one and shows it once, and the old one signs nothing
 from then on. The backend in front of the server decides who among its tenant's people is shown it, and keeps none. Its
-edit is `enabled` alone, as above, and its run now (`POST /triggers/{id}/fire`) is served only for a trigger that may be
-on here, so the firing goes to the backend through the launch hook. A request with no header reads, imports, applies
+edit (`PATCH /triggers/{id}`) takes any field, so a trigger is renamed, or its schedule, feed, caps or input changed,
+without a delete and a new make (which would give a webhook a new URL and signing secret). A new source or target is
+held to what a make takes here: a schedule, a feed or a webhook that starts runs of the workspace's own agent, with
+the launch hook set (`422` under `source.kind` or `target.kind` otherwise, nothing changed), and another workspace's
+agent or run is refused in the words an unknown one gets. Turned on, it must be one that may be on here (as above).
+Its run now (`POST /triggers/{id}/fire`) is served only for a trigger that may be on here, so the firing goes to the
+backend through the launch hook. Refusals of a trigger's make, edit or turn on in a workspace name no server setting:
+they reach the tenant's people through the backend. A request with no header reads, imports, applies
 and deletes the packages of no workspace alone: its import of a name a workspace holds is a package of its own, never
 replacing that workspace's.
 

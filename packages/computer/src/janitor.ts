@@ -139,6 +139,21 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 	return ok({ deleted, kept, ...(leftovers === undefined ? {} : { leftovers }) });
 }
 
+export interface ReleaseOlderOptions extends CallContext {
+	serverId?: string | undefined;
+	/** More labels every computer it releases carries, beside the run's (serve: its server's and its run's start,
+	 *  RUN_SERVER_LABEL and RUN_START_LABEL). */
+	labels?: Record<string, string>;
+}
+
+/** The labels a listing of `run`'s computers asks: the run's first (a vendor that filters by one label lists by it,
+ *  Browserbase's first queryable one), then `also`'s, never another run's. */
+function runFilter(run: string, also: Record<string, string>): Record<string, string> {
+	const filter: Record<string, string> = { [RUN_LABEL]: run, ...also };
+	filter[RUN_LABEL] = run;
+	return filter;
+}
+
 export interface ReleasedOlder {
 	/** The run's computers deleted: each with a lower epoch, and each that carries no epoch it can read. */
 	released: ComputerRef[];
@@ -163,7 +178,10 @@ export function runServerMatches(labels: Record<string, string> | undefined, ser
  * epoch, and every one of the run whose epoch label is missing or unreadable, since it cannot prove it is current. The
  * run's computers of this epoch are kept. A computer of the run with a higher epoch means a later claim holds the run:
  * the call is refused as fenced before it releases anything. It lists by the run's label, and still holds each listed
- * computer to it. Computers marked for another server are left before comparing their epochs.
+ * computer to it: a computer of another run is never touched, whatever list gives. With `labels`, it lists by those too
+ * and holds each listed computer to every one of them, so a computer that lacks one (serve: another server's run of the
+ * same id, by its agentrun.run.server, or an earlier run of the id on this server, by its agentrun.run.start) is never
+ * touched, released or counted as a later claim's.
  *
  * A provider with sweepLeftovers then removes, after the releases, what the run's claims below the epoch left with no
  * computer (Docker: the egress proxy and volume of a create cut off before its computer ran), whatever their age: those
@@ -178,12 +196,16 @@ export function runServerMatches(labels: Record<string, string> | undefined, ser
  * An agent's computer (an owner label, readable or not, or an info marked owned, of a provider that declares
  * persistence) of a lower epoch is detached, never deleted: its state is the agent's, and the new claim attaches it.
  */
-export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId }: CallContext & { serverId?: string | undefined } = {}): Promise<Result<ReleasedOlder>> {
+export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId, labels: also = {} }: ReleaseOlderOptions = {}): Promise<Result<ReleasedOlder>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
 	if (signal?.aborted) return fail("aborted", `${what} was aborted before it began`);
-	const listed = await provider.list({ [RUN_LABEL]: run }, { signal });
+	const filter = runFilter(run, also);
+	const matchesScope = (labels: Record<string, string>) =>
+		runServerMatches(labels, also[RUN_SERVER_LABEL] ?? serverId) &&
+		Object.entries(also).every(([key, value]) => labels[key] === value);
+	const listed = await provider.list(filter, { signal });
 	if (!listed.ok) return failAs(listed.error, `could not list run ${JSON.stringify(run)}'s computers: ${listed.error.message}`);
 
 	const { persistence } = provider.capabilities();
@@ -193,7 +215,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const newer: string[] = [];
 	for (const info of listed.value) {
 		const { ref, labels } = info;
-		if (labels?.[RUN_LABEL] !== run || !runServerMatches(labels, serverId)) continue;
+		if (labels?.[RUN_LABEL] !== run || !matchesScope(labels)) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
 		if (!read.ok) {
@@ -230,7 +252,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	// Then what the run's ended claims left with no computer, after their computers, which take their own parts with them.
 	if (provider.sweepLeftovers) {
 		if (signal?.aborted) return fail("aborted", `${what} was aborted: ${done()}; it did not start the sweep of what its claims left behind`);
-		const left = await provider.sweepLeftovers({ labels: { [RUN_LABEL]: run }, now: new Date(), claimsBelow: epoch, mine: (labels) => runServerMatches(labels, serverId), ...(signal ? { signal } : {}) });
+		const left = await provider.sweepLeftovers({ labels: filter, now: new Date(), claimsBelow: epoch, mine: matchesScope, ...(signal ? { signal } : {}) });
 		if (left.ok) leftovers = left.value;
 		else {
 			firstError ??= left.error;
@@ -269,7 +291,9 @@ export interface ReleasedUnheld {
  * its lifetime otherwise: the janitor's sweep refuses such a provider, and releaseOlder takes only lower epochs.
  *
  * It lists by the run's label and holds each listed computer to it, as releaseOlder does: a computer of another run is
- * never touched, whatever list gives. A computer of another epoch is left (a lower one is the next claim's releaseOlder,
+ * never touched, whatever list gives. With `labels`, it lists by those too and holds each listed computer to every one
+ * of them, so a computer that lacks one (serve: another server's run of the same id, by its agentrun.run.server, or an
+ * earlier run of the id on this server, by its agentrun.run.start) is never released. A computer of another epoch is left (a lower one is the next claim's releaseOlder,
  * a higher one a later claim's own), and so is one whose epoch cannot be read, and an agent's computer (an owner label,
  * or an info marked owned, of a provider that declares persistence), which is never a run's to end. `held` is asked of
  * each computer of the run and epoch once the list has answered, so a host reads what it holds after the list: what it
@@ -279,17 +303,17 @@ export interface ReleasedUnheld {
  * released whatever the others did, so a host books each. A list that fails is the error. An aborted call starts no
  * further release; the result names what it released.
  */
-export async function releaseUnheld(provider: ComputerProvider, run: string, epoch: number, held: (info: ComputerInfo) => boolean | Promise<boolean>, { signal, releasing, released: told }: CallContext & UnheldHooks = {}): Promise<Result<ReleasedUnheld>> {
+export async function releaseUnheld(provider: ComputerProvider, run: string, epoch: number, held: (info: ComputerInfo) => boolean | Promise<boolean>, { signal, releasing, released: told, labels: also = {} }: CallContext & UnheldHooks & Pick<ReleaseOlderOptions, "labels"> = {}): Promise<Result<ReleasedUnheld>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	if (signal?.aborted) return fail("aborted", `the release of run ${JSON.stringify(run)}'s unheld computers was aborted before it began`);
-	const listed = await provider.list({ [RUN_LABEL]: run }, { signal });
+	const listed = await provider.list(runFilter(run, also), { signal });
 	if (!listed.ok) return failAs(listed.error, `could not list run ${JSON.stringify(run)}'s computers: ${listed.error.message}`);
 	const { persistence } = provider.capabilities();
 	const result: ReleasedUnheld = { released: [], held: [], failed: [] };
 	for (const info of listed.value) {
 		const { ref, labels } = info;
-		if (labels?.[RUN_LABEL] !== run) continue;
+		if (labels?.[RUN_LABEL] !== run || Object.entries(also).some(([key, value]) => labels[key] !== value)) continue;
 		const read = epochOf(labels);
 		if (!read.ok || read.value !== epoch || tenureOf(info, persistence).agent) continue;
 		if (await held(info)) {

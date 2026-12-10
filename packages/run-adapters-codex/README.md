@@ -57,6 +57,17 @@ const runNode = createHarnessRunner(
   directory of the session's. Codex keeps nothing there, and takes no instructions from an `AGENTS.md` in it
   (`test/developer-messages.test.mjs`). Codex's environment is an allowlist (`PATH`, `LANG`, `TZ`, its own homes and the proxy key); nothing else of the host's
   reaches it, and its process group ends with the session.
+- **The code-mode host, jailed when the script jail is.** A code-mode model's scripts run in Codex's own
+  `codex-code-mode-host`, which Codex looks for first at `codex-resources/codex-code-mode-host` in its package. No
+  setting names another host. `installHostWrapper(codexPath)` (`@parcha/agentrun-harness-codex/host-jail`) writes a
+  wrapper there. The wrapper runs the package's real host (`bin/codex-code-mode-host`) under `agentrun-jail`, with no
+  environment, no_new_privs, Landlock to the host alone, the script seccomp filter with one AF_UNIX socketpair, and
+  `--group-leader-ok --unix-pairs --threads-hard-ok --memory 2 TiB --data 4 GiB --cpu 86400 --threads 8192`. The adapter checks the
+  wrapper against `CODE_MODE_HOST_WRAPPER_SHA256` and the real host against `CODE_MODE_HOST_SHA256`. `codeModeHostJail`
+  defaults to the process's `AGENTRUN_SCRIPT_JAIL` (and `AGENTRUN_SCRIPT_JAIL_PATH`), and the adapter tells the wrapper
+  the setting through `AGENTRUN_CODE_MODE_HOST_JAIL`:
+  - required: a code-mode model's session opens only when the wrapper is in place, the jail is there, and the run user (the adapter's process's uid, which Codex and its host run as) can't change Codex, the wrapper, the real host or the jail: none is its own, none is writable by it, and neither is any folder above them up to `/` (a sticky folder aside). Each is walked link by link (`walkBeyond`), so a link or a folder link anywhere on the way is held to the same rule, and the adapter tells the wrapper the real jail and the real host the walks end at (`AGENTRUN_CODE_MODE_HOST_JAIL`, `AGENTRUN_CODE_MODE_HOST_PATH`), which it execs: a name retargeted after the check is never followed. Under required, Codex is hashed and started by its real path too. Otherwise the run user could swap the wrapper between the adapter's check and Codex's start. Any other case is refused in words before Codex starts. A Codex the run user could change runs no code-mode model: the adapter says so once when it is made, and each code-mode session is refused in words before Codex starts. Its classic models still run, the wrapper (if there) told no jail. The pin check still runs it (`--version`): Codex and all it starts run as the adapter's process's uid, the run user's, so a swapped Codex runs nothing the run user can't already. So a runner whose runs share its own uid runs Codex's classic models with the jail required, and its code-mode models only from a root-owned install (a bake). With Codex out of reach, a classic model's session opens without the wrapper or the jail.
+  - off: the host runs as Codex starts it, and `log` says so once.
 - **A state seed, copied in.** Codex creates and migrates five SQLite databases in an empty `CODEX_HOME` before it answers
   `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them afresh: a seed already in `<root>/<version>`
   is removed first, never taken, since its stamp proves only that someone wrote it; one another make puts there while

@@ -66,6 +66,11 @@ export function harnessRefusal(allow: HarnessAllow, harness: string): string | u
   return offered ? undefined : `Harness ${harness} is not offered on this server.`;
 }
 
+/** A runner's refusal of its claim (runner/harness-loops.ts refuseHarnessOff), kept as the run's failed end: the runner's
+ *  own, read from its environment and its server's facts, which its server's offer can differ from, so they name the
+ *  runner and no setting, list or path. */
+export const runnerHarnessRefusal = (harness: string): string => `Harness ${harness} is not run by the runner that claimed this run.`;
+
 /** `items` (offers, ids) less those whose harness `allow` does not offer. */
 export function allowedOnly<T>(allow: HarnessAllow, items: readonly T[], idOf: (item: T) => string): T[] {
   return items.filter((item) => harnessRefusal(allow, idOf(item)) === undefined);

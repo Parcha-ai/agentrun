@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The CLI's command table, from the OpenAPI document the server serves: one entry per operation it offers, and the
-// agentrun-cli skill from the same table (scripts/clients/skill.mjs): its SKILL.md and references/commands.md. The
+// agentrun-cli skill from the same table (scripts/clients/skill.mjs): its SKILL.md and references/commands.md; its
+// hand-written guides (GUIDES) are read, never written, and held to the same table. The
 // TypeScript client's operations (scripts/clients/typescript.mjs) and the Python client's (scripts/clients/python.mjs) come
 // from the same projection. No output carries a stamp of the whole document (a hash, a count): a change to one
 // operation changes only that operation's lines, so two changes to different operations merge without a conflict, and
@@ -9,11 +10,12 @@
 //   node scripts/generate-clients.mjs           write packages/agentrun/lib/commands.generated.mjs, the skill,
 //                                               packages/client/src/operations.generated.ts,
 //                                               python/agentrun/_generated.py and the console's types
-//   node scripts/generate-clients.mjs --check   fail when a committed file is not the document's, or the skill names a
-//                                               command or flag the CLI does not have
+//   node scripts/generate-clients.mjs --check   fail when a committed file is not the document's, or the skill or one
+//                                               of its guides names a command or flag the CLI does not have
 // It reads the built server (packages/serve/dist), so it runs after the build. --out, --skill (the skill's folder),
 // --client (the TypeScript client's file), --python (the Python client's file), --types (the console's types),
 // --resources and --document (a document as JSON, in place of the built server's) name other files.
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -374,11 +376,15 @@ export function commandsOf(ops, map) {
 /** The console's types, made of the document's shapes (typesOf). */
 export const consoleTypesText = (doc) => typesText(typesOf(doc));
 
-/** The skill's files, by their path under its folder, and what its text names that the CLI does not have. */
+/** The skill's guides written by hand, by their path under its folder: never generated, and held to the CLI as SKILL.md is. */
+const GUIDES = ['references/scheduled-report.md'];
+
+/** The skill's files, by their path under its folder, and what its text and its guides name that the CLI does not have. */
 export function skillFiles(ops, map) {
   const commands = allCommands(commandsOf(ops, map), HAND);
   const skill = skillText(commands);
-  return { files: { 'SKILL.md': skill, 'references/commands.md': referenceText(commands) }, problems: recipeProblems(commands, skill) };
+  const guides = GUIDES.flatMap((file) => recipeProblems(commands, readFileSync(join(root, SKILL, file), 'utf8')).map((problem) => `${file}: ${problem}`));
+  return { files: { 'SKILL.md': skill, 'references/commands.md': referenceText(commands) }, problems: [...recipeProblems(commands, skill), ...guides] };
 }
 
 /** The routes whose body is a secret, offered or omitted: what the CLI's raw call guards. */
@@ -411,7 +417,7 @@ async function main() {
   }
   const skill = skillFiles(ops, map);
   if (skill.problems.length) {
-    console.error(`The skill's template does not fit the CLI:\n${skill.problems.map((p) => `  ${p}`).join('\n')}\nFix the template in scripts/clients/skill.mjs.`);
+    console.error(`The skill's template does not fit the CLI:\n${skill.problems.map((p) => `  ${p}`).join('\n')}\nFix the template in scripts/clients/skill.mjs, or the guide a line names (under ${SKILL}).`);
     process.exitCode = 1;
     return;
   }

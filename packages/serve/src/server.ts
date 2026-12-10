@@ -72,7 +72,7 @@ import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
-import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
+import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
 import { publicMedia } from "./fal-price.js";
@@ -3037,7 +3037,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     told: (error) => told(error),
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
-    // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
+    // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
+    // start, at the place it would run.
     shareShort: async (revision, capUsd, limits, input, rateOf, pane) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
@@ -3149,7 +3150,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const run = await store.runs.get(runId);
     if (run === undefined) return false;
     const place = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.place, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-    return (await settingOf({ runId, epoch: 0, revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
+    return (await settingOf({ revisionId: run.revisionId, ...(place ? { place: place as never } : {}) }, store))?.record === true;
   };
   const keptRecordings = keptRecordingsReader(runRecords, recordingsOnDisk, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // A run read as a whole (its own read, its archive) lists its recordings too: those in its recordings folder on this
@@ -4574,8 +4575,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
     // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
     const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
-    // fal's models: prices written beside them (never used) and, on the gateway, a model the operator prices no job of.
-    const fal = falSaveWarnings((revision.body as AgenticBody).toolSettings, envAtPlace(env, shape.place));
+    // fal's models: held to its listed models (only_listed) with none listed, on a revision that grants fal (grantedTools:
+    // a workflow's model and call nodes grant what they name, listed in its tools or not); prices written beside them
+    // (never used); and, on the gateway, an operator price list that does not read.
+    const body = revision.body as { tools?: string[]; workflow?: unknown; toolSettings?: unknown };
+    const granted = await grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow });
+    const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
     return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
   }
 
@@ -6432,7 +6437,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const hookAdapters = options.apiOnly ? adapters.filter((adapter) => adapter.settings?.scope === "trigger") : adapters;
       const takes = options.apiOnly ? (source: string, target: string) => apiOnlyTurnsOn(source, target, options.launchHook !== undefined) : undefined;
       // A body cut at its cap or its time is answered, then its socket closed: never read to its end.
-      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.hookSource(id, undefined, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
+      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.pushedSource(id, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
       return send(res, answer.status, answer.body, answer.headers ?? {});
     }
     // A paired computer's driver trading its pairing code for its token: the code is its credential (computer-attach.ts),
@@ -8017,7 +8022,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "previewMcpServer": {
         // The API token's preview, as the gate reads a token's save: a server it saved is previewed at its shown address.
         // API-only: in a workspace, its own server by name or an address at the operator's MCP origins alone (api-only.ts
-        // apiOnlyMcpPreview); outside one, where this route is served only with those origins, the body the save there
+        // apiOnlyMcpPreview); outside one, where this route is served only with those origins or a model gateway, the body the save there
         // takes alone (apiOnlyMcpSave). Anything else is the refused route's 404, before anything reaches the address.
         const body = await bodyOf(req);
         const scoped = workspaceNow() !== undefined;
@@ -8029,9 +8034,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveMcpServer": {
         const body = await bodyOf(req);
         const preset = await mcpServers.composioPreset(id);
-        // API-only, where this route is served only with the operator's MCP origins: a per_run server at one of them alone,
-        // under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one with headers or a
-        // bearer token, sealed in its own row. Anything else is the refused route's own 404, before anything reaches the
+        // API-only, where this route is served only with the operator's MCP origins or a model gateway: a per_run server
+        // at one of them alone, under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one
+        // with headers or a bearer token, sealed in its own row; a server on the model gateway, which keeps no credential. Anything else is the refused route's own 404, before anything reaches the
         // address. The secret-write gate has already refused a credential outside a workspace, and a save over a server
         // the token did not save or (outside a workspace) one that seals a credential (403).
         if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined, workspaceMcpPublicHttps)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
@@ -8603,10 +8608,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, withSecretOf(await triggers.get(id)));
       case "updateTrigger": {
         const body = await bodyOf(req);
-        // On an API-only server, `enabled` alone, and on only where its apply would make the trigger (api-only.ts).
+        // On an API-only server, held to what it makes (api-only.ts apiOnlyTriggerEdit): in a workspace any field, a new
+        // source or target checked as a make's (its agent or run in the workspace: triggerDeps); with the server's own
+        // token `enabled` alone. On only where its firings go to the launch hook.
         if (options.apiOnly) {
           const trigger = await triggers.get(id);
-          const refused = apiOnlyTriggerEdit(body, trigger.source.kind, options.launchHook !== undefined, trigger.target.kind);
+          const refused = apiOnlyTriggerEdit(body, trigger.source.kind, options.launchHook !== undefined, trigger.target.kind, workspaceNow() !== undefined);
           if (refused.length) throw invalid(refused);
         }
         // Its secret's metadata as a read answers it, so a page showing the changed trigger keeps saying it is set.
@@ -8895,7 +8902,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
-    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    // The generic MCP save and preview are served with the operator's MCP origins, or a model gateway for a server on it.
+    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0 || mcpServers.namesGateway, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     const pre = preRouteOf(raw);

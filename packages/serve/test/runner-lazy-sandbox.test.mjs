@@ -13,7 +13,9 @@ import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -26,7 +28,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { ARCHIL_API_KEY_ROW, computerForClaim, runKey } = await import("../dist/workspace/index.js");
+const { ARCHIL_API_KEY_ROW, claimComputer, runKey, serverIdOf } = await import("../dist/workspace/index.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
@@ -107,7 +109,8 @@ async function opened(t, body, launch) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" }, ...body } });
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  const row = await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  const request = `${await serverIdOf(server)}:${row.startedAt}:${RUN}#1`;
   await server.flush?.();
   const order = [];
   const docker = sandboxes(order);
@@ -120,7 +123,7 @@ async function opened(t, body, launch) {
   }, "the run is released");
   const timeline = () => runTimeline(server, RUN, ctx);
   const served = () => viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
-  return { dir, server, store, runners, order, docker, computerDeps, onEvent, settled, timeline, served };
+  return { request, dir, server, store, runners, order, docker, computerDeps, onEvent, settled, timeline, served };
 }
 
 const PI = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
@@ -132,7 +135,7 @@ async function piRun(t, tools, script, extra = {}) {
   const origin = scriptedOrigin(script, requests);
   const fetch = (url, init) => (run.order.push("request"), origin(url, init));
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: run.computerDeps, ...extra };
+  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: run.computerDeps, ...extra };
   run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
   const row = await run.settled();
   return { ...run, row, requests, rows: await run.timeline() };
@@ -166,7 +169,7 @@ test("a run whose model uses only web_search and web_fetch rents no sandbox", { 
 test("the first bash call starts the sandbox, once, after the model's first request: its starting and ready rows between the call's tool_use and its tool_result", { timeout: 120_000 }, async (t) => {
   const run = await piRun(t, ["read", "write", "bash"], [{ call: "bash", args: { command: "echo first" } }, { call: "bash", args: { command: "echo second" } }, { say: "done" }]);
   assert.equal(run.row.state, "ended", said(run.rows));
-  assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create, the claim's own request");
+  assert.deepEqual(run.docker.requests, [run.request], "one create, the claim's own request");
   assert.deepEqual(run.order.slice(0, 2), ["request", "create"], `the model's first request before the create: ${JSON.stringify(run.order)}`);
   const kinds = run.rows.map((row) => (STARTING.test(row.summary ?? "") ? "starting" : READY.test(row.summary ?? "") ? "ready" : row.kind));
   const use = kinds.indexOf("tool_use");
@@ -188,7 +191,7 @@ test("a first bash whose sandbox does not read back the run's folder ends the ru
   const requests = [];
   const origin = scriptedOrigin([{ call: "bash", args: { command: "echo first" } }, { call: "bash", args: { command: "echo second" } }, { say: "done" }], requests);
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: origin };
-  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: run.computerDeps };
+  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: run.computerDeps };
   run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
   const row = await run.settled();
   const rows = await run.timeline();
@@ -204,7 +207,7 @@ test("a first bash whose sandbox does not read back the run's folder ends the ru
   assert.notEqual(served.error?.code, "spend_cap_reached", JSON.stringify(served.error));
   assert.equal(served.error?.limit, undefined, "no cap limit named");
   assert.equal(served.stopped_for ?? null, null, "not stopped for its budget");
-  assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create: no second one");
+  assert.deepEqual(run.docker.requests, [run.request], "one create: no second one");
   assert.deepEqual(run.docker.released, ["c1"], "the sandbox let go");
   const intervals = await run.server.computerIntervals.forRun(RUN);
   assert.deepEqual(intervals.map((one) => [one.providerId, one.endedAt !== null]), [["c1", true]], "its time ended");
@@ -217,8 +220,8 @@ const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's st
 
 /** A Mode 2 pi run on a synced sandbox (the run's folder pushed into each new one from a fake Archil disk), to its rest.
  *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
- *  each create, release and command, in order, by sandbox. */
-async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
+ *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. */
+async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {} }) {
   const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
@@ -234,6 +237,7 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
     async create(spec, context) {
       const id = `c${requestIds.push(context.requestId)}`;
       events.push(`create ${id}`);
+      onCreate(disk);
       const root = mkdtempSync(join(run.dir, "box-"));
       held.set(id, fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } }));
       return { ok: true, value: { id, name: id } };
@@ -258,7 +262,7 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
   const fetch = fetchOf(scriptedOrigin([{ call: "bash", args: { command: "echo once" } }, { say: "done" }]));
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const computerDeps = { ...run.computerDeps, providers: { daytona: () => provider }, log: () => {} };
-  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
   const row = await run.settled();
   return { ...run, row, rows: await run.timeline(), view: await run.served(), events, requestIds };
@@ -268,7 +272,7 @@ test("a first sandbox whose folder push gets no answer is let go, and the call g
   const run = await syncedRun(t, { failing: 1 });
   assert.equal(run.row.state, "ended", `${run.row.summary} ${said(run.rows)}`);
   assert.deepEqual(run.events, ["create c1", "release c1", "create c2", "command c2", "release c2"]);
-  assert.deepEqual(run.requestIds, [`${RUN}#1`, `${RUN}#1#push-2`]);
+  assert.deepEqual(run.requestIds, [run.request, `${run.request}#push-2`]);
   assert.equal(run.view.error, null);
   const intervals = await run.server.computerIntervals.forRun(RUN);
   assert.deepEqual(intervals.map((one) => [one.providerId, one.endedAt !== null]).sort(), [["c1", true], ["c2", true]], "each one's time ended");
@@ -291,6 +295,22 @@ test("a run its provider's refusal ended serves the provider's words", { timeout
   assert.match(run.view.error?.message ?? "", /this model takes no tools/, JSON.stringify([run.row.summary, run.view.error]));
 });
 
+// A run its computer's start ended is stopped for good in the start's words (paid-calls.ts stopRun), and its model's next
+// request is refused in them. pi asks a request again when its error reads as a provider's passing failure (pi-ai
+// isRetryableAssistantError: a bare 503, "timed out", "connection" words), and Archil's words for a 503 hold one: the
+// proxy's refusal ends in CAP_FINAL, which pi reads as final, so the run ends at once instead of waiting on pi's tries.
+test("a first bash whose run's folder its disk answers 503 for ends the run, failed, at once: pi does not ask its refused request again", { timeout: 120_000 }, async (t) => {
+  const started = Date.now();
+  const run = await syncedRun(t, { failing: 0, onCreate: (disk) => { disk.getRangeStream = async function* () { throw new FakeDiskError(503, "ServiceUnavailable", "Service Unavailable"); }; } });
+  const ms = Date.now() - started;
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.match(run.row.summary, /^Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: .*\(HTTP 503\)/, run.row.summary);
+  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: run.row.summary }), true, "the stop's own words read as retryable: the case this guards");
+  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: `refused before it was sent: ${run.row.summary}${CAP_FINAL}` }), false, "the proxy's refusal in them is final");
+  assert.deepEqual(run.events, ["create c1", "release c1"], "one create, let go, no command");
+  assert.ok(ms < 30_000, `no retry backoff: ${ms} ms`);
+});
+
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */
 const fake = (name) => `not-a-secret-${name}`;
 const CODEX = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
@@ -307,7 +327,7 @@ test("codex: its process starts before any sandbox is made, and its first tool c
   const opens = () => (existsSync(handed) ? readFileSync(handed, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.harness).length : 0);
   run.docker.atCreate = opens;
   const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TEST_FAUX_HARNESS_OPENED: handed };
-  const deps = { env, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim, computerDeps: run.computerDeps };
+  const deps = { env, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: run.computerDeps };
   run.runners.push(startRunner({
     store: run.store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, onEvent: run.onEvent,
     createLoop: createDispatchLoop({ launchOf: (runId) => run.store.runs.launch(runId), resolve: (id, given) => (id === "codex" ? createAdapterLoop((claim, run_) => cliRunSpecFromLaunch(given, run_, deps, claim)) : undefined) }),
@@ -315,7 +335,7 @@ test("codex: its process starts before any sandbox is made, and its first tool c
   const row = await run.settled();
   const rows = await run.timeline();
   assert.equal(row.state, "ended", said(rows));
-  assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create");
+  assert.deepEqual(run.docker.requests, [run.request], "one create");
   assert.ok(run.docker.seenAtCreate[0] >= 1, `codex's process was started before the create: ${JSON.stringify(run.docker.seenAtCreate)}`);
   assert.equal(rows.filter((one) => STARTING.test(one.summary ?? "")).length, 1, said(rows));
   assert.deepEqual(run.docker.released, ["c1"]);

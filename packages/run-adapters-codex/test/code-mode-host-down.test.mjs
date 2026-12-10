@@ -248,7 +248,8 @@ function local(path) {
 /** The adapter's options for a directory holding the pinned `codex` with the real host beside it, so the adapter's check of
  *  both pins passes when it is made (verify.ts), and its `afterCheck`: what leaves `codex-code-mode-host` the real host, or
  *  makes it a script or nothing, once the adapter is made. That is how a run meets a host that dies or goes missing: after
- *  the check passed. */
+ *  the check passed. Its host is a stand-in's, in no package's layout, where the jail's wrapper goes: run as Codex starts
+ *  it, the jail off whatever this process's setting (code-mode-host-jailed.test.mjs runs the real host jailed). */
 function binDir(name, host) {
   const dir = join(ROOT, name);
   mkdirSync(dir);
@@ -262,14 +263,14 @@ function binDir(name, host) {
     writeFileSync(hostFile, `#!/bin/sh\n${host}\n`);
     chmodSync(hostFile, 0o755);
   };
-  return { binary: { path: join(dir, 'codex') }, afterCheck };
+  return { binary: { path: join(dir, 'codex') }, codeModeHostJail: { mode: 'off' }, afterCheck };
 }
 
 /** One turn of a code-mode model whose first answer is an `exec` of `script`; then, if `waitOn` is set, a `wait` on the cell
  *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
  *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
  *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
-async function turn({ model, script, run, waitOn, steer }) {
+async function turn({ model, script, run, waitOn, steer, answer }) {
   const ran = [];
   const told = [];
   const running = { now: 0, peak: 0 };
@@ -278,6 +279,7 @@ async function turn({ model, script, run, waitOn, steer }) {
     running.peak = Math.max(running.peak, running.now);
     try {
       if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
+      if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
       if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
       ran.push(args.q);
       return { text: `found ${args.q}` };
@@ -306,7 +308,9 @@ async function turn({ model, script, run, waitOn, steer }) {
     else if (waitOn && cell && !waited) {
       waited = true;
       items = [{ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, ...waitOn }), call_id: 'call_wait_1' }];
-    } else items = [say(n)];
+      // The model's words beside its wait: they come before the calls the script makes while the wait lasts.
+      if (answer && waitOn.saying) items.unshift({ ...say(n), content: [{ type: 'output_text', text: answer }] });
+    } else items = [answer && !waitOn?.saying ? { ...say(n), content: [{ type: 'output_text', text: answer }] } : waitOn?.saying ? { ...say(n), content: [{ type: 'output_text', text: '' }] } : say(n)];
     return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   const { afterCheck, ...options } = run;
@@ -330,10 +334,24 @@ async function turn({ model, script, run, waitOn, steer }) {
   try {
     await session.send('Look one thing up, then say done.');
     const end = await session.turnEnd();
-    return { ...end, ran, told, events, asked, peak: running.peak };
+    // The model's words as the session's transcript keeps them, after the script's calls had time to drain.
+    const said = async () => assistantSaid(await inner.read());
+    return { ...end, ran, told, events, asked, said, records: () => inner.read(), peak: running.peak };
   } finally {
     await session.close();
   }
+}
+
+/** The transcript's assistant messages in `records`, wherever the log nests them: `{ text, toolCalls }`. */
+function assistantSaid(records) {
+  const out = [];
+  const walk = (v, depth = 0) => {
+    if (!v || typeof v !== 'object' || depth > 12) return;
+    if (v.type === 'message' && v.role === 'assistant' && typeof v.text === 'string') { out.push({ text: v.text, toolCalls: v.toolCalls ?? [] }); return; }
+    for (const k of Object.keys(v)) walk(v[k], depth + 1);
+  };
+  for (const r of records) walk(r);
+  return out;
 }
 
 /** One turn of `turn`'s, in a first process that dies once Codex's task_complete is in the log (synced from the rollout),
@@ -407,6 +425,8 @@ const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
 const NOTIFY_JS = (n, ms) => `for (let i = 1; i <= ${n}; i++) { notify(\`Read \${i}/${n} threads\`); await new Promise((r) => setTimeout(r, ${ms})); }`;
 /** How long the tool takes when asked for "slow": past the silence the host is allowed (code-mode.ts HOST_SILENCE_MS). */
 const SLOW_MS = HOST_SILENCE_MS + 3_000;
+/** A `tick` lookup's time: a short call, many of which a script queues at once. */
+const TICK_MS = 150;
 /** A `par` lookup's time: long enough that calls run one at a time take seconds. */
 const PAR_MS = 150;
 /** The script the stand-ins that go quiet are handed: it asks Codex to yield after 1 s, so the host's silence is timed from there. */
@@ -423,6 +443,62 @@ describe('live', { concurrency: true }, () => {
       assert.deepEqual(r.ran, ['x']);
       assert.match(r.told[0] ?? '', /^Script completed\n/);
     });
+    // A script the model ends with code mode's `wait` (terminate) while its calls still queue for the session's one tool slot,
+    // then the model's answer. Its queued calls must not run after it ended: on staging they ran on for minutes, held the next
+    // script's calls back, and the turn ended with them still open, so the run kept no answer and its spend was released
+    // unbilled.
+    test("a script ended by the model's wait (terminate) runs none of its calls still queued, and the turn ends on the model's answer", { skip, timeout: 120_000 }, async () => {
+      // More calls than the script's slots drain before the wait ends it, so some still wait for a slot.
+      const CALLS = 200;
+      const script = '// @exec: {"yield_time_ms": 300}\nconst r = await Promise.all(Array.from({ length: ' + CALLS + ' }, (_, i) => tools.lookup({ q: `tick${i}` }))); text(String(r.length));';
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { terminate: true, yield_time_ms: 1_000 } });
+      await new Promise((resolve) => setTimeout(resolve, (CALLS / 8) * TICK_MS));
+      completed(r);
+      assert.ok(r.told.some((o) => o.startsWith('Script terminated')), `the wait ended the script: ${JSON.stringify(r.told)}`);
+      assert.ok(r.ran.length < CALLS / 2, `${r.ran.length} of the script's ${CALLS} calls ran, the ones queued after it ended among them`);
+      // Every call has its outcome in the log: the ones not run say so, never left open as a call that may have run.
+      const records = await r.records();
+      const started = new Map(records.filter((x) => x.kind === 'kernel.start' && /^tool:exec-/.test(x.data?.key ?? '')).map((x) => [x.data.stepId, x.data.key]));
+      const ends = records.filter((x) => x.kind === 'kernel.end' && started.has(x.data?.stepId));
+      assert.equal(ends.length, started.size, `every started call ended: ${started.size} started, ${ends.length} ended`);
+      const notRun = ends.filter((x) => x.data.status === 'failed' && JSON.stringify(x.data).includes('Not run: the script that made this call had ended'));
+      assert.equal(started.size, CALLS, `each of the script's calls has its step: ${started.size}`);
+      assert.equal(notRun.length, CALLS - r.ran.length, `the calls not run say so: ${notRun.length} of ${CALLS - r.ran.length}; ${JSON.stringify(ends.find((x) => x.data.status !== 'completed')?.data ?? null).slice(0, 300)}`);
+    });
+
+    // A script that reads a big file in chunks makes its calls one at a time. The model wrote its answer beside a wait on the
+    // script, and the script's calls made during the wait came after the answer: on staging each took the model's words with
+    // it, so the turn ended with the answer kept as a message that made a tool call, the run ended "completed" with no
+    // answer, and its spend was released unbilled. A script's calls take only the words the model said before
+    // the script began.
+    test("the model's words beside a wait on its script stay the model's, never a word of the script's calls made during the wait", { skip, timeout: 120_000 }, async () => {
+      const script = '// @exec: {"yield_time_ms": 300}\nfor (let i = 0; i < 12; i++) await tools.lookup({ q: `tick${i}` }); text("12");';
+      const answer = 'The answer: twelve lookups.';
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { yield_time_ms: 30_000, saying: true }, answer });
+      completed(r);
+      const said = await r.said();
+      const took = said.filter((m) => m.toolCalls.length > 0 && m.text.includes(answer));
+      assert.ok(r.ran.length >= 6, `the script's calls ran during the wait: ${r.ran.length}`);
+      assert.equal(took.length, 0, `a call of the script took the model's words: ${JSON.stringify(took)}`);
+      const last = said.at(-1);
+      assert.ok(last && last.toolCalls.length === 0 && last.text === answer, `the turn's last message is the model's answer, its own: ${JSON.stringify(said.slice(-3))}`);
+    });
+
+    // The same, with a script whose first call comes only after the model answered beside its wait: the first call takes
+    // the words of the answer that carried the script, never words of a later answer.
+    test("a script's first call made after the model spoke again takes none of the model's later words", { skip, timeout: 120_000 }, async () => {
+      const script = '// @exec: {"yield_time_ms": 300}\nawait new Promise((r) => setTimeout(r, 1500));\nfor (let i = 0; i < 4; i++) await tools.lookup({ q: `tick${i}` }); text("4");';
+      const answer = 'The answer: four lookups.';
+      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { yield_time_ms: 30_000, saying: true }, answer });
+      completed(r);
+      const said = await r.said();
+      const took = said.filter((m) => m.toolCalls.length > 0 && m.text.includes(answer));
+      assert.equal(r.ran.length, 4, `the script's calls ran during the wait: ${r.ran.length}`);
+      assert.equal(took.length, 0, `the script's first call took the model's later words: ${JSON.stringify(took)}`);
+      const last = said.at(-1);
+      assert.ok(last && last.toolCalls.length === 0 && last.text === answer, `the turn's last message is the model's answer, its own: ${JSON.stringify(said.slice(-3))}`);
+    });
+
     // A script's calls made at once run at once, a few at a time: one at a time, 300 reads of a workspace took minutes on
     // staging (about 0.45 s each), the model waited on them, and its script was ended before they were done.
     test("a script's replay-safe calls made at once run several at a time, never more than the slot's bound", { skip, timeout: 120_000 }, async () => {
