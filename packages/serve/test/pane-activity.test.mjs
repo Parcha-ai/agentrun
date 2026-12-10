@@ -92,6 +92,29 @@ test("a lost claim cancels an armed retry and fences one already queued", async 
   }
 });
 
+test("settling a pane supersedes a busy retry queued behind the journal", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const writeTurn = Promise.withResolvers();
+  const published = [];
+  let dispatched = 0;
+  const activity = paneActivity(false, async (busy, allowed) => {
+    dispatched += 1;
+    if (dispatched === 1) throw new Error("store refused");
+    await writeTurn.promise;
+    if (!allowed()) return false;
+    published.push(busy);
+  }, () => {});
+  activity.want(true);
+  await drain();
+  t.mock.timers.tick(100);
+  await drain();
+  assert.equal(dispatched, 2, "the busy retry is queued");
+  activity.want(false);
+  writeTurn.resolve();
+  await drain();
+  assert.deepEqual(published, [false], "only the latest desire reaches the journal");
+});
+
 test("the journal fence retires pane publication even before the claim signal aborts", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const attempted = [];

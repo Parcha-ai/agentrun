@@ -1416,6 +1416,14 @@ async function retriesBusyPublication(t, requests) {
   };
   t.after(() => { held.resolve(); globalThis.fetch = real; });
   const { routeOf } = await import("../dist/runner/model-route.js");
+  let binary = FAKE_AGY_ASKS;
+  if (requests === 1) {
+    binary = join(scratch(t, "one-request-agy"), "agy.mjs");
+    writeFileSync(binary, `#!/usr/bin/env node
+process.env.FAKE_AGY_REQUESTS = "1";
+await import(${JSON.stringify(pathToFileURL(FAKE_AGY_ASKS).href)});
+`, { mode: 0o755 });
+  }
   let pane;
   try {
     pane = await paneRun(t, {
@@ -1423,8 +1431,8 @@ async function retriesBusyPublication(t, requests) {
       journalOf,
       turnSettleMs: 200,
       launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
-      hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon", FAKE_AGY_REQUESTS: String(requests) },
-      hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+      hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+      hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true },
     });
   } catch (error) {
     if (schema) await dropSchema(schema);
