@@ -494,12 +494,12 @@ for (const nextPart of ["opens", "fails to open"]) {
     const dir = scratch();
     const runDisk = disk();
     const { listed } = runDisk;
-    const opening = Promise.withResolvers();
     const continueOpening = Promise.withResolvers();
     let listings = 0;
+    let opening = false;
     runDisk.listed = async () => {
       if (++listings === 2) {
-        opening.resolve();
+        opening = true;
         await continueOpening.promise;
         if (nextPart === "fails to open") throw new Error("the second listing failed");
       }
@@ -516,14 +516,12 @@ for (const nextPart of ["opens", "fails to open"]) {
         }
       },
     });
-    let opened = false;
-    void opening.promise.then(() => { opened = true; });
     try {
       await until(() => tv.watches.length === 1, "the recorder's watch");
       tv.show(frame("png", [1]));
       await until(() => recorder.facts().written === 1, "the first frame written");
       tv.show(frame("jpeg", [2]));
-      await until(() => opened, "the second part to wait on its listing");
+      await until(() => opening, "the second part to wait on its listing");
       assert.deepEqual(recorder.facts().files, ["recordings/c1.mp4"]);
       tv.watches[0].handlers.ended({ code: "gone", message: "the phone is gone" });
       assert.equal(recorder.facts().ended, "the computer is gone", "the first reason is published during the switch");
@@ -542,6 +540,25 @@ for (const nextPart of ["opens", "fails to open"]) {
     assert.deepEqual(runDisk.kept.map(({ name, bytes }) => [name, [...bytes]]), [["c1.mp4", [1, 1]]]);
   });
 }
+
+test("the gone notice is synchronous once a format switch has finished", async () => {
+  const dir = scratch();
+  const { tv, recorder, lines } = recording({
+    ffmpeg: program(dir, COPY(join(dir, "args.json"))),
+    kind: "phone",
+  });
+  try {
+    await until(() => tv.watches.length === 1, "the recorder's watch");
+    tv.show(frame("png", [1]));
+    await until(() => recorder.facts().written === 1, "the first frame written");
+    tv.show(frame("jpeg", [2]));
+    await until(() => recorder.facts().written === 2, "the first frame in the new part written");
+    tv.watches[0].handlers.ended({ code: "gone", message: "the phone is gone" });
+    assert.equal(lines.at(-1), "The recording of the phone stopped: the computer is gone. recordings/c1.mp4, recordings/c1-2.mp4 keep what was recorded until then.");
+  } finally {
+    await recorder.stop("ended");
+  }
+});
 
 test("Mode 2: a finished file goes to the run's disk and leaves this machine; kept() resolves once it is there", async () => {
   const dir = scratch();
