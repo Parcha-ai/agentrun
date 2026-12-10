@@ -222,9 +222,14 @@ const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/b
  *    width × height × frames)", at most 361 frames, the output the input's resolution times upscale_factor (up to 4);
  *    its OpenAPI states no largest input.
  *
- *  LTX 2.5 and MiniMax H3 Max (fal's model pages and OpenAPI, read 2026-12-10; "units"): the LTX 2.5 three bill each
- *  second of a video_url their OpenAPI sets no longest for (alpha-gen's 3072 frames, at no least frame rate, is none),
- *  and the H3 Max three bill seconds or tokens their input does not count. */
+ *  LTX 2.5 and MiniMax H3 Max (fal's model pages and OpenAPI, read 2026-12-10; "units"): alpha-gen, hdr and reframe
+ *  bill each second of a video_url their OpenAPI sets no longest for (alpha-gen's 3072 frames, at no least frame rate,
+ *  is none), and the H3 Max three bill seconds or tokens their input does not count.
+ *
+ *  LTX 2.5 upscale has a bound, and is refused all the same: billed per second of its input video by the resolution it
+ *  upscales to ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), at most 2401, 601 and 241 frames at no less than 1 fps. Held
+ *  at that most, every job would book $180 to $289 at fal's list price, a 5-second clip that costs fal $0.40 among
+ *  them. It waits, with the video enhancers, on reading a video's length from its container. */
 const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ...["deblur/video", "denoise/video", "interpolate/video", "sdr-to-hdr/video", "upscale/video/creative", "upscale/video/generative", "upscale/video/precision"].map(
     (path) => [`topaz/${path}`, "by the frames and resolution it makes of the video it is given: up to 5 minutes, but at the source's frame rate (or the frames it generates against it), which no input names and nothing caps, at a resolution only its encoder caps"] as const,
@@ -234,6 +239,7 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["lightricks/ltx-2.5/alpha-gen", "per second of its input video ($0.10 to $1.00 by the video's shorter side), which its OpenAPI bounds only at 3072 frames, at no least frame rate, so its seconds have no bound, and serve reads no video's length"],
   ["lightricks/ltx-2.5/hdr", "per second of its input video ($0.20 to $0.80 by the video's pixels), and its OpenAPI states no longest video_url, so its seconds have no bound, and serve reads no video's length"],
   ["lightricks/ltx-2.5/reframe", "per second of its input video ($0.10 at 720p, $0.20 at 1080p), and its OpenAPI states no longest video_url, so its seconds have no bound, and serve reads no video's length"],
+  ["lightricks/ltx-2.5/upscale", "per second of its input video ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), whose length serve doesn't read, and the most its OpenAPI takes (2401, 601 and 241 frames at no less than 1 fps) would book $180 to $289 on every job, a 5-second clip's $0.40 among them"],
   ["minimax/h3-max/recast", "per second of its output (5 s at least) and per 1,000 tokens of its input video, and \"each recast shot counts as at least 2.5 s\": its video_url (5 to 30 s) may hold any number of shots, so the seconds billed have no bound"],
   ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
@@ -1211,11 +1217,6 @@ const mediaRate = (field: string, rates: Readonly<Record<string, { rate: number;
  *  $0.01): "$0.13 per second of input audio at 1080p" fast, "$0.17" pro, at any setting. Its audio_url "must be between
  *  2 and 20 seconds; pro models support a maximum of 10 seconds". Billed by the second, held in whole ones. */
 const ltxAudioToVideo = (rate: number, longest: number): Bound => byMediaLength(0.01, () => ({ rate, words: "its one rate (1080p)", longest }), "audio_url");
-/** LTX 2.5 upscale (fal's model page and OpenAPI, read 2026-12-10; "units" at $0.08): billed per second of the input
- *  video by the resolution it is upscaled to, $0.08 at 1080p, $0.30 at 4k and $1.20 at 8k (resolution has no default).
- *  Its OpenAPI takes at most 2401 frames for 1080p, 601 for 4k and 241 for 8k, at no less than 1 fps: at most that
- *  many seconds. */
-const LTX_UPSCALE = byMediaLength(0.08, mediaRate("resolution", { "1080p": { rate: 0.08, longest: 2401 }, "4k": { rate: 0.3, longest: 601 }, "8k": { rate: 1.2, longest: 241 } }));
 /** MiniMax H3 Max relight (fal's model page and OpenAPI, read 2026-12-10; "units" at $0.05): billed "per second of
  *  generated video, which matches the source video length": $0.05 at 480P, $0.08 at 768P (the default), $0.16 at 1080P
  *  and $0.32 at 2K. Its video_url is a "source video up to 15 seconds long". */
@@ -1244,7 +1245,6 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["veed/subtitles", SUBTITLES],
   ["lightricks/ltx-2.5/audio-to-video/fast", ltxAudioToVideo(0.13, 20)],
   ["lightricks/ltx-2.5/audio-to-video/pro", ltxAudioToVideo(0.17, 10)],
-  ["lightricks/ltx-2.5/upscale", LTX_UPSCALE],
   ["minimax/h3-max/relight", H3_RELIGHT],
 ]);
 

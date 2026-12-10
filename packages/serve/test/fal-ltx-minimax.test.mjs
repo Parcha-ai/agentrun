@@ -4,10 +4,12 @@
 //    detail pass.
 //  - LTX 2.5 audio-to-video (fast, pro): billed per second of its input audio, read before the call where it plays
 //    (an MP3 or a PCM WAV), in whole seconds; else held at the most its OpenAPI takes (20 s fast, 10 s pro).
-//  - LTX 2.5 upscale and H3 Max relight: billed per second of the input video, whose length serve does not read (a
-//    video's only length is its header's), so held at the most their OpenAPI takes at the job's resolution.
+//  - H3 Max relight: billed per second of the input video, whose length serve does not read (a video's only length is
+//    its header's), so held at the most its OpenAPI takes at the job's resolution.
 //  - LTX 2.5 alpha-gen, hdr and reframe, H3 Max recast, reframe-video and 3d-to-video: no bound from their input and
 //    OpenAPI, so refused, never estimated.
+//  - LTX 2.5 upscale: bounded by its OpenAPI, but at $180 to $289 a job whatever the video's length, so refused too
+//    until a video's length is read.
 // get_pricing is faked; no live fal call.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -126,15 +128,22 @@ test("a rise in get_pricing's rate raises the hold; a fall never lowers it under
 });
 
 const UPSCALE = "lightricks/ltx-2.5/upscale";
-test("LTX 2.5 upscale is held at the most frames its OpenAPI takes at the resolution it names, at 1 fps, its least", async () => {
-  const { falQuote, falPricedBy } = await load();
-  const at = async (input) => falQuote(UPSCALE, { video_url: VIDEO, ...input }, units(0.08));
-  assert.ok(near((await at({ resolution: "1080p" })).usd, 2401 * 0.08));
-  assert.ok(near((await at({ resolution: "4k" })).usd, 601 * 0.3));
-  assert.ok(near((await at({ resolution: "8k" })).usd, 241 * 1.2));
-  assert.match((await at({})).unpriceable ?? "", /resolution/);
-  assert.match((await at({ resolution: "16k" })).unpriceable ?? "", /resolution "16k"/);
-  assert.deepEqual(falPricedBy(UPSCALE), { length: "the most its input lets it cost" });
+test("LTX 2.5 upscale is refused at every resolution, never held at its OpenAPI's most nor estimated, and not offered", async () => {
+  const { falQuote, falMeter, falPricedBy, falRateDecided } = await load();
+  const { offerOf } = await import("../dist/fal-catalog.js");
+  for (const resolution of ["1080p", "4k", "8k", undefined]) {
+    const input = { video_url: VIDEO, ...(resolution ? { resolution } : {}) };
+    for (const estimate of [false, true]) {
+      const quote = await falQuote(UPSCALE, input, units(0.08), { estimate });
+      assert.match(quote.unpriceable ?? "", /\$180 to \$289 on every job/, `${resolution}: ${JSON.stringify(quote)}`);
+    }
+    const metered = await falMeter({ onlyFalMedia: true, estimate: true }).quote("run_model", { endpoint_id: UPSCALE, input }, pricing(0.08), signal);
+    assert.ok(metered.unpriceable, `${resolution}: held at ${metered.holdUsd}`);
+    assert.equal(metered.holdUsd, 0);
+  }
+  assert.equal(falRateDecided(UPSCALE), false);
+  assert.equal(falPricedBy(UPSCALE), undefined);
+  assert.equal(offerOf({ id: UPSCALE, name: UPSCALE, category: "video-to-video" }), undefined);
 });
 
 const RELIGHT = "minimax/h3-max/relight";
@@ -156,7 +165,6 @@ test("each priced endpoint is booked at its hold, whatever its output states", a
   const { falMeter } = await load();
   for (const [endpoint, input, unitPrice] of [
     [RELIGHT, { video_url: VIDEO, reference_image_url: "https://v3b.fal.media/files/b/x/s.png" }, 0.05],
-    [UPSCALE, { video_url: VIDEO, resolution: "4k" }, 0.08],
     [LTX13, { prompt: "a fox", image_url: "https://v3b.fal.media/files/b/x/a.png", num_frames: 121 }, 0.04],
   ]) {
     const quote = await falMeter({ onlyFalMedia: true }).quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice), signal);
@@ -188,7 +196,7 @@ for (const [endpoint, input, unitPrice, why] of NO_BOUND) {
 
 test("the priced endpoints are offered in the catalog, priced by the most their input lets them cost", async () => {
   const { offerOf } = await import("../dist/fal-catalog.js");
-  for (const [id, category] of [[A2V_FAST, "audio-to-video"], [A2V_PRO, "audio-to-video"], [UPSCALE, "video-to-video"], [RELIGHT, "video-to-video"], [LTX13, "image-to-video"]]) {
+  for (const [id, category] of [[A2V_FAST, "audio-to-video"], [A2V_PRO, "audio-to-video"], [RELIGHT, "video-to-video"], [LTX13, "image-to-video"]]) {
     assert.equal(offerOf({ id, name: id, category })?.priced_by, "length", id);
   }
 });
