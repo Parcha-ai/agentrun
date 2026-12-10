@@ -408,6 +408,9 @@ test("a live pane's own settings hold a start's deny as its gate reads them: exa
   assert.deepEqual(deniesNotHeld(ask("mcp:fake/*"), { "mcp:fake/*": deny, "mcp:fake/add": allow }), ["mcp:fake/*"], "a wildcard with an exact allow under it");
   assert.deepEqual(deniesNotHeld(ask("mcp:fake/*"), { "mcp:fake/*": deny, "mcp:fake/add": { permission: "deny", pin: { to: "x" } } }), [], "every exact key under it denied");
   assert.deepEqual(deniesNotHeld(ask("browser"), { browser: { permission: "ask" } }), ["browser"], "an ask is no deny");
+  const pinOnly = { "mcp:fake/*": deny, "mcp:fake/note": { pin: { to: "x" } } };
+  assert.deepEqual(deniesNotHeld(ask("mcp:fake/note"), pinOnly), [], "a key with a pin alone sets no permission, so the wildcard's deny holds it");
+  assert.deepEqual(deniesNotHeld(ask("mcp:fake/*"), pinOnly), [], "a pin alone under a denied wildcard stands past nothing");
   assert.deepEqual(deniesNotHeld(ask("browser"), undefined), ["browser"], "nothing read holds nothing");
 });
 

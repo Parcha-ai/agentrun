@@ -66,11 +66,13 @@ export function readRunToolSettings(value: unknown): RunToolSettings | null | un
  *  start's denies are for the run's life. None where a run under `held` denies all `asked` asks for. */
 export function deniesNotHeld(asked: RunToolSettings | undefined, held: unknown): string[] {
   const own = isObject(held) ? held : {};
+  // As the gate reads a layer (tool-gate.ts settingFrom): a key whose setting names no permission (a pin alone) sets none.
+  const sets = (key: string): boolean => isObject(own[key]) && own[key].permission !== undefined;
   const denies = (key: string): boolean => isObject(own[key]) && own[key].permission === "deny";
   return Object.keys(asked ?? {}).filter((key) => {
-    const at = permissionKeys(key).find((one) => Object.hasOwn(own, one));
+    const at = permissionKeys(key).find(sets);
     if (at === undefined || !denies(at)) return true;
-    return Object.keys(own).some((other) => other !== key && permissionKeys(other).includes(key) && !denies(other));
+    return Object.keys(own).some((other) => other !== key && permissionKeys(other).includes(key) && sets(other) && !denies(other));
   });
 }
 
