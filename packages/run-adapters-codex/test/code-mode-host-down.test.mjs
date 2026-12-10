@@ -23,17 +23,26 @@
 // No network. Without the binary its tests skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing one fails.
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { env } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { after, describe, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { HOST_SILENCE_MS } from '../dist/code-mode.js';
 import * as scripts from '../dist/scripts.js';
 import { verifyCodexBinary } from '../dist/verify.js';
+
+const harnessUrl = new URL('../dist/harness.js', import.meta.url).href;
+const spyUrl = new URL('./fixtures/code-mode-admission-spy.mjs', import.meta.url).href;
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(context.parentURL === harnessUrl && specifier === './code-mode.js' ? spyUrl : specifier, context);
+  },
+});
+const { codexAdapter } = await import('@parcha/agentrun-harness-codex').finally(() => hooks.deregister());
+const { HOST_SILENCE_MS, observeCodeMode } = await import(spyUrl);
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -270,8 +279,9 @@ function binDir(name, host) {
  *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
  *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
  *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
-async function turn({ model, script, run, waitOn, steer, answer }) {
+async function turn({ model, script, run, waitOn, waitUntilRan, execId = 'call_exec_1', steer, answer }) {
   const ran = [];
+  const waitReady = Promise.withResolvers();
   const told = [];
   const running = { now: 0, peak: 0 };
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
@@ -282,6 +292,7 @@ async function turn({ model, script, run, waitOn, steer, answer }) {
       if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
       if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
       ran.push(args.q);
+      if (ran.length === waitUntilRan) waitReady.resolve();
       return { text: `found ${args.q}` };
     } finally {
       running.now -= 1;
@@ -304,9 +315,10 @@ async function turn({ model, script, run, waitOn, steer, answer }) {
     // The latest output that says the script yielded: what it notify()d since comes after it.
     const cell = outputs.map((o) => /^Script running with cell ID (\S+)/.exec(o)?.[1]).findLast(Boolean);
     let items;
-    if (n === 1) items = [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }];
+    if (n === 1) items = [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: execId }];
     else if (waitOn && cell && !waited) {
       waited = true;
+      if (waitUntilRan !== undefined) await waitReady.promise;
       items = [{ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, ...waitOn }), call_id: 'call_wait_1' }];
       // The model's words beside its wait: they come before the calls the script makes while the wait lasts.
       if (answer && waitOn.saying) items.unshift({ ...say(n), content: [{ type: 'output_text', text: answer }] });
@@ -447,15 +459,41 @@ describe('live', { concurrency: true }, () => {
     // then the model's answer. Its queued calls must not run after it ended: on staging they ran on for minutes, held the next
     // script's calls back, and the turn ended with them still open, so the run kept no answer and its spend was released
     // unbilled.
-    test("a script ended by the model's wait (terminate) runs none of its calls still queued, and the turn ends on the model's answer", { skip, timeout: 120_000 }, async () => {
+    test("a script ended by the model's wait (terminate) runs none of its calls still queued, and the turn ends on the model's answer", { skip, timeout: 120_000 }, async (t) => {
       // More calls than the script's slots drain before the wait ends it, so some still wait for a slot.
       const CALLS = 200;
       const script = '// @exec: {"yield_time_ms": 300}\nconst r = await Promise.all(Array.from({ length: ' + CALLS + ' }, (_, i) => tools.lookup({ q: `tick${i}` }))); text(String(r.length));';
-      const r = await turn({ model: 'gpt-6-sol', script, run: real(), waitOn: { terminate: true, yield_time_ms: 1_000 } });
+      const execId = 'call_exec_terminate_order';
+      const order = [];
+      const terminated = Symbol('Script terminated');
+      const log = () => {};
+      observeCodeMode.set(log, (code) => {
+        const endedScript = code.endedScript;
+        t.mock.method(code, 'endedScript', function (callId) {
+          const ended = endedScript.call(this, callId);
+          if (!ended) order.push(callId);
+          return ended;
+        });
+      });
+      t.after(() => observeCodeMode.delete(log));
+      const note = scripts.Scripts.prototype.note;
+      // Use the rollout end and the admission decision. An admitted call can wait on its journal write before entering the tool.
+      t.mock.method(scripts.Scripts.prototype, 'note', function (raw) {
+        const event = note.call(this, raw);
+        if (event?.kind === 'finished' && event.exec === execId && event.output.startsWith('Script terminated')) order.push(terminated);
+        return event;
+      });
+      const answer = 'The script has stopped.';
+      // Hold the model's wait until more than half the calls ran, as they can under load.
+      const r = await turn({ model: 'gpt-6-sol', script, run: { ...real(), log }, execId, answer, waitOn: { terminate: true, yield_time_ms: 1_000 }, waitUntilRan: 112 });
       await new Promise((resolve) => setTimeout(resolve, (CALLS / 8) * TICK_MS));
       completed(r);
       assert.ok(r.told.some((o) => o.startsWith('Script terminated')), `the wait ended the script: ${JSON.stringify(r.told)}`);
-      assert.ok(r.ran.length < CALLS / 2, `${r.ran.length} of the script's ${CALLS} calls ran, the ones queued after it ended among them`);
+      const end = order.indexOf(terminated);
+      assert.ok(end >= 0, 'the rollout recorded the script termination');
+      assert.deepEqual(order.slice(end + 1), [], 'no bridge call was admitted after the script terminated');
+      assert.equal(end, r.ran.length, 'every admitted call ran');
+      assert.deepEqual((await r.said()).at(-1), { text: answer, toolCalls: [] });
       // Every call has its outcome in the log: the ones not run say so, never left open as a call that may have run.
       const records = await r.records();
       const started = new Map(records.filter((x) => x.kind === 'kernel.start' && /^tool:exec-/.test(x.data?.key ?? '')).map((x) => [x.data.stepId, x.data.key]));
@@ -463,6 +501,7 @@ describe('live', { concurrency: true }, () => {
       assert.equal(ends.length, started.size, `every started call ended: ${started.size} started, ${ends.length} ended`);
       const notRun = ends.filter((x) => x.data.status === 'failed' && JSON.stringify(x.data).includes('Not run: the script that made this call had ended'));
       assert.equal(started.size, CALLS, `each of the script's calls has its step: ${started.size}`);
+      assert.ok(notRun.length > 0, 'the script terminated while calls were still queued');
       assert.equal(notRun.length, CALLS - r.ran.length, `the calls not run say so: ${notRun.length} of ${CALLS - r.ran.length}; ${JSON.stringify(ends.find((x) => x.data.status !== 'completed')?.data ?? null).slice(0, 300)}`);
     });
 
