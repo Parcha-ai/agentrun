@@ -45,9 +45,17 @@ const baseEnv = (root) => ({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
 
 /** A TCP listener on loopback (a forwarder's stand-in): its port, and its close. */
 async function listener(t) {
-  const server = createServer((socket) => socket.end());
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.end();
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const close = () => new Promise((resolve) => server.close(() => resolve()));
+  const close = () => new Promise((resolve) => {
+    server.close(() => resolve());
+    for (const socket of sockets) socket.destroy();
+  });
   t.after(close);
   return { port: server.address().port, close };
 }
