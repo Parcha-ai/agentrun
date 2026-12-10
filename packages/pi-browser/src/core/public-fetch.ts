@@ -5,7 +5,8 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
-import { refusedError } from "./custody.js";
+import { BrowserFailureError, refusedError } from "./custody.js";
+import { browserFailure } from "./failures.js";
 
 /** 0.0.0.0/8 this network, 10/8, 100.64/10 carrier-grade, 127/8, 169.254/16 link-local, 172.16/12, 192.0.0.0/24
  *  protocol assignments, 192.168/16, 198.18/15 benchmarking, 224/4 multicast and 240/4 reserved (the broadcast address
@@ -141,6 +142,24 @@ export type PublicAnswer = { url: string; status: number; contentType: string; b
  *  or application/<name>+json (atom, rss, xhtml, ld+json), so a site's feed reads like its pages. Anything else (a PDF,
  *  a zip, octet-stream, an image/svg+xml) is refused. */
 const TEXT_TYPE = /^(text\/|application\/(json|xml|[\w.!#$&^-]+\+(xml|json)\b))/i;
+/** What publicFetch's refusal of a 2xx body that is not text says of it: the type it was served as, and whether it is a
+ *  PDF (its type says so, or its bytes start %PDF- under a text type). A caller names the next step from this fact,
+ *  never from the refusal's words. */
+export type NotText = { contentType: string; pdf: boolean };
+/** publicFetch's refusal of a 2xx body that is not text: a refusal like any other (failure.code "refused"), carrying
+ *  `notText`. */
+export class NotTextError extends BrowserFailureError {
+  override name = "NotTextError";
+  constructor(readonly notText: NotText, message: string) { super(browserFailure("refused", message)); }
+}
+const PDF_TYPE = /^application\/(x-)?pdf\s*(;|$)/i;
+/** A PDF's first bytes, "%PDF-": a body that starts with them is a PDF whatever type it was served as. */
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d];
+const startsPdf = (bytes: Uint8Array): boolean => PDF_MAGIC.every((byte, at) => bytes[at] === byte);
+/** The refusal of `bytes` served as text when they are a PDF's; nothing when they are not. */
+function refusePdfBytes(bytes: Uint8Array, contentType: string): void {
+  if (startsPdf(bytes)) throw new NotTextError({ contentType, pdf: true }, `refused: the body is a PDF (it starts %PDF-), not text, though its type says ${contentType}`);
+}
 /** The types whose own <meta> may name their charset: HTML and XHTML. */
 const HTML_TYPE = /^(text\/html|application\/xhtml\+xml)\s*(;|$)/i;
 /** How far into a page a <meta> charset counts: the first 1024 bytes, as a browser's prescan reads. */
@@ -359,7 +378,8 @@ function statedLength(headers: Headers): number | undefined {
  * body. Refused (`BrowserFailureError` `refused`), on the first hop or a redirect: a scheme other than http(s) (other
  * than https, with `httpsOnly`); a URL holding a user name or password; a host that is local by name or resolves to any
  * private address; a port other than 80
- * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. With `cut`, a
+ * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text (NotTextError: a type that is
+ * not text, or a PDF's bytes under a text type) or is over the cap. With `cut`, a
  * body over the cap is not refused: its first `maxBytes` are read and decoded (a character the cut splits dropped), the
  * rest is never read, and the answer says `cut`. `signal` ends the fetch at any point, a
  * hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
@@ -371,13 +391,15 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     if (!res.ok) return { url: target.href, status: res.status, contentType, body: null };
     // A 2xx with no body at all (204, 205) is an empty page, whatever type it names.
     if (!res.body) return { url: target.href, status: res.status, contentType, body: "" };
-    if (!TEXT_TYPE.test(contentType)) throw refusedError(`refused: ${contentType || "an unknown content type"} is not text`);
+    if (!TEXT_TYPE.test(contentType)) throw new NotTextError({ contentType, pdf: PDF_TYPE.test(contentType) }, `refused: ${contentType || "an unknown content type"} is not text`);
     if (options.cut) {
       const { bytes, cut } = await readUpTo(res.body, maxBytes);
+      refusePdfBytes(bytes, contentType);
       if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType) };
       return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType, true), cut: true };
     }
     const body = await readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`);
+    refusePdfBytes(body, contentType);
     return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
   });
 }
