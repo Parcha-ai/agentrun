@@ -219,7 +219,8 @@ function pageText(bytes: Uint8Array, contentType: string, cut = false): string {
 
 /** The answer that ended the redirects, as `publicDownload` gives it: its URL, status and type, and its bytes when it is a
  *  2xx answer (an empty array for a 2xx with no body). */
-export type PublicFile = { url: string; status: number; contentType: string; bytes: Uint8Array | null };
+/** A downloaded file: `cut` when its `bytes` are only its first `maxBytes` (publicDownload's `cut`): the rest was not read. */
+export type PublicFile = { url: string; status: number; contentType: string; bytes: Uint8Array | null; cut?: true };
 
 const MIB = 1024 * 1024;
 
@@ -411,15 +412,22 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
  * <cap>`): before a byte is read when its content-length says so, else as soon as it passes it. A body whose length its
  * host states (an unencoded reply's content-length) is read into one buffer of that length, so it is held once; one longer
  * than stated is refused as it runs past it, one shorter at its end. With no stated length the chunks are joined at the
- * end, about twice the file's size at the peak. `signal` ends the body's read too, with its reason.
+ * end, about twice the file's size at the peak. `signal` ends the body's read too, with its reason. With `cut`, a body
+ * over the cap is not refused: its first `maxBytes` come back, the rest is never read, and the answer says `cut` (a
+ * file's header, read without its body).
  */
-export async function publicDownload(url: string, options: PublicFetchOptions = {}): Promise<PublicFile> {
+export async function publicDownload(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicFile> {
   const maxBytes = capOf(options);
   const over = `refused: the file is over ${maxBytes % MIB === 0 ? `${maxBytes / MIB} MiB` : `${maxBytes} bytes`}`;
   return publicHops(url, options, "*/*", async (res, target) => {
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok) return { url: target.href, status: res.status, contentType, bytes: null };
     if (!res.body) return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(0) };
+    if (options.cut) {
+      const { bytes, cut } = await readUpTo(res.body, maxBytes, options.signal);
+      const head = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return cut ? { url: target.href, status: res.status, contentType, bytes: head, cut: true } : { url: target.href, status: res.status, contentType, bytes: head };
+    }
     const declared = Number(res.headers.get("content-length") ?? Number.NaN);
     if (Number.isFinite(declared) && declared > maxBytes) throw refusedError(over);
     // A stated length (at most the cap, checked above): the bytes read into one buffer of it. None: the chunks joined at

@@ -26,6 +26,7 @@ import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } fr
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
 import { voiceSeconds } from "./media-duration.js";
+import { imageFileName, imageSize, type ImagePixels } from "./image-size.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
 import { RATE_TABLES } from "./fal-rate-tables.js";
@@ -75,7 +76,7 @@ export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undef
 /** fal's image_size presets, in pixels. */
 const SIZES: Record<string, readonly [number, number]> = { square_hd: [1024, 1024], square: [512, 512], portrait_4_3: [768, 1024], portrait_16_9: [576, 1024], landscape_4_3: [1024, 768], landscape_16_9: [1024, 576] };
 /** A unit as one of it reads: "per image". */
-const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", seconds: "second", minutes: "minute", hours: "hour", audios: "audio", videos: "video", outputs: "output", samples: "sample", "compute seconds": "compute second", requests: "request", generations: "generation" };
+const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", "processed megapixels": "processed megapixel", seconds: "second", minutes: "minute", hours: "hour", audios: "audio", videos: "video", outputs: "output", samples: "sample", "compute seconds": "compute second", requests: "request", generations: "generation" };
 const oneOf = (unit: string): string => ONE[unit] ?? unit;
 /** Units fal counts only once the job has run. */
 const AFTER_ONLY = new Set(["compute seconds", "1m tokens"]);
@@ -788,6 +789,15 @@ export const FAL_MEDIA_READ = { httpsOnly: true, maxRedirects: 0 } as const;
 /** How a job's input media on another host is read before it is copied to fal's storage (falMeter): https only, under
  *  VOICE_MAX_BYTES, following no redirect. The bytes read are the bytes uploaded and measured, read once. */
 export const COPIED_MEDIA_READ = { maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 } as const;
+/** The most of an input image on fal's own media read for its size: its header (imageSize) is within its first bytes, a
+ *  JPEG's frame header after any EXIF, ICC or XMP segments. One whose header is not within them is unread. */
+export const IMAGE_HEAD_BYTES = 2 * 1024 * 1024;
+/** How an input image on fal's own media is read for its size: its first IMAGE_HEAD_BYTES (cut, never refused for its
+ *  size), https only, following no redirect (as FAL_MEDIA_READ). An image on another host is read whole
+ *  (COPIED_MEDIA_READ): those bytes are measured and copied to fal's storage. */
+export const IMAGE_HEAD_READ = { maxBytes: IMAGE_HEAD_BYTES, httpsOnly: true, maxRedirects: 0, cut: true } as const;
+/** The most pixels a side of an input image may state: a header stating none, or more, is refused as absurd. */
+export const IMAGE_SIDE_MAX = 100_000;
 
 /** The largest file fal's upload_file takes as base64 `data` (its tool description: "files up to 64KB"); a larger one
  *  goes by a signed PUT (`prepare_upload`). */
@@ -802,7 +812,7 @@ export const FAL_DATA_MAX_BYTES = 64_000;
 async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2], upload: MediaUploader | undefined, signal: AbortSignal): Promise<{ url: string } | { why: string }> {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const wav = data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WAVE";
-  const fileName = wav ? "input.wav" : "input.mp3";
+  const fileName = imageFileName(bytes) ?? (wav ? "input.wav" : "input.mp3");
   const put = data.byteLength > FAL_DATA_MAX_BYTES;
   if (put && !upload) return { why: `the file is ${data.byteLength} bytes, over the ${FAL_DATA_MAX_BYTES} upload_file takes as data, and this server can't PUT it to fal's storage` };
   const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });
@@ -883,14 +893,16 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
- *  input field of the audio whose length sets the job's (a talking head's voice, the track a video is made to), read
- *  before the call as long as it plays (as BY_INPUT_MEDIA's media is: on fal's own media, or copied there) and given to
- *  `of` (Heard). A video's length is never read (its only length is its header's): a bound billed by one holds the
- *  longest its OpenAPI takes. */
-type Bound = { unit: string; base: number; of: (input: Record<string, unknown>, heard?: Heard) => Held; heard?: "audio_url" };
-/** The length of a job's audio as read before the call (Bound.heard): `seconds` as it plays, or `unread`, why not, in
- *  words that complete "this job ...". */
-type Heard = { seconds: number } | { unread: string };
+ *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
+ *  there) and given to `of` (Heard): "audio_url", the field of the audio whose length sets the job's (a talking head's
+ *  voice, the track a video is made to), read as long as it plays; `images`, the fields of the images (each a URL or a
+ *  list of them) whose sizes set the job's, read from their headers. A video's length is never read (its only length
+ *  is its header's): a bound billed by one holds the longest its OpenAPI takes. */
+type Bound = { unit: string; base: number; of: (input: Record<string, unknown>, heard?: Heard) => Held; heard?: "audio_url" | { images: readonly string[] } };
+/** A job's media as read before the call (Bound.heard): `seconds`, its audio's length as it plays; `images`, each named
+ *  image's width and height by its field, in the order named (none for a field the job leaves out); or `unread`, why
+ *  not, in words that complete "this job ...". */
+type Heard = { seconds: number } | { images: Readonly<Record<string, readonly ImagePixels[]>> } | { unread: string };
 
 /** The short side, in pixels, of each resolution Seedance names. */
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
@@ -1435,7 +1447,7 @@ const spoken = (rates: Readonly<Record<string, number>>, fallback: string, scrip
       return { why: script ? "names no audio_url: a prompt spoken in a stock voice makes a video as long as the speech it makes, which no input bounds (the prompt has no maximum length in fal's OpenAPI), so it is priced only with an audio_url, whose length sets the video's" : "names no audio_url, whose length sets the video's" };
     }
     // An audio_url whose length could not be read is refused: no longest audio is held for these.
-    if (!heard || "unread" in heard) return { why: heard?.unread ?? "names an audio_url whose length was not read" };
+    if (!heard || !("seconds" in heard)) return { why: heard && "unread" in heard ? heard.unread : "names an audio_url whose length was not read" };
     const rate = rates[resolution.value as string]!;
     const seconds = wholeSeconds(heard.seconds);
     return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
@@ -1572,6 +1584,258 @@ function h3Reference(rates: Readonly<Record<string, number>>, perThousand: numbe
   });
 }
 
+/** The pixels in a megapixel of a model whose page does not state its own: a million, the larger count of a size than
+ *  1024 x 1024's (MEGAPIXEL), so a size is never held at fewer megapixels than fal could bill it at. */
+const MILLION = 1_000_000;
+/** A size's whole megapixels of `pixels` each, rounded up (a megapixel begun is billed whole, the larger reading where a
+ *  page does not say). */
+const wholeMegapixels = (size: ImagePixels, pixels: number): number => Math.ceil(Math.round(((size.width * size.height) / pixels) * 1e6) / 1e6);
+/** A size with each side rounded up to a multiple of 64: a model that rounds its output's sides to the multiple of 8,
+ *  16, 32 or 64 it works in makes it no larger than this. */
+const aligned = (size: ImagePixels): ImagePixels => ({ width: Math.ceil(size.width / 64) * 64, height: Math.ceil(size.height / 64) * 64 });
+const shownSize = (size: ImagePixels): string => `${size.width}x${size.height}`;
+/** The sizes a completed job's output states for its images (`images`, or one `image`), each a width and height; none
+ *  when it states no image, or one without both. */
+function outputImages(output: unknown): ImagePixels[] | undefined {
+  if (!isObject(output)) return undefined;
+  const images = Array.isArray(output.images) && output.images.length ? output.images : isObject(output.image) ? [output.image] : undefined;
+  if (!images?.every((image) => isObject(image) && positive(image.width) && positive(image.height))) return undefined;
+  return images.map((image) => ({ width: image.width as number, height: image.height as number }));
+}
+
+/** An output image's size from a job's input and its input images' sizes (one, for byInputImage), and how, in words;
+ *  or why it can't be known. */
+type OutputSize = (input: Record<string, unknown>, images: readonly ImagePixels[]) => { size: ImagePixels; words: string } | { why: string };
+/** The output is the input image's size (a restorer, a background remover, a fill or an edit that keeps its canvas). */
+const sameSize: OutputSize = (_input, [image]) => ({ size: image!, words: `its input image's ${shownSize(image!)}` });
+/** The input image's size times `field`, a number from `min` to `max` (no `max`: none), `fallback` by default. */
+const timesFactor = (field: string, fallback: number, min: number, max?: number): OutputSize => (input, [image]) => {
+  const given = input[field] ?? fallback;
+  if (typeof given !== "number" || !Number.isFinite(given) || given < min || (max !== undefined && given > max)) return { why: `names ${field} ${jsonOf(input[field])}, not a number from ${min}${max === undefined ? " up" : ` to ${max}`}` };
+  const size = { width: Math.ceil(image!.width * given), height: Math.ceil(image!.height * given) };
+  return { size, words: `its input image's ${shownSize(image!)} × ${field} ${given}${input[field] === undefined ? ", its default" : ""}` };
+};
+/** SeedVR2's image upscalers (OpenAPI, read 2026-12-10): upscale_mode "factor" (its default) multiplies the dimensions
+ *  by upscale_factor (1 to 10, 2 by default); "target" calculates the factor from target_resolution (720p, 1080p, its
+ *  default, 1440p or 2160p), which the schema does not say is the short side: the largest reading, the short side
+ *  scaled to it (never below 1×), is held. */
+const SEEDVR_TARGETS: Readonly<Record<string, number>> = { "720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160 };
+const seedvrSize: OutputSize = (input, images) => {
+  const mode = input.upscale_mode ?? "factor";
+  if (mode === "factor") return timesFactor("upscale_factor", 2, 1, 10)(input, images);
+  if (mode !== "target") return { why: `names upscale_mode ${jsonOf(mode)}, not factor or target` };
+  const target = input.target_resolution ?? "1080p";
+  const side = typeof target === "string" ? SEEDVR_TARGETS[target] : undefined;
+  if (side === undefined) return { why: `names target_resolution ${jsonOf(target)}, not one of ${Object.keys(SEEDVR_TARGETS).join(", ")}` };
+  const [image] = images;
+  const factor = Math.max(1, side / Math.min(image!.width, image!.height));
+  return { size: { width: Math.ceil(image!.width * factor), height: Math.ceil(image!.height * factor) }, words: `its input image's ${shownSize(image!)} with its short side at target_resolution ${target}` };
+};
+/** An image_size the job names (one of fal's presets, or a width and height up to 14142 pixels, fal's ImageSize), or,
+ *  where it names none (or "auto", where `auto`), its input image's size. */
+const sizedOrSame = (auto: boolean): OutputSize => (input, images) => {
+  const size = input.image_size;
+  if (size === undefined || size === null || (auto && size === "auto")) return sameSize(input, images);
+  const named = sizeOf(size, 14142);
+  return "why" in named ? named : { size: { width: named.pixels[0], height: named.pixels[1] }, words: named.words };
+};
+/** FLUX Kontext's resolution_mode (OpenAPI, read 2026-12-10): "match_input" (its default) "will attempt to use the same
+ *  resolution as the input image ... adjusted to be compatible with the model's requirements (e.g. dimensions must be
+ *  multiples of 16 and within supported limits)"; "auto" and the aspect ratios pick a size from "a predefined set"
+ *  whose pixels fal does not state, so a job naming one is refused. */
+const kontextSize: OutputSize = (input, images) => {
+  const mode = input.resolution_mode ?? "match_input";
+  return mode === "match_input" ? sameSize(input, images) : { why: `names resolution_mode ${jsonOf(mode)}, which picks a size from a set whose pixels fal does not state (only match_input, its default, is priced: the input image's size)` };
+};
+/** An outpaint's canvas: its input image's size grown by the margins it names (`fields`: left, right, top, bottom, each
+ *  a whole number from 0 to `most`). The image is held at the larger of its two orientations (a JPEG fal turns upright
+ *  by its EXIF orientation swaps them), so the canvas is never held smaller than fal makes it. */
+const outpainted = (most: number, [left, right, top, bottom]: readonly [string, string, string, string]): OutputSize => (input, [image]) => {
+  const margins = [left, right, top, bottom].map((field) => input[field] ?? 0);
+  const bad = margins.findIndex((margin) => !Number.isInteger(margin) || (margin as number) < 0 || (margin as number) > most);
+  if (bad >= 0) return { why: `names ${[left, right, top, bottom][bad]} ${jsonOf(margins[bad])}, not a whole number of pixels from 0 to ${most}` };
+  const [l, r, t, b] = margins as number[];
+  const grown = (w: number, h: number) => ({ width: w + l! + r!, height: h + t! + b! });
+  const [one, other] = [grown(image!.width, image!.height), grown(image!.height, image!.width)];
+  const size = one.width * one.height >= other.width * other.height ? one : other;
+  return { size, words: `its input image's ${shownSize(image!)} grown by ${l} + ${r} by ${t} + ${b} pixels` };
+};
+
+/** A model fal bills per megapixel of its output, whose output is sized from its input image (`size`): no image_size
+ *  sets it, or one the job may leave out. Held at that size, each side rounded up to a multiple of 64 (aligned), in whole
+ *  megapixels of `pixels` each, at `rate` (its model page's) times the images it asks for (num_images, 1 to `most`; none
+ *  where it takes no count), and booked at its output's own sizes at the same rate, up to that hold. `field`: the input
+ *  image field read (Bound.heard). */
+function byInputImage(rate: number, size: OutputSize, { most = 0, field = "image_url", pixels = MILLION }: { most?: number; field?: string; pixels?: number } = {}): Bound {
+  return {
+    unit: "megapixels",
+    base: rate,
+    heard: { images: [field] },
+    of: (input, heard) => {
+      if (!heard || "unread" in heard) return { why: heard && "unread" in heard ? heard.unread : `names no ${field}, whose size sets the output's` };
+      if (!("images" in heard)) return { why: `names no ${field}, whose size sets the output's` };
+      const images = heard.images[field] ?? [];
+      if (!images.length) return { why: `names no ${field}, whose size sets the output's` };
+      const count = most ? imagesUpTo(input, most) : { n: 1, from: "1 image" };
+      if ("why" in count) return count;
+      // A field fal takes one image in, named as a list, is held at the largest of them.
+      const largest = images.reduce((most, image) => (image.width * image.height > most.width * most.height ? image : most));
+      const out = size(input, [largest]);
+      if ("why" in out) return out;
+      const held = aligned(out.size);
+      const each = wholeMegapixels(held, pixels);
+      const book = (output: unknown) => outputImages(output)?.reduce((sum, image) => sum + wholeMegapixels(image, pixels) * rate, 0);
+      const unit = pixels === MILLION ? "a million pixels" : "1024 x 1024";
+      return heldIn(rate * each * count.n, rate, `$${rate} a megapixel × ${plural(each, "megapixel")} an image (${out.words}, held at ${shownSize(held)}, in whole megapixels of ${unit}), × ${count.from}`, book);
+    },
+  };
+}
+
+/** FLUX.2's endpoints, which fal bills per "processed megapixel": each input image's megapixels and each output's, of
+ *  1024 x 1024 each (FLUX.2 [pro]'s page: "1 megapixel is 1024 × 1024 pixels"; each page prices a 1024x1024 image at one
+ *  megapixel and rounds up). `rate`, a megapixel's (`first`: the first output megapixel's, where it is dearer). `size`,
+ *  its output's size from the job (sizedFlux2); `field`, its input images (none: text-to-image). Its inputs are billed
+ *  as read (a page that resizes them to a megapixel bills no more than that), whole each. A job of more than one image
+ *  is held at its inputs again with each, the larger reading, as the pages do not say. Booked at its hold. `loras`: a
+ *  job with LoRAs is held at 2.5×, the most fal's page adds for them (FLUX.2 [dev] LoRA edit: "LoRAs over 2GB in size
+ *  will accrue an extra 50% charge per GB ... The max limit is now 5GB"), as their size is not read. */
+function flux2(rate: number, size: OutputSize, { first = rate, field, most = 0, loras = false }: { first?: number; field?: string; most?: number; loras?: boolean } = {}): Bound {
+  return {
+    unit: "processed megapixels",
+    base: first,
+    ...(field ? { heard: { images: [field] } } : {}),
+    of: (input, heard) => {
+      if (heard && "unread" in heard) return { why: heard.unread };
+      const images = field && heard && "images" in heard ? heard.images[field] ?? [] : [];
+      if (field && !images.length) return { why: `names no ${field}, the images it edits` };
+      const count = most ? imagesUpTo(input, most) : { n: 1, from: "1 image" };
+      if ("why" in count) return count;
+      const out = size(input, images);
+      if ("why" in out) return out;
+      const output = wholeMegapixels(aligned(out.size), MEGAPIXEL);
+      const inputs = images.reduce((sum, image) => sum + wholeMegapixels(image, MEGAPIXEL), 0);
+      const each = output + inputs;
+      const total = each * count.n;
+      const times = loras && Array.isArray(input.loras) && input.loras.length ? 2.5 : 1;
+      const usd = (first + rate * (total - 1)) * times;
+      const tier = first === rate ? `$${rate} a megapixel` : `$${first} the first megapixel and $${rate} each after`;
+      const inWords = images.length ? ` and ${plural(inputs, "megapixel")} of its ${plural(images.length, "input image")} (${images.map(shownSize).join(", ")})` : "";
+      return heldIn(usd, first, `${tier} × ${plural(total, "processed megapixel")}: ${plural(output, "megapixel")} of output (${out.words}, held at ${shownSize(aligned(out.size))})${inWords}${count.n > 1 ? `, × ${count.from}` : ""}${times > 1 ? ", × 2.5 for its LoRAs, the most fal adds for their size" : ""}`);
+    },
+  };
+}
+/** A FLUX.2 output's size: the image_size the job names (a preset or a width and height), else `missing`'s. */
+const sizedFlux2 = (missing: "input" | "refuse" | "input or 2048"): OutputSize => (input, images) => {
+  const size = input.image_size;
+  if (size !== undefined && size !== null && size !== "auto") {
+    const named = sizeOf(size, 14142);
+    return "why" in named ? named : { size: { width: named.pixels[0], height: named.pixels[1] }, words: named.words };
+  }
+  if (missing === "refuse" || !images.length) return { why: `names image_size ${jsonOf(size ?? "auto")}: the model sets the output's size, which fal does not state` };
+  const largest = images.reduce((most, image) => (image.width * image.height > most.width * most.height ? image : most));
+  if (missing === "input") return { size: largest, words: `its largest input image's ${shownSize(largest)}, as no image_size is named` };
+  // Its OpenAPI states sizes "between 512 and 2048 pixels" a side but not the size it makes with none: the larger of
+  // 2048 x 2048 and its largest input image.
+  const most = largest.width * largest.height > 2048 * 2048 ? largest : { width: 2048, height: 2048 };
+  return { size: most, words: `${shownSize(most)}, the larger of its OpenAPI's largest size (2048 x 2048) and its largest input image, as no image_size is named` };
+};
+
+/** fal's Patina (model page, read 2026-12-10): "$0.01 plus $0.01 per megapixel, per output map. For example, a 1024x1024
+ *  input image generating all 5 map types will cost $0.06": each map at its input image's size (megapixels of 1024 x
+ *  1024, as the example prices one), maps from its `maps` list (all five by default). Booked at its hold. */
+const PATINA_MAPS = 5;
+const PATINA: Bound = {
+  unit: "megapixels",
+  base: 0.01,
+  heard: { images: ["image_url"] },
+  of: (input, heard) => {
+    if (!heard || "unread" in heard || !("images" in heard)) return { why: heard && "unread" in heard ? heard.unread : "names no image_url, whose size sets the maps'" };
+    const [image] = heard.images.image_url ?? [];
+    if (!image) return { why: "names no image_url, whose size sets the maps'" };
+    const maps = input.maps ?? Array.from({ length: PATINA_MAPS });
+    if (!Array.isArray(maps) || !maps.length) return { why: `names maps ${jsonOf(input.maps)}, not a list of maps` };
+    const each = wholeMegapixels(aligned(image), MEGAPIXEL);
+    return heldIn(0.01 + 0.01 * each * maps.length, 0.01, `$0.01 a request and $0.01 a megapixel of each of ${plural(maps.length, "map")} × ${plural(each, "megapixel")} (its input image's ${shownSize(image)}, held at ${shownSize(aligned(image))})`);
+  },
+};
+
+/** SperidLabs' Iris-Z depth-to-image (model pages, read 2026-12-10): "Billing is calculated per megapixel of the
+ *  generated image, rounded up to the next whole megapixel. A square output at the 1024 or 512 resolution tier is at
+ *  most 1 MP ...; outputs above 1 MP count as 2 MP." The depth map's aspect ratio is kept, which is not read: held at 2
+ *  megapixels, the most its page bills, and booked at its output's size (of 1024 x 1024, as the page's 1024x1024 is
+ *  one megapixel), up to it. */
+const irisZ = (rate: number): Bound => ({
+  unit: "megapixels",
+  base: rate,
+  of: () => heldIn(rate * 2, rate, `$${rate} a megapixel × 2 megapixels, the most its page bills an output ("outputs above 1 MP count as 2 MP")`, (output) => outputImages(output)?.reduce((sum, image) => sum + Math.min(2, wholeMegapixels(image, MEGAPIXEL)) * rate, 0)),
+});
+
+/** The models fal bills per megapixel (or processed megapixel) of an output whose size follows its input image, each
+ *  read from that image's header before the call (byInputImage, flux2, PATINA). Each rate is its fal model page's
+ *  (read 2026-12-10). Where the page or OpenAPI states how the output is sized, that is cited; where it states nothing
+ *  (an image-to-image or restoration model with no size field), the output is held at the input image's size, the
+ *  size such a model makes, each side rounded up to a multiple of 64, and booked at the sizes its output states. */
+const INPUT_IMAGE_SIZED: ReadonlyArray<readonly [string, Bound]> = [
+  // Restorers, background removal and colorization: no size field; the output is the input image's size.
+  ["fal-ai/ben/v2/image", byInputImage(0.025, sameSize)],
+  ["fal-ai/ddcolor", byInputImage(0.001, sameSize)],
+  ["fal-ai/nafnet/deblur", byInputImage(0.0225, sameSize)],
+  ["fal-ai/nafnet/denoise", byInputImage(0.0225, sameSize)],
+  // Upscalers, at the factor the job names (OpenAPI: Clarity's upscale_factor 1 to 4, Crystal's scale_factor 1 to 200,
+  // CodeFormer's upscale_factor from 1, each 2 by default).
+  ["fal-ai/clarity-upscaler", byInputImage(0.03, timesFactor("upscale_factor", 2, 1, 4))],
+  ["clarityai/crystal-upscaler", byInputImage(0.016, timesFactor("scale_factor", 2, 1, 200))],
+  ["fal-ai/codeformer", byInputImage(0.0021, timesFactor("upscale_factor", 2, 1))],
+  ["fal-ai/seedvr/upscale/image", byInputImage(0.001, seedvrSize)],
+  ["fal-ai/seedvr/upscale/image/seamless", byInputImage(0.0025, seedvrSize)],
+  // Fills keep the input image's canvas (OpenAPI: the mask "Needs to match the dimensions of the input image").
+  ["fal-ai/flux-pro/v1/fill", byInputImage(0.05, sameSize, { most: 4 })],
+  ["fal-ai/flux-pro/v1/fill-finetuned", byInputImage(0.06, sameSize, { most: 4 })],
+  ["bria/genfill/v2", byInputImage(0.04, sameSize)],
+  ["fal-ai/flux-kontext-lora/inpaint", byInputImage(0.035, sameSize, { most: 4 })],
+  ["fal-ai/flux-kontext/dev", byInputImage(0.025, kontextSize, { most: 4 })],
+  ["fal-ai/flux-kontext-lora", byInputImage(0.035, kontextSize, { most: 4 })],
+  // Image-to-image with no size field: the output is the input image's size.
+  ["fal-ai/flux-1/dev/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux-1/krea/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux-1/srpo/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux/dev/image-to-image", byInputImage(0.03, sameSize, { most: 4 })],
+  ["fal-ai/flux/krea/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux/srpo/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["rundiffusion-fal/juggernaut-flux/base/image-to-image", byInputImage(0.035, sameSize, { most: 4 })],
+  ["rundiffusion-fal/juggernaut-flux/pro/image-to-image", byInputImage(0.055, sameSize, { most: 4 })],
+  // An image_size the job may leave out (FLUX General, no default) or leave "auto" (Z-Image Turbo, its default): then
+  // the input image's size.
+  ["fal-ai/flux-general/image-to-image", byInputImage(0.075, sizedOrSame(false), { most: 10 })],
+  ["fal-ai/flux-general/inpainting", byInputImage(0.075, sizedOrSame(false), { most: 10 })],
+  ...([["controlnet", 0.0065], ["controlnet/lora", 0.01], ["image-to-image", 0.005], ["image-to-image/lora", 0.0085], ["inpaint", 0.01], ["inpaint/lora", 0.0115]] as const).map(([path, rate]) => [`fal-ai/z-image/turbo/${path}`, byInputImage(rate, sizedOrSame(true), { most: 4 })] as const),
+  // Outpaint (OpenAPI): margins of 0 to 700 pixels a side; zoom_out_percentage scales the image down within its
+  // original size, so it does not grow the canvas.
+  ["fal-ai/image-apps-v2/outpaint", byInputImage(0.035, outpainted(700, ["expand_left", "expand_right", "expand_top", "expand_bottom"]), { most: 4 })],
+  ["fal-ai/patina", PATINA],
+  ["speridlabs/iris-z/depth-to-image", irisZ(0.14)],
+  ["speridlabs/iris-z/small/depth-to-image", irisZ(0.05)],
+  // FLUX.2, per processed megapixel (pages, read 2026-12-10): [dev] edit $0.012, flash $0.005, turbo $0.008, LoRA
+  // $0.021 ("Input images will be resized to 1MP"; image_size "between 512 and 2048 pixels", flash and turbo
+  // square_hd by default); the LoRA gallery $0.021 ("If not provided, the size of the input image will be used");
+  // [flex] $0.05 "on both input and output side"; [pro] "$0.03 for the first megapixel of output, plus $0.015 per extra
+  // megapixel of input and output"; [max] edit "The first processed megapixel will cost $0.07. Each additional
+  // megapixel will cost $0.03. Input images counted as processed megapixel". [pro], [flex] and [max] edits' image_size
+  // "auto" ("determined by the model") is refused.
+  ["fal-ai/flux-2/edit", flux2(0.012, sizedFlux2("input or 2048"), { field: "image_urls", most: 4 })],
+  ["fal-ai/flux-2/flash/edit", flux2(0.005, sizedFlux2("input or 2048"), { field: "image_urls", most: 4 })],
+  ["fal-ai/flux-2/turbo/edit", flux2(0.008, sizedFlux2("input or 2048"), { field: "image_urls", most: 4 })],
+  ["fal-ai/flux-2/lora/edit", flux2(0.021, sizedFlux2("input or 2048"), { field: "image_urls", most: 4, loras: true })],
+  ...["add-background", "apartment-staging", "face-to-full-portrait", "multiple-angles", "virtual-tryon"].map((path) => [`fal-ai/flux-2-lora-gallery/${path}`, flux2(0.021, sizedFlux2("input"), { field: "image_urls", most: 4 })] as const),
+  ["fal-ai/flux-2-flex", flux2(0.05, sizedFlux2("refuse"))],
+  ["fal-ai/flux-2-flex/edit", flux2(0.05, sizedFlux2("refuse"), { field: "image_urls" })],
+  ["fal-ai/flux-2-pro", flux2(0.015, sizedFlux2("refuse"), { first: 0.03 })],
+  ["fal-ai/flux-2-pro/edit", flux2(0.015, sizedFlux2("refuse"), { first: 0.03, field: "image_urls" })],
+  ["fal-ai/flux-2-max/edit", flux2(0.03, sizedFlux2("refuse"), { first: 0.07, field: "image_urls" })],
+  // FLUX.2 [pro] outpaint: its canvas, the input image grown by expand_* (0 to 2048 pixels each), and its input.
+  ["fal-ai/flux-2-pro/outpaint", flux2(0.015, outpainted(2048, ["expand_left", "expand_right", "expand_top", "expand_bottom"]), { first: 0.03, field: "image_url" })],
+];
+
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
 export const BOUNDED_BY = "the most its input lets it cost";
@@ -1629,6 +1893,7 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["google/gemini-omni-flash/edit", omniFlash(() => ({ n: 15, from: "as long as its video_url, up to 15 s" }))],
   ["fal-ai/recast-pro", RECAST_PRO],
   ["alibaba/happy-horse/video-edit", HAPPY_HORSE_EDIT],
+  ...INPUT_IMAGE_SIZED,
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
@@ -1784,8 +2049,9 @@ function bodyOf(result: Record<string, unknown>): unknown {
 const shown = (n: number) => String(micro(n));
 
 /** How a MediaReader reads: under `maxBytes` (lower than its own cap; never higher), with `httpsOnly` refusing http
- *  on the first hop and at every redirect, and following at most `maxRedirects` (0 to 5; default 5). */
-export type MediaRead = { maxBytes?: number; httpsOnly?: boolean; maxRedirects?: number };
+ *  on the first hop and at every redirect, and following at most `maxRedirects` (0 to 5; default 5). With `cut`, a file
+ *  over `maxBytes` is not refused: its first `maxBytes` are read (an image's header), the rest never. */
+export type MediaRead = { maxBytes?: number; httpsOnly?: boolean; maxRedirects?: number; cut?: boolean };
 /** The bytes of a job's input media at `url`, read before the job is sent; it throws when they can't be read. */
 export type MediaReader = (url: string, signal: AbortSignal, read?: MediaRead) => Promise<Uint8Array>;
 
@@ -1809,7 +2075,7 @@ export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBy
   const bound = AbortSignal.any([signal, AbortSignal.timeout(MEDIA_TIMEOUT_MS)]);
   const release = await slots.take(bound);
   try {
-    const file = await publicDownload(url, { ...(await guard()), maxBytes: Math.min(read.maxBytes ?? SAVE_MAX_BYTES, SAVE_MAX_BYTES), httpsOnly: read.httpsOnly === true, maxRedirects: read.maxRedirects, signal: bound, userAgent: FETCH_USER_AGENT });
+    const file = await publicDownload(url, { ...(await guard()), maxBytes: Math.min(read.maxBytes ?? SAVE_MAX_BYTES, SAVE_MAX_BYTES), httpsOnly: read.httpsOnly === true, maxRedirects: read.maxRedirects, cut: read.cut === true, signal: bound, userAgent: FETCH_USER_AGENT });
     if (!file.bytes) throw new Error(`the host answered ${file.status}`);
     return file.bytes;
   } finally {
@@ -1999,24 +2265,31 @@ async function playedOnFal(media: MediaReader | undefined, url: string, signal: 
 /** The copies a meter made on fal's storage, by the sha256 of their bytes (falMeter). */
 type Copies = Map<string, Promise<{ url: string } | { why: string }>>;
 
-/** The longest the media at `urls` play (voiceSeconds), each read once through `media`: a file on fal's own media with
- *  FAL_MEDIA_READ, one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal),
- *  unless `copied` holds the same bytes copied before. Every length is read before anything is uploaded. Else the URL
- *  whose length could not be read, or the one whose copy failed. */
-async function played(urls: readonly string[], { media, upload, copied, ask }: { media: MediaReader | undefined; upload: MediaUploader | undefined; copied: Copies; ask: Parameters<McpMeter["quote"]>[2] }, signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
+/** How a file is measured for a job's price: read through the MediaReader with `onFal` when it is on fal's own media
+ *  (a file elsewhere is read whole, COPIED_MEDIA_READ, as its bytes are copied), and measured from those bytes by `of`
+ *  (none: unread). */
+type Measure<T> = { onFal: MediaRead; of: (bytes: Uint8Array) => T | undefined };
+/** What `measured` reads of a job's media: each file's measure by its URL, and the copies made on fal's storage; else
+ *  the URL that could not be read or measured, or the one whose copy failed. */
+type Measured<T> = { read: Map<string, T>; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string };
+/** The media at `urls` measured by `measure`, each read once through `media`: a file on fal's own media with
+ *  `measure.onFal`, one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read
+ *  (copyToFal), unless `copied` holds the same bytes copied before. Every file is measured before anything is uploaded.
+ *  The one reading of a job's input media: a voice's length (played), an image's size (seenImages). */
+async function measured<T>(urls: readonly string[], measure: Measure<T>, { media, upload, copied, ask }: { media: MediaReader | undefined; upload: MediaUploader | undefined; copied: Copies; ask: Parameters<McpMeter["quote"]>[2] }, signal: AbortSignal): Promise<Measured<T>> {
   const files = await Promise.all([...new Set(urls)].map(async (url) => {
     const onFal = onFalMedia(url) !== undefined;
     try {
-      const bytes = media ? await media(url, signal, onFal ? FAL_MEDIA_READ : COPIED_MEDIA_READ) : undefined;
-      const seconds = bytes && voiceSeconds(bytes);
-      return bytes && seconds ? { url, onFal, bytes, seconds } : { unread: url };
+      const bytes = media ? await media(url, signal, onFal ? measure.onFal : COPIED_MEDIA_READ) : undefined;
+      const value = bytes && measure.of(bytes);
+      return bytes && value !== undefined ? { url, onFal, bytes, value } : { unread: url };
     } catch {
       return { unread: url };
     }
   }));
   const unread = files.find((file): file is { unread: string } => "unread" in file);
   if (unread) return unread;
-  const read = files as { url: string; onFal: boolean; bytes: Uint8Array; seconds: number }[];
+  const read = files as { url: string; onFal: boolean; bytes: Uint8Array; value: T }[];
   const copies = new Map<string, string>();
   for (const file of read.filter((one) => !one.onFal)) {
     const sum = createHash("sha256").update(file.bytes).digest("hex");
@@ -2029,8 +2302,19 @@ async function played(urls: readonly string[], { media, upload, copied, ask }: {
     }
     copies.set(file.url, copy.url);
   }
-  return { seconds: Math.max(...read.map((file) => file.seconds)), copies };
+  return { read: new Map(read.map((file) => [file.url, file.value])), copies };
 }
+
+/** The longest the media at `urls` play (voiceSeconds: never a length a header states), measured (measured). */
+async function played(urls: readonly string[], context: Parameters<typeof measured>[2], signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
+  const read = await measured(urls, { onFal: FAL_MEDIA_READ, of: (bytes) => voiceSeconds(bytes) || undefined }, context, signal);
+  return "read" in read ? { seconds: Math.max(...read.read.values()), copies: read.copies } : read;
+}
+
+/** The width and height each image at `urls` states in its header (imageSize: a PNG, JPEG or WebP), measured
+ *  (measured): on fal's own media only its first IMAGE_HEAD_BYTES are read. */
+const seenImages = (urls: readonly string[], context: Parameters<typeof measured>[2], signal: AbortSignal): Promise<Measured<ImagePixels>> =>
+  measured(urls, { onFal: IMAGE_HEAD_READ, of: imageSize }, context, signal);
 
 /** How a job's media is read for its price: `played`, the longest its input media play (a copy of each on another host
  *  made on fal's storage), `playedOnFal`, how long a talking head's voice plays; `lengthRule`, the length rule fal's
@@ -2038,6 +2322,8 @@ async function played(urls: readonly string[], { media, upload, copied, ask }: {
  *  must be on fal's own media, and nothing is copied. */
 type JobReads = {
   played: (urls: readonly string[]) => ReturnType<typeof played>;
+  /** Each input image's width and height, as its header states them (seenImages). */
+  seen: (urls: readonly string[]) => ReturnType<typeof seenImages>;
   playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
   lengthRule: (endpoint: string) => Promise<FalDerived>;
   onlyFalMedia: boolean;
@@ -2220,6 +2506,41 @@ async function heardLength(input: Record<string, unknown>, field: string, reads:
   return { heard: { seconds: read.seconds }, ...(read.copies.size ? { copies: read.copies } : {}) };
 }
 
+/** The image URLs `input` names in each of `fields` (a URL, or a list of them; none where it leaves one out), or why
+ *  one is neither. */
+function imageUrls(input: Record<string, unknown>, fields: readonly string[]): { urls: Record<string, string[]> } | { why: string } {
+  const urls: Record<string, string[]> = {};
+  for (const field of fields) {
+    const given = input[field];
+    const list = given === undefined || given === null ? [] : Array.isArray(given) ? given : [given];
+    if (!list.every((url): url is string => typeof url === "string" && url !== "")) return { why: `names ${field} ${jsonOf(given).slice(0, 200)}, which is not ${Array.isArray(given) ? "a list of URLs" : "a URL"}` };
+    urls[field] = list;
+  }
+  return { urls };
+}
+
+/** The width and height each image in `urls` (by field) states in its header, read through `reads` before the call
+ *  (seen: a PNG's IHDR, a JPEG's frame header, a WebP's VP8, VP8L or VP8X chunk; a decoder makes the image at that size,
+ *  so it can't be larger than stated), and the copies made on fal's storage of those on another host; else why not. An
+ *  image stating no pixels, or more than IMAGE_SIDE_MAX a side, is refused as absurd. One off fal's own media is not
+ *  read on a route that copies none (onlyFalMedia). */
+async function seenSizes(urls: Readonly<Record<string, readonly string[]>>, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> }> {
+  const all = Object.values(urls).flat();
+  if (!all.length) return { heard: { images: urls as Record<string, never[]> } };
+  const elsewhere = reads.onlyFalMedia ? all.find((url) => onFalMedia(url) === undefined) : undefined;
+  if (elsewhere !== undefined) return { heard: { unread: `names the image ${elsewhere.slice(0, 200)}, whose size sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its size is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
+  const read = await reads.seen(all);
+  if ("unread" in read) return { heard: { unread: `names the image ${read.unread.slice(0, 200)}, whose size sets the job's, and its width and height could not be read from it (a PNG, JPEG or WebP header is read; any other format is not)` } };
+  if ("uncopied" in read) return { heard: { unread: `names the image ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
+  for (const [url, size] of read.read) {
+    if (![size.width, size.height].every((side) => Number.isInteger(side) && side >= 1 && side <= IMAGE_SIDE_MAX)) {
+      return { heard: { unread: `names the image ${url.slice(0, 200)}, whose header states ${size.width} x ${size.height} pixels, not from 1 to ${IMAGE_SIDE_MAX} pixels a side: refused as absurd` } };
+    }
+  }
+  const images = Object.fromEntries(Object.entries(urls).map(([field, list]) => [field, list.map((url) => read.read.get(url)!)]));
+  return { heard: { images }, ...(read.copies.size ? { copies: read.copies } : {}) };
+}
+
 /** One job of a bounded endpoint (BOUNDED), held at its bound: its units at the rate its model page states for its
  *  settings, scaled up by as much as get_pricing's rate has risen past the one its bound was decided at (never down), so
  *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter).
@@ -2232,10 +2553,17 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   const refused = (why: string): Unpriced => ({ job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${why}` });
   let heard: Heard | undefined;
   let copies: ReadonlyMap<string, string> | undefined;
-  if (bound.heard) {
+  if (bound.heard === "audio_url") {
     const settings = bound.of(job.input, { seconds: 0 });
     if ("why" in settings) return refused(settings.why);
     ({ heard, copies } = await heardLength(job.input, bound.heard, reads));
+  } else if (bound.heard) {
+    // Its settings at a 1 x 1 image for each it names: a job they leave unpriceable reads and copies nothing.
+    const named = imageUrls(job.input, bound.heard.images);
+    if ("why" in named) return refused(named.why);
+    const settings = bound.of(job.input, { images: Object.fromEntries(Object.entries(named.urls).map(([field, urls]) => [field, urls.map(() => ({ width: 1, height: 1 }))])) });
+    if ("why" in settings) return refused(settings.why);
+    ({ heard, copies } = await seenSizes(named.urls, reads));
   }
   const held = bound.of(job.input, heard);
   if ("why" in held) return refused(held.why);
@@ -2275,6 +2603,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
   const reads: JobReads = {
     // Every file on fal's own media (onlyFalMedia), so none is copied and no fal call is made.
     played: (urls) => played(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
+    seen: (urls) => seenImages(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
     playedOnFal: (url) => playedOnFal(media, url, live),
     lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
     worst: (endpoint) => worstOf(lengths, endpoint, live),
@@ -2362,6 +2691,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     if ("why" in price) return { job, why: price.why };
     const quoted = await pricedJob(job, job.endpoint, price, {
       played: (urls) => played(urls, { media, upload, copied, ask }, signal),
+      seen: (urls) => seenImages(urls, { media, upload, copied, ask }, signal),
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
       worst: (endpoint) => worstOf(lengths, endpoint, signal),
@@ -2383,14 +2713,13 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
-      // The call as it leaves when a job's media was copied to fal's storage (McpQuote.args): that job's audio_url and
-      // video_url name fal's copy, and the rest of the call is as the agent made it.
+      // The call as it leaves when a job's media was copied to fal's storage (McpQuote.args): each of that job's fields
+      // naming a copied URL (audio_url, video_url, image_url, or one of a list, image_urls) names fal's copy of the same
+      // bytes, and the rest of the call is as the agent made it.
       const leavingInput = (copies: ReadonlyMap<string, string>, input: Record<string, unknown>): Record<string, unknown> => {
         const moved = { ...input };
-        for (const field of ["audio_url", "video_url"]) {
-          const url = input[field];
-          if (typeof url === "string" && copies.has(url)) moved[field] = copies.get(url);
-        }
+        const copyOf = (url: unknown) => (typeof url === "string" && copies.has(url) ? copies.get(url) : url);
+        for (const [field, value] of Object.entries(input)) moved[field] = Array.isArray(value) ? value.map(copyOf) : copyOf(value);
         return moved;
       };
       const copiesAt = (at: number): ReadonlyMap<string, string> | undefined => (quotes[at] as Partial<Priced> | undefined)?.copies;

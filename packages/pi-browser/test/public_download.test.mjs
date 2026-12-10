@@ -252,3 +252,14 @@ test("no stated length, or a length of an encoded body: the chunks are joined as
   const encoded = stated(chunked([[1, 2], [3, 4, 5, 6]]), 3, { "content-encoding": "gzip" });
   assert.deepEqual([...(await publicDownload("https://cdn.example/f", { ...encoded, maxBytes: MAX })).bytes], [1, 2, 3, 4, 5, 6]);
 });
+
+test("with cut, a body over the cap is not refused: its first maxBytes come back, the rest unread, and the answer says cut", async () => {
+  for (const headers of [{ "content-type": "image/png" }, { "content-type": "image/png", "content-length": "256" }]) {
+    const net = network({ answers: { "https://cdn.example/f": () => new Response(BINARY, { status: 200, headers }) } });
+    const answer = await publicDownload("https://cdn.example/f", { ...net, maxBytes: 16, cut: true });
+    assert.deepEqual([[...answer.bytes], answer.cut], [[...BINARY.slice(0, 16)], true], JSON.stringify(headers));
+  }
+  const whole = network({ answers: { "https://cdn.example/f": () => new Response(BINARY.slice(0, 7), { status: 200, headers: { "content-type": "image/png" } }) } });
+  const answer = await publicDownload("https://cdn.example/f", { ...whole, maxBytes: 16, cut: true });
+  assert.deepEqual([[...answer.bytes], answer.cut], [[0, 1, 2, 3, 4, 5, 6], undefined]);
+});
