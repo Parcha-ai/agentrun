@@ -26,8 +26,9 @@
 // What a computer leaves outside itself (Docker's egress proxy and volume) goes with its release. One a release never
 // took (a server that stopped partway through a teardown) is the provider's sweepLeftovers', asked for this server's
 // alone (leftoverMine): one whose agentrun.run.server label is this server's and whose agentrun.run label (or its hash) names
-// a run in this store, or whose owner names this server, by the same labels the computers go by. Another server's on the
-// same Docker host is never touched; it goes at that server's own next sweep.
+// a run in this store, or whose owner names this server, by the same labels the computers go by. Docker also checks
+// orphaned run parts with no server label or this server's label after their deadline and clock allowance. A part
+// explicitly scoped to another server stays with that server.
 //
 // A desktop or a phone kept at a run's park (computer-kept.ts) goes by its own row, on any provider: each sweep ends one
 // past its time or whose run ended, with the mount credential of a run folder it held on Archil, and the janitor wakes
@@ -50,7 +51,7 @@
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
-import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
+import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
 import { loadArchilSettings, providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
@@ -174,12 +175,11 @@ type Ours = () => Promise<RunScope | undefined>;
  *  more than the clocks' skew (DEADLINE_SKEW_MS) at `at`: the one rule a run's computer of another server (or of no
  *  server label) is ended by, so a claim of its own server, whose clock may be behind this one, still holds it. A
  *  computer of no run is never ended so. */
-const pastDeadline = (info: ComputerInfo, at: number): boolean => {
-  const named = info.labels[RUN_LABEL];
-  const hash = info.labels[RUN_HASH_LABEL];
+const pastRunDeadline = (labels: ComputerInfo["labels"], deadline: number, at: number): boolean => {
+  const named = labels[RUN_LABEL];
+  const hash = labels[RUN_HASH_LABEL];
   if (!(typeof named === "string" && named !== "") && !(typeof hash === "string" && hash !== "")) return false;
-  const time = info.deadline instanceof Date ? info.deadline.getTime() : Number.NaN;
-  return !Number.isNaN(time) && time + DEADLINE_SKEW_MS <= at;
+  return Number.isFinite(deadline) && deadline + DEADLINE_SKEW_MS <= at;
 };
 
 /** Whether a listed computer is this server's and no claim holds it: its run (by its label beside this server's, or its
@@ -187,7 +187,7 @@ const pastDeadline = (info: ComputerInfo, at: number): boolean => {
  *  at a later epoch than the computer's. "over" for one of these whose run is over (final in the store): no claim of the
  *  run will use it again. A run's computer that is not so (another server's, one with no server label, or one whose run
  *  is no longer in this store) is ended only once its deadline, readable, and the clocks' skew have passed by `at`
- *  (pastDeadline). An agent's own computer
+ *  (pastRunDeadline). An agent's own computer
  *  (owned, or an owner label, readable or not) is this server's when its owner names `serverId`, whatever its run: the
  *  sweep's ownerGone then decides. */
 async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: Ours, serverId: string | undefined, at: number): Promise<boolean | "over"> {
@@ -198,7 +198,7 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: 
   const run = await runOf(store, labels, ours);
   // Not a run of this server's here: another server's computer, or one with no server label, or of a run gone since
   // (made again under its id or not).
-  if (!run) return pastDeadline(info, at);
+  if (!run) return pastRunDeadline(labels, info.deadline instanceof Date ? info.deadline.getTime() : Number.NaN, at);
   const held = await store.runs.heldAt(run.id);
   // A claim holds its own epoch's computer; one of an older epoch is a lost claim's (releaseOlder's too).
   const epoch = epochOf(labels);
@@ -289,13 +289,16 @@ type LeftoverContext = Parameters<NonNullable<ComputerProvider["sweepLeftovers"]
  *  this part belongs to: create makes the proxy before the computer. The provider reads the computer after this answer
  *  (Docker's sweepLeftovers), and that read is final: a computer is made only under a held claim, its name is its
  *  claim's (its request, computer-for-claim.ts claimRequestId), so once none holds the run, no create at that claim is
- *  left, and a later claim's computer has another name. */
-async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, ours: Ours, serverId: string | undefined): Promise<boolean> {
+ *  left, and a later claim's computer has another name. For Docker, a part without a matching run can be checked
+ *  after its deadline and clock allowance if its server label is absent or names this server. */
+async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, ours: Ours, serverId: string | undefined, dockerAt?: number): Promise<boolean> {
   const label = ownerOf(labels);
   if (!label.ok || label.value !== undefined) return label.ok && serverId !== undefined && label.value?.server === serverId;
   const run = await runOf(store, labels, ours);
-  if (run === undefined) return false;
-  return (await store.runs.heldAt(run.id)) === undefined;
+  if (run !== undefined) return (await store.runs.heldAt(run.id)) === undefined;
+  const server = labels[RUN_SERVER_LABEL];
+  return dockerAt !== undefined && (server === undefined || server === serverId) &&
+    pastRunDeadline(labels, Date.parse(labels[DEADLINE_LABEL] ?? ""), dockerAt);
 }
 
 /** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (and any run's computer
@@ -349,7 +352,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     attach: (target, context) => provider.attach(target, context),
     network: (ref, policy, context) => provider.network(ref, policy, context),
     connect: (ref) => provider.connect(ref),
-    ...(leftovers === undefined ? {} : { sweepLeftovers: (context: LeftoverContext) => leftovers({ ...context, mine: (labels) => leftoverMine(store, labels, ours, ownerServer) }) }),
+    ...(leftovers === undefined ? {} : { sweepLeftovers: (context: LeftoverContext) => leftovers({ ...context, mine: (labels) => leftoverMine(store, labels, ours, ownerServer, provider.id === "docker" ? at : undefined) }) }),
     async release(ref, how, context) {
       const why = how === "delete" ? unread.get(ref.id) : undefined;
       if (why !== undefined) return fail("refused", `its run's kept row could not be read (${why}), so it was left`);

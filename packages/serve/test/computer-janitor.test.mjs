@@ -902,8 +902,8 @@ test("the leftover sweep is asked for this server's alone: a run of this store t
 
 /** Parts of Docker computer `name` with its computer gone, made long ago, each carrying `labels`: a leftover by every
  *  rule but whose it is. */
-const leftoverOf = (name, labels) => {
-  const made = allowed({ name, allow: ["pypi.org"], labels });
+const leftoverOf = (name, labels, deadline) => {
+  const made = allowed({ name, allow: ["pypi.org"], labels, deadline });
   return { containers: made.containers.filter((one) => one.Name !== `/${name}`), volumes: made.volumes };
 };
 /** A container and a volume named as computer `name`'s proxy, without the egress label: `labels` alone. */
@@ -927,6 +927,28 @@ const KEPT = ["computer-0000000000a1-egress", "computer-0000000000a2-egress", "c
 /** Whether computer `name`'s proxy and volume are both gone from the fake host. */
 const goneFrom = (fake, name) => !fake.names().includes(`${name}-egress`) && !fake.volumeNames().includes(`${name}-egress`);
 const partsOfAll = (...sets) => ({ containers: sets.flatMap((one) => one.containers), volumes: sets.flatMap((one) => one.volumes) });
+
+test("the Docker janitor cleans up legacy orphans after their deadline and clock allowance", async () => {
+  const legacy = { "agentrun.run": "run-mine", "agentrun.epoch": "1" };
+  const oldDeadline = new Date(NOW - SKEW_MS).toISOString();
+  const recentDeadline = new Date(NOW - SKEW_MS + 1).toISOString();
+  const expired = "computer-0000000000d1";
+  const withinSkew = "computer-0000000000d2";
+  const foreign = "computer-0000000000d3";
+  const malformed = "computer-0000000000d4";
+  const fake = fakeDocker(partsOfAll(
+    leftoverOf(expired, legacy, oldDeadline),
+    leftoverOf(withinSkew, legacy, recentDeadline),
+    leftoverOf(foreign, labels("run-mine", 1, ANOTHER_SERVER), oldDeadline),
+    leftoverOf(malformed, legacy, "unreadable"),
+  ));
+  const result = await sweepServerComputers({ store: store(), computers: computers([{ made: fake.provider }], { DOCKER_KEY: "k" }), now: () => NOW });
+  assert.equal(result[0]?.swept.ok, true);
+  assert.ok(goneFrom(fake, expired));
+  const remaining = [withinSkew, foreign, malformed].map((name) => `${name}-egress`);
+  assert.deepEqual(fake.names().sort(), remaining);
+  assert.deepEqual(fake.volumeNames().sort(), remaining);
+});
 
 test("what may be deleted (1, 2): the runner's start never removes a part with neither label, one named like a proxy without ours, another server's run (one of this store's run's id too), or this store's run under another server's owner", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const dir = dataDir(t);
