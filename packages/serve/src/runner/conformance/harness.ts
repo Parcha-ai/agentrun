@@ -564,7 +564,7 @@ const childEnv = () => {
 
 /** As crashThenResume, with the first runner a process of its own that SIGKILLs itself at `point`: nothing it had not
  *  committed survives, as in a real crash. The tools count their runs in a file both processes append to. */
-async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn: () => unknown): void }, tool: ToolName, point: keyof KernelHooks, { stall = false }: { stall?: boolean } = {}) {
+async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn: () => unknown): void }, tool: ToolName, point: keyof KernelHooks, { stall = false, freshClaimWins = false }: { stall?: boolean; freshClaimWins?: boolean } = {}) {
   const w = await world(subject, t);
   const countFile = join(w.dir, "tool-runs");
   const { tools, ran } = suiteTools(countFile);
@@ -579,6 +579,7 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     countFile,
     eventsFile,
     clockFile: w.clockFile,
+    ...(freshClaimWins ? { freshClaimWins } : {}),
     // The stalled case resumes between renews on purpose: its first write reaches the expired lease before a periodic
     // renew can decide the claim, as a process paused at any point in its renew interval can.
     // After the first stale write is refused, the fixture renews that same epoch briefly. It deterministically models the
@@ -669,6 +670,17 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
   return { ...(await w.read()), ran, events: childEvents(eventsFile) as { type?: string; at?: number; epoch?: number; name?: string; claim?: { epoch: number } }[], continuedAt };
 }
 
+async function stalledLease(subject: ConformanceSubject, t: Parameters<Case["body"]>[1], freshClaimWins = false): Promise<void> {
+  const { calls, ran, events, continuedAt } = await processCrashThenResume(subject, t, "effect", "beforeIntent", { stall: true, freshClaimWins });
+  // Check the whole history now, after the first outcome checked in the process helper.
+  if (fenceHeld(events, continuedAt) === undefined) {
+    const claims = events.filter((event) => event.type === "claimed").map((event) => event.claim!.epoch);
+    assert.ok(claims.length >= 2 && claims[1]! > claims[0]!, `the process lost its claim and took the run back at a new epoch, with a fresh loop: ${JSON.stringify(events)}`);
+  }
+  assert.equal(ran.effect, 1, "the effect ran once");
+  assert.deepEqual(calls.map((call) => [call.tool, call.status]), [["effect", "done"]]);
+}
+
 const CASES: readonly Case[] = [
   {
     id: "crash-before-intent",
@@ -709,16 +721,7 @@ const CASES: readonly Case[] = [
   {
     id: "stalled-past-lease-process",
     title: "a runner process paused past its lease before a tool's intent: a revived claim or a fresh loop runs the tool once",
-    async body(subject, t) {
-      const { calls, ran, events, continuedAt } = await processCrashThenResume(subject, t, "effect", "beforeIntent", { stall: true });
-      // Check the whole history now, after the first outcome checked in the process helper.
-      if (fenceHeld(events, continuedAt) === undefined) {
-        const claims = events.filter((event) => event.type === "claimed").map((event) => event.claim!.epoch);
-        assert.ok(claims.length >= 2 && claims[1]! > claims[0]!, `the process lost its claim and took the run back at a new epoch, with a fresh loop: ${JSON.stringify(events)}`);
-      }
-      assert.equal(ran.effect, 1, "the effect ran once");
-      assert.deepEqual(calls.map((call) => [call.tool, call.status]), [["effect", "done"]]);
-    },
+    body: stalledLease,
   },
   {
     // #1933's read: a task restart re-ran a node's effects (pi's restartLimit masked it). A fault after the effect ran
@@ -1389,7 +1392,7 @@ async function settledRun(w: { run(): Promise<RunRow> }): Promise<RunRow> {
  *  skipped with its reason, never passed. */
 /** Registers the suite's cases for `subject` with `test`. `storeUrl`: the Postgres store every case's world opens (each
  *  in a schema of its own), handed by the caller; without it, the data directory's SQLite store. */
-export function registerHarnessConformance(given: ConformanceSubject, { test, storeUrl }: { test: TestFunction; storeUrl?: string }): void {
+export function registerHarnessConformance(given: ConformanceSubject, { test, storeUrl, freshLeaseClaim = false }: { test: TestFunction; storeUrl?: string; freshLeaseClaim?: boolean }): void {
   // The subject object the cases are handed, which names the store their worlds open.
   const subject: ConformanceSubject = Object.create(given) as ConformanceSubject;
   if (storeUrl) STORE_URLS.set(subject, storeUrl);
@@ -1407,5 +1410,8 @@ export function registerHarnessConformance(given: ConformanceSubject, { test, st
     const onPostgres = storeUrl ? POSTGRES_PENDING[entry.id] : undefined;
     const skip = byFacts ? `${subject.name} does not do this by design: ${byFacts}` : notYet ? `${subject.name} cannot model this yet: ${notYet}` : onPostgres ? `on Postgres, ${onPostgres}` : undefined;
     test(`${subject.name}: ${entry.title}`, { timeout: CASE_TIMEOUT_MS, ...(skip ? { skip } : {}) }, (t) => entry.body(subject, t));
+    if (freshLeaseClaim && entry.id === "stalled-past-lease-process") {
+      test(`${subject.name}: a runner process paused past its lease is fenced after a fresh claim wins`, { timeout: CASE_TIMEOUT_MS, ...(skip ? { skip } : {}) }, (t) => stalledLease(subject, t, true));
+    }
   }
 }

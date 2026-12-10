@@ -6,13 +6,14 @@
 // written synchronously so the kill loses none, for the case to show beside the second runner's.
 import { appendFileSync } from "node:fs";
 import type { LoopFactory } from "../loop-contract.js";
+import type { Claim } from "../../store/index.js";
 import { startRunner } from "../runner.js";
 import { CONFORMANCE_PROCESS_TIMING, openCaseStore, retryBusy, suiteTools } from "./harness.js";
 import type { ConformanceSubject, KernelHooks, ToolName } from "./subject.js";
 
 // `clockFile`: the case's store clock skew (harness.ts runOut), so this process's store reads the same now as the case's:
 // its claim runs out when the case moves the clock past its until, never by waiting for a real lease.
-const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string; renewEveryMs?: number; pollMs?: number; renewAfterFencedMs?: number; renewAfterFencedWaitMs?: number; busyReviveOnce?: boolean };
+const config = JSON.parse(process.argv[2] ?? "{}") as { dataDir: string; storeEnv?: Record<string, string>; module: string; export: string; tool: ToolName; point: keyof KernelHooks; countFile: string; eventsFile?: string; stopOnce?: boolean; clockFile?: string; renewEveryMs?: number; pollMs?: number; renewAfterFencedMs?: number; renewAfterFencedWaitMs?: number; busyReviveOnce?: boolean; freshClaimWins?: boolean };
 /** The store's URL, read whole from stdin (the harness writes it there and closes it): never on argv or in the environment. */
 const input: Buffer[] = [];
 for await (const chunk of process.stdin) input.push(chunk as Buffer);
@@ -29,10 +30,14 @@ const die = async () => {
 // `stopOnce`: the first time the point is reached the process stops itself (SIGSTOP) instead, until the case sends SIGCONT
 // once its lease has run out; it then goes on from there, as a process the box paused does. The next time, it dies.
 let stopped = false;
+let currentClaim: Claim | undefined;
+let pausedClaim: Claim | undefined;
+const reclaimed = Promise.withResolvers<void>();
 const at = async (point: keyof KernelHooks) => {
   if (config.point !== point) return;
   if (config.stopOnce && !stopped) {
     stopped = true;
+    pausedClaim = currentClaim;
     said({ type: "stopping", point });
     // For the suite's own test: a pause between saying it stops and stopping, the whole process held (as a loaded box can
     // hold it), so the case must wait until the process is stopped before it lets it go on (harness.ts processStopped),
@@ -69,6 +74,10 @@ const observedLoop: LoopFactory = (deps) =>
             } catch (error) {
               said({ type: "commit-refused", epoch: claim.epoch, name: (error as Error)?.name });
               if ((error as Error)?.name === "Fenced" && config.renewAfterFencedMs) {
+                if (config.freshClaimWins && claim.epoch === pausedClaim?.epoch) {
+                  const timer = setTimeout(() => reclaimed.reject(new Error("the fixture did not see a newer claim")), config.renewAfterFencedWaitMs);
+                  await reclaimed.promise.finally(() => clearTimeout(timer));
+                }
                 const renewed = await retryBusy(async () => {
                   if (busyReviveOnce) {
                     busyReviveOnce = false;
@@ -92,5 +101,10 @@ startRunner({
   ...CONFORMANCE_PROCESS_TIMING,
   ...(config.renewEveryMs === undefined ? {} : { renewEveryMs: config.renewEveryMs }),
   ...(config.pollMs === undefined ? {} : { pollMs: config.pollMs }),
-  onEvent: said,
+  onEvent(event) {
+    said(event);
+    if (event.type !== "claimed") return;
+    currentClaim = event.claim;
+    if (pausedClaim && event.claim.runId === pausedClaim.runId && event.claim.epoch > pausedClaim.epoch) reclaimed.resolve();
+  },
 });
