@@ -172,6 +172,18 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
 
 // A disk with more agent files than a list holds (FILE_LIST_CAP, 2,000): desk/ is walked and listed first, so the cut
 // falls on agents/ and desk/AGENTS.md is still listed. One sort over both roots once put agents/ first and cut desk/ away.
+/** `send`'s answer, sent again after the wait it names while the server sheds it because its loop is behind (load-shed.ts,
+ *  503 loop_behind), as a client does (support.mjs follow): a read right after thousands of the disk's writes can land in
+ *  that window on a loaded machine. At most 10 tries. */
+async function unshed(send) {
+  for (let tries = 1; ; tries++) {
+    const answer = await send();
+    const error = answer.body?.error;
+    if (answer.status !== 503 || error?.details?.reason !== "loop_behind" || tries >= 10) return answer;
+    await new Promise((resolve) => setTimeout(resolve, error.retry_after_ms ?? 1000));
+  }
+}
+
 test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by path, truncated", { timeout: 120_000 }, async (t) => {
   const env = await setup(t);
   const made = await env.api("POST", "/workspace/disk");
@@ -179,7 +191,7 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
   const disk = env.disks.get(made.body.workspace_disk.disk_id);
   for (let i = 0; i < 2_005; i++) await disk.putObject(`agents/many-0123456789abcdef/f${String(i).padStart(4, "0")}.txt`, Buffer.from("x\n"));
   await disk.putObject("desk/notes.md", Buffer.from("n\n"));
-  const listed = await env.api("GET", "/workspace/disk/files");
+  const listed = await unshed(() => env.api("GET", "/workspace/disk/files"));
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   const paths = listed.body.files.map((file) => file.path);
   assert.equal(paths.length, 2_000);
@@ -189,5 +201,7 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
   assert.deepEqual(paths.slice(2, 4), ["agents/many-0123456789abcdef/f0000.txt", "agents/many-0123456789abcdef/f0001.txt"], "then agents/, by path");
   assert.ok(!paths.includes("agents/many-0123456789abcdef/f2004.txt"), "the cut falls on agents/");
   // One folder named with `under` is listed whole when it fits.
-  assert.deepEqual((await env.api("GET", "/workspace/disk/files?under=desk")).body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
+  const underDesk = await unshed(() => env.api("GET", "/workspace/disk/files?under=desk"));
+  assert.equal(underDesk.status, 200, JSON.stringify(underDesk.body));
+  assert.deepEqual(underDesk.body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
 });
