@@ -1181,8 +1181,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             // wait for it in turn. A turn ends only once it is in.
             const search = { id: p.item.id, input: webSearchInput(p.item) };
             journal.append(WEB_SEARCH_STREAM, search);
-            const kept = journal.flush();
-            const write = () => kept.then(() => record(search, true), (err) => log('codex: a web search could not be kept', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+            // Handled at once, never left to reject while the search waits its turn.
+            const kept = journal.flush().then(
+              () => true,
+              (err) => {
+                log('codex: a web search could not be kept', { error: String((err as Error)?.message ?? err).slice(0, 200) });
+                return false;
+              }
+            );
+            const write = () => kept.then((ok) => (ok ? record(search, true) : undefined));
             const done = liveAfter ? liveAfter.then(write) : write();
             ending.add(done);
             liveAfter = done;

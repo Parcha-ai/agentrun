@@ -22,7 +22,7 @@ const RECORDED = JSON.parse(readFileSync(new URL('./fixtures/codex-web-search-or
 
 /** One turn of `line` (the stand-in's script): the live events and the host's rows, in the one order they came, the
  *  text events joined between two others. */
-async function turn(line, { slowRow = 0, whileSlow } = {}) {
+async function turn(line, { slowRow = 0, whileSlow, failKeep } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-search-order-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify([line]));
@@ -47,7 +47,17 @@ async function turn(line, { slowRow = 0, whileSlow } = {}) {
     nestedIn: () => {},
     ended: async () => void seen.push('row ended'),
   };
-  const session = await adapter.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent, ownCalls });
+  const opened = await store.open(spec.key);
+  // `failKeep`: the store refuses the write that keeps the second search, as a store that goes down can.
+  let keeps = 0;
+  const writer = !failKeep ? opened : {
+    ...opened,
+    append: async (records) => {
+      if (records.some((r) => r.data?.input?.streams?.['codex.web_search']) && ++keeps === 2) throw new Error('the store is down');
+      return opened.append(records);
+    },
+  };
+  const session = await adapter.open(spec, { writer, models: MODELS, signal: new AbortController().signal, onEvent, ownCalls });
   await session.send('What is the capital of France?');
   const end = await session.turnEnd();
   await session.close();
@@ -102,4 +112,17 @@ test("a second search is kept in the log at once, while the first's row is still
   const { end } = await turn('search capital of france --before Let me search. --and population of paris --silent', { slowRow: 1, whileSlow });
   assert.equal(end.status, 'completed');
   assert.equal(keptWhileSlow, 2, 'both searches kept while the first row was being written');
+});
+
+test("a store that refuses to keep a search while it waits its turn fails nothing outside the turn", async () => {
+  const escaped = [];
+  const onRejection = (err) => escaped.push(String(err?.message ?? err));
+  process.on('unhandledRejection', onRejection);
+  try {
+    await turn('search capital of france --before Let me search. --and population of paris --silent', { slowRow: 300, failKeep: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  } finally {
+    process.off('unhandledRejection', onRejection);
+  }
+  assert.deepEqual(escaped, [], 'no rejection escaped');
 });
