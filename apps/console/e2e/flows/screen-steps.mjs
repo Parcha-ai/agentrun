@@ -80,7 +80,31 @@ export default {
     // The run ends (a follow-up answers its question): the frame goes, and its steps with it.
     const answered = await api("POST", `/runs/${encodeURIComponent(runId)}/messages`, { content: "Yes, that is all." });
     check(answered.status === 202, `answering the run answered ${answered.status}`);
-    await page.getByText("The browser closed when the run ended.").waitFor({ timeout: 45_000 });
+    // When the closed screen never shows, say where the run stood, in three lines (run.mjs prints a failure's first six):
+    // its status, state and what it waits on; its last timeline rows; and its computer read (its state, kind, session, hold
+    // and why only: the read's viewer link holds a token).
+    await page.getByText("The browser closed when the run ended.").waitFor({ timeout: 45_000 }).catch(async (e) => {
+      const id = encodeURIComponent(runId);
+      // The computer's read is the owner's (the signed-in page's session), not an API key's.
+      const [run, computer] = await Promise.all([api("GET", `/runs/${id}`), page.request.get(`${origin}/v2/runs/${id}/computer`).then(async (r) => ({ status: r.status(), body: await r.json().catch(() => undefined) }))]);
+      // The timeline is paged from its start: read on to its last page (a bounded number of pages).
+      const rows = [];
+      let after;
+      for (let pages = 0; pages < 20; pages += 1) {
+        const got = (await api("GET", `/runs/${id}/timeline${after === undefined ? "" : `?after=${after}`}`)).body;
+        rows.push(...(got?.rows ?? []));
+        if (!got?.rows?.length || got.next_after === undefined || got.next_after === after) break;
+        after = got.next_after;
+      }
+      const last = rows.slice(-8).map((row) => [row.kind, row.tool_name, row.tool_status, String(row.summary ?? row.text ?? "").slice(0, 60)].filter(Boolean).join(" "));
+      const { state, kind, session, hold, why } = computer.body ?? {};
+      const run_ = run.body ?? {};
+      throw new Error([
+        `the closed screen never showed (${e.message.split("\n")[0]}); the run: ${JSON.stringify({ status: run_.status ?? run.status, state: run_.state, pending: run_.pending?.kind })}`,
+        `  its last timeline rows (${rows.length} in all): ${last.join(" | ") || "none"}`,
+        `  its computer (${computer.status}): ${JSON.stringify({ state, kind, session, hold, why })}`,
+      ].join("\n"));
+    });
     check(await page.locator('[role="region"][aria-label="The run\'s steps"]').count() === 0, "an ended run's closed screen has no steps beside it");
   },
 };
