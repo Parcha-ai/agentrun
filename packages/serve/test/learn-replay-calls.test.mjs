@@ -124,3 +124,15 @@ test("a read cut before it answers is not shared: its retry runs live again, nev
   assert.equal(replay.live, 2);
   assert.equal(await replay.call(node, { url: "u" }, async () => "THIRD"), "FRESH", "an uncut read is still shared");
 });
+
+test("a read joining another's in-flight read of the same call runs it again when that one is cut, and is never failed by its abort", async () => {
+  const replay = replayCalls(new Map(), (tool) => toolClassOf(tool));
+  const node = { label: "fetch", tool: "web_fetch" };
+  const short = new AbortController();
+  const first = replay.call(node, { url: "u" }, () => new Promise((_, reject) => short.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true })), short.signal);
+  const joined = replay.call(node, { url: "u" }, async () => "OWN", new AbortController().signal);
+  short.abort();
+  await assert.rejects(first, (error) => error.name === "AbortError", "the cut caller ends with its cut");
+  assert.equal(await joined, "OWN", "the joiner, not cut, ran the read itself");
+  assert.equal(replay.live, 2);
+});
