@@ -9,16 +9,24 @@ import { serialWriter } from '@parcha/agentrun-kernel/host';
 
 const COMMIT_MS = 40;
 
-async function slowWriter({ fail } = {}) {
+async function slowWriter({ fail, lostAnswer } = {}) {
   const raw = await memorySessionStore().open('s');
   const commits = [];
   const writer = { key: raw.key, sync: () => raw.sync(), read: () => raw.read(), append: async (records) => {
     commits.push(records.map((r) => r.kind));
     await new Promise((resolve) => setTimeout(resolve, COMMIT_MS));
     if (fail && records.some(fail)) throw new Error('the store refused the commit');
-    return raw.append(records);
+    await raw.append(records);
+    if (lostAnswer && records.some(lostAnswer)) throw new Error('the store wrote the commit and its answer was lost');
   } };
   return { raw, writer: serialWriter(writer), commits };
+}
+
+async function inFlightThenTwo(drive) {
+  const store = drive.world.store;
+  const first = store.append([{ kind: 'x', data: 1 }]);
+  await new Promise((resolve) => setTimeout(resolve, COMMIT_MS / 4)); // the first commit is in flight
+  return Promise.allSettled([first, store.append([{ kind: 'x', data: 2 }]), store.append([{ kind: 'x', data: 3 }])]);
 }
 
 test('effects started together share commits: fewer store commits than records, and the log keeps each effect start before its end', async () => {
@@ -37,18 +45,39 @@ test('effects started together share commits: fewer store commits than records, 
   assert.deepEqual(drive.state().effects.get('tool:r7').output, 'out7', 'the drive folds the shared commit');
 });
 
-test('a shared commit the store refuses is written again one append at a time: only the append whose own records fail is refused', async () => {
+test('a shared commit the store refuses fails every append in it with the store\'s error, and nothing is written again', async () => {
   const { raw, writer, commits } = await slowWriter({ fail: (r) => r.kind === 'x' && r.data === 2 });
   const drive = await openDrive({ writer, signal: new AbortController().signal });
+  const results = await inFlightThenTwo(drive);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected'], 'both appends of the refused commit fail');
+  assert.equal(results[1].reason, results[2].reason, 'each is told the one error the store gave');
+  assert.match(results[1].reason.message, /refused the commit/);
+  assert.deepEqual(commits.map((c) => c.length), [1, 2], 'the two queued appends went as one commit, and it was not retried');
+  await drive.world.store.append([{ kind: 'x', data: 4 }]);
+  assert.deepEqual((await raw.read()).map((r) => r.data), [1, 4]);
+});
+
+test('a shared commit whose answer is lost after the store wrote it is not written again: its records are in the log once', async () => {
+  const { raw, writer, commits } = await slowWriter({ lostAnswer: (r) => r.kind === 'x' && r.data === 2 });
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
+  const results = await inFlightThenTwo(drive);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'rejected']);
+  assert.deepEqual(commits.map((c) => c.length), [1, 2]);
+  assert.deepEqual((await raw.read()).map((r) => r.data), [1, 2, 3], 'no record is duplicated');
+});
+
+test('appends queued behind one commit go in groups of at most 64 records; a larger append goes alone', async () => {
+  const { raw, writer, commits } = await slowWriter();
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
   const store = drive.world.store;
-  const first = store.append([{ kind: 'x', data: 1 }]);
-  await new Promise((resolve) => setTimeout(resolve, COMMIT_MS / 4)); // the first commit is in flight
-  const joined = [store.append([{ kind: 'x', data: 2 }]), store.append([{ kind: 'x', data: 3 }])];
-  const results = await Promise.allSettled([first, ...joined]);
-  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled'], 'the refused record fails its own caller only');
-  assert.deepEqual(commits.map((c) => c.length), [1, 2, 1, 1], 'the two queued appends went as one commit, then one at a time');
-  await store.append([{ kind: 'x', data: 4 }]);
-  assert.deepEqual((await raw.read()).map((r) => r.data), [1, 3, 4], 'the log holds every record but the refused one, in call order');
+  const first = store.append([{ kind: 'x', data: 0 }]);
+  await new Promise((resolve) => setTimeout(resolve, COMMIT_MS / 4));
+  const rest = Array.from({ length: 100 }, (_, i) => store.append([{ kind: 'x', data: i + 1 }]));
+  const big = store.append(Array.from({ length: 70 }, (_, i) => ({ kind: 'y', data: i })));
+  await Promise.all([first, ...rest, big]);
+  assert.deepEqual(commits.map((c) => c.length), [1, 64, 36, 70]);
+  const log = await raw.read();
+  assert.deepEqual(log.filter((r) => r.kind === 'x').map((r) => r.data), Array.from({ length: 101 }, (_, i) => i), 'in call order');
 });
 
 test('a shared commit refused by a fence is not written again: every append in it is refused', async () => {

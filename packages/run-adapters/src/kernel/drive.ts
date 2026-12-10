@@ -129,6 +129,10 @@ export interface Drive extends DriveContext {
   submit(submission: Omit<Submission, "receivedAt"> & { receivedAt?: Date }): Promise<void>;
 }
 
+/** The most records the appends queued behind one commit put in the next: a burst of large outputs stays within what one
+ *  store transaction takes. An append larger than this goes as a commit of its own. */
+const GROUP_RECORDS = 64;
+
 /** Open the session's drive: fold its records and resolve whatever a dead process left open. */
 export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   const { writer } = options;
@@ -148,31 +152,32 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   };
   // Appends go to the writer one commit at a time, in call order, so the state folds records in the order the log holds
   // them even when a submit's input and an effect's intent are written at once and a writer resolves them out of order.
-  // The appends that arrive while a commit is in flight join the next one: calls running side by side share a round
-  // trip instead of each waiting for its own. A commit is all of its records or none: one the writer refuses is written
-  // again one append at a time, so each caller gets what its own records alone would have had. A fence refuses them all.
-  type Part = { readonly records: SessionRecord[]; readonly settle: (failed: boolean, error?: unknown) => void };
+  // The appends that arrive while a commit is in flight join the next one, up to GROUP_RECORDS records: calls running
+  // side by side share a round trip instead of each waiting for its own. A commit the writer refuses fails every append
+  // in it with the writer's error, and none is written again: only a fence promises that nothing was written, and any
+  // other refusal (a lost answer from the store) may have written them all.
+  type Part = { readonly records: SessionRecord[]; readonly resolve: () => void; readonly reject: (error: unknown) => void };
   let queue: Promise<unknown> = Promise.resolve();
-  let open: Part[] | undefined;
-  const commit = async (group: Part[]): Promise<void> => {
+  let open: { parts: Part[]; size: number } | undefined;
+  const commit = async (group: { parts: Part[] }): Promise<void> => {
     if (open === group) open = undefined;
     try {
-      await appendNow(group.flatMap((part) => part.records));
-      for (const part of group) part.settle(false);
-      return;
+      await appendNow(group.parts.flatMap((part) => part.records));
     } catch (error) {
-      if (group.length === 1 || error instanceof Restart) {
-        for (const part of group) part.settle(true, error);
-        return;
-      }
+      for (const part of group.parts) part.reject(error);
+      return;
     }
-    for (const part of group) await appendNow(part.records).then(() => part.settle(false), (error: unknown) => part.settle(true, error));
+    for (const part of group.parts) part.resolve();
   };
   const append = (written: SessionRecord[]): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      const part: Part = { records: [...written], settle: (failed, error) => (failed ? reject(error) : resolve()) };
-      if (open) return void open.push(part);
-      const group = (open = [part]);
+      const part: Part = { records: [...written], resolve, reject };
+      if (open && open.size + part.records.length <= GROUP_RECORDS) {
+        open.parts.push(part);
+        open.size += part.records.length;
+        return;
+      }
+      const group = (open = { parts: [part], size: part.records.length });
       queue = queue.then(() => commit(group));
     });
   // One drive holds the session: an intent with no outcome belongs to a process that is gone.
