@@ -9,6 +9,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { LoopWatch } from "../dist/liveness.js";
 import { DEFAULT_SHED } from "../dist/load-shed.js";
 import { ATTEMPTS_KEPT, Webhooks } from "../dist/webhooks.js";
@@ -41,8 +42,24 @@ const settledYet = async (promise) => {
   return done;
 };
 
-async function deliveryAttempts(api) {
-  return (await api("GET", "/settings/webhook/deliveries")).body.attempts;
+async function deliveryAttempts(api, wait = delay) {
+  // The in-flight delivery has its own 45 s bound. Keep read retries inside that window.
+  let remainingMs = 30_000;
+  for (let attempt = 1; ; attempt++) {
+    const { status, headers, body } = await api("GET", "/settings/webhook/deliveries");
+    const answer = `GET /settings/webhook/deliveries returned ${status}: ${JSON.stringify(body)}`;
+    if (status >= 200 && status < 300) {
+      assert.ok(Array.isArray(body?.attempts), answer);
+      return body.attempts;
+    }
+    const error = body?.error;
+    const retry = headers.get("retry-after");
+    const ms = /^\d+$/.test(retry ?? "") ? Number(retry) * 1000 : NaN;
+    const transient = status === 503 && (error?.code === "unavailable" || error?.details?.reason === "loop_behind");
+    if (!transient || attempt === 3 || !(ms <= remainingMs)) assert.fail(answer);
+    remainingMs -= ms;
+    await wait(ms);
+  }
 }
 
 test("the delivery log can be read after a temporary read refusal", async (t) => {
