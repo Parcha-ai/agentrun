@@ -184,6 +184,37 @@ test("runGraphView is 404 for an unknown run", async () => {
   );
 });
 
+test("runGraphView reads every requested and applied pause pair from the run facts without scanning commands", async () => {
+  const store = await freshStore();
+  await store.agents.create({ id: "flow", name: "Flow" }, { id: "flow-r1", kind: "workflow", body: { workflow: { v: 2, name: "pause", root: { node: "chain", steps: [] } } } });
+  await store.runs.create({ id: "run-flow", agentId: "flow", revisionId: "flow-r1" }, { body: launchBody({ input: {}, title: "pause", place: { mode: "runner" } }) });
+  const bounded = new Proxy(store, {
+    get(target, key, receiver) {
+      if (key === "commands") return async () => { throw new Error("the graph scanned the command history"); };
+      const value = Reflect.get(target, key, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const at = "2026-01-01T00:00:00.000Z";
+  const rows = [
+    ["none", "running", "working", false],
+    ["none", "paused", "paused", true],
+    ["pause", "running", "working", true],
+    ["pause", "paused", "paused", true],
+    ["resume", "running", "working", false],
+    ["resume", "paused", "paused", false],
+    ["none", "running", "completed", false],
+  ];
+  for (const [requested, applied, status, paused] of rows) {
+    const endedAt = status === "completed" ? at : null;
+    const graph = await runGraphView(bounded, "run-flow", deps({
+      runFacts: async () => ({ kind: "workflow", status, pause: { requested, applied }, agentId: "flow", revision: "flow-r1", createdAt: at, endedAt, unshown: false }),
+      cutValues: async () => ({ values: [] }),
+    }));
+    assert.deepEqual({ status: graph.run.status, paused: graph.run.paused }, { status, paused }, `${requested}/${applied}/${status}`);
+  }
+});
+
 // ---- runTimelines (paging) ------------------------------------------------------------------------------------------
 
 const row = (id, text) => ({ id, kind: "message", agent_label: null, summary: text, text });
