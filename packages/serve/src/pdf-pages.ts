@@ -176,6 +176,9 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   const pngs = (await readdir(out)).filter((f) => /^p-\d+\.png$/.test(f)).map((f) => ({ f, page: Number(/(\d+)\.png$/.exec(f)![1]) })).sort((a, b) => a.page - b.page);
   const pages: PdfPages["pages"] = [];
   for (const { f, page } of pngs) {
+    // A call cut (its deadline, a sibling's failure, the run's stop) writes no more pages: a read abandoned or retried
+    // never goes on drawing into work/ beside its retry.
+    signal?.throwIfAborted();
     await where.work.write(`pages/${stem}/${used}/${page}.png`, await readFile(join(out, f)));
     pages.push({ page, image: `pages/${stem}/${used}/${page}.png` });
   }

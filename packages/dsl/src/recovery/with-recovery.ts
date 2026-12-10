@@ -52,9 +52,12 @@ export type WithRecoveryOptions = {
  *     attempt otherwise.
  *  The run stops through the driver's signal, together with the host's own. */
 export function withRecovery(driver: RecoveryDriver, deps: RecoveryAdapters, options: WithRecoveryOptions = {}): WorkflowDeps {
-  const { runEffect, runJudge, runNode } = deps;
+  const { runEffect, runJudge, runNode, effectOf, ...rest } = deps;
   return {
-    ...deps,
+    ...rest,
+    // A read is a read only on a journal that can take back its admission (driver.retracts): on one that cannot, a cut
+    // read stays an effect of unknown outcome, in the run's own failure as at its resume.
+    ...(effectOf && driver.retracts ? { effectOf } : {}),
     recovery: driver.recovery,
     signal: deps.signal ? AbortSignal.any([deps.signal, driver.signal]) : driver.signal,
     runEffect: runEffect && driver.wrapEffect(runEffect),
