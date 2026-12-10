@@ -256,6 +256,12 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ...["openrouter/router/video", "openrouter/router/video/enterprise"].map(
     (endpoint) => [endpoint, "at the price of the model its `model` field routes to (\"charged based on actual token usage\", its OpenAPI), in fal's generic units: no rate here is that model's, and no field bounds the tokens it reads from the videos it is given or writes"] as const,
   ),
+  // FILM and RIFE interpolate frames between two images, DWPose draws the pose in one image (fal's model pages, read
+  // 2026-12-10). get_pricing states them in "seconds"; each page bills "per compute second", the time the job runs.
+  ...["fal-ai/film", "fal-ai/rife"].map(
+    (endpoint) => [endpoint, "per compute second ($0.0013, its model page), the time the job runs, which no input states: num_frames (up to 64) and fps (up to 60) set the frames it makes, not how long it computes them"] as const,
+  ),
+  ["fal-ai/dwpose", "per compute second ($0.0006, its model page), the time the job runs on the image it is given, which no input states or bounds"],
 ]);
 
 /** The endpoints that are sessions, not jobs, each with why, in words that complete "<endpoint> is ...". None is listed
@@ -794,6 +800,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
   for (const endpoint of NO_BOUND.keys()) add(endpoint, "NO_BOUND");
   for (const endpoint of HIDDEN.keys()) add(endpoint, "HIDDEN");
+  for (const endpoint of SPOKEN_TEXT.keys()) add(endpoint, "SPOKEN_TEXT", ["1000 characters"]);
   for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
     const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
@@ -1995,6 +2002,39 @@ const INPUT_IMAGE_SIZED: ReadonlyArray<readonly [string, Bound]> = [
   ["fal-ai/flux-2-pro/outpaint", flux2(0.015, outpainted(2048, ["expand_left", "expand_right", "expand_top", "expand_bottom"]), { first: 0.03, field: "image_url" })],
 ];
 
+/** FramePack's frames a second: its sampler saves every video at 30 fps (the FramePack demos, demo_gradio.py and
+ *  demo_gradio_f1.py: `save_bcthw_as_mp4(..., fps=30)`), and fal's own sample output for its default 180 frames is 181
+ *  frames at 30 fps, 6.03 s (https://fal.ai/models/fal-ai/framepack, read 2026-12-10). */
+const FRAMEPACK_FPS = 30;
+/** The frames one FramePack section adds: a latent window of 9, 4 frames a latent. A job of num_frames makes
+ *  round(num_frames / 36) sections (at least one) and a first frame, 36 × sections + 1 frames (the demos above). */
+const FRAMEPACK_SECTION = 36;
+/** FramePack, F1 and first-last-frame on fal (fal's model pages and OpenAPI, read 2026-12-10): "$0.0333 per second of
+ *  generated video" at 480p, its default; its OpenAPI's resolution: "720p generations cost 1.5x more than 480p
+ *  generations", $0.04995. num_frames, 30 to `most` (900; 1800 for first-last-frame; `fallback` its default), sets the
+ *  length: held at num_frames rounded up to whole sections, plus the first frame, at 30 fps (FRAMEPACK_FPS), in whole
+ *  seconds rounded up (the page states no rounding, so a part second is held as a whole one). Rounding the sections up,
+ *  not to the nearest, holds at least the frames the sampler makes. Its output states no length (a video file only), so
+ *  a job is booked at its hold. */
+function framePack(most: number, fallback: number): Bound {
+  const rates: Readonly<Record<string, number>> = { "480p": 0.0333, "720p": 0.04995 };
+  return {
+    unit: "seconds",
+    base: rates["480p"]!,
+    of: (input) => {
+      const resolution = settingOf(input, "resolution", Object.keys(rates), "480p");
+      if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+      const given = input.num_frames;
+      const asked = given ?? fallback;
+      if (!Number.isInteger(asked) || (asked as number) < 30 || (asked as number) > most) return { why: `names num_frames ${jsonOf(given)}, not a whole number from 30 to ${most}` };
+      const frames = Math.ceil((asked as number) / FRAMEPACK_SECTION) * FRAMEPACK_SECTION + 1;
+      const seconds = wholeSeconds(frames / FRAMEPACK_FPS);
+      const which = `num_frames ${asked}${given === undefined || given === null ? ", its default" : ""}`;
+      return { units: seconds, rate: rates[resolution.value as string]!, words: `${resolution.words}, ${which}: up to ${frames} frames (whole sections of ${FRAMEPACK_SECTION} and a first frame) at ${FRAMEPACK_FPS} fps, held as ${seconds} s` };
+    },
+  };
+}
+
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
 export const BOUNDED_BY = "the most its input lets it cost";
@@ -2023,6 +2063,9 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
   ["fal-ai/vidu/reference-to-video", viduVideo(8)],
   ["fal-ai/vidu/template-to-video", VIDU_TEMPLATE],
+  ["fal-ai/framepack", framePack(900, 180)],
+  ["fal-ai/framepack/f1", framePack(900, 180)],
+  ["fal-ai/framepack/flf2v", framePack(1800, 240)],
   // The rate tables. Among them, each model page and OpenAPI read 2026-12-10:
   //  - FLUX 3 and 3.1 video (3.1's fast too: $0.10, $0.20, $0.26 and $0.39 a second at 720p, 1080p, 1440p and 4K; its
   //    reference-to-video $0.11, $0.21, $0.28, $0.42), LTX 2.5 text- and image-to-video, and ElevenLabs sound effects v2
@@ -2055,6 +2098,129 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...INPUT_IMAGE_SIZED,
   ...AUDIO_LENGTH,
 ]);
+
+/** The text of a job fal bills per 1000 characters (SPOKEN_TEXT): `fields`, its input's fields of text, each counted
+ *  where the job gives it as a string (left out or null: `defaults`, the characters of its OpenAPI default, else none);
+ *  `lists`, its fields holding a list of objects, each item's `texts` counted (`must`, the one each item has to give);
+ *  `says`, the fields that hold what it speaks, one of which a job has to give (or default), with at least one
+ *  character in all; `wide`, a CJK character (Han, kana, Hangul, CJK and full-width punctuation) counted as two. A field
+ *  given as anything but text is refused, never left out of the count. */
+type SpokenText = {
+  fields: readonly string[];
+  lists?: readonly { field: string; texts: readonly string[]; must?: string; item: string }[];
+  says: readonly string[];
+  defaults?: Readonly<Record<string, number>>;
+  wide?: true;
+};
+/** A CJK character, held as two where a text-to-speech provider bills it so (SpokenText.wide). */
+const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿＀-￯]/gu;
+const spokenText = (fields: readonly string[], more: Omit<SpokenText, "fields" | "says"> & { says?: readonly string[] } = {}): SpokenText => ({ fields, says: more.says ?? [fields[0]!], ...more });
+/** What serve counts for an endpoint no entry of SPOKEN_TEXT names: its `text`, or each of its `inputs`' text (a
+ *  dialogue's lines). */
+const ANY_TEXT = spokenText(["text"], { lists: [{ field: "inputs", texts: ["text"], must: "text", item: "line" }], says: ["text", "inputs"] });
+/** Each endpoint fal bills per 1000 characters, with the text it is billed by, from its OpenAPI and model page (each read
+ *  2026-12-10). The pages state a rate "per 1000 characters" (Async's: "billed by the length of the input text") and
+ *  name no field: a field that is spoken, or that steers the speech and is sent to the model with it (an instruction,
+ *  a style, a reference transcript, the text around it, a speaker's alias), is counted, so a provider that bills it
+ *  too is covered. No page states a whole 1000 billed per job begun; ElevenLabs' (eleven-v3) bills a 500-character
+ *  paragraph $0.05, half of its $0.10, so a count is held as it is, in thousandths.
+ *  - Kokoro (9 languages): `prompt`, the only text (American English's defaults to "", which speaks nothing).
+ *  - MiniMax Speech 2.6 and 2.8 (HD, Turbo): `prompt`, up to 10,000 characters, its pause markers (<#0.5#>) and
+ *    interjections counted as written; MiniMax Speech 02 and preview 2.5: `text`. fal's pages do not say how a CJK
+ *    character counts, and resellers of MiniMax's speech bill one as two characters, so one is held as two.
+ *  - Gemini 3.1 Flash TTS: `prompt` (up to 50,000), `style_instructions` ("prepended to the prompt") and each
+ *    speaker's speaker_id. Gemini 3.8 Flash and Flash Lite TTS: `prompt` for one speaker, or `turns` (each turn's text,
+ *    speaker_id and style_instructions) for a dialogue, `style_instructions`, and each speaker's speaker_id.
+ *  - Async TTS Pro: `transcript`. F5-TTS: `gen_text` and `ref_text` (the reference audio's transcript, when given).
+ *  - Chatterbox HD: `text`, which defaults to a 269-character passage.
+ *  - Qwen 3 TTS: `text`, `prompt` and `reference_text`; its voice design `text` and `prompt`; Qwen Audio 3.1 Plus `text`
+ *    and `instruction`; ByteDance Seed TTS v3 and Seed Speech 2: `text` and `voice_instruction`; ElevenLabs
+ *    multilingual v2 and turbo v2.5: `text`, `previous_text` and `next_text`; ElevenLabs' dialogue: each of `inputs`'
+ *    text; the rest: `text`.
+ *  Kotoba TTS bills per 1000 UTF-8 bytes on a websocket whose OpenAPI names no input, and is not here. */
+const SPOKEN_TEXT: ReadonlyMap<string, SpokenText> = new Map<string, SpokenText>([
+  ...["american-english", "brazilian-portuguese", "british-english", "french", "hindi", "italian", "japanese", "mandarin-chinese", "spanish"].map((language) => [`fal-ai/kokoro/${language}`, spokenText(["prompt"])] as const),
+  ...["2.6-hd", "2.6-turbo", "2.8-hd", "2.8-turbo"].map((model) => [`fal-ai/minimax/speech-${model}`, spokenText(["prompt"], { wide: true })] as const),
+  ...["speech-02-hd", "speech-02-turbo", "preview/speech-2.5-hd", "preview/speech-2.5-turbo"].map((model) => [`fal-ai/minimax/${model}`, spokenText(["text"], { wide: true })] as const),
+  ["fal-ai/gemini-3.1-flash-tts", spokenText(["prompt", "style_instructions"], { lists: [{ field: "speakers", texts: ["speaker_id"], item: "speaker" }] })],
+  ...["google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts"].map(
+    (endpoint) =>
+      [
+        endpoint,
+        spokenText(["prompt", "style_instructions"], {
+          lists: [
+            { field: "turns", texts: ["text", "speaker_id", "style_instructions"], must: "text", item: "turn" },
+            { field: "speakers", texts: ["speaker_id"], item: "speaker" },
+          ],
+          says: ["prompt", "turns"],
+        }),
+      ] as const,
+  ),
+  ["async/tts-pro/v1.0", spokenText(["transcript"])],
+  ["fal-ai/f5-tts", spokenText(["gen_text", "ref_text"])],
+  ["resemble-ai/chatterboxhd/text-to-speech", spokenText(["text"], { defaults: { text: 269 } })],
+  ...["text-to-speech/0.6b", "text-to-speech/1.7b"].map((model) => [`fal-ai/qwen-3-tts/${model}`, spokenText(["text", "prompt", "reference_text"])] as const),
+  ["fal-ai/qwen-3-tts/voice-design/1.7b", spokenText(["text", "prompt"])],
+  ["alibaba/qwen-audio-3.1-tts/plus", spokenText(["text", "instruction"])],
+  ...["bytedance/seed-tts/v3", "fal-ai/bytedance/seed-speech/tts/v2"].map((endpoint) => [endpoint, spokenText(["text", "voice_instruction"])] as const),
+  ...["multilingual-v2", "turbo-v2.5"].map((model) => [`fal-ai/elevenlabs/tts/${model}`, spokenText(["text", "previous_text", "next_text"])] as const),
+  ["fal-ai/elevenlabs/text-to-dialogue/eleven-v3", spokenText([], { lists: [{ field: "inputs", texts: ["text"], must: "text", item: "line" }], says: ["inputs"] })],
+  ...[
+    "alibaba/qwen-audio-3-tts",
+    "elevenlabs/tts/eleven-v4",
+    "elevenlabs/tts/eleven-v4-turbo",
+    "fal-ai/chatterbox/text-to-speech",
+    "fal-ai/chatterbox/text-to-speech/multilingual",
+    "fal-ai/elevenlabs/tts/eleven-v3",
+    "fal-ai/inworld-tts",
+    "fal-ai/orpheus-tts",
+    "heygen/heygen-voice",
+    "heygen/heygen-voice/turbo",
+    "xai/tts/v1",
+  ].map((endpoint) => [endpoint, spokenText(["text"])] as const),
+]);
+
+/** The characters a job of `spoken` is billed by, and the fields they came from; else why they can't be counted. */
+function spokenCharacters(spoken: SpokenText, input: Record<string, unknown>): { n: number; from: string } | { why: string } {
+  const count = (text: string) => text.length + (spoken.wide ? (text.match(WIDE)?.length ?? 0) : 0);
+  let n = 0;
+  let says = false;
+  const from: string[] = [];
+  for (const field of spoken.fields) {
+    const given = input[field];
+    if (given === undefined || given === null) {
+      const fallback = spoken.defaults?.[field];
+      if (fallback === undefined) continue;
+      n += fallback;
+      says ||= spoken.says.includes(field);
+      from.push(`${field} (its default, ${fallback})`);
+      continue;
+    }
+    if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given).slice(0, 100)}, which is not text` };
+    n += count(given);
+    says ||= spoken.says.includes(field);
+    from.push(field);
+  }
+  for (const list of spoken.lists ?? []) {
+    const given = input[list.field];
+    if (given === undefined || given === null) continue;
+    if (!Array.isArray(given) || !given.every(isObject)) return { why: `names ${list.field} ${jsonOf(given).slice(0, 100)}, which is not a list of objects` };
+    for (const item of given) {
+      for (const field of list.texts) {
+        const text = item[field];
+        if ((text === undefined || text === null) && field !== list.must) continue;
+        if (typeof text !== "string") return { why: `names a ${list.item} ${text === undefined || text === null ? `with no ${field}` : `whose ${field} ${jsonOf(text).slice(0, 100)} is not text`}` };
+        n += count(text);
+      }
+    }
+    says ||= spoken.says.includes(list.field) && given.length > 0;
+    from.push(plural(given.length, list.item));
+  }
+  if (!says) return { why: `has no ${spoken.says.join(" or ")} to count` };
+  // fal's price of a job that speaks nothing is not stated: it is refused, never held at $0.
+  if (n === 0) return { why: `has no characters in its ${from.join(", ")} to speak` };
+  return { n, from: `the ${n} characters of its ${from.join(", ")}${spoken.wide ? ", a CJK character counted as two" : ""}` };
+}
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
  *  rule fal's OpenAPI gives an endpoint whose length no rule here reads (derivesLength), or why it gives none; none read,
@@ -2126,10 +2292,9 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     return { units: (given as number) * times.n, from: `${count.field} ${given}${also}` };
   }
   if (unit === "1000 characters") {
-    const lines = typeof input.text === "string" ? [input.text] : Array.isArray(input.inputs) ? input.inputs.map((line) => (isObject(line) ? line.text : undefined)) : [];
-    if (!lines.length || !lines.every((line): line is string => typeof line === "string")) return { unknown: `${bills}, and this job's input has no text to count` };
-    const characters = lines.reduce((sum, line) => sum + line.length, 0);
-    return { units: characters / 1000, from: `the ${characters} characters of its ${typeof input.text === "string" ? "text" : plural(lines.length, "line")}` };
+    const characters = spokenCharacters(SPOKEN_TEXT.get(endpoint) ?? ANY_TEXT, input);
+    if ("why" in characters) return { unknown: `${bills}, and this job ${characters.why}` };
+    return { units: characters.n / 1000, from: characters.from };
   }
   if (unit === "seconds" || unit === "minutes") {
     const per = unit === "minutes" ? 60 : 1;

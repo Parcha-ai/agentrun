@@ -92,23 +92,23 @@ test("the table names every bounded endpoint in its unit and base, for the daily
   // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs), H3 Max and H3 Max Turbo reference-to-video
   // (fal-auto-duration.test.mjs), and 50 billed per megapixel or processed megapixel of an output sized from their
   // input image (fal-input-image-size.test.mjs), and 12 billed by the length of an audio they are given
-  // (fal-audio-length.test.mjs).
-  assert.equal(bounded.length, 406);
+  // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs).
+  assert.equal(bounded.length, 409);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images", "megapixels", "processed megapixels"]));
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
   assert.equal(bounded.find((entry) => entry.endpoint === "fal-ai/recast-pro").base, 0.05);
   assert.equal(bounded.find((entry) => entry.endpoint === "alibaba/happy-horse/video-edit").base, 0.14);
-  assert.equal(decidedRates().bounded.length, 406);
+  assert.equal(decidedRates().bounded.length, 409);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
   const { falTable, falRateDecided } = await load();
   const none = falTable().endpoints.filter((entry) => entry.named.includes("NO_BOUND"));
   // 9 video enhancers (fal-upscale-video.test.mjs), 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs), Gemini
-  // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs) and the 2 OpenRouter video routers
-  // (fal-sessions.test.mjs).
-  assert.equal(none.length, 19);
+  // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs), the 2 OpenRouter video routers
+  // (fal-sessions.test.mjs), and FILM, RIFE and DWPose, billed per compute second (fal-framepack.test.mjs).
+  assert.equal(none.length, 22);
   for (const entry of none) {
     assert.deepEqual(entry.named, ["NO_BOUND"], entry.endpoint);
     assert.equal(falRateDecided(entry.endpoint), false, entry.endpoint);
@@ -129,7 +129,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 50 + 12 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);
