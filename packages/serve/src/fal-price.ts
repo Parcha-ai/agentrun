@@ -190,8 +190,9 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
 
 /** The talking heads fal bills per second of the video they make, which runs as long as the voice they lip-sync: fal's
  *  OpenAPI (read 2026-11-23) gives OmniHuman v1.5's output `duration` as "Duration of audio input/video output as used
- *  for billing", and Fabric's video is its voice's picture. Such a job is held at that voice's length in whole seconds,
- *  as fal bills them. The length is read from the audio at its audio_url alone (https only, under VOICE_MAX_BYTES), as
+ *  for billing", and Fabric's video is its voice's picture. Such a job is held at the next whole second past that voice's
+ *  length (pastEnd: its video's last frame can run past the voice), and settled at the length its output states in
+ *  whole seconds, as fal bills them. The length is read from the audio at its audio_url alone (https only, under VOICE_MAX_BYTES), as
  *  long as it plays (media-duration.ts voiceSeconds: an MP3 or a PCM WAV), never from a length its header or its input
  *  states, never from its image.
  *  The voice is read once here and fetched again by fal, so a host that served this read a short voice and fal a long
@@ -1491,12 +1492,16 @@ const UNIT_USD = 1;
 /** `seconds` in whole seconds, rounded up: rounded to the microsecond first, so a length a float leaves a hair over a
  *  whole second is that second. */
 const wholeSeconds = (seconds: number): number => Math.ceil(Math.round(seconds * 1e6) / 1e6);
+/** The seconds a video whose length follows an audio of `seconds` is held at: the next whole second past it (floor + 1,
+ *  rounded to the microsecond first), as the video's last frame can run past the audio's end, so an audio of exactly
+ *  10 s holds 11 s and one of 9.4 s holds 10. An audio-only output or input keeps its length rounded up. */
+const pastEnd = (seconds: number): number => Math.floor(Math.round(seconds * 1e6) / 1e6) + 1;
 
 /** A talking head fal bills per second of the video it makes, which runs as long as the audio at its audio_url (`heard`,
  *  read as it plays), at the rate its model page states for its resolution (`rates`, `fallback` its default), in whole
  *  seconds rounded up. `script`: the endpoint can speak a text prompt in a stock voice instead, whose length follows the
  *  speech it makes, which no input bounds (the prompt has no maximum length in its OpenAPI): such a job is refused. From
- *  fal's model pages and OpenAPI (read 2026-12-10):
+ *  fal's model pages and OpenAPI (read 2026-12-10). Held at the next whole second past the audio's length (pastEnd).
  *  - HeyGen Avatar 6 (identity-, image- and ref-video-to-video): "Billing is calculated per second of video generated,
  *    at $0.10 per second for 1080p and $0.145 per second for 2K. Video length follows the input speech audio" (or, on
  *    identity-to-video, the input audio or, for a text script, the generated speech; with an audio_url, "prompt and
@@ -1518,8 +1523,8 @@ const spoken = (rates: Readonly<Record<string, number>>, fallback: string, scrip
     // An audio_url whose length could not be read is refused: no longest audio is held for these.
     if (!heard || !("seconds" in heard)) return { why: heard && "unread" in heard ? heard.unread : "names an audio_url whose length was not read" };
     const rate = rates[resolution.value as string]!;
-    const seconds = wholeSeconds(heard.seconds);
-    return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
+    const seconds = pastEnd(heard.seconds);
+    return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, the next whole second past its audio_url's length, as its video's last frame can run past the audio`);
   },
 });
 const AVATAR_6 = { "1080p": 0.1, "2k": 0.145 };
@@ -1574,15 +1579,16 @@ const SUBTITLES: Bound = {
 type MediaRate = { rate: number; words: string; longest?: number; over?: { seconds: number; times: number } } | { why: string };
 /** How an endpoint billed by the length of its media rounds it, from its model page: up to whole `step`s of seconds
  *  (`per`'s by default: a rate a minute bills whole minutes where the page states no finer step), `least` seconds at
- *  the least. */
-type MediaSteps = { per?: number; step?: number; least?: number };
+ *  the least. `video`: its output is a video whose length follows the media, held at the next whole second past the
+ *  media's length (pastEnd) before it is rounded to its step. */
+type MediaSteps = { per?: number; step?: number; least?: number; video?: boolean };
 /** An endpoint fal bills by the length of the media it is given (or of an output as long as that media), in `unit` at
  *  `base` USD each (its pricing API's unit and rate: "units" unless named), at `at`'s rate for the job's settings,
  *  rounded as `steps` says. With `heard`, its audio: held at that audio's length as it plays (Bound.heard), or, where
  *  that can't be read, at the most its OpenAPI lets it run (`longest`), which fal refuses past; where its OpenAPI states
  *  no most, refused. Without, its video, whose length is not read: held at that most. */
 function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?: string; base: number; at: (input: Record<string, unknown>) => MediaRate; heard?: "audio_url"; steps?: MediaSteps }): Bound {
-  const { per = 1, step = per, least = 0 } = steps;
+  const { per = 1, step = per, least = 0, video = false } = steps;
   const each = per === 1 ? "a second" : per === 60 ? "a minute" : per === 3600 ? "an hour" : `per ${per} s`;
   const whole = step === 1 ? "whole seconds" : step === 60 ? "whole minutes" : step === 3600 ? "whole hours" : `steps of ${step} s`;
   return {
@@ -1596,14 +1602,15 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
       const unread = length && "unread" in length ? length.unread : `names no ${heard ?? "media"}, whose length sets the job's`;
       if (read === undefined && rate.longest === undefined) return { why: `${unread}, and fal's OpenAPI for it states no longest ${heard ?? "media"} to hold it at` };
       // Rounded to the microsecond first, so a length a float leaves a hair over a whole step is that step.
-      const played = Math.round((read ?? rate.longest!) * 1e6) / 1e6;
+      const media = read ?? rate.longest!;
+      const played = video ? pastEnd(media) : Math.round(media * 1e6) / 1e6;
       const seconds = Math.max(least, Math.ceil(played / step) * step);
       const times = rate.over && seconds > rate.over.seconds ? rate.over.times : 1;
       const how = !heard
         ? "the longest source its OpenAPI takes, as a video's length is not read (its only length is its header's)"
         : read === undefined
           ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${unread}`
-          : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, in ${whole}${least ? `, ${least} s at the least` : ""}`;
+          : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, ${video ? "to the next whole second past it (its video's last frame can run past the audio), " : ""}in ${whole}${least ? `, ${least} s at the least` : ""}`;
       const over = times === 1 ? "" : ` × ${times} past ${rate.over!.seconds} s`;
       return heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
     },
@@ -1630,7 +1637,8 @@ const H3_RELIGHT = byMediaLength({ base: 0.05, at: mediaRate("resolution", { "48
  *  model page or the OpenAPI says so (each read 2026-12-10; `unit` and `base`, the pricing API's unit and rate as each
  *  page's billing states it). Each job is held at that audio's length as it plays (Bound.heard: an MP3's frames or a
  *  PCM WAV's samples, read before the call, on fal's own media or copied there), at the page's rate for its settings,
- *  in the steps the page rounds to (where it states none, up to a whole unit of its rate), and booked at that hold. An
+ *  in the steps the page rounds to (where it states none, up to a whole unit of its rate), and booked at that hold; a
+ *  video whose length follows the audio, at the next whole second past the audio's length (pastEnd). An
  *  audio whose length can't be read is held at the longest its OpenAPI takes, or refused where it states none.
  *  A model page that states a rate a second or a minute and does not say of what (Demucs, DeepFilterNet 3, Cohere and
  *  fal's speech-to-text, ElevenLabs' voice changer, the Chatterbox speech-to-speech pair, Kling AI Avatar v1, HeyGen
@@ -1659,15 +1667,17 @@ const H3_RELIGHT = byMediaLength({ base: 0.05, at: mediaRate("resolution", { "48
  *  - SAM Audio span-separate ("units" at $0.05): "billed $0.05 per 30s of output audio ... $0.025 per 30s per additional
  *    reranking candidate" (1 to 7), and its output, trim_to_span left false, "returns the full audio length" (true
  *    trims it to the spans, shorter). No longest audio is stated. */
+/** A video whose length follows its audio, in whole seconds past it. */
+const VIDEO: MediaSteps = { video: true };
 const AUDIO_LENGTH: ReadonlyMap<string, Bound> = new Map<string, Bound>([
-  ["fal-ai/bytedance/omnihuman", byMediaLength({ unit: "seconds", base: 0.14, at: oneRate(0.14, 30), heard: "audio_url" })],
-  ["bytedance/omnihuman/v2", byMediaLength({ unit: "seconds", base: 0.105, at: oneRate(0.105, 300), heard: "audio_url" })],
-  ["fal-ai/kling-video/ai-avatar/v2/pro", byMediaLength({ unit: "seconds", base: 0.115, at: oneRate(0.115), heard: "audio_url" })],
-  ["fal-ai/kling-video/ai-avatar/v2/standard", byMediaLength({ unit: "seconds", base: 0.0562, at: oneRate(0.0562), heard: "audio_url" })],
-  ["fal-ai/sync-lipsync/v3/image-to-video", byMediaLength({ unit: "minutes", base: 8, at: oneRate(8), heard: "audio_url", steps: { per: 60, step: 1 } })],
+  ["fal-ai/bytedance/omnihuman", byMediaLength({ unit: "seconds", base: 0.14, at: oneRate(0.14, 30), heard: "audio_url", steps: VIDEO })],
+  ["bytedance/omnihuman/v2", byMediaLength({ unit: "seconds", base: 0.105, at: oneRate(0.105, 300), heard: "audio_url", steps: VIDEO })],
+  ["fal-ai/kling-video/ai-avatar/v2/pro", byMediaLength({ unit: "seconds", base: 0.115, at: oneRate(0.115), heard: "audio_url", steps: VIDEO })],
+  ["fal-ai/kling-video/ai-avatar/v2/standard", byMediaLength({ unit: "seconds", base: 0.0562, at: oneRate(0.0562), heard: "audio_url", steps: VIDEO })],
+  ["fal-ai/sync-lipsync/v3/image-to-video", byMediaLength({ unit: "minutes", base: 8, at: oneRate(8), heard: "audio_url", steps: { ...VIDEO, per: 60, step: 1 } })],
   [
     "minimax/h3-max/lip-sync/image-to-video",
-    byMediaLength({ unit: "seconds", base: 0.05, at: mediaRate("resolution", { "480P": { rate: 0.05 }, "768P": { rate: 0.08 }, "1080P": { rate: 0.16 }, "2K": { rate: 0.32 } }, "768P", { longest: 900, over: { seconds: 15, times: 1.2 } }), heard: "audio_url" }),
+    byMediaLength({ unit: "seconds", base: 0.05, at: mediaRate("resolution", { "480P": { rate: 0.05 }, "768P": { rate: 0.08 }, "1080P": { rate: 0.16 }, "2K": { rate: 0.32 } }, "768P", { longest: 900, over: { seconds: 15, times: 1.2 } }), heard: "audio_url", steps: VIDEO }),
   ],
   ["pixverse/music-video/vibemv", byMediaLength({ unit: "seconds", base: 0.06, at: mediaRate("resolution", { "720p": { rate: 0.06 }, "1080p": { rate: 0.09 } }, "720p", { longest: 360 }), heard: "audio_url", steps: { least: 10 } })],
   ["veed/clean-audio", byMediaLength({ unit: "minutes", base: 0.0125, at: oneRate(0.0125, 1800), heard: "audio_url", steps: { per: 60, least: 60 } })],
@@ -2234,10 +2244,16 @@ export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBy
 };
 
 /** The endpoints fal bills by a length rounded up to a whole step, in seconds: the talking heads in whole seconds
- *  (TALKING_HEADS), ElevenLabs Music and dubbing in whole minutes (fal's model pages, read 2026-11-23: music "will be
- *  rounded up to the closest minute", dubbing "based on the closest minute after rounding upwards"). A job of one is
- *  held, and settled, at its length rounded up to that step. */
-const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const), ["fal-ai/elevenlabs/music", 60], ["fal-ai/elevenlabs/dubbing", 60]]);
+ *  (TALKING_HEADS, held at the next whole second past their voice), ElevenLabs Music and dubbing in whole minutes (fal's
+ *  model pages, read 2026-11-23: music "will be rounded up to the closest minute", dubbing "based on the closest minute
+ *  after rounding upwards"), and ElevenLabs speech-to-text ("$0.03 per minute"), audio isolation ("$0.1 per minute")
+ *  and sync-lipsync v2 ("$3 per minute of video") in whole minutes too: their pages (read 2026-12-10) state a rate a
+ *  minute and no fractional or per-second billing, so the minute is not split. A job of one is held, and settled, at
+ *  its length rounded up to that step. */
+const BILLING_STEP: ReadonlyMap<string, number> = new Map([
+  ...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const),
+  ...["fal-ai/elevenlabs/music", "fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"].map((endpoint) => [endpoint, 60] as const),
+]);
 
 /** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS);
  *  `units`: the units it was priced at (in whole steps for one billed so).
@@ -2628,13 +2644,14 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
     if ("unread" in read) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and the length ${read.unread.slice(0, 200)} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` };
     if ("uncopied" in read) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and ${read.uncopied.slice(0, 200)} is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` };
     if (read.copies.size) copies = read.copies;
-    units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
+    units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: `${units.media.length > 1 ? "the longest of its input media" : "its input media's length"}, ${micro(read.seconds)} s read before the call` };
   }
   if ("voice" in units) {
     // The length the voice plays (voiceSeconds), never one its header states: whoever sends the job made the file.
     const seconds = await reads.playedOnFal(units.voice);
     if (typeof seconds !== "number") return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of the voice at its audio_url, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
-    units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: "its voice at audio_url, read before the call" };
+    // Its video's last frame can run past the voice: held at the next whole second past the voice's length.
+    units = { units: pastEnd(seconds) / (price.unit === "minutes" ? 60 : 1), from: `its voice at audio_url, ${micro(seconds)} s read before the call, to the next whole second past it` };
   }
   if ("unknown" in units) return { job, why: units.unknown };
   const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(endpoint) : undefined;

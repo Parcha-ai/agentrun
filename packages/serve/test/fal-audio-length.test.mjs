@@ -69,35 +69,39 @@ const ALIGN = "fal-ai/elevenlabs/forced-alignment";
 const SPAN = "fal-ai/sam-audio/span-separate";
 
 const priced = [
+  // A video whose length follows its audio is held at the next whole second past the audio's length, floor + 1: its
+  // last frame can run past the audio, so an audio of exactly 10 s holds 11 s.
   // OmniHuman: "Duration of audio input/video output as used for billing" (OpenAPI), $0.14 a second, audio under 30 s.
-  [OMNIHUMAN, "seconds", 0.14, { image_url: IMAGE }, [[9.4, {}, 10 * 0.14], [10, {}, 10 * 0.14], ["mp4", {}, 30 * 0.14]]],
+  [OMNIHUMAN, "seconds", 0.14, { image_url: IMAGE }, [[9.4, {}, 10 * 0.14], [10, {}, 11 * 0.14], ["mp4", {}, 31 * 0.14]]],
   // OmniHuman v2: the same billing duration, $0.105 a second, audio 4 to 300 s.
-  [OMNIHUMAN_2, "seconds", 0.105, { image_url: IMAGE }, [[9.4, {}, 10 * 0.105], ["mp4", {}, 300 * 0.105]]],
+  [OMNIHUMAN_2, "seconds", 0.105, { image_url: IMAGE }, [[9.4, {}, 10 * 0.105], [10, {}, 11 * 0.105], ["mp4", {}, 301 * 0.105]]],
   // Kling AI Avatar v2: per second, its video "Matches audio length"; no longest audio stated.
-  [KLING_PRO, "seconds", 0.115, { image_url: IMAGE }, [[9.4, {}, 10 * 0.115], ["mp4", {}, null]]],
-  [KLING_STANDARD, "seconds", 0.0562, { image_url: IMAGE }, [[9.4, {}, 10 * 0.0562], ["mp4", {}, null]]],
+  [KLING_PRO, "seconds", 0.115, { image_url: IMAGE }, [[9.4, {}, 10 * 0.115], [10, {}, 11 * 0.115], ["mp4", {}, null]]],
+  [KLING_STANDARD, "seconds", 0.0562, { image_url: IMAGE }, [[9.4, {}, 10 * 0.0562], [10, {}, 11 * 0.0562], ["mp4", {}, null]]],
   // sync-3 image-to-video: "The output video matches its duration" (its audio_url), $8 a minute, billed per output second.
-  [SYNC_3, "minutes", 8, { image_url: IMAGE }, [[9.4, {}, (10 / 60) * 8], ["mp4", {}, null]]],
+  [SYNC_3, "minutes", 8, { image_url: IMAGE }, [[9.4, {}, (10 / 60) * 8], [10, {}, (11 / 60) * 8], ["mp4", {}, null]]],
   // H3 Max lip-sync: the video "matches the supplied audio duration" (up to 15 minutes), per second by resolution
   // (768P its default), 1.2x for a video over 15 s.
   [H3_LIPSYNC, "seconds", 0.05, { image_url: IMAGE }, [
     [9.4, {}, 10 * 0.08],
     [14.5, {}, 15 * 0.08],
+    [15, {}, 16 * 0.08 * 1.2],
     [15.2, {}, 16 * 0.08 * 1.2],
     [9.4, { resolution: "480P" }, 10 * 0.05],
     [9.4, { resolution: "1080P" }, 10 * 0.16],
     [9.4, { resolution: "2K" }, 10 * 0.32],
     [9.4, { resolution: "4K" }, null],
-    ["mp4", {}, 900 * 0.08 * 1.2],
+    ["mp4", {}, 901 * 0.08 * 1.2],
   ]],
   // VibeMV: "Audio is billed in whole seconds, rounded up, with a 10-second minimum and a 6-minute maximum", $0.06 a
   // second at 720p (its default), $0.09 at 1080p.
-  [VIBEMV, "seconds", 0.06, {}, [[9.4, {}, 10 * 0.06], [12.3, {}, 13 * 0.06], [12.3, { resolution: "1080p" }, 13 * 0.09], [12.3, { resolution: "4k" }, null], ["mp4", {}, 360 * 0.06]]],
+  // Audio-only outputs and inputs (VibeMV bills its audio) keep whole units rounded up: 12 s of audio is 12 s.
+  [VIBEMV, "seconds", 0.06, {}, [[9.4, {}, 10 * 0.06], [12, {}, 12 * 0.06], [12.3, {}, 13 * 0.06], [12.3, { resolution: "1080p" }, 13 * 0.09], [12.3, { resolution: "4k" }, null], ["mp4", {}, 360 * 0.06]]],
   // VEED Clean Audio: $0.0125 a minute of input audio, "rounded to whole seconds, then up to full minutes, with a
   // 1-minute minimum"; up to 30 minutes.
   [CLEAN, "minutes", 0.0125, {}, [[9.4, {}, 0.0125], [61, {}, 2 * 0.0125], ["mp4", {}, 30 * 0.0125]]],
   // Kotoba STT: "$0.25 per hour of input audio; billed per input audio second"; up to 2 minutes.
-  [KOTOBA, "seconds", 0.0000694444, { language: "ja" }, [[9.4, {}, (10 * 0.25) / 3600], ["mp4", {}, (120 * 0.25) / 3600]]],
+  [KOTOBA, "seconds", 0.0000694444, { language: "ja" }, [[9.4, {}, (10 * 0.25) / 3600], [10, {}, (10 * 0.25) / 3600], ["mp4", {}, (120 * 0.25) / 3600]]],
   // Scribe v2: $0.008 a minute of input audio, 30% more with keyterms; no rounding stated, so in whole minutes.
   [SCRIBE_2, "minutes", 0.008, {}, [[9.4, {}, 0.008], [61, {}, 2 * 0.008], [9.4, { keyterms: ["fal"] }, 0.008 * 1.3], [9.4, { keyterms: [] }, 0.008], ["mp4", {}, null]]],
   // Forced alignment: "$0.22 per hour of audio input. It will be rounded upwards to the nearest hour"; up to 10 hours.
@@ -185,4 +189,32 @@ test("an endpoint whose page does not say its billed length is the audio's stays
     assert.ok("unpriceable" in quote, `${endpoint}: ${JSON.stringify(quote)}`);
     assert.equal(falPricedBy(endpoint), "count", endpoint);
   }
+});
+
+// The talking heads priced from their voice (TALKING_HEADS) and those bounded by it (HeyGen Avatar 6, Creatify Aurora)
+// make a video whose length follows the voice: held at floor + 1 whole seconds, as its last frame can run past it.
+test("a talking head's video is held at the next whole second past its voice, so a voice of exactly 10 s holds 11", async () => {
+  const { falQuote } = await load();
+  const media = readers(10);
+  atLeast(await falQuote("veed/fabric-1.0", { image_url: IMAGE, audio_url: VOICE, resolution: "480p" }, { unit: "seconds", unitPrice: 0.08 }, { media, lengths: NO_RULES }), 11 * 0.08, "Fabric 1.0");
+  atLeast(await falQuote("fal-ai/bytedance/omnihuman/v1.5", { image_url: IMAGE, audio_url: VOICE }, { unit: "seconds", unitPrice: 0.16 }, { media, lengths: NO_RULES }), 11 * 0.16, "OmniHuman v1.5");
+  atLeast(await falQuote("heygen/avatar-6/image-to-video", { image_url: IMAGE, audio_url: VOICE }, { unit: "units", unitPrice: 1 }, { media, lengths: NO_RULES }), 11 * 0.1, "HeyGen Avatar 6");
+  atLeast(await falQuote("fal-ai/creatify/aurora", { image_url: IMAGE, audio_url: VOICE }, { unit: "units", unitPrice: 1 }, { media, lengths: NO_RULES }), 11 * 0.14, "Creatify Aurora");
+  // A part second is still that second: 9.4 s holds 10.
+  atLeast(await falQuote("veed/fabric-1.0", { image_url: IMAGE, audio_url: VOICE, resolution: "480p" }, { unit: "seconds", unitPrice: 0.08 }, { media: readers(9.4), lengths: NO_RULES }), 10 * 0.08, "Fabric 1.0, 9.4 s");
+});
+
+// ElevenLabs speech-to-text ("$0.03 per minute"), audio isolation ("$0.1 per minute") and sync-lipsync v2 ("$3 per
+// minute of video"), billed by their input media's length: none of their pages (read 2026-12-10) states fractional or
+// per-second billing, so each is held, and settled, in whole minutes rounded up.
+test("the per-minute endpoints billed by their input media are held in whole minutes rounded up", async () => {
+  const { falQuote, falTable } = await load();
+  const media = readers(9.4);
+  const quote = (endpoint, input, unitPrice) => falQuote(endpoint, input, { unit: "minutes", unitPrice }, { media, lengths: NO_RULES });
+  atLeast(await quote("fal-ai/elevenlabs/speech-to-text", { audio_url: VOICE }, 0.03), 0.03, "speech-to-text, 9.4 s");
+  atLeast(await quote("fal-ai/elevenlabs/audio-isolation", { audio_url: VOICE }, 0.1), 0.1, "audio isolation, 9.4 s");
+  atLeast(await quote("fal-ai/sync-lipsync/v2", { audio_url: VOICE, video_url: VOICE }, 3), 3, "sync-lipsync v2, 9.4 s");
+  atLeast(await falQuote("fal-ai/elevenlabs/speech-to-text", { audio_url: VOICE }, { unit: "minutes", unitPrice: 0.03 }, { media: readers(61), lengths: NO_RULES }), 0.06, "speech-to-text, 61 s");
+  const named = new Map(falTable().endpoints.map((entry) => [entry.endpoint, entry.named]));
+  for (const endpoint of ["fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"]) assert.ok(named.get(endpoint).includes("BILLING_STEP"), endpoint);
 });
