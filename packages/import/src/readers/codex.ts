@@ -642,8 +642,16 @@ async function forkReplay(file: string, { lookups, maxLine, seen, [REQUIRE_NEWLI
       while (shared < window.length && held[shared]) shared += 1;
       if (shared) skip.push([0, shared]);
     }
-    // Copied, and counted in the parent, only when the parent's rollout was read: else nothing counts it but the fork.
-    if (foreign !== undefined && boundary !== undefined && boundary > foreign && looked?.path) skip.push([foreign, boundary]);
+    if (foreign !== undefined && boundary !== undefined && boundary > foreign && looked?.path) {
+      let copiedThrough = boundary;
+      const unsealed = looked.tailMark !== undefined || looked.up?.some(({ tailMark }) => tailMark !== undefined);
+      if (unsealed) {
+        // An unfinished ancestor may still owe usage in this stamped part. Match against sealed history.
+        const stamped = uses.slice(foreign, boundary);
+        copiedThrough = foreign + Math.max(0, ...(await ancestorStreams()).map((stream) => copiedLength(stream, stamped)));
+      }
+      if (copiedThrough > foreign) skip.push([foreign, copiedThrough]);
+    }
     // Every fork keeps a replay: its usages are keyed under its root, against its siblings' copies.
     await ancestorStreams();
     return {
