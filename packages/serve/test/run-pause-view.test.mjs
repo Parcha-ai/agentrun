@@ -95,4 +95,13 @@ test("run and graph pause answers agree across every requested and applied state
   assert.deepEqual(cancellingFacts?.pause, { requested: "none", applied: "running" }, "a terminal status masks pause before its end row lands");
   assert.equal(JSON.stringify({ status: cancellingView.status }), JSON.stringify({ status: "cancelled" }), "cancelling run view JSON");
   assert.equal(JSON.stringify({ status: cancellingGraph.run.status, paused: cancellingGraph.run.paused }), JSON.stringify({ status: "cancelled", paused: false }), "cancelling graph JSON");
+
+  const ordinaryRead = new Proxy(store, {
+    get(target, key, receiver) {
+      if (key === "pauseRequest") return async () => { throw new Error("an ordinary run read asked for graph intent"); };
+      const value = Reflect.get(target, key, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.equal((await viewOverStore(ordinaryRead, "run-none-running", viewDeps)).status, "queued", "only graph facts pay for the bounded intent query");
 });

@@ -432,7 +432,7 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
  *  before and after it: neither is part of the run's moment, and neither may wait on the snapshot's connection. `since`
  *  is what the run's text was forgotten as before anything was read (servedSince): what the read made of that text is
  *  kept only while it is the same (keptOnce, wholeAnswers), so a read a purge overtook keeps none of it. */
-async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
+async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
   const since = servedSince(store);
   // The run's one cut (run-cut.ts): the pointers it was handed read back and every secret this server never shows, so a
   // run whose words could repeat one is cut of it, rows and all, or withheld when this server cannot read back what it
@@ -445,7 +445,7 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
   };
   if (!(await store.runs.get(runId))) return undefined;
   const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
-    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), readAheadSaid("view", runId)));
+    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut, withPauseRequest), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since, withPauseRequest), readAheadSaid("view", runId)));
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
@@ -507,7 +507,7 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
 /** The reads storeRunIn makes of run `runId` for `deps`, made in its snapshot ahead of the build (outsideSnapshot): the
  *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
-async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>): Promise<void> {
+async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, withPauseRequest: boolean): Promise<void> {
   // The row first, kept with the instant it was read: the build judges its lease at that instant (storedAt), however
   // long the reads after it take (a running run's whole journal among them).
   const { at } = await storedAt(store, runId, deps.now ?? Date.now);
@@ -522,7 +522,7 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
   // in any state, so they are read for every run (one indexed read).
   await store.commands(runId, 0);
-  await store.pauseRequest(runId);
+  if (withPauseRequest) await store.pauseRequest(runId);
   if (!FINAL_STATES.includes(stored.state)) await absorbedOfRecords(store, runId, records);
   const launch = await launchOf(store, runId);
   await store.agents.revision(read.revision);
@@ -547,7 +547,7 @@ const viewJournal = (store: Store, runId: string, cut: Awaited<ReturnType<typeof
 };
 
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
-async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
+async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number, withPauseRequest: boolean): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
   // The row first, with the instant it was read (storedAt): the read-ahead's own, or, built inside one snapshot, this one.
   const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
@@ -702,7 +702,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const windDown = windDownOf(records.entries, capUsd, (id) => inReflect(reflectTurns, id));
   const paidCallsRefused = paidCallsRefusedOf(records.entries, (id) => inReflect(reflectTurns, id));
   const budgetPause = activePauseOf(records.entries);
-  const pause = pauseState(await store.pauseRequest(runId), appliedPause(runRow, records.entries), terminal);
+  const pause = pauseState(withPauseRequest ? await store.pauseRequest(runId) : "none", appliedPause(runRow, records.entries), terminal);
   // The browser hand-over the agent waits on (E2c's reader over the run's hand-over entries and hand-back commands), read
   // against the server's clock. Only a run with a hand-over entry fetches its commands, so a run with none reads none and
   // makes no extra store read beyond the one a running run's stop and cancel already make.
@@ -1371,7 +1371,7 @@ const secretsDigest = (values: readonly string[]): string => createHash("sha256"
  *  its output is withheld (`unshown`). What a read that serves its own parts (the graph) needs of the run: read off the
  *  run as viewOverStore reads it, with nothing of it served, so nothing is redacted here. Undefined for an unknown run. */
 export async function factsOverStore(store: Store, runId: string, deps: ViewDeps): Promise<RunStated | undefined> {
-  const run = await storeRunOf(store, runId, deps);
+  const run = await storeRunOf(store, runId, deps, true);
   if (!run) return undefined;
   const { status } = statusOf(run.view, factsOf(run));
   const endedAtMs = isTerminalStatus(status) && run.row.state !== "running" ? (run.runRow.endedAt ?? run.runRow.startedAt) : null;
