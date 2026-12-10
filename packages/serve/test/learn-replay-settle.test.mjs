@@ -44,7 +44,7 @@ const FIXED = () => "42";
 
 /** An agent that learned `answer`, `graded` runs of the agent's own, and replay runs the
  *  test sets (`replayRun`): rows and launches the read reads, never run. `now` moves with `clock.at`. */
-async function world(t, { graded = 5 } = {}) {
+async function world(t, { graded = 5, denied = [] } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-replay-settle-"));
   let store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => {
@@ -55,7 +55,8 @@ async function world(t, { graded = 5 } = {}) {
   const seed = await landWorkflows(store, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: FLOW }]);
   const launchOf = (question) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, learning: startAt(seed) });
   const gradedRuns = Array.from({ length: graded }, (_, i) => `graded-${i}`);
-  const old = new Map(gradedRuns.map((run, i) => [run, launchOf(`Question ${i}`)]));
+  // `denied`: the graded runs (by index) whose start denied a tool (RunCreate tool_settings), as their launch keeps it.
+  const old = new Map(gradedRuns.map((run, i) => [run, { ...launchOf(`Question ${i}`), ...(denied.includes(i) ? { tool_settings: { browser: { permission: "deny" } } } : {}) }]));
   const fake = new Map();
   /** How many more runs a create makes before the server "stops" (`left`, undefined: no stop). */
   const creates = { left: undefined };
@@ -271,3 +272,16 @@ test("#2823 review: an owner's replay stopped after 2 of its 5 runs is finished 
   assert.equal((await w.records()).at(-1).decided, "replaying", "still replaying: nothing ended yet");
 });
 
+
+// Review on run tool denies: an owner's replay never picks the input of a run whose start denied tools (RunCreate
+// tool_settings): its replay would run that caller's input with the tools that caller denied.
+test("an owner's replay skips the inputs of runs whose start denied tools; with every input denied, nothing is started", async (t) => {
+  const w = await world(t, { denied: [1, 3] });
+  const asked = await askReplay(w.ask(), "answer", DIGEST, 5);
+  assert.equal(asked.inputs, 3, "graded-1 and graded-3 are passed over");
+  const reserved = (await w.records()).at(-1);
+  assert.deepEqual([...reserved.inputs].sort(), ["graded-0", "graded-2", "graded-4"]);
+  const all = await world(t, { denied: [0, 1, 2, 3, 4] });
+  await assert.rejects(askReplay(all.ask(), "answer", DIGEST, 5), /has no input to replay on/);
+  assert.equal((await all.records()).some((one) => one.decided === "replaying"), false, "nothing reserved");
+});
