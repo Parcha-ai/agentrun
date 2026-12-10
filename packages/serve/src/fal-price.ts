@@ -181,7 +181,8 @@ function planSeconds(input: Record<string, unknown>): { seconds: number; from: s
  *  its input is the only media to bill; sync-lipsync v2 bills "per minute of video", held at the longest it is given.
  *  Each settles at the length its output states, if it states one, and none is priced from a length its input names.
  *  Another endpoint billed by length, not in NAMED_LENGTH, bills its output's (LatentSync's video, infinitalk's, a
- *  merge, an upscale), which no input states: it is unpriceable, but for the talking heads (TALKING_HEADS). */
+ *  merge, an upscale), which no input states: it is unpriceable, but for the talking heads (TALKING_HEADS, and those
+ *  BOUNDED by their audio's length). */
 const BY_INPUT_MEDIA: ReadonlySet<string> = new Set(["fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/audio-isolation", "fal-ai/elevenlabs/speech-to-text", "fal-ai/sync-lipsync/v2"]);
 /** The input's audio_url and video_url. */
 const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, input.video_url].filter((url): url is string => typeof url === "string" && url !== "");
@@ -198,6 +199,51 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
  *  Fabric's rate depends on its resolution (RATE_TIERS). OmniHuman v1.5 has one rate: fal's model page (read
  *  2026-11-23) bills it per second at $0.16, with no rate by resolution or turbo_mode. */
 const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/bytedance/omnihuman/v1.5"]);
+
+/** The endpoints whose input and OpenAPI give fal's price for a job no bound, each with why, in words that complete
+ *  "fal bills <endpoint> ...". Every job of one is refused (rateOf), and never held at a count, a length rule or its
+ *  OpenAPI's worst case (pricedJob; worstJob, which reads rateOf first, refuses them too): none of those is a bound for
+ *  it, and a hold under fal's cost could miss it by a whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
+ *  tokens made of it), and a video's length is never read here: its only length is its header's, which whoever sends
+ *  the job wrote. A length read from the video would bound the LTX 2.5 ones.
+ *
+ *  The video enhancers; fal's pricing API states each in "units" (its model pages' endpointBilling, read 2026-12-10:
+ *  Topaz $0.01, Clarity $1, Kandinsky $0.0003).
+ *  - Topaz (model pages and OpenAPI, read 2026-12-10): "Pricing uses the output resolution, frame rate, and duration";
+ *    each video is "limited to 5 minutes", the only bound its schema states. Topaz's own video pricing bills gigapixels
+ *    of output frames (frames times width times height). With no target_fps the output keeps the source's frame rate,
+ *    and with one Topaz bills the frames it generates against the source's, so a source's frame rate, which no input
+ *    names and nothing caps, sets the frames billed; its resolution is capped only by the output encoder (8192 × 8192
+ *    for H265, Topaz's request parameters page). At 30 fps and 4K a 5-minute precision upscale is about $15.50 (five of fal's $3.10 minutes), and
+ *    a 240 fps source at 8192 × 8192 hundreds of dollars.
+ *  - Clarity's crystal video upscaler (model page, read 2026-12-10): "$0.10 per megapixel per second" of the upscaled
+ *    video, times 1 to 3 by its frame rate; its OpenAPI caps the output at 5K but states no longest video.
+ *  - Kandinsky video SR v2 (model page and OpenAPI, read 2026-12-10): "$0.00030 per megapixel of upscaled video (output
+ *    width × height × frames)", at most 361 frames, the output the input's resolution times upscale_factor (up to 4);
+ *    its OpenAPI states no largest input.
+ *
+ *  LTX 2.5 and MiniMax H3 Max (fal's model pages and OpenAPI, read 2026-12-10; "units"): alpha-gen, hdr and reframe
+ *  bill each second of a video_url their OpenAPI sets no longest for (alpha-gen's 3072 frames, at no least frame rate,
+ *  is none), and the H3 Max three bill seconds or tokens their input does not count.
+ *
+ *  LTX 2.5 upscale has a bound, and is refused all the same: billed per second of its input video by the resolution it
+ *  upscales to ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), at most 2401, 601 and 241 frames at no less than 1 fps. Held
+ *  at that most, every job would book $180 to $289 at fal's list price, a 5-second clip that costs fal $0.40 among
+ *  them. It waits, with the video enhancers, on reading a video's length from its container. */
+const NO_BOUND: ReadonlyMap<string, string> = new Map([
+  ...["deblur/video", "denoise/video", "interpolate/video", "sdr-to-hdr/video", "upscale/video/creative", "upscale/video/generative", "upscale/video/precision"].map(
+    (path) => [`topaz/${path}`, "by the frames and resolution it makes of the video it is given: up to 5 minutes, but at the source's frame rate (or the frames it generates against it), which no input names and nothing caps, at a resolution only its encoder caps"] as const,
+  ),
+  ["clarityai/crystal-video-upscaler", "per megapixel per second of the video it makes of the video it is given, times its frame rate's multiplier: the output is capped at 5K, but no input names the video's length and its OpenAPI states no longest"],
+  ["kandinsky/video-sr/v2", "per megapixel of every frame it makes of the video it is given: at most 361 frames, but at the source's resolution times upscale_factor, which no input names and its OpenAPI does not cap"],
+  ["lightricks/ltx-2.5/alpha-gen", "per second of its input video ($0.10 to $1.00 by the video's shorter side), which its OpenAPI bounds only at 3072 frames, at no least frame rate, so its seconds have no bound, and serve reads no video's length"],
+  ["lightricks/ltx-2.5/hdr", "per second of its input video ($0.20 to $0.80 by the video's pixels), and its OpenAPI states no longest video_url, so its seconds have no bound, and serve reads no video's length"],
+  ["lightricks/ltx-2.5/reframe", "per second of its input video ($0.10 at 720p, $0.20 at 1080p), and its OpenAPI states no longest video_url, so its seconds have no bound, and serve reads no video's length"],
+  ["lightricks/ltx-2.5/upscale", "per second of its input video ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), whose length serve doesn't read, and the most its OpenAPI takes (2401, 601 and 241 frames at no less than 1 fps) would book $180 to $289 on every job, a 5-second clip's $0.40 among them"],
+  ["minimax/h3-max/recast", "per second of its output (5 s at least) and per 1,000 tokens of its input video, and \"each recast shot counts as at least 2.5 s\": its video_url (5 to 30 s) may hold any number of shots, so the seconds billed have no bound"],
+  ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
+  ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
+]);
 
 /** `input`'s `field`, or `fallback` (its default) when the job leaves it out, if it is one of the values `named`
  *  (compared exactly: the string "false" is not false); else why not, in words. */
@@ -328,12 +374,15 @@ const FABRIC = byOne("seconds", "resolution", 0.08, new Map([["480p", 0.08], ["7
 const TOKEN_UNIT = "units";
 /** A model fal bills by its token usage (TOKEN_BILLED): `rates`, fal's USD per token for input (text and images), for
  *  output text and thinking, and for output images; `imageTokens`, the output tokens of one image at each resolution;
- *  `thinkingTokens`, the thinking held for one image at each thinking level (null: its default); `inputTokens`, the
- *  input held for one image beyond its prompt, whose own tokens are held at one per 2 characters. */
+ *  `thinking`, the thinking levels it takes (null: its default); `outputLimit`, the most output tokens one model
+ *  request makes (its images, text and thinking: Google's model page for it), which bounds the text and thinking a
+ *  request can bill, none of which its input states; `inputTokens`, the input held for one image beyond its prompt,
+ *  whose own tokens are held at one per 2 characters. */
 type TokenBilled = {
   rates: { input: number; output: number; image: number };
   imageTokens: Readonly<Record<string, number>>;
-  thinkingTokens: Readonly<Record<string, number>>;
+  thinking: readonly string[];
+  outputLimit: number;
   defaults: { resolution: string; thinking: string };
   inputTokens: number;
 };
@@ -344,9 +393,12 @@ type Counted = { n: number; from: string } | { why: string };
  *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at one token per 2 characters; `resolutions`,
  *  the resolutions it takes (all of the table's by default); `defaults`, its own defaults where they are not the
  *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends;
- *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its thinking and its input text are
- *  held once for the job and only the image tokens per output (else each output is a round of its own, as num_images
- *  is with limit_generations, and holds all three). */
+ *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its text and thinking (up to the output
+ *  limit, less its images) and its input text are held once for the job (else each output is a round of its own, as
+ *  num_images is with limit_generations, and holds all three); `inputsPerOutput`, an endpoint that sends its input
+ *  images again with each output's round, so they are held once per output (else once for the job);
+ *  `allAtImageRate`, an endpoint whose output no input bounds (an SVG of any length), its whole output limit held at
+ *  the output image rate, the highest of its output rates, in place of its resolution's image tokens. */
 type TokenEndpoint = {
   table: TokenBilled;
   outputs: (input: Record<string, unknown>) => Counted;
@@ -356,23 +408,37 @@ type TokenEndpoint = {
   defaults?: Partial<TokenBilled["defaults"]>;
   fixedThinking?: boolean;
   oneRequest?: boolean;
+  inputsPerOutput?: boolean;
+  allAtImageRate?: boolean;
 };
 const perMillion = (usd: number): number => usd / 1e6;
 /** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
  *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
  *  Google's rate × 1.1765). An image's output tokens are Google's (its Gemini API pricing page, read 2026-12-09): 1,120
- *  at 1K, 1,680 at 2K, 3,780 at 4K, 11,340 at 8K. Thinking is not stated per image anywhere, so it is held at a cap per
- *  level: 2,000 tokens at minimal, 8,000 at medium (the default), 24,000 at high. The input beyond the prompt (its
+ *  at 1K, 1,680 at 2K, 3,780 at 4K, 11,340 at 8K. Its thinking (minimal, medium by default, or high) is not stated per
+ *  image anywhere, and no level caps it: a request's text and thinking are held at the rest of its output token limit,
+ *  65,536 (Google's model page, read 2026-12-10), at the output text rate. The input beyond the prompt (its
  *  instructions and fal's own framing) is held at 4,000 tokens. The quote is the job's hold. A completed job whose output
  *  reports fal's cost (usage.cost, its list price) is booked at that cost, up to the hold; one that reports none is booked
  *  at the hold (unitsAfter, chargeOfJob). */
 const NANO_BANANA_3: TokenBilled = {
   rates: { input: perMillion(1.764), output: perMillion(8.823), image: perMillion(35.294) },
   imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340 },
-  thinkingTokens: { minimal: 2000, medium: 8000, high: 24000 },
+  thinking: ["minimal", "medium", "high"],
+  outputLimit: 65536,
   defaults: { resolution: "1K", thinking: "medium" },
   inputTokens: 4000,
 };
+/** Nano Banana 2.1 (google/nano-banana-2.1 and its edit), fal's model pages read 2026-12-10: "billed on the tokens each
+ *  request actually uses", at Nano Banana 3's rates (input text, images and other media $1.764 per million tokens,
+ *  output text and thinking $8.823, output images $35.294), with output images of 1,120 tokens at 1K, 1,680 at 2K and
+ *  3,780 at 4K, its only resolutions (Google's Gemini API model page, read 2026-12-10, states the same), thinking levels
+ *  minimal, medium (the default) and high, and its output reporting fal's cost (usage.cost, its fal OpenAPI, read
+ *  2026-12-10). Its text and thinking are held at the rest of its output token limit, 32,768 (Google's model page, read
+ *  2026-12-10), and the input beyond the prompt as Nano Banana 3's. "Each image is billed separately": with num_images
+ *  above 1 each image is its own generation, its prompt and, on the edit, every input image counted once per output
+ *  image. Held at that and booked at the cost fal reports, up to the hold (unitsAfter, chargeOfJob). */
+const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 }, outputLimit: 32768 };
 /** An input image, held at the most tokens Google's Gemini 3 models take for one (its media resolution page, read
  *  2026-12-10: 1,120 by default and at high, 2,240 at ultra_high); fal does not say which it sends. */
 const INPUT_IMAGE_TOKENS = 2240;
@@ -411,9 +477,12 @@ function unboundedMedia(input: Record<string, unknown>, fields: readonly string[
  *  defaults their fal OpenAPI states (read 2026-12-10): edit, num_images images from its prompt and images; upsample, one
  *  image per input image at 2K by default, with no thinking setting; segment, one cutout per object it names (one it
  *  finds unnamed can't be counted), at 2K; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
- *  and high thinking; dense-perception, one map at 2K and high thinking. svg-layering makes an SVG of any length, and
- *  video-to-image reads a video of any length: neither is bounded by its input, and both stay refused as the family's
- *  (TIERED_FAMILIES). */
+ *  and high thinking; dense-perception, one map at 2K and high thinking; svg-layering (its model page and OpenAPI, read
+ *  2026-12-10, its output reporting usage.cost, "the cost of the request"), one layered SVG in one request, at 1K and
+ *  medium thinking by default: an SVG of any length, so its output is held at the model's whole output limit at the
+ *  output image rate, the highest output rate, and its input on top. video-to-image reads a video of any
+ *  length: not bounded by its input, it stays refused as the family's (TIERED_FAMILIES). Nano Banana 2.1 and its edit
+ *  are quoted at NANO_BANANA_21. */
 const NB3 = "google/nano-banana-3";
 /** The images a job asks for (num_images, 1 by default). */
 const imagesAsked = (input: Record<string, unknown>): Counted => {
@@ -480,16 +549,37 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     texts: ["prompt", "target"],
     defaults: { resolution: "2K", thinking: "high" },
   }],
+  [`${NB3}/svg-layering`, {
+    table: NANO_BANANA_3,
+    oneRequest: true,
+    outputs: () => ({ n: 1, from: "1 layered SVG" }),
+    inputImages: imagesIn(["image_urls"], []),
+    texts: ["prompt", "system_prompt"],
+    allAtImageRate: true,
+  }],
+  ["google/nano-banana-2.1", { table: NANO_BANANA_21, outputs: imagesAsked, inputImages: () => NONE, texts: ["prompt", "system_prompt"] }],
+  ["google/nano-banana-2.1/edit", {
+    table: NANO_BANANA_21,
+    outputs: (input) => unboundedMedia(input, ["video_url", "pdf_url"]) ?? imagesAsked(input),
+    inputImages: imagesIn(["image_urls"], []),
+    texts: ["prompt", "system_prompt"],
+    inputsPerOutput: true,
+  }],
 ]);
 /** The characters of `fields` in `input`: each a string, or a list of strings. */
 const charactersOf = (input: Record<string, unknown>, fields: readonly string[]): number =>
   fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + text.length, 0);
 
-/** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, its thinking
- *  level's cap and its input, each at fal's rate; or why it can't be quoted. A web or image search is billed per search,
- *  and the searches a job makes can't be counted before it runs; limit_generations false lets its prompt ask for more
- *  images than num_images, each one billed. */
-function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string; tokens: { image: number; thinking: number; input: number }; settings: string } | { why: string } {
+/** The text and thinking tokens a request making `images` output image tokens is held at, under the model's output
+ *  `limit`: the rest of the limit. Images past the limit would mean the limit does not count them, so the whole limit
+ *  is held then. */
+const textHeld = (images: number, limit: number): number => (images <= limit ? limit - images : limit);
+/** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, the rest of
+ *  the model's output limit as text and thinking, and its input, each at fal's rate; or why it can't be quoted. A web
+ *  or image search is billed per search, and the searches a job makes can't be counted before it runs;
+ *  limit_generations false lets its prompt ask for more images than num_images, each one billed. The thinking level is
+ *  read only to refuse one the model does not take: no level caps the thinking a request bills. */
+function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string; tokens: { image: number; input: number }; held: string; settings: string } | { why: string } {
   const { table } = endpoint;
   const defaults = { ...table.defaults, ...endpoint.defaults };
   for (const search of ["enable_web_search", "enable_image_search"]) {
@@ -500,18 +590,20 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   if ("why" in resolution) return resolution;
   // An endpoint with no thinking setting is held at its default level, whatever the job sends: fal does not read one.
   const level = endpoint.fixedThinking || input.thinking_level === null ? undefined : input.thinking_level;
-  const thinking = settingOf({ thinking_level: level }, "thinking_level", Object.keys(table.thinkingTokens), defaults.thinking);
+  const thinking = settingOf({ thinking_level: level }, "thinking_level", table.thinking, defaults.thinking);
   if ("why" in thinking) return thinking;
   const characters = charactersOf(input, endpoint.texts);
   const inputTokens = table.inputTokens + Math.ceil(characters / 2);
-  const imageTokens = table.imageTokens[resolution.value as string]!;
-  const thinkingTokens = table.thinkingTokens[thinking.value as string]!;
+  const imageTokens = endpoint.allAtImageRate ? table.outputLimit : table.imageTokens[resolution.value as string]!;
+  const held = endpoint.allAtImageRate ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
+  const textTokens = textHeld(imageTokens, table.outputLimit);
   // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
-  const usd = Math.ceil(Math.round((imageTokens * table.rates.image + thinkingTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
+  const usd = Math.ceil(Math.round((imageTokens * table.rates.image + textTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
   return {
     usd,
-    words: `$${usd} an image: ${imageTokens} image tokens for ${resolution.words}, up to ${thinkingTokens} thinking tokens for ${thinking.words}, and up to ${inputTokens} input tokens`,
-    tokens: { image: imageTokens, thinking: thinkingTokens, input: inputTokens },
+    words: `$${usd} an image: ${held} for ${resolution.words}, up to ${textTokens} text and thinking tokens (the rest of the model's ${table.outputLimit} output limit) at ${thinking.words}, and up to ${inputTokens} input tokens`,
+    tokens: { image: imageTokens, input: inputTokens },
+    held,
     settings: `${resolution.words}, ${thinking.words}`,
   };
 }
@@ -537,12 +629,12 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ["veed/fabric-1.0/text", FABRIC],
   ["veed/fabric-1.0/fast", byOne("seconds", "resolution", 0.1, new Map([["480p", 0.1], ["720p", 0.2]]))],
 ]);
-/** The families fal bills by their settings: an endpoint is in one when it is the family's id or under it. Ideogram v4's
- *  pages (read 2026-11-23 13:13Z) bill by rendering_speed and megapixels, and get_pricing (13:20:43Z) states most of
- *  them in "units", which no input counts, and its tiling and tiling LoRA $0.04 and $0.045 an image: none of its rates
- *  is decided here, so each of its endpoints is refused under a cap. Ideogram v4.5 and v4.6 (billed by quality, and
- *  v4.6 by size) and Nano Banana 2.1 (by resolution), with their edits, likewise: get_pricing states them in "units"
- *  (13:20:43Z), and as families they stay refused whatever unit it states, never held at one flat rate. */
+/** The families fal bills by their settings: an endpoint is in one when it is the family's id or under it. Ideogram v4
+ *  (by rendering_speed and megapixels), v4.5 (by quality) and v4.6 (by quality and size), which get_pricing states in
+ *  "units": their text-to-image, fast, instant, LoRA and image-to-image endpoints and the edits are priced from their
+ *  pages' rates (BOUNDED, read 2026-12-10); v4's tiling, tiling LoRA and trainer, and any endpoint fal adds to them, stay
+ *  refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
+ *  of that family stays refused. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
  *  motion-control pro
@@ -561,11 +653,12 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
   return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE], tokenBilled: [...TOKEN_BILLED.keys()], bounded: [...BOUNDED.keys()] };
 }
 
-/** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for an endpoint in a family fal bills
- *  by its settings (TIERED_FAMILIES) that is neither priced from a rate table (BOUNDED), nor by its settings here
+/** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for one with no bound (NO_BOUND),
+ *  and for an endpoint in a family fal bills by its settings (TIERED_FAMILIES) that is neither priced from a rate table (BOUNDED), nor by its settings here
  *  (RATE_TIERS), nor of one rate (ONE_RATE), whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
+  if (NO_BOUND.has(endpoint)) return false;
   if (BOUNDED.has(endpoint) || RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
@@ -597,8 +690,8 @@ export function derivesLength(endpoint: string, unit: string): boolean {
 
 /** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
  *  pricing API: `units`, the get_pricing units it is priced in here (undefined where it is named only to take one rate,
- *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), `named`, the tables that name it, and
- *  `tokenRates`, a token-billed model's rates in USD per million tokens (TOKEN_BILLED), which fal states on its model page. */
+ *  ONE_RATE, or to be refused with no bound, NO_BOUND), `base`, the rate its tiers were decided against (RATE_TIERS),
+ *  `named`, the tables that name it, and `tokenRates`, a token-billed model's rates in USD per million tokens (TOKEN_BILLED), which fal states on its model page. */
 export type FalTableEntry = { endpoint: string; units?: readonly string[]; base?: number; named: readonly string[]; tokenRates?: { input: number; output: number; image: number } };
 /** Every endpoint this file names, with the units it prices each in; `families`, those billed by their settings
  *  (TIERED_FAMILIES); `countedBefore`, the units any other endpoint is priced in from its input alone (unitsBefore).
@@ -623,6 +716,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const [endpoint, bound] of BOUNDED) add(endpoint, "BOUNDED", [bound.unit], bound.base);
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
+  for (const endpoint of NO_BOUND.keys()) add(endpoint, "NO_BOUND");
   for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
     const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
@@ -640,6 +734,8 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
+  const unbounded = NO_BOUND.get(endpoint);
+  if (unbounded) return { unknown: `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost` };
   if (TOKEN_BILLED.has(endpoint)) {
     return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
   }
@@ -775,11 +871,20 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 ]);
 
 /** A job held at the most it can cost, from its input alone: `units` of fal's unit at `rate` USD each (the rate fal's
- *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. */
-type Held = { units: number; rate: number; words: string } | { why: string };
+ *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. `book`: for a job held at
+ *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
+ *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). */
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
- *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. */
-type Bound = { unit: string; base: number; of: (input: Record<string, unknown>) => Held };
+ *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
+ *  input field of the audio whose length sets the job's (a talking head's voice, the track a video is made to), read
+ *  before the call as long as it plays (as BY_INPUT_MEDIA's media is: on fal's own media, or copied there) and given to
+ *  `of` (Heard). A video's length is never read (its only length is its header's): a bound billed by one holds the
+ *  longest its OpenAPI takes. */
+type Bound = { unit: string; base: number; of: (input: Record<string, unknown>, heard?: Heard) => Held; heard?: "audio_url" };
+/** The length of a job's audio as read before the call (Bound.heard): `seconds` as it plays, or `unread`, why not, in
+ *  words that complete "this job ...". */
+type Heard = { seconds: number } | { unread: string };
 
 /** The short side, in pixels, of each resolution Seedance names. */
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
@@ -813,9 +918,247 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
     },
   };
 }
+/** The price per credit Vidu's endpoints bill at on fal: each model page states "price 0.05" with a blank billing unit,
+ *  and $0.20 for its 4 s video, 4 credits (read 2026-12-10). */
+const VIDU_CREDIT_USD = 0.05;
+/** A Vidu endpoint fal bills a flat `credits` a video (https://fal.ai/models/fal-ai/vidu/image-to-video and its
+ *  start-end-to-video and reference-to-video siblings, read 2026-12-10: "For 4s video your request will cost $0.20",
+ *  $0.40 for reference-to-video). No input sets its length, resolution or count: every job makes one 4 s video. */
+const viduVideo = (credits: number): Bound => ({
+  unit: "credits",
+  base: VIDU_CREDIT_USD,
+  of: () => ({ units: credits, rate: VIDU_CREDIT_USD, words: `${credits} credits, one 4 s video` }),
+});
+/** Vidu template-to-video's tiers by `template` (https://fal.ai/models/fal-ai/vidu/template-to-video and its OpenAPI's
+ *  `template` description, read 2026-12-10): Standard 4 credits ($0.20), Premium 6 ($0.30), Advanced 10 ($0.50). The
+ *  page names the tier of these templates only ("hug, kiss, love_pose, etc."), so any other template, or a value that is
+ *  not one, is held at the dearest tier, Advanced. Its default is hug. */
+const VIDU_TEMPLATE_TIERS: Readonly<Record<string, readonly [string, number]>> = {
+  hug: ["Standard", 4],
+  kiss: ["Standard", 4],
+  love_pose: ["Standard", 4],
+  lunar_newyear: ["Premium", 6],
+  dynasty_dress: ["Premium", 6],
+  dreamy_wedding: ["Premium", 6],
+  live_photo: ["Advanced", 10],
+};
+const VIDU_TEMPLATE: Bound = {
+  unit: "credits",
+  base: VIDU_CREDIT_USD,
+  of: (input) => {
+    const given = input.template ?? "hug";
+    const named = typeof given === "string" && Object.hasOwn(VIDU_TEMPLATE_TIERS, given) ? VIDU_TEMPLATE_TIERS[given] : undefined;
+    const [tier, credits] = named ?? ["Advanced", 10];
+    const which = `template ${JSON.stringify(given)}${input.template === undefined ? ", its default" : ""}`;
+    return { units: credits, rate: VIDU_CREDIT_USD, words: `${credits} credits: ${which}, ${named ? `a ${tier} template` : "whose tier fal's page does not name, held at the Advanced tier"}` };
+  },
+};
+/** fal's price for endpoints its pricing API names no price for (no entry, a blank unit or $0), from each model page,
+ *  read 2026-12-10: the meter (falMeter) holds a job of one at this price only when fal's pricing API names none for it,
+ *  and a price it does state is used instead. Each is priced from its input by its BOUNDED entry, in the same unit.
+ *  Vidu: https://fal.ai/models/fal-ai/vidu/image-to-video (and start-end-to-video, reference-to-video,
+ *  template-to-video) states "price 0.05" with a blank billing unit, $0.05 a credit. */
+export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: number }> = new Map(
+  ["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
+);
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
+
+/** `usd` held in fal's unit at `base` USD each, rounded up to the millionth of a unit so the hold is never a hair under. */
+const heldIn = (usd: number, base: number, words: string, book?: (output: unknown) => number | undefined): Held => ({
+  units: Math.ceil(Math.round((usd / base) * 1e9) / 1e3) / 1e6,
+  rate: base,
+  words,
+  ...(book ? { book } : {}),
+});
+/** How many images a job asks for: num_images, a whole number from 1 to `max`, 1 when left out. */
+function imagesUpTo(input: Record<string, unknown>, max: number): Counted {
+  const given = input.num_images;
+  if (given === undefined || given === null) return { n: 1, from: "1 image, its default" };
+  return Number.isInteger(given) && (given as number) >= 1 && (given as number) <= max ? { n: given as number, from: plural(given as number, "image") } : { why: `asks for num_images ${JSON.stringify(given)}, not a whole number from 1 to ${max}` };
+}
+/** The width and height of an image_size: one of fal's presets (SIZES), or a whole width and height from 1 to `side`
+ *  pixels (its OpenAPI's ImageSize); else why not. */
+function sizeOf(size: unknown, side: number): { pixels: readonly [number, number]; words: string } | { why: string } {
+  if (typeof size === "string" && Object.hasOwn(SIZES, size)) return { pixels: SIZES[size]!, words: `image_size ${size}` };
+  if (isObject(size) && [size.width, size.height].every((one) => Number.isInteger(one) && (one as number) >= 1 && (one as number) <= side)) {
+    return { pixels: [size.width as number, size.height as number], words: `image_size ${size.width}x${size.height}` };
+  }
+  return { why: `names image_size ${JSON.stringify(size)}, neither a preset (${Object.keys(SIZES).join(", ")}) nor a whole width and height from 1 to ${side} pixels` };
+}
+/** The sizes a completed job's output states for its images, each a width and height; none when it states no image,
+ *  or one without both. */
+function outputSizes(output: unknown): (readonly [number, number])[] | undefined {
+  const images = isObject(output) && Array.isArray(output.images) && output.images.length ? output.images : undefined;
+  if (!images?.every((image) => isObject(image) && positive(image.width) && positive(image.height))) return undefined;
+  return images.map((image) => [image.width as number, image.height as number] as const);
+}
+
+/** Ideogram v4 (fal's model pages and OpenAPI, read 2026-12-10): billed per megapixel of output at the rate its page
+ *  states for each rendering_speed (`perMegapixel`; BALANCED by default), or at one rate (`perMegapixel` a number:
+ *  instant, which takes no rendering_speed). fal's pricing API states it in "units" at `base` USD each. Each page's
+ *  example prices a 2048 x 2048 image at 4 megapixels (fal's megapixel, MEGAPIXEL), and a megapixel begun is held whole.
+ *  Its acceleration and LoRAs change no rate the page names. A job is priced at its image_size times num_images (1 to
+ *  4): a width and height (up to 14142 pixels a side, its OpenAPI's ImageSize) exactly. A preset (square_hd by
+ *  default) renders at pixels neither its page nor its OpenAPI states, so such a job is held at IDEOGRAM_V4_PRESET
+ *  megapixels an image (2048 x 2048) and booked at the megapixels its output's images state, up to that hold (at the
+ *  hold when they state none). `auto`: image-to-image, whose image_size "auto" (its default) matches the input image,
+ *  "capped at ~25MP, up to 8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x
+ *  8192 (64 megapixels) an image and booked the same way. */
+const IDEOGRAM_V4_SIDE = 14142;
+const IDEOGRAM_V4_AUTO_SIDE = 8192;
+const IDEOGRAM_V4_PRESET = 4;
+function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false): Bound {
+  return {
+    unit: "units",
+    base,
+    of: (input) => {
+      let rate: number;
+      let speed = "";
+      if (typeof perMegapixel === "number") rate = perMegapixel;
+      else {
+        const setting = settingOf(input, "rendering_speed", Object.keys(perMegapixel), "BALANCED");
+        if ("why" in setting) return { why: `has a rate ${setting.why}` };
+        rate = perMegapixel[setting.value as keyof typeof perMegapixel];
+        speed = `, ${setting.words}`;
+      }
+      const count = imagesUpTo(input, 4);
+      if ("why" in count) return count;
+      const size = input.image_size ?? (auto ? "auto" : "square_hd");
+      const left = input.image_size === undefined ? ", its default" : "";
+      // A size it leaves to the model or to a preset: held at its most, booked at what its output states.
+      const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
+      if (auto && size === "auto") {
+        const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
+        return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
+      }
+      if (typeof size === "string" && Object.hasOwn(SIZES, size)) {
+        return heldIn(rate * IDEOGRAM_V4_PRESET * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state), ${count.from}`, book);
+      }
+      const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
+      if ("why" in sized) return sized;
+      const each = megapixels(sized.pixels[0], sized.pixels[1]);
+      return heldIn(rate * each * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left}), ${count.from}`);
+    },
+  };
+}
+const IDEOGRAM_V4 = { TURBO: 0.0075, BALANCED: 0.015, QUALITY: 0.025 };
+const IDEOGRAM_V4_LORA = { TURBO: 0.01125, BALANCED: 0.0225, QUALITY: 0.0375 };
+
+/** Ideogram v4.5 and its edit (fal's model pages and OpenAPI, read 2026-12-10): billed per image at the rate its page
+ *  states for each quality (`rates`; medium by default), "The image size does not change the price", times num_images
+ *  (1 to 8). fal's pricing API states it in "units" at $0.001 each. */
+const byQuality = (rates: Readonly<Record<string, number>>): Bound => ({
+  unit: "units",
+  base: 0.001,
+  of: (input) => {
+    const quality = settingOf(input, "quality", Object.keys(rates), "medium");
+    if ("why" in quality) return { why: `has a rate ${quality.why}` };
+    const count = imagesUpTo(input, 8);
+    if ("why" in count) return count;
+    const rate = rates[quality.value as string]!;
+    return heldIn(rate * count.n, 0.001, `$${rate} an image at ${quality.words}, ${count.from}`);
+  },
+});
+
+/** The most pixels Ideogram v4.6 bills at its 2K rate: "The 2K tier covers up to 4,194,304 pixels". */
+const IDEOGRAM_2K = 4_194_304;
+/** Ideogram v4.6 and its edit (fal's model pages and OpenAPI, read 2026-12-10): billed per image at the rate its page
+ *  states for each quality (medium by default), at 2K or below (`at2K`, up to IDEOGRAM_2K pixels) or above (`above`),
+ *  times num_images (1 to 8). "very low is limited to 2K": it is held at 2K, and a size it names over 2K is refused (fal
+ *  refuses it too). fal's pricing API states it in "units" at $0.001 each. An image_size preset is fal's standard size
+ *  (its OpenAPI), each under 2K; a width and height is held at the tier its area falls in. image_size "auto" (its
+ *  default) is held above 2K: on text to image it lets the model pick "a size of about 2K", which bounds nothing, and on
+ *  the edit it keeps the source image's geometry, of any size. On the edit (`edit`) only an unmasked regular edit takes a
+ *  size of its own (its OpenAPI), and a localized edit keeps the source's resolution: a masked or high-precision edit is
+ *  held above 2K whatever size it names. fal's output states no image sizes, so a job is booked at its hold. */
+function ideogramV46(at2K: Readonly<Record<string, number>>, above: Readonly<Record<string, number>>, edit: boolean): Bound {
+  return {
+    unit: "units",
+    base: 0.001,
+    of: (input) => {
+      const quality = settingOf(input, "quality", Object.keys(at2K), "medium");
+      if ("why" in quality) return { why: `has a rate ${quality.why}` };
+      const count = imagesUpTo(input, 8);
+      if ("why" in count) return count;
+      const size = input.image_size ?? "auto";
+      // Why the size it is billed at is not one it names, when it is not.
+      let notOwn: string | undefined;
+      if (edit) {
+        const precision = settingOf(input, "edit_precision", ["regular", "high"], "regular");
+        if ("why" in precision) return { why: `has a size ${precision.why}` };
+        if (precision.value !== "regular") notOwn = `a high-precision edit (${precision.words}) keeps the source image's size`;
+        else if (named(input.mask_url)) notOwn = "a masked edit keeps the source image's size";
+      }
+      if (!notOwn && size === "auto") notOwn = `image_size "auto"${input.image_size === undefined ? ", its default" : ""}: ${edit ? "the source image's size" : "a size the model picks"}`;
+      const sized = notOwn ? undefined : sizeOf(size, IDEOGRAM_V4_SIDE);
+      if (sized && "why" in sized) return sized;
+      const pixels = sized ? sized.pixels[0] * sized.pixels[1] : undefined;
+      if (quality.value === "very_low" && pixels !== undefined && pixels > IDEOGRAM_2K) return { why: `names ${sized!.words}, ${pixels} pixels, over 2K (${IDEOGRAM_2K} pixels), and quality "very_low" renders at most 2K` };
+      const at = quality.value === "very_low" || (pixels !== undefined && pixels <= IDEOGRAM_2K) ? "2K or below" : "above 2K";
+      const rate = (at === "above 2K" ? above : at2K)[quality.value as string]!;
+      return heldIn(rate * count.n, 0.001, `$${rate} an image at ${quality.words}, ${at} (${sized ? `${sized.words}, ${pixels} pixels` : notOwn}), ${count.from}`);
+    },
+  };
+}
+/** Gemini Omni Flash (google/gemini-omni-flash, its edit, image-to-video and reference-to-video), fal's model pages read
+ *  2026-12-10: "Billing is based on total token consumption", input tokens $1.875 per million and output tokens $21.875
+ *  (the text-to-video page names one rate, $21.875, for "tokens"; its input is held at the input rate its other pages
+ *  state), "for 720p video". Their OpenAPI (read 2026-12-10) names no resolution, so each makes 720p, and its output
+ *  reports no usage. Google's model page for it (read 2026-12-10): output video billed at 5,792 tokens a second at
+ *  720p; an output token limit of 65,536 (text and thinking: a 15 s video's own tokens are more) and an input token limit
+ *  of 131,072. A job is held and booked at its video's seconds at 5,792 tokens each, text and thinking up to the output
+ *  limit, both at the output rate, and its input up to the input limit at the input rate: what it sends (a prompt,
+ *  images, a video) is never counted. `seconds`, its video's length: its duration (3 to 10, 8 by default), or the edit's,
+ *  as long as the video it is given, which Google edits up to 15 s. */
+function omniFlash(seconds: (input: Record<string, unknown>) => Counted): Bound {
+  return byDollars(TOKEN_UNIT, 1, (input) => {
+    const length = seconds(input);
+    if ("why" in length) return length;
+    const video = length.n * 5792;
+    const usd = Math.ceil(Math.round(((video + 65536) * 21.875 + 131072 * 1.875) * 1e3) / 1e3) / 1e6;
+    return { usd, words: `$${usd}: ${video} video tokens (${length.from}, 5792 a second at 720p) and up to 65536 text and thinking tokens at $21.875 per million, and up to 131072 input tokens at $1.875 per million` };
+  });
+}
+const omniDuration = (input: Record<string, unknown>): Counted => {
+  const duration = boundedOf(input, "duration", 3, 10, 8);
+  return "why" in duration ? { why: `asks for duration ${JSON.stringify(input.duration)}, not a whole number of seconds from 3 to 10` } : duration;
+};
+/** A video-to-video job billed per second of a video it is given, whose length is not read here: held at the most
+ *  seconds its source can be (`most`, its schema's) at the rate its model page states for its resolution (`rates`,
+ *  `fallback` by default), in fal's units of `unitUsd`. `perSecond` says what each second is. */
+function sourceSeconds(unitUsd: number, rates: Readonly<Record<string, number>>, fallback: string, most: number, perSecond: string): Bound {
+  return byDollars(TOKEN_UNIT, unitUsd, (input) => {
+    const resolution = settingOf(input, "resolution", Object.keys(rates), fallback);
+    if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+    const rate = rates[resolution.value as string]!;
+    const usd = micro(rate * most);
+    return { usd, words: `$${usd}: ${most} s at most at $${rate} a second (${perSecond}, ${resolution.words})` };
+  });
+}
+/** Recast Pro (fal-ai/recast-pro), its model page read 2026-12-10: "$0.12 per second of video at 480p, $0.24 at 720p
+ *  and $0.48 at 1080p", its OpenAPI's source video "5 to 45 seconds long", 720p by default; get_pricing states it in
+ *  units of $0.05 (its model page's billing, read 2026-12-10). Its output states no length. Held and booked at 45 s. */
+const RECAST_PRO = sourceSeconds(0.05, { "480p": 0.12, "720p": 0.24, "1080p": 0.48 }, "720p", 45, "a source video of up to 45 s");
+/** Happy Horse video-edit (alibaba/happy-horse/video-edit), its model page read 2026-12-10: "$0.14 per input second and
+ *  $0.14 per output second" at 720p, "$0.56/second" at 1080p (its description's table states half that, by the output
+ *  alone: the higher is held), an input of 3 to 60 s and an output "capped at 15 seconds"; 1080p by default (its
+ *  OpenAPI); get_pricing states it in units of $0.14. Held and booked at 60 input and 15 output seconds: 75 seconds at
+ *  half the per-second rate. */
+const HAPPY_HORSE_EDIT = sourceSeconds(0.14, { "720p": 0.14, "1080p": 0.28 }, "1080p", 75, "up to 60 s of input and 15 s of output");
+/** A bound whose most a job costs is in USD (`usd`), held as that many units of fal's `unit` at `base` USD each, rounded
+ *  up (heldIn): the rate tables' and the bounds fal's pricing API states in units of a price. */
+function byDollars(unit: string, base: number, usd: (input: Record<string, unknown>) => Dollars): Bound {
+  return {
+    unit,
+    base,
+    of: (input) => {
+      const most = usd(input);
+      return "why" in most ? most : heldIn(most.usd, base, most.words);
+    },
+  };
+}
 /** A bound's most USD, in words, or why it has none. */
 type Dollars = { usd: number; words: string } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
@@ -951,14 +1294,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}` };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
-const tableBound = (table: RateTable): Bound => ({
-  unit: table.unit,
-  base: table.base,
-  of: (input) => {
-    const held = tableHeld(table, input);
-    return "why" in held ? held : { units: Math.ceil(Math.round((held.usd / table.base) * 1e9) / 1e3) / 1e6, rate: table.base, words: held.words };
-  },
-});
+const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
 
 /** fal's smart-resize (its model page and OpenAPI, read 2026-12-10; billing unit "images" at $0.15): "$0.15 per output
  *  image (charged double for 4K outputs), plus a $0.05 minimum vision analysis fee per request", and
@@ -991,6 +1327,149 @@ const smartResize: Bound = {
   },
 };
 
+/** LTX Video 13B distilled image-to-video, priced from its rate table at $0.04 a second of num_frames at 24 fps (fal's
+ *  model page, read 2026-12-10: "$0.04 per second of generated video (at 24 fps)"). Its OpenAPI takes a frame_rate from
+ *  1 to 60 (24 its default), and the page does not say whether a slower one is billed by its frames or by the seconds
+ *  they play: a job under 24 fps is held at the seconds they play (num_frames / frame_rate), the longer. A faster one
+ *  stays at 24 fps, the longer there. */
+const LTX13 = "fal-ai/ltx-video-13b-distilled/image-to-video";
+const atFrameRate = (bound: Bound): Bound => ({
+  ...bound,
+  of: (input, heard) => {
+    const rate = input.frame_rate ?? 24;
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 1 || rate > 60) return { why: `names frame_rate ${jsonOf(input.frame_rate)}, not a number from 1 to 60` };
+    const held = bound.of(input, heard);
+    if ("why" in held || rate >= 24) return held;
+    const slower = 24 / rate;
+    return { ...held, units: Math.ceil(Math.round(held.units * slower * 1e9) / 1e3) / 1e6, words: `${held.words}, × ${shown(slower)}: at frame_rate ${rate} its frames play ${shown(slower)} times as long as at 24 fps` };
+  },
+});
+
+/** fal's pricing API states the talking heads, lip-syncs and subtitles below in a bare "units" (read 2026-12-10), as it
+ *  does the models priced from their rate tables: each is bounded in USD at its model page's rates and held as that many
+ *  units of $1 (`base` 1), scaled up only where get_pricing states more than $1 a unit. */
+const UNIT_USD = 1;
+/** `seconds` in whole seconds, rounded up: rounded to the microsecond first, so a length a float leaves a hair over a
+ *  whole second is that second. */
+const wholeSeconds = (seconds: number): number => Math.ceil(Math.round(seconds * 1e6) / 1e6);
+
+/** A talking head fal bills per second of the video it makes, which runs as long as the audio at its audio_url (`heard`,
+ *  read as it plays), at the rate its model page states for its resolution (`rates`, `fallback` its default), in whole
+ *  seconds rounded up. `script`: the endpoint can speak a text prompt in a stock voice instead, whose length follows the
+ *  speech it makes, which no input bounds (the prompt has no maximum length in its OpenAPI): such a job is refused. From
+ *  fal's model pages and OpenAPI (read 2026-12-10):
+ *  - HeyGen Avatar 6 (identity-, image- and ref-video-to-video): "Billing is calculated per second of video generated,
+ *    at $0.10 per second for 1080p and $0.145 per second for 2K. Video length follows the input speech audio" (or, on
+ *    identity-to-video, the input audio or, for a text script, the generated speech; with an audio_url, "prompt and
+ *    voice are ignored"). Its resolution is 1080p (the default) or 2k. Avatar 6 Turbo: $0.05 and $0.0875. The page states
+ *    no rounding, so a part second is held as a whole one.
+ *  - Creatify Aurora: "$0.07 per video second for 480p, $0.14 per video second for 720p generation. Video seconds will be
+ *    rounded upwards"; 720p is the default. Its video is an image speaking or singing the audio at its audio_url, the
+ *    only input with a length, so it is held at that audio's length. */
+const spoken = (rates: Readonly<Record<string, number>>, fallback: string, script = false): Bound => ({
+  unit: TOKEN_UNIT,
+  base: UNIT_USD,
+  heard: "audio_url",
+  of: (input, heard) => {
+    const resolution = settingOf(input, "resolution", Object.keys(rates), fallback);
+    if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+    if (!named(input.audio_url)) {
+      return { why: script ? "names no audio_url: a prompt spoken in a stock voice makes a video as long as the speech it makes, which no input bounds (the prompt has no maximum length in fal's OpenAPI), so it is priced only with an audio_url, whose length sets the video's" : "names no audio_url, whose length sets the video's" };
+    }
+    // An audio_url whose length could not be read is refused: no longest audio is held for these.
+    if (!heard || "unread" in heard) return { why: heard?.unread ?? "names an audio_url whose length was not read" };
+    const rate = rates[resolution.value as string]!;
+    const seconds = wholeSeconds(heard.seconds);
+    return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
+  },
+});
+const AVATAR_6 = { "1080p": 0.1, "2k": 0.145 };
+const AVATAR_6_TURBO = { "1080p": 0.05, "2k": 0.0875 };
+
+/** Kling's lip-syncs, billed by the length of the video at their video_url, which no read can time (an mp4's length is
+ *  only its header's), so a job is held at the longest video their OpenAPI takes (`longest`): fal's model pages (read
+ *  2026-12-10) price both "$0.014 per input video seconds, rolling up to closest 5 second increment". The page's readme
+ *  reads that as $0.014 per 5-second increment; the price block's reading, $0.014 a second, is the higher, and is held.
+ *  OpenAPI (read 2026-12-10): audio-to-video's video_url takes "2–10s"; text-to-video's "2-60s" ("If validation fails,
+ *  an error is returned"). text-to-video's speech follows its text, at most 120 characters (maxLength) at voice_speed
+ *  0.8 or more, well under its longest video in either of its languages; audio-to-video takes audio up to 60 s, which
+ *  fal does not bill (it bills the input video). */
+const lipsynced = (longest: number): Bound => ({
+  unit: TOKEN_UNIT,
+  base: UNIT_USD,
+  of: () => {
+    const seconds = Math.ceil(longest / 5) * 5;
+    return heldIn(0.014 * seconds, UNIT_USD, `$0.014 a second of input video × ${seconds} s, the longest video_url its OpenAPI takes, as its length is not read`);
+  },
+});
+
+/** VEED's subtitles' preset tiers (its OpenAPI, read 2026-12-10): a dynamic preset is billed at 2×, a basic one at 1×. */
+const SUBTITLE_TIERS: ReadonlyMap<unknown, number> = new Map([
+  ...["glass", "whisper", "glide2", "fusion", "glide", "terminal", "handwritten", "backdrop", "backdrop2"].map((preset) => [preset, 2] as const),
+  ...["simple", "plain", "beans", "corpo", "boo", "shadeplay", "casper", "capri", "lowkey", "vinta", "diego", "ali", "slay", "kitty", "hustle", "karl", "sprout", "flex", "mint", "rizz", "vegas"].map((preset) => [preset, 1] as const),
+]);
+/** VEED's subtitles (veed/subtitles), fal's model page (read 2026-12-10): "$0.10 per minute of input video, with a 2x
+ *  multiplier for resolutions above 1080p and a 2x multiplier for dynamic styling. Setting a translation_language adds a
+ *  flat +$0.20 / minute surcharge on top. Minimum charge: 1 minute", and "Max Video Duration: ≤1080p → 2 hours; >1080p →
+ *  1 hour". The video's length and resolution are not read (an mp4's are only its header's), so a job is held at the
+ *  dearer of the longest video at each: 120 minutes at 1×, or 60 at 2×, at its preset's tier (preset is required), plus
+ *  the translation surcharge for each of those minutes when it names a translation_language. */
+const SUBTITLES: Bound = {
+  unit: TOKEN_UNIT,
+  base: UNIT_USD,
+  of: (input) => {
+    const tier = SUBTITLE_TIERS.get(input.preset);
+    if (tier === undefined) return { why: input.preset === undefined ? "names no preset, which sets its rate and has no default" : `names preset ${jsonOf(input.preset)}, which fal's model page names no tier for` };
+    const translated = named(input.translation_language);
+    const perMinute = (resolution: number) => 0.1 * resolution * tier + (translated ? 0.2 : 0);
+    const [upTo1080p, above] = [120 * perMinute(1), 60 * perMinute(2)];
+    const most = Math.max(upTo1080p, above);
+    const longest = upTo1080p >= above ? "120 minutes, the longest video its page takes at up to 1080p" : "60 minutes, the longest video its page takes above 1080p";
+    return heldIn(most, UNIT_USD, `$${micro(most)} for ${longest}: preset ${jsonOf(input.preset)} at ${tier}×${translated ? `, translation_language ${jsonOf(input.translation_language)} at $0.20 a minute` : ""}, as the video's length and resolution are not read`);
+  },
+};
+
+/** A rate a second for a job's settings, and the most seconds its OpenAPI lets its media run at them. */
+type MediaRate = { rate: number; words: string; longest: number } | { why: string };
+/** An endpoint fal bills per second of the media it is given (or of the video it makes, as long as that media), in
+ *  "units" at `base` USD each (its pricing API's rate), at `at`'s rate for the job's settings. With `heard`, its audio:
+ *  held at that audio's length as it plays (Bound.heard) in whole seconds, rounded up, or, where that can't be read,
+ *  at the most its OpenAPI lets it run (`longest`), which fal refuses past. Without, its video, whose length is not
+ *  read: held at that most. */
+function byMediaLength(base: number, at: (input: Record<string, unknown>) => MediaRate, heard?: "audio_url"): Bound {
+  return {
+    unit: "units",
+    base,
+    ...(heard ? { heard } : {}),
+    of: (input, length) => {
+      const rate = at(input);
+      if ("why" in rate) return { why: `has a rate ${rate.why}` };
+      const read = length && "seconds" in length ? length.seconds : undefined;
+      const seconds = read === undefined ? rate.longest : wholeSeconds(read);
+      const how = !heard
+        ? "the longest source its OpenAPI takes, as a video's length is not read (its only length is its header's)"
+        : read === undefined
+          ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${length && "unread" in length ? length.unread : `names no ${heard}`}`
+          : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, in whole seconds`;
+      return heldIn(rate.rate * seconds, base, `$${rate.rate} a second for ${rate.words} × ${seconds} s, ${how}`);
+    },
+  };
+}
+/** A rate by one setting (`rates`, by value; `fallback`, its default; none: the job must name it), each with the most
+ *  seconds its OpenAPI takes at it. */
+const mediaRate = (field: string, rates: Readonly<Record<string, { rate: number; longest: number }>>, fallback?: string) => (input: Record<string, unknown>): MediaRate => {
+  const setting = settingOf(input, field, Object.keys(rates), fallback);
+  return "why" in setting ? setting : { ...rates[setting.value as string]!, words: setting.words };
+};
+/** LTX 2.5 audio-to-video (fal's model pages and OpenAPI, read 2026-12-10; its pricing API states each in "units" at
+ *  $0.01): "$0.13 per second of input audio at 1080p" fast, "$0.17" pro, at any setting. Its audio_url "must be between
+ *  2 and 20 seconds; pro models support a maximum of 10 seconds". Billed by the second, held in whole ones. */
+const ltxAudioToVideo = (rate: number, longest: number): Bound => byMediaLength(0.01, () => ({ rate, words: "its one rate (1080p)", longest }), "audio_url");
+/** MiniMax H3 Max relight (fal's model page and OpenAPI, read 2026-12-10; "units" at $0.05): billed "per second of
+ *  generated video, which matches the source video length": $0.05 at 480P, $0.08 at 768P (the default), $0.16 at 1080P
+ *  and $0.32 at 2K. Its video_url is a "source video up to 15 seconds long". */
+const H3_RELIGHT = byMediaLength(0.05, mediaRate("resolution", { "480P": { rate: 0.05, longest: 15 }, "768P": { rate: 0.08, longest: 15 }, "1080P": { rate: 0.16, longest: 15 }, "2K": { rate: 0.32, longest: 15 } }, "768P"));
+
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
 export const BOUNDED_BY = "the most its input lets it cost";
@@ -1002,8 +1481,39 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
-  ...RATE_TABLES.map((table) => [table.id, tableBound(table)] as const),
+  // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's
+  // rates. v4's tiling, tiling LoRA and trainer stay refused as the family's (TIERED_FAMILIES).
+  ["ideogram/v4", ideogramV4(0.01, IDEOGRAM_V4)],
+  ["ideogram/v4/fast", ideogramV4(0.007, { TURBO: 0.00525, BALANCED: 0.0105, QUALITY: 0.0175 })],
+  ["ideogram/v4/instant", ideogramV4(0.005, 0.0075)],
+  ["ideogram/v4/lora", ideogramV4(0.015, IDEOGRAM_V4_LORA)],
+  ["ideogram/v4/image-to-image", ideogramV4(0.01, IDEOGRAM_V4, true)],
+  ["ideogram/v4/image-to-image/lora", ideogramV4(0.015, IDEOGRAM_V4_LORA, true)],
+  ["ideogram/v4.5", byQuality({ low: 0.03, medium: 0.06, high: 0.1 })],
+  ["ideogram/v4.5/edit", byQuality({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 })],
+  ["ideogram/v4.6", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.1 }, { low: 0.06, medium: 0.12, high: 0.2 }, false)],
+  ["ideogram/v4.6/edit", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 }, { low: 0.06, medium: 0.2, high: 0.6 }, true)],
+  ["fal-ai/vidu/image-to-video", viduVideo(4)],
+  ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
+  ["fal-ai/vidu/reference-to-video", viduVideo(8)],
+  ["fal-ai/vidu/template-to-video", VIDU_TEMPLATE],
+  ...RATE_TABLES.map((table) => [table.id, table.id === LTX13 ? atFrameRate(tableBound(table)) : tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
+  ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
+  ["heygen/avatar-6/identity-to-video", spoken(AVATAR_6, "1080p", true)],
+  ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/turbo/${path}`, spoken(AVATAR_6_TURBO, "1080p")] as const),
+  ["heygen/avatar-6/turbo/identity-to-video", spoken(AVATAR_6_TURBO, "1080p", true)],
+  ["fal-ai/creatify/aurora", spoken({ "480p": 0.07, "720p": 0.14 }, "720p")],
+  ["fal-ai/kling-video/lipsync/audio-to-video", lipsynced(10)],
+  ["fal-ai/kling-video/lipsync/text-to-video", lipsynced(60)],
+  ["veed/subtitles", SUBTITLES],
+  ["lightricks/ltx-2.5/audio-to-video/fast", ltxAudioToVideo(0.13, 20)],
+  ["lightricks/ltx-2.5/audio-to-video/pro", ltxAudioToVideo(0.17, 10)],
+  ["minimax/h3-max/relight", H3_RELIGHT],
+  ...["", "/image-to-video", "/reference-to-video"].map((path) => [`google/gemini-omni-flash${path}`, omniFlash(omniDuration)] as const),
+  ["google/gemini-omni-flash/edit", omniFlash(() => ({ n: 15, from: "as long as its video_url, up to 15 s" }))],
+  ["fal-ai/recast-pro", RECAST_PRO],
+  ["alibaba/happy-horse/video-edit", HAPPY_HORSE_EDIT],
 ]);
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
@@ -1027,14 +1537,18 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     // Rounded up to the micro-dollar, so a quote is never a hair under the tokens it holds.
     const upMicro = (perMillionUsd: number) => Math.ceil(Math.round(perMillionUsd * 1e3) / 1e3) / 1e6;
     if (tokens.oneRequest) {
-      // One request makes every output: its thinking and input are held once, each output's image tokens apart.
-      const { image, thinking, input: text } = quote.tokens;
+      // One request makes every output: its text and thinking (the rest of the output limit, less every output's image
+      // tokens) and its input are held once, each output's image tokens apart.
+      const { image, input: text } = quote.tokens;
+      const thinking = textHeld(count.n * image, tokens.table.outputLimit);
       const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + images.n * INPUT_IMAGE_TOKENS) * rates.input) * 1e6);
-      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${image} image tokens each, up to ${thinking} thinking tokens and ${text} input tokens once${sent}` };
+      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${tokens.allAtImageRate ? "" : " each"}, up to ${thinking} text and thinking tokens and ${text} input tokens once${sent}` };
     }
-    // Each input image is sent once, so held once, at the input rate.
+    // Each input image is sent once, so held once, at the input rate; or once per output, for an endpoint that sends
+    // them again with each output's round (inputsPerOutput).
     const imagesUsd = upMicro(images.n * INPUT_IMAGE_TOKENS * rates.input * 1e6);
-    return { units: micro(quote.usd * count.n + imagesUsd), from: `${count.from} at ${quote.words}${sent}` };
+    const rounds = tokens.inputsPerOutput ? count.n : 1;
+    return { units: micro(quote.usd * count.n + imagesUsd * rounds), from: `${count.from} at ${quote.words}${sent}${images.n && tokens.inputsPerOutput ? ", for each image" : ""}` };
   }
   // limit_generations holds a job to num_images, and is true by default in each fal OpenAPI read with it (Nano Banana
   // Pro, 2, 2.1 and lite, the Gemini image previews, Ideogram v3 layerize-text, their edits; 2026-11-23 13:13Z); false
@@ -1199,8 +1713,9 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS]
  *  `step`: billed by a length rounded up to that many seconds (BILLING_STEP), its stated length rounded up too. */
 /** `copies`: each input media URL of the job copied to fal's storage, by the URL the job gave, to the copy's (falMeter). */
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
- *  its hold. */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true };
+ *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
+ *  (Held's book), booked up to its hold when fal reports no cost. */
+type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
 type Unpriced = { job: FalJob; why: string };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
@@ -1247,7 +1762,11 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (!("holdUsd" in quote)) return null;
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
-  if (after === undefined) return quote.holdUsd;
+  if (after === undefined) {
+    // A job held at the most a size it left to the model can be: booked at the sizes its output states, up to the hold.
+    const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
+    return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
+  }
   // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
   if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
   // A bounded job's hold is priced at its settings' own rates, which get_pricing's one rate is not: an output's length
@@ -1532,13 +2051,14 @@ function ratedOf(endpoint: string, price: { unitPrice: number; unit: string }, r
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   const exact = await exactJob(job, endpoint, price, reads);
-  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
+  // An endpoint whose cost nothing bounds (NO_BOUND) is never held at a worst case: one could miss it by a whole job.
+  return "why" in exact && reads.estimate && !NO_BOUND.has(endpoint) ? worstJob(exact, endpoint, price, reads) : exact;
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
 async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   const bound = BOUNDED.get(endpoint);
-  if (bound) return boundedJob(job, endpoint, bound, price);
+  if (bound) return boundedJob(job, endpoint, bound, price, reads);
   // The rate its settings are billed at, before any media is read for a job that can't be priced.
   const rate = rateOf(endpoint, price.unit, job.input);
   if ("unknown" in rate) return { job, why: rate.unknown };
@@ -1571,19 +2091,58 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
 }
 
+/** The length the audio at `input`'s `field` plays, read through `reads` before the call (played: an MP3's frames or a
+ *  PCM WAV's samples, never a length a file's header states, as whoever sends the job made the file), and the copy made
+ *  of it on fal's storage when it was on another host; else why not. A file off fal's own media is not read on a route
+ *  that copies none (onlyFalMedia). */
+async function heardLength(input: Record<string, unknown>, field: string, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> }> {
+  const url = input[field];
+  if (!named(url)) return { heard: { unread: `names no ${field}, whose length sets the job's` } };
+  if (typeof url !== "string") return { heard: { unread: `names ${field} ${jsonOf(url).slice(0, 200)}, which is not a URL` } };
+  if (reads.onlyFalMedia && onFalMedia(url) === undefined) return { heard: { unread: `names ${field} ${url.slice(0, 200)}, whose length sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
+  const read = await reads.played([url]);
+  if ("unread" in read) return { heard: { unread: `names ${field} ${read.unread.slice(0, 200)}, whose length sets the job's, and the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` } };
+  if ("uncopied" in read) return { heard: { unread: `names ${field} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
+  return { heard: { seconds: read.seconds }, ...(read.copies.size ? { copies: read.copies } : {}) };
+}
+
 /** One job of a bounded endpoint (BOUNDED), held at its bound: its units at the rate its model page states for its
  *  settings, scaled up by as much as get_pricing's rate has risen past the one its bound was decided at (never down), so
- *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter). */
-function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }): Priced | Unpriced {
+ *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter).
+ *  A bound that needs its audio's length (`heard`) reads it (heardLength) as a job billed by its input media's is read:
+ *  on fal's own media (onlyFalMedia), or copied there, the call leaving naming the copy. Its settings are checked first
+ *  (its bound at 0 s), so a job they leave unpriceable reads and copies nothing. */
+async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   if (price.unit !== bound.unit) return { job, why: `get_pricing states ${endpoint} per ${oneOf(price.unit)}, and its bound was decided per ${oneOf(bound.unit)}` };
   if (!isObject(job.input)) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job has no input to bound them from` };
-  const held = bound.of(job.input);
-  if ("why" in held) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${held.why}` };
+  const refused = (why: string): Unpriced => ({ job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job ${why}` });
+  let heard: Heard | undefined;
+  let copies: ReadonlyMap<string, string> | undefined;
+  if (bound.heard) {
+    const settings = bound.of(job.input, { seconds: 0 });
+    if ("why" in settings) return refused(settings.why);
+    ({ heard, copies } = await heardLength(job.input, bound.heard, reads));
+  }
+  const held = bound.of(job.input, heard);
+  if ("why" in held) return refused(held.why);
   const scale = Math.max(1, price.unitPrice / bound.base);
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
   const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
-  return { job, holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6, unitPrice, units: held.units, unit: price.unit, at: price.at, words, bounded: true };
+  const { book } = held;
+  return {
+    job,
+    holdUsd: Math.ceil(Math.round(unitPrice * held.units * 1e9) / 1e3) / 1e6,
+    unitPrice,
+    units: held.units,
+    unit: price.unit,
+    at: price.at,
+    words,
+    bounded: true,
+    ...(copies ? { copies } : {}),
+    // Its output's sizes at the same rates, scaled up as the hold is.
+    ...(book ? { book: (output: unknown) => { const usd = book(output); return usd === undefined ? undefined : usd * scale; } } : {}),
+  };
 }
 
 /** One fal job's price (falQuote): `usd` what it is held and charged at, `units` of fal's `unit` it is priced at, and
@@ -1625,13 +2184,20 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
  *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
  *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
 export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES, estimate = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules; estimate?: boolean } = {}): McpMeter {
-  type Read = { unitPrice: number; unit: string; at: number } | { why: string };
+  /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
+   *  and a price fal comes to state is used from then on. */
+  type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
    *  `signal` is the signal of the call that sent it. */
   const reading = new Map<string, { read: Promise<Read>; signal: AbortSignal }>();
   const readPrice = async (endpoint: string, ask: Parameters<McpMeter["quote"]>[2]): Promise<Read> => {
-    const unread = (why: string) => ({ why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` });
+    // No usable price from fal's pricing API (no answer, an error, no entry, $0): the price fal's model page states, where
+    // FAL_OMITTED_PRICES names one for the endpoint; else the job is unpriceable.
+    const unread = (why: string): Read => {
+      const omitted = FAL_OMITTED_PRICES.get(endpoint);
+      return omitted ? { ...omitted, at: now(), omitted: true } : { why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` };
+    };
     // get_pricing reads a price and runs no job: an error or no answer is asked once more, never kept as the price.
     let answer = await ask("get_pricing", { endpoint_id: endpoint });
     if (!answer || answer.isError === true) answer = await ask("get_pricing", { endpoint_id: endpoint });
@@ -1680,7 +2246,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     if (!job.endpoint) return { job, why: "this job names no endpoint_id to price" };
     const price = await unitPrice(job.endpoint, ask, signal);
     if ("why" in price) return { job, why: price.why };
-    return pricedJob(job, job.endpoint, price, {
+    const quoted = await pricedJob(job, job.endpoint, price, {
       played: (urls) => played(urls, { media, upload, copied, ask }, signal),
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
@@ -1688,6 +2254,8 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       onlyFalMedia,
       estimate,
     });
+    if (!price.omitted || "why" in quoted) return quoted;
+    return { ...quoted, words: `${quoted.words} (fal's pricing API names no price for it: $${price.unitPrice} per ${oneOf(price.unit)}, its model page's, read 2026-12-10)` };
   };
   return {
     bills: falBills,

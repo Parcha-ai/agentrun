@@ -3290,6 +3290,41 @@ export const RATE_TABLES: readonly RateTable[] = [
   "quote": "(no pricing sentence on the page) endpointBilling price 0.02 per videos"
  },
  {
+  "id": "fal-ai/ltx-video-13b-distilled/image-to-video",
+  "unit": "units",
+  "base": 0.04,
+  "settings": [
+   {
+    "field": "enable_detail_pass",
+    "default": false,
+    "values": [
+     false,
+     true
+    ],
+    "default_unknown": false
+   }
+  ],
+  "rates": {
+   "false": 0.0016666667,
+   "true": 0.0033333334
+  },
+  "per": "second",
+  "count": null,
+  "seconds": {
+   "field": "num_frames",
+   "default": 121,
+   "min": 9,
+   "max": 1441,
+   "least": null,
+   "string": false
+  },
+  "per_length": null,
+  "extras": [],
+  "fixed_usd": 0,
+  "refuse_when": [],
+  "quote": "Your request will cost $0.04 per second of generated video (at 24 fps), and $0.08 per second if the detail pass is enabled."
+ },
+ {
   "id": "fal-ai/ltxv-13b-098-distilled",
   "unit": "seconds",
   "base": 0.02,
