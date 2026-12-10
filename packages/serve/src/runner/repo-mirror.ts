@@ -20,7 +20,8 @@
 import { CHECKOUT_MS, checkoutEnv, GIT_CALLS, tail } from "./pr-checkout.js";
 import { GITHUB_WEB } from "../github.js";
 import { agentRepoIssue } from "../run-repo.js";
-import type { Workspace } from "../workspace/workspace.js";
+import { isWorkspaceError, type Workspace } from "../workspace/workspace.js";
+import { WORKSPACE_VIEW } from "@parcha/agentrun-computer";
 import { tokenFor, type AgentRepoOptions } from "./agent-repo.js";
 
 /** Repository `repo`'s mirror on its workspace's disk, as a key from the root; undefined for a name the server never
@@ -32,7 +33,7 @@ export function mirrorKey(repo: string): string | undefined {
 /** What one keep did: the mirror made or fetched (its default branch, its size in KiB and its pack count, as the exec
  *  measured them), or why not. */
 export type MirrorKept =
-  | { readonly ok: true; readonly made: boolean; readonly branch: string; readonly kib: number; readonly packs: number }
+  | { readonly ok: true; readonly made: boolean; readonly branch: string; readonly kib: number; readonly packs: number; readonly madeKib: number }
   | { readonly ok: false; readonly why: string };
 
 /** The script, run as the exec's user at the mirror's folder: $1 the remote's URL (no credential), $2 the URL prefix the
@@ -75,7 +76,9 @@ g symbolic-ref HEAD "refs/heads/$branch" || exit 12
 count() { packs=0; for p in objects/pack/*.pack; do [ -e "$p" ] && packs=$((packs + 1)); done; }
 count
 if [ "$packs" -gt ${MIRROR_PACKS} ]; then g repack -q -d --geometric=2 --no-write-bitmap-index >/dev/null 2>&1 || true; count; fi
-printf '%s %s %s %s\\n' "$made" "$branch" "$(du -sk . | cut -f1)" "$packs"
+kib=$(du -sk . | cut -f1)
+madekib=$(g config --get agentrun.madekib 2>/dev/null) || { g config agentrun.madekib "$kib" || exit 10; madekib=$kib; }
+printf '%s %s %s %s %s\\n' "$made" "$branch" "$kib" "$packs" "$madekib"
 `;
 
 /** Repository `repo`'s mirror made or fetched in `workspace`, a Workspace rooted at its mirrorKey on the workspace's
@@ -108,6 +111,92 @@ export async function keepRepoMirror(options: Omit<AgentRepoOptions, "repo"> & {
     const said = tail(result.stderr, got.secrets);
     return { ok: false, why: said && result.code !== 14 ? `${step}: ${said}` : step };
   }
-  const [what = "", branch = "", kib = "", packs = ""] = out.split(/\s+/);
-  return { ok: true, made: what === "made", branch, kib: Number(kib), packs: Number(packs) };
+  const [what = "", branch = "", kib = "", packs = "", madeKib = ""] = out.split(/\s+/);
+  return { ok: true, made: what === "made", branch, kib: Number(kib), packs: Number(packs), madeKib: Number(madeKib) };
+}
+
+// ---- generations -------------------------------------------------------------------------------------------------------
+//
+// A mirror only grows, and a pane's clone borrows from it (agent-repo.ts: alternates at /ws/<key>/objects), so no object
+// of it can ever be removed. The bound is a fresh mirror instead: generation 0 at mirrorKey, generation k at
+// <mirrorKey>@k ("@" is in no GitHub name, so no repository's mirror is another's generation). A keep keeps the newest;
+// once that is past MIRROR_GROWTH times its size when made (agentrun.madekib in its config), the same keep makes the
+// next one, which new clones borrow from as soon as it is whole. An older generation is removed only when it is at least
+// two behind the newest whole one (a clone that started before the new one was whole may still be borrowing from the
+// one before) and no workspace on the disk names it in its alternates; a pane that borrows from it keeps working.
+
+/** How many times its size when made a mirror may grow before a keep makes the next generation. */
+export const MIRROR_GROWTH = 2;
+
+/** Generation `gen` of repository `repo`'s mirror, as a key from the disk's root. */
+export const generationKey = (repo: string, gen: number): string => `repos/${repo}.git${gen === 0 ? "" : `@${gen}`}`;
+
+/** What keepMirrors did: the newest whole generation (a clone borrows from it), and what it did, in words. */
+export type MirrorsKept = { readonly current?: string; readonly said: readonly string[] };
+
+/** The mirror's generations kept, made or removed (above), on the disk whose folders `open` opens as Workspaces (a key from
+ *  its root). Never throws (a stop's abort aside). */
+export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "workspace"> & { readonly repo: string; readonly open: (key: string) => Workspace }): Promise<MirrorsKept> {
+  const { repo, open } = options;
+  const said: string[] = [];
+  if (mirrorKey(repo) === undefined) return { said: [`no mirror: ${JSON.stringify(repo)} is no GitHub repository as owner/name`] };
+  const [owner = "", name = ""] = repo.split("/");
+  const folder = open(`repos/${owner}`);
+  const listed = await folder.list("").catch(() => []);
+  const gens = listed.flatMap((entry) => {
+    const found = entry.kind === "dir" ? new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.git(?:@([1-9][0-9]{0,5}))?$`).exec(entry.name) : null;
+    return found ? [Number(found[1] ?? 0)] : [];
+  }).sort((a, b) => a - b);
+  const whole = async (gen: number): Promise<boolean> => /madekib\s*=/.test(await open(generationKey(repo, gen)).read("config").then((bytes) => Buffer.from(bytes).toString("utf8"), () => ""));
+  const keep = async (gen: number): Promise<MirrorKept> => {
+    const kept = await keepRepoMirror({ ...options, workspace: open(generationKey(repo, gen)) });
+    said.push(kept.ok ? `${kept.made ? "made" : "fetched"} ${generationKey(repo, gen)} (${kept.branch}, ${kept.kib} KiB in ${kept.packs} packs, ${kept.madeKib} KiB when made)` : `${generationKey(repo, gen)} not kept: ${kept.why}`);
+    return kept;
+  };
+  const newest = gens.at(-1) ?? 0;
+  const kept = await keep(newest);
+  let current: number | undefined = kept.ok ? newest : undefined;
+  if (kept.ok && kept.kib > MIRROR_GROWTH * kept.madeKib) {
+    const next = await keep(newest + 1);
+    if (next.ok) current = newest + 1;
+  }
+  if (current === undefined) {
+    for (const gen of [...gens].reverse()) if (gen < newest && (await whole(gen))) { current = gen; break; }
+  }
+  if (current !== undefined) {
+    const old = gens.filter((gen) => gen < current! - 1);
+    if (old.length > 0) {
+      const named = await borrowersOf(open);
+      for (const gen of old) {
+        const key = generationKey(repo, gen);
+        if (named === undefined || named.has(key)) { said.push(`${key} kept: a workspace borrows from it`); continue; }
+        await folder.remove(key.slice(`repos/${owner}/`.length), { recursive: true, force: true }).then(() => said.push(`removed ${key}: no workspace borrows from it`), (error: unknown) => said.push(`${key} not removed: ${(error as Error)?.message ?? error}`));
+      }
+    }
+  }
+  return { ...(current === undefined ? {} : { current: generationKey(repo, current) }), said };
+}
+
+/** Every mirror (a key from the disk's root) a workspace on the disk borrows from: each agent's workspace's
+ *  .git/objects/info/alternates, its /ws/<key>/objects lines. Undefined when one could not be read: then nothing is
+ *  removed. */
+async function borrowersOf(open: (key: string) => Workspace): Promise<Set<string> | undefined> {
+  const agents = open("agents");
+  const named = new Set<string>();
+  let listed;
+  try {
+    listed = await agents.list("");
+  } catch {
+    return undefined;
+  }
+  for (const entry of listed) {
+    if (entry.kind !== "dir") continue;
+    const text = await agents.read(`${entry.name}/workspace/.git/objects/info/alternates`).then((bytes) => Buffer.from(bytes).toString("utf8"), (error: unknown) => (isWorkspaceError(error, "NOT_FOUND") ? "" : undefined));
+    if (text === undefined) return undefined;
+    for (const line of text.split("\n")) {
+      const found = new RegExp(`^${WORKSPACE_VIEW}/(repos/.+)/objects$`).exec(line.trim());
+      if (found) named.add(found[1]!);
+    }
+  }
+  return named;
 }

@@ -32,6 +32,7 @@ import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/viewing";
+import { embedKind } from "@/lib/artifact";
 import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow } from "@/lib/v2";
 
 export type RunDetailProps = {
@@ -201,10 +202,13 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   };
   // Only the newest read lands: closing the viewer or opening another file retires a read still in flight.
   const reads = useRef(latest()).current;
+  // What a page's frame reads of the run's files (ArtifactViewer, ArtifactFrame): only where the run's files can be read.
+  const frameReads = useMemo(() => (readFile ? { files, readFile, fileUrl } : undefined), [files, readFile, fileUrl]);
   const show = async (file: RunFile) => {
     const token = reads.begin();
     // An image, a video or a sound shows from its file URL: it is never read as text.
-    if (isMedia(viewKind(file)) && fileUrl?.(file.path) !== undefined) return setOpen({ file, text: "" });
+    // A medium, or a PDF, shows from its route, never read as text.
+    if ((isMedia(viewKind(file)) || embedKind(file.path) === "pdf") && fileUrl?.(file.path) !== undefined) return setOpen({ file, text: "" });
     setOpen({ file, text: null });
     if (!readFile) return;
     // The read is the run's cut read (client.ts readFile): a file it refuses says why, in the viewer's words (unshownFile).
@@ -373,14 +377,14 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
             : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
-          {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} />}
+          {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}
           {/* What learning did on the run, in the server's one line (its learning receipt): none until the run settles. */}
           {tab === "report" && run.learning_receipt?.text && <p className="text-small text-muted-foreground" aria-label="What learning did">{run.learning_receipt.text}</p>}
           {tab === "report" && !run.result && !view.final && <Working {...beforeAnswer(run, view)} />}
           {tab === "report" && view.final && !run.result?.final_answer?.trim() && !run.result?.output && !rows.some((r) => r.kind === "final_answer" && r.text?.trim()) && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
@@ -400,7 +404,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {view.canMessage && (
         <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
-      {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} />}
+      {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>
   );
 }

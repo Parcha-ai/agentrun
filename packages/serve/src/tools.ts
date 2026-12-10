@@ -261,8 +261,11 @@ export type ToolEntry = {
   /** Only an agent whose place is a sandbox may name it: it runs in the box (runnable.ts). */
   sandboxOnly?: true;
   /** No agent whose place is a sandbox may name it: it writes the run's work/ from this machine by paths a box's command
-   *  could turn through a link (runnable.ts). */
+   *  could turn through a link (runnable.ts, placeRefusal). */
   runnerOnly?: true;
+  /** An agentic run whose definition does not name it gets it anyway, where an explicit grant would run here and its
+   *  agent does not deny it (default-tools.ts); one it can't be given is said in the run's record, never a refusal. */
+  byDefault?: true;
   /** On the runner, before the intent of a call its setting allows: why this call asks a person anyway, in words (shown
    *  on its approval), or nothing. No setting lifts it; where no one can approve, the call is refused in those words. */
   asks?(args: Record<string, unknown>, ctx: AskContext): Promise<string | undefined>;
@@ -545,6 +548,9 @@ const browserTool: ToolEntry = {
   workspaceOrComputer: true,
   // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
+  // Every agentic run has it unless its agent denies it (default-tools.ts): sessions open at the first call, so an idle
+  // grant costs nothing.
+  byDefault: true,
   bind: async (host) => {
     const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
@@ -922,7 +928,7 @@ const browserTool: ToolEntry = {
 };
 
 /** fal's call and its answers, the same for every reader of its summary. */
-const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }";
+const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }; { search, category?, cursor? } -> { ok: true, models, next_cursor? }, fal's catalog less every model this server can't price, with no job and no charge";
 
 export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   read: fileTool("Read a file in the run's work/; in a sandbox, an image anywhere in the run's box too (a render in /tmp)."),
@@ -964,13 +970,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   },
   // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
   // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
-  // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), held at fal's
+  // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), or on the gateway
+  // any other model fal's catalog has that the server can price (falFind), held at fal's
   // list price for its input (on the gateway, the operator's price where AGENT_FAL_PRICES names it), its outputs saved as
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
   // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models), at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
-    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models), at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price, at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price, at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
     needs: [],
     needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],
     nodes: false,
@@ -1092,6 +1099,12 @@ export async function grantedTools(revision: { kind: string; tools?: readonly st
   return [...new Set([...(revision.tools ?? []), ...named.nodes, ...named.calls])];
 }
 
+/** Why `tool` does not run in `place`, or undefined where it does: the one place rule a save, a run and a run's default
+ *  tools are held to (runnable.ts blockersOf, default-tools.ts). A runner-only tool (the browser) in a sandbox place: it
+ *  writes the run's work/ from this server by path, which a command in the box could point elsewhere. */
+export const placeRefusal = (tool: string, place: { readonly mode: string } | undefined): string | undefined =>
+  toolOf(tool)?.runnerOnly && place?.mode === "sandbox" ? `${tool} does not run in a sandbox place yet: it saves files into the run's work/ from this server, outside the box, and a command in the box could point those writes elsewhere on this server` : undefined;
+
 /** The table's entry for `name`, or undefined for a name it does not hold. */
 export const toolOf = (name: string): ToolEntry | undefined => (Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined);
 /** A tool's summary for a caller who can't change this server's keys, where it has one of its own (ToolEntry.callerSummary). */
@@ -1151,7 +1164,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).

@@ -37,6 +37,7 @@ import { SECRET_NAMES } from "../secrets.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
+import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 
@@ -171,7 +172,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   // revision to tell it apart from an agentic pi run (in a run's own process, its runner's claim read).
   const { revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
-  if (revision) launch = await underServerCeilings(deps, launch, revision as unknown as Revision);
+  if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
   if (revision && isWorkflowRevision(revision)) {
     // A workflow run on the workflow loop: its claim-time spec (workflow-spec.ts) resolves each tier's model the one way
     // the runner resolves any (routeProviderOf over the route, the default when no providerOf is given).

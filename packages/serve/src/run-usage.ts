@@ -48,6 +48,7 @@ import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
+import { routedGeminiId } from "./provider.js";
 import { modelChargedBy } from "./model-charger.js";
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
@@ -300,12 +301,14 @@ const ORDER: Record<UsageMeter, number> = { tokens: 0, tools: 1, browser_time: 2
 const named = (value: unknown) => (typeof value === "string" && value !== "" ? value : null);
 
 /** The provider a run's model requests on `model` went to, where this server sent them there itself: the run's own
- *  model's provider (its launch's), on a direct route. Null behind a gateway, whose upstream the server does not know,
- *  and for any other model (a workflow decision's), whose route the booking does not keep. */
+ *  model's provider (its launch's), on a direct route. The launch's model is booked under its own id, or under the id
+ *  the route sends it on where that differs (agy's Gemini wire: gemini-4-neon for OpenRouter's google/gemini-4-neon,
+ *  provider.ts routedGeminiId), never under a mere last segment. Null behind a gateway, whose upstream the server does
+ *  not know, and for any other model (a workflow decision's), whose route the booking does not keep. */
 function upstreamOf(model: string | null, launch: Pick<RunLaunch, "model"> | undefined): string | null {
   const pinned = launch?.model;
   if (!pinned || !model || pinned.provider === MODEL_PROVIDER) return null;
-  return model === pinned.modelId || model === `${pinned.provider}/${pinned.modelId}` ? pinned.provider : null;
+  return model === pinned.modelId || model === `${pinned.provider}/${pinned.modelId}` || model === routedGeminiId(pinned) ? pinned.provider : null;
 }
 
 /** Whose money a run's own model request on `model` drew (model-charger.ts modelChargedBy): the deployment its gateway

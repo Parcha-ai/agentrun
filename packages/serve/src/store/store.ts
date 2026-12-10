@@ -15,6 +15,7 @@ import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
+import type { PauseRequest } from "../run-pause-state.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
@@ -213,6 +214,16 @@ export interface RevisionRow {
  *  statusOf reads a stopped run, and a person's message reopens it), 'cancelled' when it was cancelled (over for good). A
  *  failed run says so in its state. */
 export type RunOutcome = "completed" | "escalated" | "stopped" | "cancelled";
+
+/** A pane run as Runs.paneRuns reads it: its row's few fields and its pane's CLI (its launch's `pane`). */
+export interface PaneRunRow {
+  readonly id: string;
+  readonly agentId: string;
+  readonly harness: string;
+  readonly state: RunState;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
 
 /** A runs list's filter (Runs.listed). */
 export interface ListedFilter {
@@ -1383,6 +1394,12 @@ export interface Runs {
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
    *  learning child, or has no launch row, is absent. */
   learningDeadlines(runIds: readonly string[]): Promise<Map<string, number>>;
+  /** EXPERIMENTAL (GET /v2/rollouts): the pane runs (a launch whose body names a `pane`), newest first, each with its pane's
+   *  CLI. Neither purged nor archived (its own or its agent's), of `workspace` (a run's own, else its agent's) and
+   *  `agentId` when given. `since` (ms): only runs started at or after it, or still going (queued, running or parked),
+   *  read with runs_claimable. `after`: a scan's place, as ListedFilter.after. Existing indexes only: with `agentId`,
+   *  runs_by_agent; without, the runs a GET /runs would read. */
+  paneRuns(filter: { readonly workspace?: string; readonly agentId?: string; readonly since?: number; readonly after?: { readonly startedAt: number; readonly id: string }; readonly limit: number }): Promise<{ rows: PaneRunRow[]; more: boolean }>;
   /** Only the immutable CLI accounting identity/turn and (when requested) SDK completion usage. Projects these JSON
    *  members in the database: no launch input, policy, sealed bytes, completion answer or replay events are returned.
    *  Undefined for an absent run; absent members stay undefined. Historical identity may be read without completion.
@@ -1914,6 +1931,36 @@ export interface ComputerIntervals {
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** The run's computers, by when each was made. */
   forRun(runId: string): Promise<ComputerIntervalRow[]>;
+  /** A claim held the computer from `from` to `to` (ms, the runner's clock, as its ledger steps named the stretch), its
+   *  resources priced as `priced`, and its run's ledger refused to book it: kept owed (once per stretch) for the run's next
+   *  claim, while the run has not ended. False, with nothing written, where it is not kept: the run has ended (no claim
+   *  of it books anything again), the computer has no row, or the bounds are no stretch. */
+  owe(provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]): Promise<boolean>;
+  /** Every stretch the run's computers are owed, by computer and from when, each with what its computer was made with. */
+  owedForRun(runId: string): Promise<ComputerOwedRow[]>;
+  /** The stretch of the computer from `from` was booked: it goes, its time added to the computer's booked time, in one
+   *  write. False, with nothing written, where it was not owed (booked already). */
+  paidOwed(provider: string, providerId: string, from: number): Promise<boolean>;
+}
+
+/** One resource of an owed stretch as the claim that held it priced it (compute-cost.ts Priced): its unit's figure a second
+ *  and its rate. */
+export interface OwedPrice {
+  readonly resource: "vcpu" | "memory" | "gpu" | "disk";
+  readonly gpuType: string | null;
+  readonly perSecond: number;
+  readonly rate: number;
+}
+
+/** A stretch of a computer's time a claim held and its run's ledger refused to book (ComputerIntervals.owe). `priced`:
+ *  its resources as that claim priced them, or null where the stored ones can't be read. */
+export interface ComputerOwedRow {
+  readonly runId: string;
+  readonly provider: string;
+  readonly providerId: string;
+  readonly from: number;
+  readonly to: number;
+  readonly priced: readonly OwedPrice[] | null;
 }
 
 /** The labels of the sessions a provider runs with none of its own (a phone provider's), so its list, an attach by
@@ -2485,6 +2532,8 @@ export interface Store {
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
+  /** The newest pause or resume request accepted for the run, without reading its command history. */
+  pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;

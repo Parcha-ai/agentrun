@@ -14,7 +14,7 @@ import { llmTiers, MODEL_NODES, type ModelNeeds, type ModelRef, nodeTiers, type 
 import type { BoxOffer } from "./place-offers.js";
 import { noExecWords } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
-import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, shellTools, toolOf, workflowTools } from "./tools.js";
+import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
 import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
@@ -242,7 +242,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
         if (!out.some((b) => b.field === blocker.field && b.message === blocker.message)) out.push(blocker);
       }
       // Its writes into work/ go by path from this machine, and a box's command could swap a link in on their way.
-      else if (toolOf(tool)!.runnerOnly && place?.mode === "sandbox") out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} does not run in a sandbox place yet: it saves files into the run's work/ from this server, outside the box, and a command in the box could point those writes elsewhere on this server. Give it to an agent whose place is the runner.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
+      else if (placeRefusal(tool, place)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${placeRefusal(tool, place)}. Give it to an agent whose place is the runner.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
       // Another harness gets the host tools (host-tools.ts: the file tools, ask_person, web_fetch and web_search) and the
       // browser (tool-list.ts adapterBinds): any other tool this host binds (subagent, pdf_pages, llm) is pi's here and
       // refuses the run, never runs without it.

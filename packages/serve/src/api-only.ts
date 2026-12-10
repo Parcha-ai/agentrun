@@ -67,21 +67,24 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
  *    the route's own 422;
  *  - the backend that charges for its users' fal jobs on its own fal key asks the price of each (quoteFalJob, fal-quote.ts):
  *    serve's pricer at the fal price it read, with its own token alone (never in a workspace: WORKSPACE_ROUTES leaves it
- *    out), stores nothing and holds no fal key. */
+ *    out), stores nothing and holds no fal key. It lists the fal models this server can price (listFalModels,
+ *    fal-catalog.ts falModelOptions: fal's public catalog less every model serve can't price), the same listing its
+ *    picker reads, so its own catalog offers only models a job of can be priced: read with its own token alone, as the
+ *    quote is, from fal's public catalog with no key, storing nothing. */
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "createRun", "createInlineRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
-  "getRun", "getRunUsage", "getRunTrace", "listRuns", "listAllRuns", "getTimeline",
+  "getRun", "getRunUsage", "getRunTrace", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
-  "listComposioToolkits", "listComposioTools", "quoteFalJob",
+  "listComposioToolkits", "listComposioTools", "quoteFalJob", "listFalModels",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
   "getWrapped",
@@ -286,7 +289,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
   "createRun", "sendMessage", "stopRun", "cancelRun",
-  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
+  "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "listRollouts", "listRunRollouts", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",

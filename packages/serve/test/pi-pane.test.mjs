@@ -611,10 +611,12 @@ function openRouterAnswering(stated) {
 
 for (const [stated, usd, basis, why] of [
   [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
+  // With the person's own provider key, `cost` is OpenRouter's fee alone; the provider's charge is beside it.
+  [{ cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.006 } }, 0.007, "reported", "with its own provider key, OpenRouter's fee and the provider's charge, reported"],
   // serve's price for it, Particle's list price (local-models.ts PRICE_OVERRIDES), never OpenRouter's promotional one.
   [{}, (4000 * 0.25 + 300 * 1) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
 ]) {
-  test(`a pi pane on OpenRouter's particle-1, through the translated route, books each request at what OpenRouter says it charged: ${why}`, { timeout: 120_000 }, async (t) => {
+  test(`a pi pane on OpenRouter's particle-1, through the translated route, books each request at what OpenRouter says it charged, and pi's footer shows that figure: ${why}`, { timeout: 120_000 }, async (t) => {
     const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
     const { routeOf } = await import("../dist/runner/model-route.js");
     const { viewOverStore } = await import("../dist/store-view.js");
@@ -636,6 +638,10 @@ for (const [stated, usd, basis, why] of [
     const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
     assert.equal(cost.usd, usd, JSON.stringify(cost));
     assert.equal(cost.basis, basis, JSON.stringify(cost));
+    // pi's own count of the session's cost, the one its footer shows, is the figure the run booked: OpenRouter's stated
+    // charge where it states one, never pi's list-price count of the same tokens beside it.
+    const stats = await client.send({ type: "get_session_stats" });
+    assert.ok(Math.abs(stats.data.cost - usd) < 1e-12, `pi's footer ${stats.data.cost} against the booked ${usd}`);
   });
 }
 

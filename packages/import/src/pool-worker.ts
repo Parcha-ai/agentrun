@@ -6,7 +6,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { packed, packInto } from "./record-key.js";
 import { addRecord, indexArrays, notIn, ownerOf, recordIndex } from "./record-index.js";
-import { DROPS_CURSOR, type InternalReadOptions, NO_READ_AHEAD } from "./internal.js";
+import { DROPS_CURSOR, type InternalReadOptions, NO_READ_AHEAD, REQUIRE_NEWLINE } from "./internal.js";
 import { LINE_READERS } from "./readers/line-readers.js";
 import type { Locator } from "./reader.js";
 
@@ -43,7 +43,7 @@ parentPort!.on("message", async ({ id, source, locator }: PoolAsk) => {
   try {
     // The cursor is never sent back: the read makes no copy for it. No read ahead (NO_READ_AHEAD): the pool's workers take
     // every core it was given.
-    const options: InternalReadOptions = { turns: false, totals: true, seen, maxLine, lookups, [DROPS_CURSOR]: true, [NO_READ_AHEAD]: true };
+    const options: InternalReadOptions = { turns: false, totals: true, seen, maxLine, lookups, [DROPS_CURSOR]: true, [NO_READ_AHEAD]: true, [REQUIRE_NEWLINE]: true };
     const result = await reader.read(locator, undefined, options);
     const missed = notIn(asked, mine);
     const counts = result.sessions.flatMap(({ counts }) => (counts ? [counts.model.buffer, counts.values.buffer, counts.has.buffer] : [])) as ArrayBuffer[];

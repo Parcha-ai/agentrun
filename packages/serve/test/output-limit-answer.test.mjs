@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
+import { ANSWER_IS_REPORT } from "./store-helpers.mjs";
 import { until } from "./runner-support.mjs";
 
 const { cutAtLimit } = await import("../dist/runner/loop-contract.js");
@@ -33,7 +34,7 @@ test("a run cut at the model's output limit reads completed on the text it wrote
   const { api, endpoint } = await cutGateway(t, "The report so far: revenue rose 12%, and");
   const run = await ended(api, "cut");
   assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
-  assert.deepEqual(run.result, { output: null, final_answer: "The report so far: revenue rose 12%, and", cut: CUT(10) }, "the cut answer as it came, and the cut beside it");
+  assert.deepEqual(run.result, { output: null, final_answer: "The report so far: revenue rose 12%, and", cut: CUT(10), artifact: ANSWER_IS_REPORT }, "the cut answer as it came, and the cut beside it");
   assert.equal(endpoint.bodies.length, 1, "one request: a cut answer is not asked again");
   // 10 tokens in and 10 out at $1 a million each: booked once, never failed and never again for the cut.
   assert.equal(run.cost?.usd, 20 / 1e6, JSON.stringify(run.cost));
@@ -46,7 +47,7 @@ test("a run that was not cut reads completed with no cut key at all, never cut: 
   const { api } = await cutGateway(t, "The report: revenue rose 12%.", 10, [], false);
   const run = await ended(api, "whole");
   assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
-  assert.deepEqual(run.result, { output: null, final_answer: "The report: revenue rose 12%." });
+  assert.deepEqual(run.result, { output: null, final_answer: "The report: revenue rose 12%.", artifact: ANSWER_IS_REPORT });
   assert.ok(!("cut" in run.result), JSON.stringify(run.result));
 });
 
@@ -98,7 +99,7 @@ test("a finished run opened again whose follow-up is cut serves the follow-up's 
   await until(async () => (await api("GET", `/runs/${started.body.run_id}`)).body.result?.cut, "the follow-up ended on its cut answer", 30_000);
   const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
   assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
-  assert.deepEqual(run.result, { output: null, final_answer: "Q4 so far: margins fell 3% because", cut: CUT(10) }, "the cut turn's own text");
+  assert.deepEqual(run.result, { output: null, final_answer: "Q4 so far: margins fell 3% because", cut: CUT(10), artifact: ANSWER_IS_REPORT }, "the cut turn's own text");
 });
 
 test("the cut words' reader knows every cut the runner writes, and no other failure", async () => {
