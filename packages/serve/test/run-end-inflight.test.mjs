@@ -675,7 +675,7 @@ test("a model request still reading spend is withdrawn when the run ends", { tim
   }
 });
 
-test("a park waits for the booking of a request already reading spend", { timeout: 120_000 }, async (t) => {
+test("approval park withdraws a request still reading spend before it can send", { timeout: 120_000 }, async (t) => {
   const held = holdRequestSpend(t, 4);
   let calls = 0;
   let parking = false;
@@ -707,10 +707,10 @@ test("a park waits for the booking of a request already reading spend", { timeou
   }).finally(held.release);
   assert.equal(got.row.state, "parked", JSON.stringify(got.row.summary));
   assert.equal(waited, true, "the park treats the issued ticket as an unsettled booking");
-  assert.equal(got.summaries.length, 1, "the request reached the origin before the park sealed its journal");
+  assert.equal(got.summaries.length, 0, "the compaction never reached the origin");
+  assert.equal(await held.result, "refused");
   const compaction = bookingOf(got.entries).find((one) => one.request?.turn === 4);
-  assert.equal(compaction?.turns.length, 1, "the response was booked before the park released its claim");
-  assert.equal(compaction.turns[0].usd, REQUEST_USD);
+  assert.deepEqual(compaction?.turns, [{ turn: 4, usd: 0, unsent: true }]);
 });
 
 for (const resumeBeforeCut of [true, false]) {
