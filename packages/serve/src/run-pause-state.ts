@@ -8,6 +8,15 @@ export type PauseEvent = "accept_pause" | "accept_resume" | "apply_pause" | "app
 export type PausePosition = PauseState | "finished";
 
 const RUNNING: PauseState = Object.freeze({ requested: "none", applied: "running" });
+const PAUSE_KIND = "agentrun.pause", RESUME_KIND = "agentrun.resume", PAUSED_WORDS = "Paused.";
+
+/** The pause the workflow runner has applied, from the row and root journal it commits together. */
+export function appliedPause(run: { readonly state: string; readonly summary: string | null }, entries: readonly { readonly kind?: string; readonly id?: unknown }[]): AppliedPause {
+  if (run.state !== "parked" || run.summary !== PAUSED_WORDS) return "running";
+  const lastOf = (kind: string) => entries.reduce((max, entry) => (entry.kind === kind ? Math.max(max, Number(entry.id ?? 0)) : max), -1);
+  const pause = lastOf(PAUSE_KIND);
+  return pause >= 0 && pause > lastOf(RESUME_KIND) ? "paused" : "running";
+}
 
 /** The one transition rule for accepted requests, applied journal events and a run's finish. */
 export function movePause(state: PausePosition, event: PauseEvent): PausePosition {
@@ -29,4 +38,9 @@ export function pauseState(requested: PauseRequest, applied: AppliedPause, finis
   if (applied === "paused") state = movePause(state, "apply_pause");
   if (finished) state = movePause(state, "finish");
   return state === "finished" ? RUNNING : state;
+}
+
+/** What the graph shows while an accepted request can be ahead of the runner's applied state. */
+export function graphPaused(state: PauseState): boolean {
+  return state.requested === "pause" || (state.requested === "none" && state.applied === "paused");
 }
