@@ -158,6 +158,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         return { ok: true, value: { id } };
       }
       const p = procs.get(params?.id);
+      if (["process.write", "process.read"].includes(method) && !p) return { ok: false, error: { code: "unknown_process", id: params?.id } };
       if (method === "process.write") {
         // Whole lines of bytes, decoded each as one: a character split across two writes is never cut.
         if (p?.execServer) {
@@ -167,8 +168,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
             p.in = p.in.subarray(end + 1);
             if (!line.trim()) continue;
             try {
-              const frame = JSON.parse(line);
-              if (frame?.method === "process/start") boxStarts.push(frame.params ?? {});
+              // Every frame, alone or in a batch, whose params carry an environment, a policy, a folder or a command.
+              const parsed = JSON.parse(line);
+              for (const frame of Array.isArray(parsed) ? parsed : [parsed]) {
+                const sent = frame?.params;
+                if (sent && typeof sent === "object" && ["env", "envPolicy", "cwd", "argv"].some((field) => field in sent)) boxStarts.push({ method: frame.method, ...sent });
+              }
             } catch {
               unparsedToBox++;
             }
@@ -390,20 +395,47 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     for (const [where, text] of [["a model request", requests.join("\n")], ["a rollout", rollouts.join("\n")], ["the client", JSON.stringify(got)], ["a log line", lines.join("\n")]]) assert.equal(text.includes(value), false, `the value reached ${where}`);
   });
 
-  await t.test("a command Codex starts in the box is sent none of app-server's own environment: no AgentRun variable, no runner marker or folder", async () => {
+  await t.test("a command Codex starts in the box is sent none of app-server's own environment: no value it holds, no AgentRun variable, no runner folder", async (t) => {
     // Codex sends exec-server its own few variables and its policy (envPolicy); exec-server applies the policy to the
-    // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY), the pane
-    // MCP server's token when it has one (AGENTRUN_PANE_MCP_TOKEN), and the runner's folders (HOME, CODEX_HOME, TMPDIR).
-    // What a frame sends is both its env and its policy's `set`, each checked by name and by value.
-    assert.ok(boxStarts.length > 0, "no command reached the box: this case reads the commands the cases above start (RUNTTY, KEYCMD), so run it with them");
+    // box's environment, never app-server's. app-server holds the model proxy's key (AGENTRUN_SESSION_MODEL_KEY) and the
+    // runner's folders (HOME, CODEX_HOME, TMPDIR); this session has no pane MCP server, so no pane token. Every frame
+    // written to exec-server is read: its env and its policy's `set` by name and by value, its cwd and argv by value.
+    const own = await ask("thread/start", { cwd: "/workspace" });
+    ok(own, "thread/start");
+    assert.equal((await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]))?.params.turn.status, "completed");
+    assert.ok(boxStarts.some((started) => started.method === "process/start"), "this case's command reached the box");
     assert.equal(unparsedToBox, 0, "a line written to exec-server was not JSON");
-    const runnerValues = [ENV_MARK, join(root, "home"), join(root, "dir")];
+
+    // app-server's own environment, as it holds it: the process whose CODEX_HOME is this session's home.
+    const home = join(root, "home");
+    let appServer;
+    for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+      let held;
+      try {
+        held = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean);
+      } catch {
+        continue;
+      }
+      if (held.includes(`CODEX_HOME=${home}`) && held.some((kv) => kv.startsWith("AGENTRUN_SESSION_MODEL_KEY="))) {
+        appServer = Object.fromEntries(held.map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]));
+        break;
+      }
+    }
+    if (!appServer && process.env.AGENTRUN_PANE_JAIL) return t.skip("the real jail hides app-server's /proc environ: its values are checked under the stand-in jail");
+    assert.ok(appServer, "app-server's environment was read");
+    // Every value it holds but PATH (the box has one of its own) and flags too short to be anything's (NO_COLOR=1).
+    const secrets = Object.entries(appServer).filter(([name, value]) => name !== "PATH" && value.length >= 8).map(([, value]) => value);
+    assert.ok(secrets.includes(appServer.AGENTRUN_SESSION_MODEL_KEY), "the model proxy's key is among the values checked");
+    const marks = [...new Set([...secrets, ENV_MARK, ...[home, join(root, "dir")].flatMap((dir) => [dir, realpathSync(dir)])])];
+    const holding = (value) => marks.some((mark) => String(value).includes(mark));
     for (const started of boxStarts) {
       for (const [where, sent] of [["env", started.env], ["envPolicy.set", started.envPolicy?.set]]) {
         const entries = Object.entries(sent ?? {});
-        assert.deepEqual(entries.filter(([name]) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME").map(([name]) => name), [], `a command's ${where} names: ${entries.map(([name]) => name).join(", ")}`);
-        assert.deepEqual(entries.filter(([, value]) => runnerValues.some((mark) => String(value).includes(mark))).map(([name]) => name), [], `a command's ${where} holds a runner marker or folder`);
+        assert.deepEqual(entries.filter(([name]) => /^AGENTRUN_/i.test(name) || name === "CODEX_HOME").map(([name]) => name), [], `${started.method}'s ${where} names: ${entries.map(([name]) => name).join(", ")}`);
+        assert.deepEqual(entries.filter(([, value]) => holding(value)).map(([name]) => name), [], `${started.method}'s ${where} holds a value of app-server's environment`);
       }
+      assert.ok(!holding(started.cwd ?? ""), `${started.method}'s cwd is a runner folder`);
+      assert.ok(!(started.argv ?? []).some(holding), `${started.method}'s argv holds a value of app-server's environment`);
     }
   });
 
