@@ -3786,6 +3786,51 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "rollouts",
+      "list"
+    ],
+    "operationId": "listRollouts",
+    "method": "GET",
+    "path": "/rollouts",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: opaque."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many runs (1 to 500, default 500)."
+      },
+      {
+        "name": "agent",
+        "type": "string",
+        "required": false,
+        "description": "Only this agent's pane runs."
+      },
+      {
+        "name": "since",
+        "type": "string",
+        "required": false,
+        "description": "Only the runs started at or after this time, and the ones still going."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the pane runs whose session files can be read"
+  },
+  {
+    "command": [
       "runs",
       "archive"
     ],
@@ -4702,6 +4747,41 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Resume a paused workflow run"
+  },
+  {
+    "command": [
+      "runs",
+      "rollouts"
+    ],
+    "operationId": "listRunRollouts",
+    "method": "GET",
+    "path": "/runs/{run_id}/rollouts",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "after",
+        "type": "string",
+        "required": false,
+        "description": "The `cursor` of an earlier page: pieces after it."
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "required": false,
+        "description": "At most this many pieces (1 to 500, default 500)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece"
   },
   {
     "command": [

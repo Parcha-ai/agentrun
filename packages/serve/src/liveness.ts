@@ -38,7 +38,7 @@ export class LoopWatch {
   readonly #tickMs: number;
   readonly #windowMs: number;
   #last: number;
-  /** Each late tick within the window: when it came and how late. */
+  /** Each tick within the window: when it came and how late (0 for one on time). */
   #holds: { at: number; ms: number }[] = [];
   #timer: NodeJS.Timeout | undefined;
   /** Told of each hold of stallMs or more, once it is over (onStall). */
@@ -77,7 +77,7 @@ export class LoopWatch {
     const at = this.#now();
     const late = at - this.#last - this.#tickMs;
     this.#last = at;
-    if (late > 0) this.#holds.push({ at, ms: late });
+    this.#holds.push({ at, ms: Math.max(0, late) });
     this.#forget(at);
     if (late < this.stallMs) return;
     for (const told of this.#stalls) {
@@ -96,6 +96,27 @@ export class LoopWatch {
     let held = Math.max(0, at - this.#last - this.#tickMs);
     for (const hold of this.#holds) held = Math.max(held, hold.ms);
     return held;
+  }
+
+  /** The loop's lag: the 99th percentile of how late its ticks came within the window, a hold still going (the tick that
+   *  is late now) among them; 0 with none. With a tick every LIVE_TICK_MS a 5 s window holds about 20, so it is near the
+   *  longest. Load shedding reads it (load-shed.ts). */
+  lagMs(): number {
+    const at = this.#now();
+    this.#forget(at);
+    const late = [...this.#holds.map((hold) => hold.ms), Math.max(0, at - this.#last - this.#tickMs)].sort((a, b) => a - b);
+    return late[Math.min(late.length - 1, Math.ceil(0.99 * late.length) - 1)]!;
+  }
+
+  /** How long the loop was held within the window, all its holds together (a hold still going among them), in ms. A
+   *  loop held for most of the window is behind; one hold of a second in it is not. Load shedding reads it (load-shed.ts). */
+  busyMs(): number {
+    const at = this.#now();
+    this.#forget(at);
+    const from = at - this.#windowMs;
+    // A hold ended at its tick and began `ms` before it; only its part within the window counts.
+    const within = (end: number, ms: number) => Math.max(0, end - Math.max(end - ms, from));
+    return this.#holds.reduce((sum, hold) => sum + within(hold.at, hold.ms), within(at, Math.max(0, at - this.#last - this.#tickMs)));
   }
 
   answer(): Live {

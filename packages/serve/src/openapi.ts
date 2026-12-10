@@ -23,6 +23,7 @@ import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { CORRECTIONS_CAP } from "./learn/index.js";
 import { API_KEY_NAME_MAX, API_KEY_PREFIX } from "./api-keys.js";
 import { ERROR_STATUS } from "./errors.js";
+import { NEVER_SHED } from "./load-shed.js";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
@@ -113,6 +114,7 @@ import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_NAME as MAX_HELD_NAME, MAX_S
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
 import { serveFile } from "./serve-file.js";
 import { MAX_ASKED_NAME } from "./volume-owner.js";
+import { ROLLOUT_PAGE_BYTES, ROLLOUT_SCAN } from "./rollouts.js";
 
 type Json = Record<string, unknown>;
 
@@ -2090,7 +2092,7 @@ const TEMPLATE = closedWith({
   effort: { type: ["string", "null"], description: "Its thinking level, the definition's `thinking`." },
   tools: { type: ["array", "null"], items: { type: "string" }, description: "The tools its agent is granted; null: those a new agent gets." },
   checkout: { enum: ["pull_request", "repository", null], description: "What the server checks out in each run's folder before its first turn, set as the agent definition's `checkout` at apply: `pull_request`, the pull request the run's GitHub event names, at its head, in `repo/`; `repository`, the head of the default branch of the repository the run names; each fetched with a read-only token the agent never holds. Null: none." },
-  tool_policy: { type: ["object", "null"], additionalProperties: false, minProperties: 1, properties: { bash: BASH_POLICY, [FAL_TOOL]: { type: "object", additionalProperties: false, required: ["models"], properties: { models: FAL_MODELS }, description: "fal's models and the price of one job of each: apply writes them as fal's models in the agent's tool_settings, the only models its fal tool makes jobs on. Only beside fal in the package's tools." } }, description: "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.", "x-agentrun-serve": "bash-policy/1" },
+  tool_policy: { type: ["object", "null"], additionalProperties: false, minProperties: 1, properties: { bash: BASH_POLICY, [FAL_TOOL]: { type: "object", additionalProperties: false, required: ["models"], properties: { models: FAL_MODELS }, description: "fal's models and the price of one job of each: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price; on a server's own fal key, the only ones. Only beside fal in the package's tools." } }, description: "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.", "x-agentrun-serve": "bash-policy/1" },
   computer: { type: ["array", "null"], items: { enum: [...COMPUTER_ENTRIES] }, description: "The computers it prefers, in order: `shell`, a computer that gives the agent a shell here (Docker's sandbox, or Archil's serverless exec on the runner in Mode 2); `none`, no shell. Apply takes the first this server meets now and writes it as the agent's `computer`; with `none`, the shell tools in `tools` are not granted, said in a `computer` warning. Null: where this server puts a new agent.", ...TEMPLATE_COMPUTER_MARK },
   needs: { ...NEEDS, type: ["array", "null"], description: "The programs its agent's sandbox must have on its PATH, or the libraries its code loads by their pip or npm names (`python-pptx`, `pptxgenjs`) (the manifest's `needs`, read only beside `computer: [shell]`). Apply writes them onto the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before its first model request; where the shell here is no sandbox (Archil's serverless exec, or none), apply is refused (409) in words naming them and `AGENTRUN_DOCKER_IMAGE`. They name no image: a Docker box's is the server's `AGENTRUN_DOCKER_IMAGE`. Null: none.", "x-agentrun-serve": "template-needs/1" },
   computer_here: {
@@ -3190,6 +3192,47 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(RUN_TRACE, "The run's spans as they stand."), ...errors(401, 403, 404, 429, 500) },
     },
   },
+  "/rollouts": {
+    get: {
+      operationId: "listRollouts", tags: ["runs"], summary: "EXPERIMENTAL: the pane runs whose session files can be read",
+      description: "The pane runs the caller reads (a workspace's own, as GET /runs lists them; neither archived nor purged), newest first, each with its pane's CLI (`harness`), state and times. `agent` keeps one agent's. `since` keeps the runs started at or after it and the ones still going (queued, running or parked), so a reader that polls does not list every pane run it read to the end. Read each run's pieces with GET /runs/{run_id}/rollouts. A page holds at most `limit` runs (1 to 500, default 500); `cursor` is sent back as `after` for the next.",
+      parameters: [
+        { name: "after", in: "query", required: false, description: "The `cursor` of an earlier page: opaque.", schema: { type: "string", pattern: "^[A-Za-z0-9_-]{1,400}$" } },
+        { name: "limit", in: "query", required: false, description: "At most this many runs (1 to 500, default 500).", schema: { type: "integer", minimum: 1, maximum: 500 } },
+        { name: "agent", in: "query", required: false, description: "Only this agent's pane runs.", schema: { type: "string" } },
+        { name: "since", in: "query", required: false, description: "Only the runs started at or after this time, and the ones still going.", schema: { type: "string", format: "date-time" } },
+      ],
+      responses: {
+        "200": json(closed({
+          runs: { type: "array", items: closed({ run_id: { type: "string" }, agent_id: { type: "string" }, harness: { type: "string" }, state: { type: "string" }, started_at: { type: "string", format: "date-time" }, ended_at: { type: ["string", "null"], format: "date-time" } }) },
+          cursor: { type: ["string", "null"] },
+          has_more: { type: "boolean" },
+        }), "The pane runs, newest first."),
+        ...errors(401, 403, 422, 429, 500),
+      },
+    },
+  },
+  "/runs/{run_id}/rollouts": {
+    get: {
+      operationId: "listRunRollouts", tags: ["runs"], summary: "EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece",
+      description: `A pane run's pieces of its CLI's own session files (a Codex thread, a pi session), in the order they were appended, after \`after\` (the \`cursor\` of an earlier page; absent, from the start). Each piece is \`path\` (under the CLI's sessions folder) and \`text\` (what was appended there), with its \`entry_id\`. A piece's \`text\` is the run's journal text cut by the run's secrets at this read (as its timeline is): a granted secret value comes back cut, never raw, and a run whose cut cannot be read is 403. A page holds at most \`limit\` pieces (1 to 500, default 500) and about ${ROLLOUT_PAGE_BYTES / (1024 * 1024)} MiB of text (it stops before the piece that would pass it, and always holds at least one), and looks through at most ${ROLLOUT_SCAN} journal entries; \`has_more\` says a next page may hold more, and \`cursor\` is where it starts. A reader keeps one cursor per run. 404 for a run that is no pane run.`,
+      parameters: [
+        ref("parameters/RunId"),
+        { name: "after", in: "query", required: false, description: "The `cursor` of an earlier page: pieces after it.", schema: { type: "string", pattern: "^[0-9]{1,15}$" } },
+        { name: "limit", in: "query", required: false, description: "At most this many pieces (1 to 500, default 500).", schema: { type: "integer", minimum: 1, maximum: 500 } },
+      ],
+      responses: {
+        "200": json(closed({
+          run_id: { type: "string" },
+          harness: { type: "string", description: "The pane's CLI (codex, pi, claude, agy)." },
+          rollouts: { type: "array", items: closed({ entry_id: { type: "integer" }, path: { type: "string" }, text: { type: "string", description: "What was appended to the file, cut by the run's secrets." } }) },
+          cursor: { type: "string", description: "Where the next page starts: send it back as `after`." },
+          has_more: { type: "boolean" },
+        }), "The run's pieces after the cursor."),
+        ...errors(401, 403, 404, 422, 429, 500),
+      },
+    },
+  },
   "/runs/{run_id}/usage": {
     get: {
       operationId: "getRunUsage", tags: ["runs"], summary: "What a run cost, by model, by who charged for its tools, and by browser provider",
@@ -3697,9 +3740,9 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workspace/disk/files": {
     get: {
       operationId: "listWorkspaceDiskFiles", tags: ["agents"], summary: "EXPERIMENTAL: files on the workspace's own disk",
-      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). Paths are from the disk's root. 404 when the workspace has no disk yet.",
+      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). With no `under`, `desk/`'s files come first, then `agents/`'s, each sorted by path, so a cut list keeps `desk/`. Paths are from the disk's root. 404 when the workspace has no disk yet.",
       parameters: [{ name: "under", in: "query", required: false, description: "A folder of the disk to list instead of `desk/` and `agents/`, from its root.", schema: { type: "string", minLength: 1, maxLength: 1024 } }],
-      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean" }, truncated: { type: "boolean" } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean", description: "Always true here: the disk is read as it is now, with nothing left to sync. Where the list stopped is `truncated`." }, truncated: { type: "boolean", description: "The list stopped at 2,000 files or 16 folders deep. `under` lists one folder." } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
       ...ARCHIL_MARK,
     },
   },
@@ -6768,6 +6811,15 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       if (!changed.includes(`${method.toUpperCase()} ${path}`)) changed.push(`${method.toUpperCase()} ${path}`);
     }
     doc.paths[path] = ops;
+  }
+  // shed/1: every read but those answered before the credential check (load-shed.ts NEVER_SHED) may be refused 503
+  // `unavailable`, retryable, with Retry-After, while the server is behind: nothing of it was read.
+  for (const [path, item] of Object.entries(doc.paths)) {
+    const get = item.get as (Json & { responses?: Record<string, Json> }) | undefined;
+    if (!get?.responses || NEVER_SHED.has(get.operationId as string) || get.responses["503"] !== undefined) continue;
+    const marks = (get["x-agentrun-serve-changed"] ?? {}) as Json;
+    doc.paths[path] = { ...item, get: { ...get, responses: { ...get.responses, "503": ref("responses/Unavailable") }, ...(get["x-agentrun-serve"] === undefined ? { "x-agentrun-serve-changed": { ...marks, responses: marks.responses ?? "shed/1" } } : {}) } };
+    if (get["x-agentrun-serve"] === undefined && !changed.includes(`GET ${path}`)) changed.push(`GET ${path}`);
   }
   // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the
   // console's session makes, each with why: server marks, as x-agentrun-serve-unsupported is, on the contract's
