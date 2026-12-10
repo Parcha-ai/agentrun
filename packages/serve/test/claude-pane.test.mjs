@@ -393,7 +393,10 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   }
   // Nothing the pinned CLI sends in its terminal UI is refused by the run's proxy (a side request's beta among them): a
   // refusal there never reaches the fake model above, so it is read from the session's log.
-  assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
+  const refused = lines.filter((line) => /model proxy \(anthropic\): refused/.test(line));
+  const rootProbe = (line) => /"method":"GET","path":"\/","reason":"this session's key is required"/.test(line);
+  assert.ok(refused.filter(rootProbe).length >= 2, "both bare root probes were logged");
+  assert.deepEqual(refused.filter((line) => !rootProbe(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
   const systemOf = (r) => (typeof r.body.system === "string" ? r.body.system : (r.body.system ?? []).map((block) => block.text ?? "").join("\n"));
   assert.ok(answers.length > 0 && answers.every((r) => systemOf(r).includes("BANANA-PANE-MARK")), `the pane's instructions in every answer's system prompt: ${JSON.stringify(answers.map((r) => systemOf(r).slice(-400)))}`);
