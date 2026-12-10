@@ -35,13 +35,13 @@ function presentState(value: unknown, held?: SourceIORow): SourceIOState {
   return { kind: held && canonical(held) === canonical(value) ? "reserved" : "unresolved" };
 }
 
-async function requireIdle(settings: IOStore["settings"], agentId: string, held?: ReadonlyMap<string, WeakRef<SourceIORow>>): Promise<void> {
-  const rows = await settings.all({ prefix: sourceIOPrefix(agentId) });
-  if (rows.some(({ key, value }) => presentState(value, held?.get(key)?.deref()).kind !== "settled")) throw busy();
+async function requireIdle(settings: IOStore["settings"], agentId: string): Promise<void> {
+  // Reserved and unresolved describe what this process knows about the owner. Both block deletion.
+  if ((await settings.all({ prefix: sourceIOPrefix(agentId) })).length) throw busy();
 }
 
 class SourceIORepository {
-  // A caller can drop an unsettled handle. Keep its durable row and let the in-memory reference expire.
+  // Collecting a dropped handle can change reserved to unresolved. Its durable receipt stays in place.
   readonly #held = new Map<string, WeakRef<SourceIORow>>();
   readonly #released = new FinalizationRegistry<string>(key => {
     if (!this.#held.get(key)?.deref()) this.#held.delete(key);
@@ -75,7 +75,7 @@ class SourceIORepository {
   }
 
   requireIdle(agentId: string): Promise<void> {
-    return requireIdle(this.store.settings, agentId, this.#held);
+    return requireIdle(this.store.settings, agentId);
   }
 
   async #hold(agentId: string, kind: IOKind, operation?: string) {
@@ -141,5 +141,5 @@ export async function withSourceIO<T>(store: IOStore, agentId: string, kind: IOK
 /** Call only AFTER deletion's durable archive/purging mark and BEFORE any folder/disk removal. The caller must keep
  * that mark through failure/retry. Reading this alone does not reserve deletion or authorize an unmarked purge. */
 export async function requireSourceIOIdle(store: Pick<Store, "settings">, agentId: string): Promise<void> {
-  return repositories.get(store.settings)?.requireIdle(agentId) ?? requireIdle(store.settings, agentId);
+  return requireIdle(store.settings, agentId);
 }
