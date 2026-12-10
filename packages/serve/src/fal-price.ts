@@ -202,9 +202,9 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
 const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/bytedance/omnihuman/v1.5"]);
 
 /** The endpoints whose input and OpenAPI give fal's price for a job no bound, each with why, in words that complete
- *  "fal bills <endpoint> ...". Every job of one is refused (rateOf), and never held at a count, a length rule or its
- *  OpenAPI's worst case (pricedJob; worstJob, which reads rateOf first, refuses them too): none of those is a bound for
- *  it, and a hold under fal's cost could miss it by a whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
+ *  "fal bills <endpoint> ...". Every job of one is refused by name (refusedByName), and never held at a count, a length
+ *  rule or its OpenAPI's worst case: none of those is a bound for it, and a hold under fal's cost could miss it by a
+ *  whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
  *  tokens made of it), and a video's length is never read here: its only length is its header's, which whoever sends
  *  the job wrote. A length read from the video would bound the LTX 2.5 ones.
  *
@@ -302,6 +302,23 @@ export const falHidden = (endpoint: string): string | undefined => HIDDEN.get(en
 const NAME_TO_PRICE: ReadonlyMap<string, { field: string; why: string }> = new Map(
   ["sonilo/v1.1/video-to-music", "sonilo/v1.1/video-to-video-music"].map((endpoint) => [endpoint, { field: "duration", why: "left out, it scores the rest of the input video, and nothing fal states caps that video's length: name duration (1 to 600 s; start_offset moves where that segment starts) and the job is priced exactly" }] as const),
 );
+
+/** Why a job of `endpoint` is refused by name, in words, or undefined: the one check of the endpoints this file refuses
+ *  by name, each with its reason. Every job of a session (HIDDEN) or of an endpoint whose cost nothing bounds (NO_BOUND);
+ *  with `input`, a job that leaves out the field its price needs (NAME_TO_PRICE), fal billing it per `unit`. None of
+ *  these is ever priced, estimated or held at a worst case (pricedJob), and only the first two have no rate (rateOf,
+ *  falRateDecided): a Sonilo job that names its duration is priced exactly. */
+function refusedByName(endpoint: string, job?: { input: unknown; unit: string }): string | undefined {
+  const hidden = HIDDEN.get(endpoint);
+  if (hidden) return `${endpoint} is ${hidden}`;
+  const unbounded = NO_BOUND.get(endpoint);
+  if (unbounded) return `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost`;
+  const needs = job ? NAME_TO_PRICE.get(endpoint) : undefined;
+  if (needs && isObject(job!.input) && (job!.input[needs.field] === undefined || job!.input[needs.field] === null)) {
+    return `fal bills ${endpoint} per ${oneOf(job!.unit)}, and this job leaves out ${needs.field}, and ${needs.why}`;
+  }
+  return undefined;
+}
 
 /** `input`'s `field`, or `fallback` (its default) when the job leaves it out, if it is one of the values `named`
  *  (compared exactly: the string "false" is not false); else why not, in words. */
@@ -716,7 +733,7 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
  *  (RATE_TIERS), nor of one rate (ONE_RATE), whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
-  if (NO_BOUND.has(endpoint) || HIDDEN.has(endpoint)) return false;
+  if (refusedByName(endpoint)) return false;
   if (BOUNDED.has(endpoint) || RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
@@ -793,10 +810,8 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
-  const hidden = HIDDEN.get(endpoint);
-  if (hidden) return { unknown: `${endpoint} is ${hidden}` };
-  const unbounded = NO_BOUND.get(endpoint);
-  if (unbounded) return { unknown: `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost` };
+  const byName = refusedByName(endpoint);
+  if (byName) return { unknown: byName };
   if (TOKEN_BILLED.has(endpoint)) {
     return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
   }
@@ -2504,17 +2519,12 @@ function ratedOf(endpoint: string, price: { unitPrice: number; unit: string }, r
  *  rate by its settings (rateOf), its units from its input (unitsBefore) and, where fal bills its media's length, from that
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
-  // A session (HIDDEN) is no job: refused by name, never priced.
-  const hidden = HIDDEN.get(endpoint);
-  if (hidden) return { job, why: `${endpoint} is ${hidden}` };
-  // A job that leaves out the field its price needs (NAME_TO_PRICE) is refused by name, never held at a worst case.
-  const needs = NAME_TO_PRICE.get(endpoint);
-  if (needs && isObject(job.input) && (job.input[needs.field] === undefined || job.input[needs.field] === null)) {
-    return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)}, and this job leaves out ${needs.field}, and ${needs.why}` };
-  }
+  // Refused by name (a session, an endpoint whose cost nothing bounds, a job missing the field its price needs): never
+  // priced, and never held at a worst case, which could miss it by a whole job.
+  const byName = refusedByName(endpoint, { input: job.input, unit: price.unit });
+  if (byName) return { job, why: byName };
   const exact = await exactJob(job, endpoint, price, reads);
-  // An endpoint whose cost nothing bounds (NO_BOUND) is never held at a worst case: one could miss it by a whole job.
-  return "why" in exact && reads.estimate && !NO_BOUND.has(endpoint) ? worstJob(exact, endpoint, price, reads) : exact;
+  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
