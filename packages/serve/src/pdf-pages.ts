@@ -161,7 +161,7 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
     return { name, pageCount: 1, dpi: null, pages: [{ page: 1, image: `pages/${stem}/${out}` }], text: "" };
   }
   const info = await run("pdfinfo", [file], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
-    throw new Error(`pdf_pages: ${name} is not a PDF poppler reads: ${hostless(error, located, scratch)}`);
+    throw error.name === "AbortError" ? error : new Error(`pdf_pages: ${name} is not a PDF poppler reads: ${hostless(error, located, scratch)}`);
   });
   const pageCount = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1] ?? 0);
   const last = Math.min(maxPages, Math.max(pageCount, 1));
