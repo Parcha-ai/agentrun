@@ -58,10 +58,20 @@ export function readRunToolSettings(value: unknown): RunToolSettings | null | un
   return runToolSettingsOf(value);
 }
 
-/** The keys of `asked` (a start's own denies) that `held` (a live run's) does not deny already, under that key or a
- *  wider one (its server's or provider's wildcard): none where a run under `held` denies all `asked` asks for. */
-export function deniesNotHeld(asked: RunToolSettings | undefined, held: RunToolSettings | undefined): string[] {
-  return Object.keys(asked ?? {}).filter((key) => !permissionKeys(key).some((wider) => Object.hasOwn(held ?? {}, wider)));
+/** The keys of `asked` (a start's own denies) that `held` does not deny already: a live run's own tool settings as its
+ *  gate reads them (its revision's, with its start's denies over them: withRunToolSettings). A key is held where the
+ *  first of it and its wider key (its server's or provider's wildcard, permissionKeys) that `held` sets, as the gate
+ *  reads a layer, is a deny, and, for a wildcard, where no key of `held` under it sets anything else (an exact allow
+ *  there stands past it). The server's own denies never hold one: an owner may change them while the run runs, and a
+ *  start's denies are for the run's life. None where a run under `held` denies all `asked` asks for. */
+export function deniesNotHeld(asked: RunToolSettings | undefined, held: unknown): string[] {
+  const own = isObject(held) ? held : {};
+  const denies = (key: string): boolean => isObject(own[key]) && own[key].permission === "deny";
+  return Object.keys(asked ?? {}).filter((key) => {
+    const at = permissionKeys(key).find((one) => Object.hasOwn(own, one));
+    if (at === undefined || !denies(at)) return true;
+    return Object.keys(own).some((other) => other !== key && permissionKeys(other).includes(key) && !denies(other));
+  });
 }
 
 /** Why a pane start with its own denies does not join the agent's live pane, run `runId`, which was started without

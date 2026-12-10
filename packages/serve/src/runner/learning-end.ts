@@ -34,7 +34,7 @@ import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Probl
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
-import { completedRun, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
+import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
 import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
@@ -919,7 +919,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
-  const traces = (await Promise.all(done.slice(0, COMPILE_TRACES).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
+  const traces = (await Promise.all((await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
     if (one === undefined) return false;
     if (!holds(one)) return true;
     leftOut.traces += 1;

@@ -1029,22 +1029,20 @@ test("(r4) a drawn run whose learning bound leaves under a run's smallest cap st
   assert.equal((await readAudits(learned, "agent-1")).filter((row) => row.run === "room-short").length, 1);
 });
 
-// Review on run tool denies: a shadow runs the served run's input again, so it carries the served run's own denies
-// (RunCreate tool_settings), or it would run a tool the served run's start denied on that caller's input.
-test("a shadow's launch carries the served run's own denies; a served run with none gives its shadow none", async () => {
+// Review on run tool denies: a run whose start denied tools is outside learning (runs-over-store.ts learningStartFor
+// gives it no learning start), so it is never drawn for an audit: no shadow runs its caller's input with the tools that
+// caller denied. Drawn at 1 in 1, the same launch with a learning start is audited.
+test("a launch with its own denies has no learning start and is never drawn for an audit; with one it is", async () => {
   const { startAudit } = await import("../dist/runner/audit.js");
-  const learning = { audit_every: 1 };
   const serve = { name: "answer", digest: DIGEST };
-  const denies = { "mcp:fake/*": { permission: "deny" }, browser: { permission: "deny" } };
   const endOf = async (runId, extra) => {
-    const { store, made, launches } = servedStore(3, learning, DIGEST);
-    const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)), ...extra };
+    const { store, made } = servedStore(3, { audit_every: 1 }, DIGEST);
+    const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, ...extra };
     await startAudit({ store, agentId: "agent-1", revisionId: "rev-1", context: {}, shown: async () => ({ text: (text) => text }), log: () => {}, runId, launch }, serve);
-    assert.deepEqual(made, [`audit.${runId}`]);
-    return readLaunchBody(launches.get(`audit.${runId}`));
+    return made;
   };
-  assert.deepEqual((await endOf("denied", { toolSettings: denies })).toolSettings, denies, "the shadow denies what its served run's start denied");
-  assert.equal((await endOf("open", {})).toolSettings, undefined, "none");
+  assert.deepEqual(await endOf("denied", { toolSettings: { browser: { permission: "deny" } } }), [], "no shadow");
+  assert.deepEqual(await endOf("open", { learning: startAt("0".repeat(40)) }), ["audit.open"], "a learning run is drawn");
 });
 
 // Review on #3746 (PRRT_kwDOUmdVMs68K74_): a started line whose digest a purge took since the draw is refused in the append's

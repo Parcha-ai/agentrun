@@ -72,7 +72,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
         gate.reached?.();
         await gate.hold;
       }
-      if (old.has(id)) return { id, agentId: "agent-1", revisionId: "rev-1", state: "ended", metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
+      if (old.has(id)) return { id, agentId: "agent-1", revisionId: "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
       const one = fake.get(id);
       return one ? { id, agentId: "agent-1", revisionId: "rev-1", state: one.state, metrics: { path: "replay", replay: { outcome: one.outcome }, guards: one.guards }, archivedAt: null, importedFrom: null, costUsd: one.costUsd, startedAt: 1, endedAt: 2 } : inner.runs.get(id);
     };
@@ -284,4 +284,9 @@ test("an owner's replay skips the inputs of runs whose start denied tools; with 
   const all = await world(t, { denied: [0, 1, 2, 3, 4] });
   await assert.rejects(askReplay(all.ask(), "answer", DIGEST, 5), /has no input to replay on/);
   assert.equal((await all.records()).some((one) => one.decided === "replaying"), false, "nothing reserved");
+  // "held": the runs its last check named, read by bare id (not through lastOwnRuns), are held to it too.
+  const held = await world(t, { denied: [1, 3] });
+  await recordPromotion(held.store().learning, "agent-1", { workflow: "answer", digest: DIGEST, at: "t1", decided: "hold", reason: "r", inputs: ["graded-0", "graded-1", "graded-2", "graded-3", "graded-4"] }, () => true);
+  assert.equal((await askReplay(held.ask(), "answer", DIGEST, "held")).inputs, 3, "graded-1 and graded-3, named by the last check, are passed over");
+  assert.deepEqual([...(await held.records()).at(-1).inputs].sort(), ["graded-0", "graded-2", "graded-4"]);
 });

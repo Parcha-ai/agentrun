@@ -719,12 +719,17 @@ const noShown: Shown = { text: (text) => text, name: (name) => name, holds: () =
  *  binding). `model`: an SDK run's compile model. `disk`: the disk the run's launch names as its own (learn/learning-of.ts
  *  learningDiskOf), null for the default disk: a run on a named disk learns nothing, so it is never started from the
  *  folder seedFor reads (seedFailed `other_disk`: it starts with nothing learned). `rounds`: a run's start reads its agent's
- *  open rounds (StartDeps.openRounds) first and names them (`after`). */
-export async function learningStartFor(deps: StartDeps, entry: AgentEntry, revision: Revision, rbody: StartBody, { use = false, settings, noWorkflows = false, model, disk, rounds = false }: { use?: boolean; settings?: LearningLoop; noWorkflows?: boolean; model?: string; disk: string | null; rounds?: boolean }): Promise<NonNullable<RunLaunch["learning"]> | undefined> {
+ *  open rounds (StartDeps.openRounds) first and names them (`after`). `denies`: the start denies tools of its own
+ *  (RunCreate tool_settings), so the run is outside learning, as with the server's learning off (see below). */
+export async function learningStartFor(deps: StartDeps, entry: AgentEntry, revision: Revision, rbody: StartBody, { use = false, settings, noWorkflows = false, model, disk, rounds = false, denies = false }: { use?: boolean; settings?: LearningLoop; noWorkflows?: boolean; model?: string; disk: string | null; rounds?: boolean; denies?: boolean }): Promise<NonNullable<RunLaunch["learning"]> | undefined> {
   // A run started with `learning: "use"` starts from what its agent learned whatever its revision says, and keeps
   // nothing; one started with `learning: {settings}` learns for its agent with those loop numbers whatever its revision
-  // says. The server's learning off still gives either nothing.
-  const learns = deps.learning !== undefined && deps.learning !== "off" && revision.kind === "agentic" && (learnsOf(rbody.learning) || use || settings !== undefined);
+  // says. The server's learning off still gives either nothing, and so does a start that denies tools of its own: one
+  // caller's denies for one run never shape what every run of the agent learns or is served. With no learning start the
+  // run is served by no learned workflow (none is laid), so never audited; it starts no check, compiles nothing, opens no
+  // round and is named among no asking runs. Learning's reads of the agent's runs pass over it too (learn/compile.ts
+  // learningReadsRun): it is no check's input, no compile's trace, and counts toward no serve_after.
+  const learns = !denies && deps.learning !== undefined && deps.learning !== "off" && revision.kind === "agentic" && (learnsOf(rbody.learning) || use || settings !== undefined);
   if (!learns || !deps.seedFor) return undefined;
   const flows = noWorkflows || nativeOf(revision.body) ? { noWorkflows: true as const } : {};
   const own = { ...flows, ...(use ? { use: true as const } : {}), ...(settings ? { settings } : {}), ...(model ? { model } : {}) };
@@ -941,9 +946,12 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         const cli = await paneCliOf(store, error.runId);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         // A start's own denies (RunCreate tool_settings) join only a pane that holds them all: the live pane runs as it
-        // was started, so one started without them would run the tools this start denies. Its launch read back; one
-        // that can't be read holds none.
-        const missing = deniesNotHeld(launch.toolSettings, readLaunchBody((await store.runs.launch(error.runId).catch(() => undefined))?.body)?.toolSettings);
+        // was started, so one started without them would run the tools this start denies. Held by its own start's denies
+        // or its revision's own (the revision it runs, as its gate reads it: runRevision); one whose launch or revision
+        // can't be read holds none.
+        const heldLaunch = readLaunchBody((await store.runs.launch(error.runId).catch(() => undefined))?.body);
+        const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
+        const missing = deniesNotHeld(launch.toolSettings, heldRevision ? (runRevision(heldRevision, heldLaunch).body as { toolSettings?: unknown }).toolSettings : undefined);
         if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));
         return { ...live, existing: true };
       }
@@ -1291,7 +1299,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // a disk its launch names is never started from the default disk's.
   // A round of its agent's still open (a follow-up being answered or kept): the run names it (`rounds`), and its claim
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
-  const learning = agentless ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true });
+  const learning = agentless ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined });
   // The run's effort: its own, else its revision's saved thinking, else the host's AGENT_THINKING (each a thinking level,
   // else none). Nothing set: none, so the run gets no effort note and its harness's own default. Kept in its launch, so
   // its harness's thinking, its guidance and its metrics all read the one value.

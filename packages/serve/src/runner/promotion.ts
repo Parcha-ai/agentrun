@@ -75,7 +75,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
-import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
+import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
 import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
@@ -653,7 +653,7 @@ const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow): boolean =>
  *  `workflow` itself, unless its newest grade gives a known answer for what the check compares (trustedGrade, on `on`,
  *  the check's agree_on) (`own`, how many); `anyRevision` (a step-down's check, learn/step-down.ts): through any revision
  *  of it, the one it stepped down from included, whose answer it would repeat. */
-async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number; denied: number }> {
+async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number }> {
   const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
   const since = await sinceReset(deps.store, deps.agentId);
   const learns = (row: RunRow) => row.agentId === deps.agentId && (row.disk ?? null) === null && since(row);
@@ -671,8 +671,13 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   }
   // Each with its launch; a check for one caller's run reads that caller's runs alone (run-caller.ts): the named and
   // audited ones are read by bare id, so each is held to it here.
-  const own = (await Promise.all(listed.map(async (row) => ({ row, launch: await deps.store.runs.launch(row.id).then((one) => readLaunchBody(one.body), () => undefined) }))))
-    .filter(({ launch }) => !("caller" in of) || launch?.caller === of.caller);
+  // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
+  // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
+  // would run its caller's input with the tools that caller denied.
+  const own = (await Promise.all(listed.map(async (row) => {
+    const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
+    return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
+  }))).filter(({ launch, denied }) => !denied && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
@@ -684,18 +689,13 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   const self = new Set(throughIt.filter(({ row }) => !trustedGrade(grades.get(row.id), on)).map(({ row }) => row.id));
   const out: ReplayInput[] = [];
   let files = 0;
-  // A run whose start denied tools (RunCreate tool_settings; an audit's shadow of one carries them too) is never an
-  // input: a replay would run its caller's input with tools that caller denied.
-  const denies = (launch: RunLaunch | undefined): boolean => launch?.toolSettings !== undefined && Object.keys(launch.toolSettings).length > 0;
-  let denied = 0;
   for (const { row, launch } of own) {
     if (launch?.files?.length) files += 1;
-    else if (denies(launch)) denied += 1;
-    if (!launch || launch.files?.length || denies(launch) || launch.replay || self.has(row.id) || !fits(workflow, launch.input, resolveSchemaForWorkflow as never)) continue;
+    if (!launch || launch.files?.length || launch.replay || self.has(row.id) || !fits(workflow, launch.input, resolveSchemaForWorkflow as never)) continue;
     out.push({ run: row.id, launch });
   }
-  const selfCounted = own.filter(({ row, launch }) => self.has(row.id) && !launch?.files?.length && !denies(launch)).length;
-  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - denied - selfCounted, files, own: selfCounted, denied };
+  const selfCounted = own.filter(({ row, launch }) => self.has(row.id) && !launch?.files?.length).length;
+  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted };
 }
 
 /** Whether a run's newest grade gives the owner's known answer for everything a check compares on it (checkInputOf):
@@ -723,10 +723,6 @@ type CheckCallers = { readonly caller: string } | { readonly everyCaller: true }
  *  graded; every record of it names `step_down`, and with nothing to check it on it is held, not stopped. */
 async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, from?: string): Promise<void> {
   const { store, agentId, log } = deps;
-  // A claim whose start denied tools (RunCreate tool_settings) never checks a revision: its replays would run other runs'
-  // inputs under this one run's denies, and that one run's denies would decide, for every run of the agent, whether the
-  // workflow is promoted. A later claim with none checks it.
-  if (deps.launch.toolSettings && Object.keys(deps.launch.toolSettings).length) return void log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: this run's start denied tools (tool_settings), and a check runs for every run of the agent; a later run that denies none checks it. It does not serve this run`);
   if ((deps.launch.sourceProject || sourceSyncOf((await store.agents.revision(deps.revisionId))?.body)) && !deps.admitAuxiliary) {
     log(`workflow-first: ${PROJECT_REPLAY_REFUSED}`);
     return;
@@ -775,7 +771,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   const down = from === undefined ? undefined : { step_down: { from } };
   const bar: CheckBar = { ...loop, attempt: down ? 1 : attemptOf(records, workflow.name, digest) };
   const self = deps.own && deps.runId !== undefined ? deps.runId : undefined;
-  const { inputs, looked, unfit, files, own, denied } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
+  const { inputs, looked, unfit, files, own } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
   const through = own ? `${own} answered through ${down ? "a revision of it" : "this revision itself"}, never counted as the agent's own answer unless graded` : "";
   if (!inputs.length && down) {
     const why = !looked ? "the agent has no completed run of its own to check it against" : `none of the agent's last ${plural(looked, "completed run")} has an input it takes${through ? ` (${through})` : ""}`;
@@ -788,7 +784,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     // checked on either.
     const why = !looked
       ? "the agent has no completed run of its own to check it against"
-      : `none of the agent's last ${plural(looked, "completed run")} has an input it takes${files || own || denied ? ` (${[...(files ? [`${files} came with an uploaded file, which a check never replays`] : []), ...(denied ? [`${denied} denied tools at their start, which a check never replays`] : []), ...(through ? [through] : []), ...(unfit ? [`${unfit} do not fit its input`] : [])].join("; ")})` : ""}`;
+      : `none of the agent's last ${plural(looked, "completed run")} has an input it takes${files || own ? ` (${[...(files ? [`${files} came with an uploaded file, which a check never replays`] : []), ...(through ? [through] : []), ...(unfit ? [`${unfit} do not fit its input`] : [])].join("; ")})` : ""}`;
     await stopUnchecked(deps, workflow.name, digest, bar, why, (was) => was === undefined);
     return;
   }

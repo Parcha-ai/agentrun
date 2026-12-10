@@ -16,7 +16,7 @@ import { agent, builtConsole, call, cookieOf, follow, scratch, serve, whenFree, 
 
 const { defaultTools, runRevision } = await import("../dist/default-tools.js");
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
-const { readRunToolSettings, runDeniedWords, runToolSettingsIssues, runToolSettingsOf, withRunToolSettings } = await import("../dist/run-tool-settings.js");
+const { deniesNotHeld, readRunToolSettings, runDeniedWords, runToolSettingsIssues, runToolSettingsOf, withRunToolSettings } = await import("../dist/run-tool-settings.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { deniedText } = await import("../dist/refusal-words.js");
 const { permissionOf } = await import("../dist/tool-gate.js");
@@ -268,6 +268,20 @@ test("a shell tool other than bash is no settings key, and is refused in a run's
   assert.deepEqual(runToolSettingsIssues({ bash: { permission: "deny" } }), []);
 });
 
+// Review (round 3) asked whether a computer kind's key validates and is never read: desktop and phone are settings keys,
+// and the gate holds each computer tool to both (the stricter), so a run's deny of either refuses them.
+test("a run's deny of desktop or phone is read by the gate: a computer's tools are refused under it; without it they run", async () => {
+  const { runGate } = await import("../dist/tool-gate.js");
+  const stored = { kind: "agentic", body: { instructions: "Answer.", tools: ["read"], computer: { kind: "desktop", provider: "kernel" }, approvals: "never" } };
+  const gateOf = (toolSettings) => runGate({ root: tmpdir(), work: tmpdir(), computer: true, facts: undefined }, "run-1", runRevision(stored, toolSettings ? { toolSettings } : undefined), () => ({ settings: {}, problems: [] }), false);
+  for (const key of ["desktop", "phone"]) {
+    assert.deepEqual(runToolSettingsIssues({ [key]: { permission: "deny" } }), [], `${key} is taken`);
+    const gate = gateOf({ [key]: { permission: "deny" } });
+    for (const tool of ["computer_act", "computer_op"]) assert.ok("deny" in await gate.decide(tool, {}), `${tool} under ${key}'s deny`);
+  }
+  assert.equal(await gateOf(undefined).decide("computer_act", {}), "allow");
+});
+
 // Review: a runner of a build before this field reads the launch without tool_settings and runs the tools it denies. The
 // pattern of a message's expect_mode (runner/presence.ts): a floor release, a start refused while an earlier runner is
 // there, and capabilities true only while every live runner knows it.
@@ -351,6 +365,8 @@ test("through the API: a pane start with its own denies joins the live pane only
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", PATH: `${join(dir, "bin")}:${process.env.PATH}`, FAKE_DOCKER_STATE: join(dir, "state"), AGENTRUN_BOXES: "docker" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW", "DAYTONA_API_KEY"]);
   const { api, store } = await serve(t, { runner: false });
   for (const id of ["open-pane", "denied-pane"]) assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" } })))).status, 201);
+  // And one whose own definition denies the browser.
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("own-pane", { instructions: "Answer.", tools: ["read"], computer: { kind: "sandbox", provider: "docker" }, tool_settings: { browser: { permission: "deny" } } })))).status, 201);
   const pane = (agentId, extra = {}) => api("POST", `/agents/${agentId}/runs`, { input: { content: "" }, pane: "codex", ...extra });
   // The live panes: one started without denies, one with denies that cover what the start below asks for.
   const open = await pane("open-pane");
@@ -371,4 +387,159 @@ test("through the API: a pane start with its own denies joins the live pane only
   // A start with no denies joins the pane started without them, as before.
   const plain = await pane("open-pane");
   assert.deepEqual([plain.status, plain.body.run_id, plain.body.existing], [200, open.body.run_id, true], JSON.stringify(plain.body));
+  // A pane started without denies whose revision denies the browser holds that deny: its gate reads it for the pane's
+  // life. One the revision does not deny (mcp:fake/note) it does not hold.
+  const own = await pane("own-pane");
+  assert.equal(own.status, 202, JSON.stringify(own.body));
+  const held = await pane("own-pane", { tool_settings: { browser: { permission: "deny" } } });
+  assert.deepEqual([held.status, held.body.run_id, held.body.existing], [200, own.body.run_id, true], JSON.stringify(held.body));
+  const more = await pane("own-pane", asks);
+  assert.equal(more.status, 409, JSON.stringify(more.body));
+  assert.ok(more.body.error.message.includes("(tool_settings: mcp:fake/note)"), more.body.error.message);
+});
+
+// The pane's hold, as its gate reads a layer: a key is held where the first of it and its wildcard that the live pane's
+// own settings set is a deny, and a wildcard only where no exact key under it sets anything else.
+test("a live pane's own settings hold a start's deny as its gate reads them: exact before wildcard, an exact allow under a wildcard deny holds none", () => {
+  const ask = (...keys) => Object.fromEntries(keys.map((key) => [key, { permission: "deny" }]));
+  const deny = { permission: "deny" }, allow = { permission: "allow" };
+  assert.deepEqual(deniesNotHeld(ask("browser", "mcp:fake/note"), { browser: deny, "mcp:fake/*": deny }), [], "its own key, and the wildcard over it");
+  assert.deepEqual(deniesNotHeld(ask("mcp:fake/note"), { "mcp:fake/*": deny, "mcp:fake/note": allow }), ["mcp:fake/note"], "its exact allow is read before the wildcard");
+  assert.deepEqual(deniesNotHeld(ask("mcp:fake/*"), { "mcp:fake/*": deny, "mcp:fake/add": allow }), ["mcp:fake/*"], "a wildcard with an exact allow under it");
+  assert.deepEqual(deniesNotHeld(ask("mcp:fake/*"), { "mcp:fake/*": deny, "mcp:fake/add": { permission: "deny", pin: { to: "x" } } }), [], "every exact key under it denied");
+  assert.deepEqual(deniesNotHeld(ask("browser"), { browser: { permission: "ask" } }), ["browser"], "an ask is no deny");
+  assert.deepEqual(deniesNotHeld(ask("browser"), undefined), ["browser"], "nothing read holds nothing");
+});
+
+// Review on run tool denies (round 3): one rule. A run whose start denies anything is outside learning, as on a server
+// with learning off (runs-over-store.ts learningStartFor): on an agent that learns, with a promoted workflow audited 1 in
+// 1, it is served by no workflow and drawn for no audit, it writes no learning, and no learning read of the agent's runs takes it (lastOwnRuns: serve_after's count, a check's wait and its inputs). A
+// run with none, beside it, is served and audited; one the workflow hands back counts as the agent's own.
+test("through the API: on an agent that learns, a run that denies anything is outside learning; one with none is served and audited", { timeout: 300_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_TEST_FAUX_GRADE_HOLD", "AGENTRUN_TEST_FAUX_CALLS", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_STRONG", "AGENTRUN_SERVE_GRADE_MODEL"]);
+  const { keptProposal, putLearning, mergesOf } = await import("./learn-support.mjs");
+  const { putPromotions } = await import("./learned-workflow-seed-support.mjs");
+  const { lastOwnRuns } = await import("../dist/learn/compile.js");
+  const { createHash } = await import("node:crypto");
+  const HAND_BACK = "Hand this one back.";
+  const text = JSON.stringify({
+    v: 2, name: "answer",
+    schemas: { In: { type: "object", required: ["content"], properties: { content: { type: "string" } } }, Answer: { type: "object", required: ["answer"], properties: { answer: { type: "number" } } } },
+    input: { schemaId: "In" }, output: { schemaId: "Answer", path: "answer" },
+    root: { node: "chain", steps: [
+      { node: "extract", label: "answer", instructions: "Answer the question.", out: "Answer", as: "answer" },
+      { node: "escalate", label: "asked", when: { predicate: "field_equals", path: "content", value: HAND_BACK }, kind: "asked", stage: "answer", summary: "asked to hand it back" },
+    ] },
+  });
+  const digest = createHash("sha256").update(text).digest("hex").slice(0, 16);
+  const { api, store } = await serve(t, { learning: "on", faux: new URL("./fixtures/faux-workflow-priced.mjs", import.meta.url).pathname, runnerTiming: { leaseMs: 600_000, renewEveryMs: 10_000 } });
+  await runnerAtFloor(store);
+  assert.equal((await api("POST", "/agents", agent("source", { learning: { audit_every: 1 }, tools: [] }))).status, 201);
+  const main = await putLearning(store, "source", { "workflows/answer/workflow.json": text, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers a question as a number; use when the person asks for the answer\n---\n" });
+  await putPromotions(store, "source", [{ workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
+  const run = async (input, extra = {}) => {
+    const started = await api("POST", "/agents/source/runs", { input, learning: "use", ...extra });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed", "failed", "escalated"], { deadlineMs: 90_000 });
+    return started.body.run_id;
+  };
+  const shadowsOf = async (id) => {
+    const found = [];
+    for (const row of await store.runs.list({ agentId: "source" })) if ((await store.runs.launch(row.id))?.body?.audit?.of === id) found.push(row.id);
+    return found;
+  };
+
+  const open = await run({ content: "What is 1 plus 41?" });
+  assert.equal((await store.runs.get(open)).metrics?.path, "workflow", "a run with none is served");
+  for (let i = 0; !(await shadowsOf(open)).length; i++) {
+    assert.ok(i < 900, "a run with none is drawn for its audit");
+    await sleep(100);
+  }
+  const handed = await run({ content: HAND_BACK });
+  // Started as its agent's runs learn (no `learning`: its revision's), and as one served what the agent learned ("use").
+  const denied = [await run({ content: "What is 2 plus 40?" }, { learning: undefined, tool_settings: DENY_BROWSER }), await run({ content: "What is 3 plus 39?" }, { tool_settings: DENY_BROWSER })];
+  for (const id of denied) {
+    const { body } = await store.runs.launch(id);
+    assert.deepEqual([body.tool_settings, body.learning], [DENY_BROWSER, undefined], `${id}: its denies kept, and no learning start`);
+    assert.equal((await api("GET", `/runs/${id}`)).body.status, "completed");
+    assert.notEqual((await store.runs.get(id)).metrics?.path, "workflow", `${id} is served by no workflow`);
+    assert.deepEqual(await shadowsOf(id), [], `${id} is drawn for no audit`);
+    assert.deepEqual(await mergesOf(store, "source", id), [], `${id} writes no learning`);
+    assert.equal(await keptProposal(store, id), undefined, `${id} kept no learning round`);
+  }
+  const own = (await lastOwnRuns(store, "source", 10)).map((row) => row.id);
+  assert.ok(own.includes(handed), `the handed-back run is the agent's own: ${own}`);
+  for (const id of denied) assert.ok(!own.includes(id), `${id} is no check's input and counts toward no serve_after: ${own}`);
+});
+
+// The rule's one place (runs-over-store.ts learningStartFor): a start that denies anything has no learning start, whether
+// its revision learns, it asks to learn with its own settings (so it is named among no asking runs: runs-over-store.ts
+// names only a launch's learning.settings) or it asks for what its agent learned ("use"). Without denies each learns.
+test("a start that denies anything has no learning start, however it asks to learn; without denies it learns", async () => {
+  const { learningStartFor } = await import("../dist/runs-over-store.js");
+  const deps = { learning: "on", seedFor: async () => ({ seed: { sha: "0".repeat(40), files: {} } }) };
+  const entry = { agent: { id: "a" } };
+  const revision = { id: "rev", kind: "agentic", body: { instructions: "Answer.", tools: [], learning: true } };
+  for (const [what, own] of [["its revision learns", {}], ["its own settings", { settings: { audit_every: 1 } }], ["use", { use: true }]]) {
+    assert.equal(await learningStartFor(deps, entry, revision, revision.body, { ...own, disk: null, denies: true }), undefined, `${what}: none with denies`);
+    assert.notEqual(await learningStartFor(deps, entry, revision, revision.body, { ...own, disk: null }), undefined, `${what}: learns without`);
+  }
+});
+
+// Review (Greptile, round 3): a workflow whose call node calls a tool its run denies. A run's deny reads as its
+// definition's, and a definition's deny of a call node's tool refuses the workflow's start (runnable.ts: every call node,
+// branches included, as a call node can't wait or be skipped past a refusal), so the run's deny refuses it the same way:
+// 409 agent_not_runnable before anything is made or spent. Without either deny it starts.
+test("through the API: a workflow whose call node calls a tool the run denies is refused at its start, as under its definition's deny", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  await store.settings.put("tool-settings", { web_fetch: { permission: "allow" } });
+  const flow = { v: 2, name: "fetch-one", schemas: { In: { type: "object", properties: { url: { type: "string" } }, required: ["url"] }, Page: { type: "object" } }, input: { schemaId: "In" }, output: { schemaId: "Page", path: "page" }, root: { node: "call", label: "fetch", via: "tool", tool: "web_fetch", args: { url: "{url}" }, out: "Page", as: "page", deadline_s: 30 } };
+  await store.agents.create({ id: "flow", name: "Flow" }, { id: "rev-flow", kind: "workflow", body: { workflow: flow, tools: ["web_fetch"] } });
+  await store.agents.create({ id: "flow-denied", name: "Flow denied" }, { id: "rev-flow-denied", kind: "workflow", body: { workflow: flow, tools: ["web_fetch"], toolSettings: { web_fetch: { permission: "deny" } } } });
+  const start = (id, extra = {}) => api("POST", `/agents/${id}/runs`, { input: { url: "http://127.0.0.1:9/" }, ...extra });
+  for (const [what, res] of [["the run's deny", await start("flow", { tool_settings: { web_fetch: { permission: "deny" } } })], ["its definition's deny", await start("flow-denied")]]) {
+    assert.equal(res.status, 409, `${what}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.error.code, "agent_not_runnable");
+    assert.match(res.body.error.message, /call node calls web_fetch, which is set to deny/, what);
+  }
+  assert.deepEqual((await store.runs.list({ agentId: "flow" })).map((row) => row.id), [], "nothing made");
+  const open = await start("flow");
+  assert.equal(open.status, 202, JSON.stringify(open.body));
+});
+
+// The rule on a compile (learning-end.ts): a run whose start denied tools is no compile's trace and counts toward no
+// draft_after. With compile_after 2, a denying first run leaves the second run's end one run short (no compile), and the
+// third run's compile reads the second run alone, never the denying run's input.
+test("through the API: a run that denies anything is no compile's trace and counts toward no compile", { timeout: 240_000 }, async (t) => {
+  const { readFileSync, statSync, writeFileSync } = await import("node:fs");
+  const { fauxTable } = await import("./fixtures/faux-table.mjs");
+  const { ended, learner, made } = await import("./learn-support.mjs");
+  const { client } = await import("./support.mjs");
+  const { askedForCompile } = await import("../dist/learn/compile.js");
+  const RECORD = new URL("./fixtures/faux-learn-record.mjs", import.meta.url).pathname;
+  const TOKEN = `denies-${"d".repeat(33)}`;
+  const DENIED_SAYS = "denied-run-private-question-4417";
+  const file = join(await scratch(t), "requests.jsonl");
+  writeFileSync(file, "");
+  const server = await serve(t, { learning: "on", faux: RECORD, harnessTable: fauxTable(RECORD), tokens: [{ id: "owner", token: TOKEN }] });
+  await runnerAtFloor(server.store);
+  await made(server.api, learner("compiles", { harness: "pi", learning: { compile_after: 2 }, instructions: `Answer the question.\nRecord: ${JSON.stringify(file)}` }));
+  const api = client(server.baseUrl, TOKEN);
+  const textOf = (value) => (typeof value === "string" ? value : Array.isArray(value) ? value.map((part) => (typeof part?.text === "string" ? part.text : "")).join("") : "");
+  const sizeOf = () => { try { return statSync(file).size; } catch { return 0; } };
+  const compileAsks = (from) => readFileSync(file).subarray(from).toString("utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    .map((request) => textOf(request.messages.findLast((message) => message.role === "user")?.content)).filter((last) => askedForCompile(last));
+  const run = async (content, extra = {}) => {
+    const from = sizeOf();
+    const res = await api("POST", "/agents/compiles/runs", { input: { content }, ...extra });
+    assert.equal(res.status, 202, JSON.stringify(res.body));
+    const { view } = await ended(api, res.body.run_id);
+    assert.equal(view.status, "completed", JSON.stringify(view));
+    return compileAsks(from);
+  };
+  assert.deepEqual(await run(`What is in ${DENIED_SAYS}?`, { tool_settings: DENY_BROWSER }), [], "the denying run compiles nothing");
+  assert.deepEqual(await run("What is in second-question?"), [], "the second run's end is one run short: the denying run counts for none");
+  const asks = await run("What is in third-question?");
+  assert.equal(asks.length > 0, true, "the third run's end compiles");
+  assert.ok(asks.every((ask) => ask.includes("second-question") && !ask.includes(DENIED_SAYS)), "its traces: the second run, never the denying run");
 });

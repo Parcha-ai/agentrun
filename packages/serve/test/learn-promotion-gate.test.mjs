@@ -54,7 +54,7 @@ function memorySettings() {
  *  `replaying`: a promotion record already replaying with its runs (rows given). For the challenger and deadline checks.
  *  `path`: the path each graded run took (`agent`, or `workflow`: one a learned workflow answered alone). Its runs list
  *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`. */
-async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding, claimed = {}, denied = [] } = {}) {
+async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding, denied = [] } = {}) {
   const learning = learningRowsOf();
   const rows = new Map(given.map((row) => [row.id, row]));
   const launches = new Map(given.filter((row) => row.launch).map((row) => [row.id, row.launch]));
@@ -97,7 +97,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
   const logs = [];
-  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING, ...claimed }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
+  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
   return { learning, created, commands, logs, gateOf, rows, launches };
 }
 
@@ -117,24 +117,18 @@ test("two revisions claimed at once: one challenger reserved, one set of replay 
   assert.deepEqual([...created].sort(), [...replaying[0].runs].sort(), "the runs started are the ones its record reserved");
 });
 
-// Review on run tool denies: one run's denies (RunCreate tool_settings) never decide a check for every run of the agent.
-// A claim whose start denied tools reserves and starts nothing; a later claim with none checks it. And a check's inputs
-// never include a run whose start denied tools: its replay would run that caller's input with tools the caller denied.
-test("a claim whose start denied tools starts no check; a claim with none does, passing over the inputs of runs that denied tools", async () => {
+// Review on run tool denies: a run whose start denied tools (RunCreate tool_settings) is outside learning, so a check's
+// inputs never include it: its replay would run that caller's input with the tools the caller denied. (A claim of such a
+// run never reaches the gate: its launch has no learning start, so nothing is laid for it.)
+test("a check passes over the inputs of runs whose start denied tools", async () => {
   const flow = flowOf();
   const digest = workflowDigest({ workflow: flow });
-  const denying = await replayStoreOf({ newest: digest, claimed: { toolSettings: { "mcp:fake/*": { permission: "deny" } } } });
-  assert.equal(await denying.gateOf()({ name: "answer", workflow: flow }, digest), undefined, "it does not serve");
-  assert.deepEqual(denying.created, [], "no replay run starts");
-  assert.deepEqual(await promotionsOf(denying.learning, "a"), [], "nothing is reserved or recorded");
-  assert.ok(denying.logs.some((line) => /not checked on this claim: this run's start denied tools/.test(line)), denying.logs.join("\n"));
-
   const open = await replayStoreOf({ newest: digest, denied: [0, 2] });
   assert.equal(await open.gateOf()({ name: "answer", workflow: flow }, digest), undefined);
   const [record] = (await promotionsOf(open.learning, "a")).filter((one) => one.decided === "replaying");
   assert.deepEqual([...record.inputs].sort(), ["graded-1", "graded-3", "graded-4", "graded-5"], "graded-0 and graded-2 denied tools at their start");
   assert.equal(open.created.length, 4);
-  for (const id of open.created) assert.equal(open.launches.get(id).toolSettings, undefined, `replay ${id} runs on the claim's launch, which denies nothing`);
+  for (const id of open.created) assert.equal(open.launches.get(id).toolSettings, undefined, `replay ${id} denies nothing`);
 });
 
 // Chain13 (11-15): each draft that came while the previous one's replay ran cancelled it, so no draft after the second got
