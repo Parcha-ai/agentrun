@@ -125,6 +125,7 @@ type ActiveTurn = EndEvidence & {
   busies: number;
   pendingEnd?: EndEvidence;
   refused?: boolean;
+  abortMirrored?: boolean;
   text: Map<string, string>;
   finalText: string;
   end: (outcome: Outcome) => void;
@@ -477,7 +478,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           const response = await child.request("POST", `/session/${id}/abort`, undefined, window).catch(() => undefined);
           if (response && response.status < 300) await Promise.race([idle, child.exited, wait(left, undefined, { signal: window }).catch(() => {})]);
         }
-        const mirrored = await saved;
+        const beforeAbort = await saved;
+        // Idle can follow the final assistant update. Read that tail before returning to the caller.
+        const confirmed = phase.idle && child.alive() && !childSignal.aborted;
+        if (confirmed) current.abortMirrored = await checkpoint(window.aborted ? AbortSignal.timeout(INTERRUPT_MS) : window);
+        const mirrored = beforeAbort && (!confirmed || current.abortMirrored);
         if (child.alive() && !childSignal.aborted && !phase.idle) {
           retiring = true;
           await closeChild(child);
@@ -819,6 +824,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           await journal.flush();
           return gone;
         }
+        let promptFailure: { error: unknown } | undefined;
         const stop = () => { void abort(current, { status: "interrupted" }); };
         signal.addEventListener("abort", stop, { once: true });
         void live.request("POST", `/session/${sessionID}/prompt_async`, {
@@ -845,17 +851,22 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           current.phase = { kind: "accepted" };
           if (owed) catchUp(current);
           else if (current.pendingEnd) finish(current, endOf(current));
-        }, () => { void abort(current, { status: "interrupted" }); });
+        }, (error: unknown) => {
+          if (turn !== current || current.phase.kind === "ended" || current.phase.kind === "aborting") return;
+          promptFailure = { error };
+          void abort(current, { status: "interrupted" });
+        });
         if (signal.aborted) stop();
         const outcome = await ended;
         signal.removeEventListener("abort", stop);
         turn = undefined;
         if (signal.aborted) throw signal.reason;
+        if (promptFailure) throw promptFailure.error;
         // Interrupted, by a person's stop or the server's own: no end is written, as codex's interrupt writes none. The
         // turn stays open in the session: its host settles a person's stop (settleOpenTurn), and the next open resumes a
         // turn the server's stop cut, which is no one's stop (#1578).
         if (outcome.status === "interrupted") return outcome;
-        if (!current.refused) await barrier();
+        if (!current.refused && !current.abortMirrored) await barrier();
         if (!current.refused && current.finalText) journal.message({ type: "message", role: "assistant", text: current.finalText });
         journal.message({ type: "turn", ...outcome } satisfies TranscriptEntry);
         await journal.flush();
