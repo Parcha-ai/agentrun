@@ -13,7 +13,7 @@ import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from 
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
@@ -719,6 +719,14 @@ test("a start's sweep never takes another workspace's live computer's rows: a ru
   await new Promise((resolve) => setTimeout(resolve, 20));
   await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
   assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), [], "and go once it has ended");
+});
+
+test("the sweep's runOver reads the store's own state: ended, stopped (a cancel's) and failed are over, a live one is not, and no row is gone", async () => {
+  const states = { e: "ended", s: "stopped", f: "failed", q: "queued", r: "running", p: "parked" };
+  const runOver = runOverIn({ get: async (id) => (states[id] ? { id, state: states[id] } : undefined) });
+  const read = {};
+  for (const id of [...Object.keys(states), "none"]) read[id] = await runOver(id);
+  assert.deepEqual(read, { e: true, s: true, f: true, q: false, r: false, p: false, none: undefined });
 });
 
 test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
