@@ -135,7 +135,10 @@ export function agentPackage(input: ExportInput): AgentPackage {
       blocked.push({ kind: "mcp_server", name: server, reason: "It is not a saved MCP server here: a local (stdio) server the agent was given on its own machine stays there. Save it as a remote MCP server, or take its tools out of the agent." });
       continue;
     }
-    if (saved.source.source === "url") {
+    // A gateway server is a path on the model gateway, not an address of its own: the target's runs call it on the target's
+    // gateway with their own model key, so nothing of it is blocked; it is saved again there.
+    if (saved.source.source === "url" && saved.auth === "gateway") remade.push({ kind: "mcp_server", name: server, reason: "It is on the model gateway: save it on the target's, where each run calls it with its own model key." });
+    else if (saved.source.source === "url") {
       const why: string[] = [];
       let host = "";
       try {
