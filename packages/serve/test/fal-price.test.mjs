@@ -443,7 +443,7 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
   assert.deepEqual(decided.families.toSorted(), families.toSorted(), "the families");
   assert.deepEqual(decided.tiered.toSorted(), bySettings.toSorted(), "priced by their settings");
   assert.deepEqual(decided.oneRate.toSorted(), oneRate.toSorted(), "one rate");
-  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3"], "quoted by their token usage");
+  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception"].map((variant) => `google/nano-banana-3${variant}`)], "quoted by their token usage");
   for (const endpoint of [...bySettings, ...oneRate]) {
     assert.ok(families.some((family) => endpoint === family || endpoint.startsWith(`${family}/`)), `${endpoint} is in a family`);
   }
@@ -460,8 +460,8 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["fal-ai/gemini-3-pro-image-preview/fast", "fal-ai/gemini-3-pro-image-preview"], ["fal-ai/nano-banana-2/pro", "fal-ai/nano-banana-2"], ["fal-ai/gemini-3.1-flash-image-preview/fast", "fal-ai/gemini-3.1-flash-image-preview"],
     // Ideogram v4: every endpoint fal's catalog lists, none decided (its pages bill by rendering_speed and megapixels).
     ...["", "/fast", "/image-to-image", "/instant", "/tiling", "/lora", "/tiling/lora", "/image-to-image/lora", "/trainer"].map((variant) => [`ideogram/v4${variant}`, "ideogram/v4"]),
-    // Nano Banana 3's other endpoints (fal's catalog, 2026-12-09): they bill input images and cutouts no input counts.
-    ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/svg-layering", "/dense-perception", "/video-to-image"].map((variant) => [`google/nano-banana-3${variant}`, "google/nano-banana-3"]),
+    // Nano Banana 3's endpoints no input bounds (fal's catalog, 2026-12-09): an SVG, or a video's input, of any length.
+    ...["/svg-layering", "/video-to-image"].map((variant) => [`google/nano-banana-3${variant}`, "google/nano-banana-3"]),
   ]) {
     for (const input of [{ prompt: "x" }, undefined]) {
       assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);
