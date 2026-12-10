@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, withLengths } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, UNCOUNTED_SHOWN, uncountedOffers, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -317,4 +317,29 @@ test('a token-billed endpoint whose model page no longer states its decided rate
   assert.match(current.text, /Each of the table's 1 token-billed endpoints still states the rates the table decided/);
   const failed = report({ table, diff: quiet, readAt: 'x', shape: [], tokens: { failed: 'fal\'s model page answered 503' } });
   assert.equal(failed.failed, true);
+});
+
+test('offers fal prices in a unit serve can\'t count are grouped by unit, most first; counted, per-second and unpriced ones are not', () => {
+  const offer = ['fal-ai/u2', 'fal-ai/u1', 'fal-ai/c1', 'fal-ai/m1', 'fal-ai/s1', 'fal-ai/img', 'fal-ai/none'].map((id) => ({ id }));
+  const prices = new Map([
+    ['fal-ai/u2', { unit: 'units' }], ['fal-ai/u1', { unit: 'units' }], ['fal-ai/c1', { unit: 'compute seconds' }],
+    ['fal-ai/m1', { unit: 'minutes' }], ['fal-ai/s1', { unit: 'seconds' }], ['fal-ai/img', { unit: 'images' }],
+  ]);
+  assert.deepEqual(uncountedOffers(offer, prices, ['images', 'megapixels']), [
+    { unit: 'units', ids: ['fal-ai/u1', 'fal-ai/u2'] },
+    { unit: 'compute seconds', ids: ['fal-ai/c1'] },
+    { unit: 'minutes', ids: ['fal-ai/m1'] },
+  ]);
+});
+
+test('the report lists uncounted offers by unit, the first few inline and the rest collapsed', () => {
+  const table = { endpoints: [], families: [], countedBefore: ['images'] };
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [] };
+  const many = Array.from({ length: UNCOUNTED_SHOWN + 2 }, (_, i) => `fal-ai/u${String(i).padStart(2, '0')}`);
+  const { text } = report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [], uncounted: [{ unit: 'units', ids: many }, { unit: 'minutes', ids: ['fal-ai/m1'] }] });
+  assert.match(text, new RegExp(`fal prices ${many.length + 1} of them in a unit serve can't count before a job runs`));
+  assert.match(text, /- "units": 10: `fal-ai\/u00`, .*`fal-ai\/u07`, and 2 more\./);
+  assert.match(text, /<details><summary>The other 2<\/summary>`fal-ai\/u08`, `fal-ai\/u09`<\/details>/);
+  assert.match(text, /- "minutes": 1: `fal-ai\/m1`\./);
+  assert.doesNotMatch(report({ table, diff, readAt: '2026-12-10T06:00:00.000Z', shape: [] }).text, /can't count before a job runs/);
 });
