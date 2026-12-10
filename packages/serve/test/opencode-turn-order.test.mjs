@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -24,6 +25,7 @@ async function start(t, {
   earlyStreamError = false, cut = false, omitRecoveredAnswer = false, holdStatus = false, gatedAbort = false, abortRefused = false, gateHistory = 0,
   statusRefused = false, ignoreAbort = false, streamingMessages = false, staleStreamCut = false,
   abortTail = false, dropPromptReply = false,
+  turnRouting,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-turn-order-"));
   const trace = join(dir, "trace.jsonl");
@@ -36,10 +38,15 @@ async function start(t, {
   const messages = Promise.withResolvers();
   const abortRequest = Promise.withResolvers();
   const history = Promise.withResolvers();
+  const afterAccept = Promise.withResolvers();
+  const routing = Promise.withResolvers();
+  const accepted = Promise.withResolvers();
   const bodyParts = Array.from({ length: 3 }, () => Promise.withResolvers());
   const markers = [Promise.withResolvers(), Promise.withResolvers()];
   const [firstMarker, secondMarker] = markers;
   const gates = new Map([["/prompt-reply", prompt], ["/status", status], ["/late-stream", lateStream], ["/messages", messages], ["/abort", abortRequest], ["/history", history]]);
+  gates.set("/after-accept", afterAccept);
+  gates.set("/routing", routing);
   bodyParts.forEach((part, index) => gates.set(`/body-${index}`, part));
   const gate = createServer((req, res) => {
     const reached = req.method === "POST" ? gates.get(req.url) : undefined;
@@ -56,6 +63,16 @@ async function start(t, {
     rmSync(dir, { recursive: true, force: true });
   });
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  if (turnRouting === "quiet-and-foreign") {
+    const replies = channel("http.client.response.finish");
+    const acceptance = ({ request, response }) => {
+      if (request.method !== "POST" || !request.path.endsWith("/prompt_async") || response.statusCode !== 204) return;
+      // Let the harness consume the response and run its acceptance continuation before sending the noise.
+      response.once("end", () => setImmediate(accepted.resolve));
+    };
+    replies.subscribe(acceptance);
+    t.after(() => replies.unsubscribe(acceptance));
+  }
 
   const events = [];
   const logs = [];
@@ -70,7 +87,8 @@ async function start(t, {
     eventConnectMs,
     standIn: { command: process.execPath, args: [fake], env: {
       FAKE_OPENCODE_TRACE: trace,
-      ...((reconnect || gateHistory) ? { FAKE_OPENCODE_TURN_GATE_ORIGIN: `http://127.0.0.1:${gate.address().port}` } : {}),
+      ...((reconnect || gateHistory || turnRouting) ? { FAKE_OPENCODE_TURN_GATE_ORIGIN: `http://127.0.0.1:${gate.address().port}` } : {}),
+      ...(turnRouting ? { FAKE_OPENCODE_TURN_ROUTING: turnRouting } : {}),
       ...(reconnect ? { FAKE_OPENCODE_HOLD_PROMPT_REPLY: "1", [staleBusy ? "FAKE_OPENCODE_DROP_BUSY" : "FAKE_OPENCODE_DROP_EVENTS_IN_TURN"]: "1" } : {}),
       ...(busy ? { FAKE_OPENCODE_GATED_BUSY: "1" } : {}),
       ...(refused ? { FAKE_OPENCODE_REJECT_PROMPT: "1" } : {}),
@@ -151,6 +169,18 @@ async function start(t, {
     async heldLateStream() {
       const [resume] = await Promise.all([lateStream.promise, secondMarker.promise]);
       return resume;
+    },
+    async afterAcceptance() {
+      const [release] = await Promise.all([afterAccept.promise, accepted.promise]);
+      return release;
+    },
+    async afterNoise() {
+      const [release] = await Promise.all([routing.promise, firstMarker.promise]);
+      return release;
+    },
+    async heldReadBack() {
+      const [release] = await Promise.all([messages.promise, secondMarker.promise]);
+      return release;
     },
     paid() { return { sent, admitted, booked: booked.map(({ turn }) => turn) }; },
     historyReads() { return requests().filter(({ method, path }) => method === "POST" && path === "/sync/history").length; },
@@ -306,6 +336,62 @@ test("a prompt on a continuous stream does no catch-up reads", options, async (t
   assert.deepEqual(await s.session.turnEnd(), completed);
   assert.deepEqual(s.events, completedEvents);
   assert.deepEqual(s.reads(), noReads);
+  assert.deepEqual(s.paid(), onePayment);
+});
+
+for (const refusal of [false, true]) {
+  test(`a live answer before the prompt reply honors HTTP ${refusal ? "refusal" : "acceptance"}`, options, async (t) => {
+    const s = await start(t, { turnRouting: refusal ? "early-refusal" : "early-accept" });
+    const reply = await s.heldReply();
+    assert.deepEqual(s.events, completedEvents.slice(0, 1), "the stream gave its answer while HTTP was still pending");
+    assert.deepEqual(s.paid(), onePayment);
+    reply();
+    const outcome = await endWithin(s);
+    if (refusal) {
+      assert.equal(outcome.status, "failed");
+      assert.match(outcome.error, /^OpenCode refused the message \(400\): .*prompt refused/);
+      assert.deepEqual(s.events, [completedEvents[0], { type: "turn_end", status: "failed" }]);
+    } else {
+      assert.deepEqual(outcome, completed);
+      assert.deepEqual(s.events, completedEvents);
+      assert.deepEqual((await s.transcript()).slice(-2), [{ type: "message", role: "assistant", text: "Done." }, { type: "turn", status: "completed" }]);
+    }
+    assert.deepEqual((await s.transcript()).filter((row) => row.type === "turn").map((row) => row.status), [outcome.status]);
+    assert.deepEqual(s.reads(), noReads);
+    assert.equal(s.prompts(), 1);
+    assert.deepEqual(s.paid(), onePayment);
+  });
+}
+
+test("quiet idle and foreign-session activity leave the accepted turn open for its own answer", options, async (t) => {
+  const s = await start(t, { turnRouting: "quiet-and-foreign" });
+  (await s.afterAcceptance())();
+  const begin = await s.afterNoise();
+  assert.deepEqual(s.events, []);
+  assert.deepEqual(s.paid(), { sent: 0, admitted: 0, booked: [] });
+  begin();
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual(s.events, completedEvents);
+  assert.deepEqual((await s.transcript()).slice(-2), [{ type: "message", role: "assistant", text: "Done." }, { type: "turn", status: "completed" }]);
+  assert.deepEqual(s.reads(), noReads);
+  assert.equal(s.prompts(), 1);
+  assert.deepEqual(s.paid(), onePayment);
+});
+
+test("a live answer during a held message read-back appears once", options, async (t) => {
+  const s = await start(t, { reconnect: true, turnRouting: "live-during-read" });
+  (await s.heldReply())();
+  const reply = await s.heldReadBack();
+  assert.deepEqual(s.events, completedEvents.slice(0, 1), "the live answer arrived before its read-back");
+  assert.deepEqual(s.reads(), { status: 1, messages: 1 });
+  reply();
+  assert.deepEqual(await endWithin(s), completed);
+  assert.deepEqual(s.events, completedEvents);
+  const rows = await s.transcript();
+  assert.deepEqual(rows.slice(-2), [{ type: "message", role: "assistant", text: "Done." }, { type: "turn", status: "completed" }]);
+  assert.deepEqual(rows.filter((row) => row.type === "turn"), [{ type: "turn", status: "completed" }]);
+  assert.deepEqual(s.reads(), { status: 1, messages: 1 });
+  assert.equal(s.prompts(), 1);
   assert.deepEqual(s.paid(), onePayment);
 });
 
