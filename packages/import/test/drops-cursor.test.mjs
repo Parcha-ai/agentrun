@@ -189,21 +189,25 @@ test("an unterminated answer with no copy first counts when its newline arrives"
   assert.deepEqual(usage(await parseHome(dir, { ...options, state })), [[SESSION, 1, 10, 7]]);
 });
 
-test("a Codex fork counts its sealed copy while its parent's usage record is unsealed", async (t) => {
+for (const stamped of [false, true]) test(`a ${stamped ? "thread-stamped " : ""}Codex fork counts its sealed copy while its parent's usage record is unsealed`, async (t) => {
   const dir = await tempHome(t);
   const parent = "019b76da-a800-7000-8000-00000000000a";
   const fork = "019b76da-a800-7000-8000-00000000000b";
   const rollout = (id) => codexFile(dir, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
-  const turn = [codexContext(1), codexUser("Example."), codexAnswer("Answer.")];
-  const tokens = openaiUsage(10, 0, 7);
-  const counted = codexTokens(tokens, tokens);
+  const marker = (thread, i) => ({ type: "event_msg", timestamp: at(i), payload: { type: "thread_settings_applied", thread_id: thread } });
+  const prior = stamped ? 5 : 0;
+  const prefix = stamped ? [codexContext(1), codexUser("Earlier."), codexAnswer("Earlier answer."), codexTokens(openaiUsage(4, 0, 5), openaiUsage(4, 0, 5))] : [];
+  const turn = [...prefix, codexContext(5), codexUser("Example.", 6), codexAnswer("Answer.", 7)];
+  const counted = codexTokens(openaiUsage(10, 0, 7), openaiUsage(stamped ? 14 : 10, 0, prior + 7), 8);
   const file = await writeJsonl(rollout(parent), [codexMeta(parent), ...turn]);
   await appendFile(file, JSON.stringify(counted));
   const opened = codexMeta(fork);
   const child = await writeJsonl(rollout(fork), [
     { ...opened, timestamp: at(10), payload: { ...opened.payload, forked_from_id: parent } },
+    ...(stamped ? [marker(parent, 11)] : []),
     ...[...turn, counted].map((record) => ({ ...record, timestamp: at(11) })),
-    codexUser("Another.", 12),
+    ...(stamped ? [marker(fork, 12)] : []),
+    codexUser("Another.", 13),
   ]);
   await utimes(file, 1000, 1000);
   await utimes(child, 2000, 2000);
@@ -219,14 +223,14 @@ test("a Codex fork counts its sealed copy while its parent's usage record is uns
     ...READERS.codex,
     read: (locator, cursor, options) => READERS.codex.read(locator, cursor, { ...options, [REQUIRE_NEWLINE]: false }),
   };
-  assert.deepEqual(output(await parseHome(dir, { ...opts, state, readers: { codex: legacy } })), [7, 0]);
-  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [0, 7], "a saved preview match is recomputed");
-  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [0, 7]);
-  assert.deepEqual(output(await parseHome(dir, { ...opts, threads: 2 })), [0, 7]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state, readers: { codex: legacy } })), [prior + 7, 0]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [prior, 7], "a saved preview match is recomputed");
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [prior, 7]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, threads: 2 })), [prior, 7]);
   await appendFile(file, "\n");
   await utimes(file, 1000, 1000);
-  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [7, 0]);
-  assert.deepEqual(output(await parseHome(dir, opts)), [7, 0]);
+  assert.deepEqual(output(await parseHome(dir, { ...opts, state })), [prior + 7, 0]);
+  assert.deepEqual(output(await parseHome(dir, opts)), [prior + 7, 0]);
 });
 
 test("a read with dropsCursor: the same sessions, no copy of its state", async (t) => {
