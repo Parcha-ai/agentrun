@@ -1597,6 +1597,25 @@ test("a pane whose CLI ends as its runner closes (a stop's signal to the whole p
   assert.deepEqual((await entries()).filter((e) => e.kind === KINDS.end), [], "no end written: the next claim resumes it");
 });
 
+test("a person's stop that lands while a pane whose CLI ended waits on its runner's close still ends it, stopped: never handed back", { timeout: 120_000 }, async (t) => {
+  const app = flaggedAppServer(t);
+  const { server, runner, logged, entries } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  // The CLI ends with nobody stopping it, so the pane waits on its runner's close (RUN_GONE_CLOSE_WAIT_MS); a person's
+  // stop lands in that wait, and the runner closes before it ends.
+  writeFileSync(app.flag, "");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await sendCommand(server, RUN, { kind: "stop" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.outcome, row.summary, row.runner], ["stopped", "cancelled", "stopped by a person", null], `the person's stop ends the pane: ${JSON.stringify(row)} ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === KINDS.end).length, 1, "its end is written once");
+  const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
+  assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
 test("a pane whose CLI ends with no runner closing still fails, in the same words", { timeout: 120_000 }, async (t) => {
   const app = flaggedAppServer(t);
   const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });

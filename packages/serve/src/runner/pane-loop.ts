@@ -889,7 +889,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Its CLI ended with nobody stopping it while its runner closes, or as it begins to (RUN_GONE_CLOSE_WAIT_MS): a
             // machine's stop that signalled every process at once (Ctrl+C on the terminal a server runs in, a systemd stop),
             // the CLI's end heard first. Handed back as a run whose process is gone then is (runner.ts closesUnder), its
-            // files mirrored first, for the next claim to resume; never failed for the machine's stop. A person's stop wins.
+            // files mirrored first, for the next claim to resume; never failed for the machine's stop. A person's stop wins,
+            // one that lands in that wait too (closesUnder answers no): the pane ends stopped below.
             if (sessionEnd !== undefined && !stopped && (await deps.closesUnder?.())) {
               await mirror(true).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
               return { state: "interrupted" as const };

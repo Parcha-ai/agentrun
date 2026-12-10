@@ -710,10 +710,12 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** Whether `held`'s run, whose process is gone, is handed back for this runner's close: the runner closes, or begins
    *  to within RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor killed nor stopped by any stop but the
-   *  shutdown's. If so it is marked stopped for the shutdown, so its release cuts it drain. */
+   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). If so it is
+   *  marked stopped for the shutdown, so its release cuts it drain. */
   const closesUnder = async (held: Held): Promise<boolean> => {
-    if (killed || held.fence.lost || (held.stopping && held.stoppedFor !== "shutdown")) return false;
-    if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS))) return false;
+    const endsOtherwise = () => killed || held.fence.lost || (held.stopping && held.stoppedFor !== "shutdown");
+    if (endsOtherwise()) return false;
+    if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS)) || endsOtherwise()) return false;
     held.stopping = true;
     held.stoppedFor ??= "shutdown";
     return true;
