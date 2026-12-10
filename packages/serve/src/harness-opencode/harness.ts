@@ -555,7 +555,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // folder holds only that repository.
       await checkProjectRoot(driveDir, childEnv(options.env ?? process.env, env), options.confine, signal);
       onlyRepository(driveDir);
-      server = await startOpenCodeServer({
+      const started = await startOpenCodeServer({
         command: options.command.command,
         args: options.command.args,
         cwd: driveDir,
@@ -570,12 +570,13 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         onSpawn: (pid) => proxy.admitProcess(pid),
         env,
       });
-      const live = server;
+      if (started.kind === "failed") throw started.error;
+      const live = server = started.server;
       log("opencode: OpenCode listens", { url: live.url, mcp: mcp.url });
       // Before any prompt, OpenCode's own word on the project it opened, from its v1 routes (`/path`) and its v2 routes
       // (`/api/location`, which resolve their project at their first request and keep it): the drive's folder, which still
       // holds only its repository; else the drive stops here.
-      await openedAt(live, driveDir, signal);
+      const project = await openedAt(live, driveDir, signal);
       onlyRepository(driveDir);
 
       // The event stream, open before anything is asked of the session (no event of a turn is missed): each try gets
@@ -667,13 +668,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // The stream's end once it has no tries left, or once OpenCode stopped: a turn asked after it fails at once with it,
       // since no event of that turn could reach the drive (one in flight is ended by it here).
       let streamDown: string | undefined;
-      let opened!: () => void;
-      let refused!: (error: Error) => void;
-      const open = new Promise<void>((resolve, reject) => {
-        opened = resolve;
-        refused = reject;
-      });
-      open.catch(() => {});
+      type Readiness = { kind: "ready"; server: OpenCodeServer; project: string } | { kind: "failed"; error: Error };
+      let publishReadiness!: (result: Readiness) => void;
+      const readiness = new Promise<Readiness>((resolve) => { publishReadiness = resolve; });
+      const ready = { kind: "ready", server: live, project } as const;
+      const refuseStartup = (error: Error) => publishReadiness({ kind: "failed", error });
       void (async () => {
         for (let tries = 1; ; tries++) {
           const attempt = new AbortController();
@@ -685,7 +684,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
               if (event.type === "server.connected") {
                 connected = true;
                 clearTimeout(timer);
-                opened();
+                publishReadiness(ready);
                 const turn = turns.current();
                 if (tries > 1 && turn) turns.dispatch(turn.token, { kind: "reconnected", catchUp: () => catchUp(turn) });
                 continue;
@@ -699,7 +698,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           }
           // The drive is stopping: whatever waits for the stream to open stops waiting too.
           if (signal.aborted) {
-            refused(signal.reason instanceof Error ? signal.reason : new Error("the drive was stopped before OpenCode's event stream opened"));
+            refuseStartup(signal.reason instanceof Error ? signal.reason : new Error("the drive was stopped before OpenCode's event stream opened"));
             return;
           }
           const disconnected = turns.current();
@@ -708,7 +707,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           if (!live.alive()) {
             const error = `OpenCode stopped: ${live.stderrTail().trim().slice(-300) || "its process ended"}`;
             streamDown = error;
-            refused(new Error(`opencode: ${error}`));
+            refuseStartup(new Error(`opencode: ${error}`));
             retiring = true;
             const turn = turns.current();
             if (turn && turn.phase.kind !== "aborting") turns.dispatch(turn.token, { kind: "finish", outcome: { status: "failed", error } });
@@ -717,7 +716,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           if (tries >= EVENT_TRIES) {
             const error = `OpenCode's event stream ${connected ? "ended" : "did not open"} ${EVENT_TRIES} times (${why})`;
             streamDown = error;
-            refused(new Error(`opencode: ${error}`));
+            refuseStartup(new Error(`opencode: ${error}`));
             const turn = turns.current();
             if (turn) void abort(turn, { status: "failed", error });
             return;
@@ -725,20 +724,21 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           log("opencode: the event stream is opened again", { tries, why: why.slice(0, 200) });
         }
       })();
-      await open;
+      const startup = await readiness;
+      if (startup.kind === "failed") throw startup.error;
 
       // The session: given back from the log, or new.
       if (mirrored.length) {
-        const answer = await live.request("POST", "/sync/replay", { directory: driveDir, events: replayEvents(mirrored, driveDir) }, signal);
+        const answer = await startup.server.request("POST", "/sync/replay", { directory: startup.project, events: replayEvents(mirrored, startup.project) }, signal);
         const id = isPlain(answer.body) ? answer.body.sessionID : undefined;
         if (answer.status !== 200 || id !== sessionID) throw new Error(`opencode: OpenCode did not take its session back from the log (${answer.status}): ${answer.text.slice(0, 300)}`);
         // The session runs in the drive's folder, as OpenCode itself says, or the drive stops before any prompt.
-        const session = await live.request("GET", `/session/${encodeURIComponent(sessionID)}`, undefined, signal);
+        const session = await startup.server.request("GET", `/session/${encodeURIComponent(sessionID)}`, undefined, signal);
         const at = isPlain(session.body) ? session.body.directory : undefined;
-        if (session.status !== 200 || at !== driveDir) throw new Error(`opencode: OpenCode took its session back in ${JSON.stringify(at)} (${session.status}), not in the drive's folder ${driveDir}, so the drive stops before any prompt`);
+        if (session.status !== 200 || at !== startup.project) throw new Error(`opencode: OpenCode took its session back in ${JSON.stringify(at)} (${session.status}), not in the drive's folder ${startup.project}, so the drive stops before any prompt`);
       } else {
         // A title of its own: OpenCode asks the model for none.
-        const answer = await live.request("POST", "/session", { title: "AgentRun session" }, signal);
+        const answer = await startup.server.request("POST", "/session", { title: "AgentRun session" }, signal);
         const id = isPlain(answer.body) ? answer.body.id : undefined;
         if (answer.status !== 200 || typeof id !== "string") throw new Error(`opencode: OpenCode did not open a session (${answer.status}): ${answer.text.slice(0, 300)}`);
         sessionID = id;
@@ -858,7 +858,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
 /** Refuse the drive unless OpenCode says its working directory and its project's root are both `dir`: `/path` for its v1
  *  routes, `/api/location` for its v2 routes. */
-async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal): Promise<void> {
+async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal): Promise<string> {
   const path = await server.request("GET", "/path", undefined, signal);
   const location = await server.request("GET", "/api/location", undefined, signal);
   const said = {
@@ -870,6 +870,7 @@ async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal
   if (path.status !== 200 || location.status !== 200 || Object.values(said).some((value) => value !== dir)) {
     throw new Error(`opencode: OpenCode did not open its working directory ${dir} as its project (${path.status}, ${location.status}: ${JSON.stringify(said).slice(0, 600)}), so the drive stops before any prompt`);
   }
+  return dir;
 }
 
 /** `text` as a quote, line by line, as codex's recovery quotes a message. */

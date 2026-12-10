@@ -25,8 +25,11 @@ for (const how of ["shim", "pdeathsig"]) {
   test(`(started under ${under}) the pid handed to the model proxy is the process OpenCode runs in`, { skip: (!linux && "reads /proc (Linux)") || (how === "pdeathsig" && parentWatchHere() !== "pdeathsig" && "no setpriv with --pdeathsig here"), timeout: 30_000 }, async (t) => {
     const told = [];
     const ac = new AbortController();
-    const server = await startOpenCodeServer({ command: process.execPath, args: [FAKE], cwd: mkdtempSync(join(tmpdir(), "oc-pin-")), env: {}, password: "pw", parentWatch: how, signal: ac.signal, onSpawn: (pid) => told.push(pid) });
-    t.after(() => { ac.abort(); server.kill(); });
+    t.after(() => ac.abort());
+    const started = await startOpenCodeServer({ command: process.execPath, args: [FAKE], cwd: mkdtempSync(join(tmpdir(), "oc-pin-")), env: {}, password: "pw", parentWatch: how, signal: ac.signal, onSpawn: (pid) => told.push(pid) });
+    assert.equal(started.kind, "listening", started.error?.message);
+    const { server } = started;
+    t.after(() => server.kill());
     assert.equal(told.length, 1, "told once");
     if (how === "pdeathsig") {
       assert.equal(told[0], server.pid, "the spawned pid itself, as a number, at once");
