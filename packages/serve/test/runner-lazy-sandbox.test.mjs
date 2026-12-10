@@ -219,8 +219,9 @@ const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's st
 
 /** A Mode 2 pi run on a synced sandbox (the run's folder pushed into each new one from a fake Archil disk), to its rest.
  *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
- *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. */
-async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {} }) {
+ *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. `onRun`:
+ *  called with the claim's AdapterRun as its spec is built. */
+async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {}, onRun = () => {} }) {
   const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
@@ -262,7 +263,7 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = 
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const computerDeps = { ...run.computerDeps, providers: { daytona: () => provider }, log: () => {} };
   const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
-  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => (onRun(run_), adapterRunSpecFromLaunch(PI, run_, deps, claim))) }));
   const row = await run.settled();
   return { ...run, row, rows: await run.timeline(), view: await run.served(), events, requestIds };
 }
@@ -307,6 +308,50 @@ test("a first bash whose run's folder its disk answers 503 for ends the run, fai
   assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: run.row.summary }), true, "the stop's own words read as retryable: the case this guards");
   assert.deepEqual(run.events, ["create c1", "release c1"], "one create, let go, no command");
   assert.ok(ms < 30_000, `no retry backoff: ${ms} ms`);
+});
+
+/** The scripted model's fetch, answering its first `count` requests 503 in a provider's words; `onBusy`: told of each. */
+const busyFirst = (count, onBusy = () => {}) => (origin) => {
+  let left = count;
+  return async (input, init) => {
+    if (left <= 0) return origin(input, init);
+    left -= 1;
+    onBusy();
+    return new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Service Unavailable" } }), { status: 503, headers: { "content-type": "application/json" } });
+  };
+};
+
+// pi's retries are off only for a run stopped for good, and only from its stop on: a run that is not stopped asks a
+// provider's passing 503 again, as pi always did.
+test("a run not stopped still asks its model again after a 503: the run completes", { timeout: 120_000 }, async (t) => {
+  let busy = 0;
+  const run = await syncedRun(t, { failing: 0, fetchOf: busyFirst(3, () => (busy += 1)) });
+  assert.equal(run.row.state, "ended", `${run.row.summary} ${said(run.rows)}`);
+  assert.equal(busy, 3, "three 503s answered, past the SDK's own tries");
+  assert.deepEqual(run.events, ["create c1", "command c1", "release c1"], "asked again, the bash ran");
+});
+
+// A stop that lands while pi waits to ask a 503 again: pi's next try is refused in the stop's words (here 503-like ones),
+// and pi asks nothing after it, so the run ends at once in the stop's words.
+test("a stop for good that lands while pi waits to ask a 503 again ends the run, failed, at that try: pi asks nothing after it", { timeout: 120_000 }, async (t) => {
+  const { stopRunWith } = await import("../dist/paid-calls.js");
+  const words = "Docker could not start a sandbox computer: Archil answered with an error (HTTP 503). Try again in a minute.";
+  let pause;
+  let stopped;
+  const started = Date.now();
+  const run = await syncedRun(t, {
+    failing: 0,
+    onRun: (adapterRun) => (pause = (refusal) => adapterRun.ledger.pause(refusal)),
+    // The stop lands after pi has the 503 and before its next try (MODEL_RETRY waits 2 s first).
+    fetchOf: busyFirst(1, () => setTimeout(() => (stopped = stopRunWith(pause)(words)), 300)),
+  });
+  await stopped;
+  const ms = Date.now() - started;
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.equal(run.row.summary, words);
+  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: words }), true, "the stop's own words read as retryable");
+  assert.deepEqual(run.events, [], "no sandbox made: the model never asked for one");
+  assert.ok(ms < 30_000, `no retry backoff past the stop: ${ms} ms`);
 });
 
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */
