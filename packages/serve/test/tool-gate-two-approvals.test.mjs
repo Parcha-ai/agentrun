@@ -187,7 +187,7 @@ async function bothAllowed(t, harness, putBack) {
   const { api } = server;
   const answer = await owner(server);
   assert.equal((await api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
-  const ask = "Fetch two pages at once and both fail, then stop.";
+  const ask = "Fetch two pages at once and both fail, then say so.";
   const own = putBack === "agent-ask" ? { tool_settings: { web_fetch: { permission: "ask" } } } : {};
   assert.equal((await api("POST", "/agents", agent("both", harness === "pi" ? { tools: ["web_fetch"], ...own } : { harness, instructions: ask, tools: ["web_fetch"], ...own }))).status, 201);
   const started = await api("POST", "/agents/both/runs", { input: { content: ask } });
