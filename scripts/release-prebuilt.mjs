@@ -2,11 +2,13 @@
 // main commit, release-archives.yml's release-archives job (on a GitHub-hosted runner) cuts that commit as release-cut.yml will
 // (scripts/release-cut.mjs --local), builds, checks and packs the cut's archives (.github/actions/release-archives, stage pack:
 // the lockfile's packages, installed with no script, and nothing resolved fresh from the registry), and keeps `.release/` as the
-// artifact `release-archives-<tree>`, named for the cut's tree. Its release-sign job, the only one that holds id-token: write and
-// one that runs nothing of the repository's or the registry's, downloads that artifact by id and signs each archive, packed.json
-// and the tree with an attestation of that workflow. Its release-smoke job takes the same artifact, installs and smokes those archives in clean consumers (stage smoke) and keeps the
-// receipts alone as `release-receipt-<tree>`. The workflow is its own, not a job of ci.yml: no job of ci.yml's run, whose tests run
-// code from the registry, holds a token that writes its artifacts. A tag cut off main is that main commit plus the release's own
+// artifact `release-archives-<tree>`, named for the cut's tree. Its release-sign job, of the kind that alone holds id-token: write
+// and runs nothing of the repository's or the registry's, downloads that artifact by id and signs each archive, packed.json and the
+// tree with an attestation of that workflow. Its release-smoke job takes the same artifact, installs and smokes those archives in
+// clean consumers (stage smoke) and keeps the receipts alone as `release-receipt-<tree>`. The workflow's two other cuts of the
+// commit (CUTS) have jobs of their own, which run beside these and keep their artifacts under their own prefix. The workflow is
+// its own, not a job of ci.yml: no job of ci.yml's run, whose tests run code from the registry, holds a token that writes its
+// artifacts. A tag cut off main is that main commit plus the release's own
 // files, so when its tree is the tree the queue's run cut, those are its archives, verified.
 //   node scripts/release-prebuilt.mjs [--wait-minutes <n>]   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
 // It writes prebuilt=true with prebuilt-run, prebuilt-ref (the queue run's ref), prebuilt-artifact-id and prebuilt-receipt-id (the
@@ -16,7 +18,7 @@
 //   node scripts/release-prebuilt.mjs --trust <receipt directory>   (GITHUB_REPOSITORY, GH_TOKEN, PREBUILT_RUN, PREBUILT_REF,
 //   GITHUB_OUTPUT; the checkout is the tag, folded, with the queue's archives in .release/ and its receipts in the directory)
 // trusted=true when the smoke kept all four receipts, each as the release reads it, and passed, both receipts name every package
-// the release publishes at the tag's version, each archive is the one they list (sha256), release-sign signed packed.json, the
+// the release publishes at the tag's version, each archive is the one they list (sha256), its sign job signed packed.json, the
 // tree and each archive (gh attestation verify against the queue run's own attestation: exactly release-archives.yml at the queue
 // run's ref, of the tag's parent), each packs this checkout's folded changelog, and the tree the queue cut is the tag's:
 // the receipts join the archives in .release/, and the release publishes those bytes and builds nothing. Anything else is
@@ -43,23 +45,36 @@ export function waitMinutes(argv) {
   return minutes;
 }
 
-/** The artifact name for the archives of a cut whose tree is `tree`. */
-export const artifactName = tree => `release-archives-${tree}`;
-
-/** The artifact name for the receipts of the smoke of those archives. */
-export const receiptName = tree => `release-receipt-${tree}`;
-
-/** The merge queue's workflow that makes them; its job that builds them, the job that signs them, and the job that smokes them,
- *  which runs code from the registry, so it comes after. */
+/** The merge queue's workflow that makes them; its job that builds the first cut's, the job that signs them, and the job that
+ *  smokes them, which runs code from the registry, so it comes after. */
 export const WORKFLOW = '.github/workflows/release-archives.yml';
 export const JOB = 'release-archives';
 export const SIGN_JOB = 'release-sign';
 export const SMOKE_JOB = 'release-smoke';
 
 /**
- * How long, from its start, a release-smoke that is smoking this tree's packed and signed archives is waited for past the deadline:
- * it smokes the run's cuts (up to three) in turn, about two and a half minutes each, so it keeps this tree's receipts within nine
- * minutes, and building the archives instead takes about seven.
+ * The workflow's cuts of its commit, each packed, signed and smoked by jobs of its own, side by side: the first cut (every commit
+ * since the last release released with it), the cut after each commit before it was released alone (`alone`), and the cut after
+ * those were released together (`after`). Each cut's jobs keep its artifacts under its own `prefix`, so the artifact found names the
+ * jobs that made it. With one job packing all three in turn and one smoking them, the first cut, the tag's in most releases, was
+ * packed 4 minutes in and smoked only after the third was packed: its receipts came 11 and 13.6 minutes into the queue run
+ * (beta.551, beta.552), and the release waited for them.
+ */
+export const CUTS = [
+  { cut: 'cut', pack: JOB, sign: SIGN_JOB, smoke: SMOKE_JOB, prefix: '' },
+  { cut: 'alone', pack: `${JOB}-alone`, sign: `${SIGN_JOB}-alone`, smoke: `${SMOKE_JOB}-alone`, prefix: 'alone-' },
+  { cut: 'after', pack: `${JOB}-after`, sign: `${SIGN_JOB}-after`, smoke: `${SMOKE_JOB}-after`, prefix: 'after-' },
+];
+
+/** The artifact name for the archives of a cut whose tree is `tree`, kept by `cut`'s jobs (the first cut's by default). */
+export const artifactName = (tree, cut = CUTS[0]) => `release-archives-${cut.prefix}${tree}`;
+
+/** The artifact name for the receipts of the smoke of those archives. */
+export const receiptName = (tree, cut = CUTS[0]) => `release-receipt-${cut.prefix}${tree}`;
+
+/**
+ * How long, from its start, a smoke that is smoking this tree's packed and signed archives is waited for past the deadline: it
+ * smokes one cut, in about three minutes, and building the archives instead takes about six; the rest is room for a slow registry.
  */
 export const SMOKE_MINUTES = 9;
 
@@ -72,16 +87,16 @@ const QUEUE_BRANCH = 'gh-readonly-queue/main/';
  * The artifacts the merge queue made for the tag: `{ found: true, run, ref, artifact: { name, id }, receipt: { name, id } }` or
  * `{ found: false, reason }`. `parents` are the tag commit's parents; `api(path)` reads the repository's REST API (`actions/...`).
  * Only a release-archives.yml merge_group run on main's queue of exactly the tag's one parent counts: that run ran that commit's
- * code, the code the tag carries. The newest such run is read. The queue merges on the jobs main requires, and neither
- * release-archives, release-sign nor release-smoke is one, so they may still be running: they are waited for until `deadline` (ms
- * since the epoch), read every `every` ms, and the artifacts taken only when release-archives and release-sign passed and
- * release-smoke kept this tree's receipts: when it passed, or while it still smokes the run's other cuts (each in turn, keeping
- * each one's receipts as it passes), as soon as it kept them, made since it started. A job not listed yet is waited for
- * too while the run goes on (GitHub lists release-sign and release-smoke only once release-archives, which they need, has ended);
- * a run that ended without one has none. Once release-archives passed, a run that kept no archives of this tree is not waited on;
- * one that did, and signed them, has its running smoke waited for past the deadline, up to `smokeFor` ms from the smoke's start.
- * Each artifact is taken only as its job kept it,
- * by id: one of that name made after the job ended (a later job uploading over it), or two of one name, is refused.
+ * code, the code the tag carries. The newest such run is read. The queue merges on the jobs main requires, and none of the run's
+ * pack, sign and smoke jobs (CUTS) is one, so they may still be running: they are waited for until `deadline` (ms since the epoch),
+ * read every `every` ms. The cut is the one whose pack job kept this tree's archives under its name; until one did, every pack job
+ * still running is waited for, and once each has ended (one that failed included) without them, the run kept none of this tree.
+ * Then the artifacts are taken only when that cut's sign job passed and its smoke kept this tree's receipts: when it passed, or as
+ * soon as the running smoke kept them, made since it started. A job not listed yet is waited for too while the run goes on (GitHub
+ * lists a sign or smoke job only once the pack job it needs has ended); a run that ended without one has none. A running smoke of
+ * this tree's packed and signed archives is waited for past the deadline, up to `smokeFor` ms from its start. Each artifact is taken
+ * only as its job kept it, by id: one of that name made after the job ended (a later job uploading over it), or two of one name,
+ * is refused.
  */
 export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000, smokeFor = SMOKE_MINUTES * 60_000 }) {
   if (parents.length !== 1) return { found: false, reason: `the tag has ${parents.length} parents: only a cut off main (one parent) has queue-built archives` };
@@ -105,10 +120,7 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
     if (from !== undefined && !(Date.parse(artifact.created_at) >= Date.parse(from))) return { reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${job} (it started at ${from})` };
     return { artifact: { name, id: artifact.id } };
   };
-  let packed;
-  let receipt;
-  let smoked;
-  for (;;) {
+  const jobsNow = async () => {
     const listedJobs = [];
     for (let page = 1; ; page += 1) {
       const read = await api(`actions/runs/${run}/jobs?per_page=100&page=${page}`);
@@ -116,45 +128,80 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
       listedJobs.push(...some);
       if (!some.length || listedJobs.length >= Number(read?.total_count ?? 0)) break;
     }
-    const [pack, sign, smoke] = [JOB, SIGN_JOB, SMOKE_JOB].map(job => listedJobs.find(each => each?.name === job));
+    return name => listedJobs.find(each => each?.name === name);
+  };
+  const runEnded = async () => ((await api(`actions/runs/${run}`)) ?? {}).status;
+  let cut;
+  let packed;
+  let receipt;
+  let smoked;
+  // The cuts whose pack job ended without this tree's archives (what a job kept once it ended is all it keeps), and the first of
+  // them that did not pass.
+  const settled = new Set();
+  let failed;
+  for (;;) {
+    const job = await jobsNow();
     let waiting;
+    if (!cut) {
+      // Each cut's pack job keeps its archives under its own name: the one that kept this tree's is the cut, and nothing else of
+      // the run is waited for. Until then, each pack job still running may be the one.
+      let unlisted;
+      for (const each of CUTS) {
+        if (settled.has(each)) continue;
+        const pack = job(each.pack);
+        if (!pack) { unlisted ??= each.pack; continue; }
+        if (pack.status !== 'completed') { waiting ??= `${each.pack} in the merge queue run ${run} of ${parent} was still ${pack.status} at the deadline`; continue; }
+        settled.add(each);
+        if (pack.conclusion !== 'success') { failed ??= `${each.pack} in the merge queue run ${run} of ${parent} concluded ${pack.conclusion}`; continue; }
+        const kept = await keptBy(artifactName(tree, each), each.pack, undefined, { to: pack.completed_at });
+        if (kept.reason) return { found: false, reason: kept.reason };
+        if (kept.artifact) { cut = each; packed = kept; break; }
+      }
+      if (!cut) {
+        if (unlisted) {
+          const status = await runEnded();
+          if (status === 'completed') return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${unlisted} job` };
+          waiting ??= `${unlisted} in the merge queue run ${run} of ${parent} was not listed yet at the deadline (the run was ${status})`;
+        }
+        // Every pack job ended: what they kept is all the run keeps. A run whose cuts had other trees (a release tagged between the
+        // queue's cut and this one, or a cut on another day) kept other names, and the verify job builds now, not after the smoke.
+        if (!waiting) return { found: false, reason: failed ?? `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cuts were other trees` };
+        if (now() + every > deadline) return { found: false, reason: waiting };
+        await wait(every);
+        continue;
+      }
+    }
+    const [sign, smoke] = [cut.sign, cut.smoke].map(job);
     let unlisted;
-    for (const [job, name] of [[pack, JOB], [sign, SIGN_JOB], [smoke, SMOKE_JOB]]) {
-      if (!job) { unlisted ??= name; continue; }
-      if (job.status !== 'completed') { waiting ??= `${name} in the merge queue run ${run} of ${parent} was still ${job.status} at the deadline`; continue; }
-      if (job.conclusion !== 'success') return { found: false, reason: `${name} in the merge queue run ${run} of ${parent} concluded ${job.conclusion}` };
+    for (const [each, name] of [[sign, cut.sign], [smoke, cut.smoke]]) {
+      if (!each) { unlisted ??= name; continue; }
+      if (each.status !== 'completed') { waiting ??= `${name} in the merge queue run ${run} of ${parent} was still ${each.status} at the deadline`; continue; }
+      if (each.conclusion !== 'success') return { found: false, reason: `${name} in the merge queue run ${run} of ${parent} concluded ${each.conclusion}` };
     }
     if (unlisted) {
-      // A job that needs another is listed only once that one ends (release-sign and release-smoke need release-archives): while
-      // the run goes on, it is still to come. Only a run that ended without it has none.
-      const { status } = (await api(`actions/runs/${run}`)) ?? {};
+      // A job that needs another is listed only once that one ends (the sign and smoke jobs need their pack job): while the run
+      // goes on, it is still to come. Only a run that ended without it has none.
+      const status = await runEnded();
       if (status === 'completed') return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${unlisted} job` };
       waiting ??= `${unlisted} in the merge queue run ${run} of ${parent} was not listed yet at the deadline (the run was ${status})`;
     }
-    // Once release-archives passed, what it kept is all it keeps: a run whose cuts had another tree (a release tagged between the
-    // queue's cut and this one, or a cut on another day) kept another name, and the verify job builds now, not after the smoke.
-    if (pack?.status === 'completed' && !packed) {
-      packed = await keptBy(artifactName(tree), JOB, `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cut was another tree`, { to: pack.completed_at });
-      if (!packed.artifact) return { found: false, reason: packed.reason };
-    }
     if (!waiting) { smoked = smoke.completed_at; break; }
-    // release-smoke smokes each cut in turn, the first cut first, and keeps each one's receipts as it passes: with release-archives
-    // and release-sign passed, this tree's receipts are taken as soon as the running smoke has kept them (made since it started),
-    // while it goes on to the run's other cuts.
-    if (!unlisted && pack.status === 'completed' && sign.status === 'completed' && smoke.status === 'in_progress' && smoke.started_at) {
-      const early = await keptBy(receiptName(tree), SMOKE_JOB, undefined, { from: smoke.started_at });
+    // With the archives packed and signed, this tree's receipts are taken as soon as the running smoke has kept them (made since it
+    // started): the upload is its last step.
+    if (!unlisted && sign.status === 'completed' && smoke.status === 'in_progress' && smoke.started_at) {
+      const early = await keptBy(receiptName(tree, cut), cut.smoke, undefined, { from: smoke.started_at });
       if (early.reason) return { found: false, reason: early.reason };
       if (early.artifact) { receipt = early; break; }
-      waiting = `${SMOKE_JOB} in the merge queue run ${run} of ${parent} had kept no ${receiptName(tree)} yet at the deadline`;
+      waiting = `${cut.smoke} in the merge queue run ${run} of ${parent} had kept no ${receiptName(tree, cut)} yet at the deadline`;
     }
     // A smoke already smoking this tree's packed and signed archives is waited for past the deadline, up to SMOKE_MINUTES from its
     // start: it keeps this tree's receipts sooner than the verify job would build them.
-    const smoking = packed && !unlisted && sign.status === 'completed' && smoke.status === 'in_progress' && Date.parse(smoke.started_at);
+    const smoking = !unlisted && sign.status === 'completed' && smoke.status === 'in_progress' && Date.parse(smoke.started_at);
     const until = smoking ? Math.max(deadline, smoking + smokeFor) : deadline;
     if (now() + every > until) return { found: false, reason: waiting };
     await wait(every);
   }
-  receipt ??= await keptBy(receiptName(tree), SMOKE_JOB, `the merge queue run ${run} of ${parent} kept no ${receiptName(tree)}`, { to: smoked });
+  receipt ??= await keptBy(receiptName(tree, cut), cut.smoke, `the merge queue run ${run} of ${parent} kept no ${receiptName(tree, cut)}`, { to: smoked });
   if (!receipt.artifact) return { found: false, reason: receipt.reason };
   return { found: true, run, ref: `refs/heads/${branch}`, artifact: packed.artifact, receipt: receipt.artifact };
 }
@@ -297,14 +344,14 @@ export async function trustArchives({ root, tree, packages, receipts, attested }
   if (JSON.stringify(kept.packages.map(entry).sort()) !== JSON.stringify(receipt.packages.map(entry).sort())) return { trusted: false, reason: 'the queue smoked other archives than the ones it packed' };
   const listed = new Map(kept.packages.map(each => [each.name, each]));
   for (const { name } of packages) if (!listed.has(name)) return { trusted: false, reason: `the queue verified no archive of ${name}` };
-  // The pack job packs two cuts when an earlier commit is released alone first, and release-sign signs both: each archive is this tag's version.
+  // Each of the queue's cuts is another version when an earlier commit is released alone first: each archive is this tag's version.
   for (const { name, version } of packages) if (listed.get(name).version !== version) return { trusted: false, reason: `the queue packed ${name} ${listed.get(name).version}, not this tag's ${version}` };
   for (const { name, filename, sha256: verified } of kept.packages) {
     const archive = join(release, 'packages', String(filename));
     if (!existsSync(archive) || sha256(readFileSync(archive)) !== verified) return { trusted: false, reason: `the queue's archive of ${name} is not the one it verified` };
   }
-  // Signed by release-sign, the queue's one job that may sign, which signs release-archives' artifact by id: any job of its run may
-  // upload over that artifact, and the smoke runs code from the registry. packed.json lists the archives by sha256, and the tree says
+  // Signed by a sign job, the only jobs of the queue's run that may sign, each of which signs its pack job's artifact by id: any job
+  // of the run may upload over that artifact, and the smoke runs code from the registry. packed.json lists the archives by sha256, and the tree says
   // which cut they are.
   const signed = ['packed.json', 'tree', ...kept.packages.map(({ filename }) => join('packages', String(filename)))].map(file => join('.release', file));
   // One gh at a time, in that order, and the first refusal ends it: with sixteen at once, three releases in a row each lost a
@@ -340,7 +387,7 @@ export function adoptReceipts({ root, receipts }) {
  * package's check, so a mismatch stops the release before anything is uploaded. It catches a change in transit only (the
  * release-verified artifact between the verify job and the publish job): the plan, the receipt and the archive travel together, so
  * whoever could write all three where they were made is not caught here. That is guarded where they are made: the queue's archives
- * are taken only as release-archives kept them and release-sign signed them (findPrebuilt, trustArchives).
+ * are taken only as their pack job kept them and its sign job signed them (findPrebuilt, trustArchives).
  */
 export function checkArchive({ root, directory }) {
   const plan = JSON.parse(readFileSync(join(root, '.release', 'release-plan.json'), 'utf8'));
