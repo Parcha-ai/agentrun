@@ -229,8 +229,8 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   // for its own. A shared commit the writer refuses (not a fence) is written again one append at a time, so an append
   // fails only for its own records, as it did when each append was a commit of its own. The store may hold the refused
   // commit (an answer lost after it wrote it), so the records are then in the log twice; only records that fold the same
-  // once or twice share a commit (SHARED_KINDS), and an append of any other record goes as a commit of its own. A fence
-  // refuses every append in the commit, and a drive halted or aborted writes nothing again.
+  // once or twice share a commit (SHARED_KINDS). Each checkpoint append and each unshareable append commits on its own.
+  // The owner fence applies to the whole commit. A close checkpoint can write after local halt within its deadline.
   const controller = new AbortController();
   type Part = { readonly records: SessionRecord[]; readonly checkpoint?: JournalCheckpoint; bytes?: number; readonly resolve: () => void; readonly reject: (error: unknown) => void };
   type Group = { readonly parts: Part[]; readonly shared: boolean };

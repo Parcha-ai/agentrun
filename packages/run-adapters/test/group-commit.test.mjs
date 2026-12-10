@@ -240,7 +240,8 @@ for (const [mode, name] of [
     const journal = new NativeJournal(drive, { inlineMaxBytes: 16 });
     const checkpoint = { signal: new AbortController().signal, deadline: Date.now() + 3_000 };
     const tail = 'OpenCode history written once';
-    journal.append('history', tail, { checkpoint });
+    journal.checkpointOnClose(checkpoint);
+    journal.append('history', tail);
     const flushed = Promise.allSettled([journal.flush()]);
     await new Promise(setImmediate);
     if (mode === 'owner') owner.abort(new Error('owner fenced'));
@@ -271,7 +272,8 @@ test('a new writer fences a close checkpoint', async () => {
   const current = await sessions.open('s');
   drive.halt(new Error('closed'));
   const journal = new NativeJournal(drive);
-  journal.append('history', 'checkpoint', { checkpoint: { signal: owner.signal, deadline: Date.now() + 3_000 } });
+  journal.checkpointOnClose({ signal: owner.signal, deadline: Date.now() + 3_000 });
+  journal.append('history', 'checkpoint');
   await assert.rejects(journal.flush(), { name: 'Restart' });
   assert.deepEqual(await current.read(), []);
 });

@@ -54,7 +54,6 @@ interface Queued {
   seq: number;
   id?: string;
   data: unknown;
-  checkpoint?: JournalCheckpoint;
 }
 
 const encoder = new TextEncoder();
@@ -74,8 +73,7 @@ const encoder = new TextEncoder();
  * own barriers (before a `never` effect, before the drive goes idle), so
  * `flush()` before a `never` tool still means "in the log before the tool".
  *
- * The journal's writes are in-band writes of the drive: they go through
- * `ctx.effect`, so the writer fence (once a newer drive opens the session,
+ * The journal's writes go through the drive's effect writer, so the writer fence (once a newer drive opens the session,
  * this drive's writes are refused: a `Restart`), first-writer-wins per key and the
  * outcome rules apply. A failed or refused write poisons the journal
  * (`append` becomes a no-op, `flush` rejects) and halts the drive. So does a
@@ -103,6 +101,7 @@ export class NativeJournal {
   private written = 0;
   private waiters: { target: number; resolve: () => void; reject: (err: unknown) => void }[] = [];
   private failure: { err: unknown } | undefined;
+  private closeWindow: JournalCheckpoint | undefined;
   /** This writer, in each batch's output: a batch is this journal's only if it says so. */
   private readonly writer = randomUUID();
 
@@ -143,7 +142,7 @@ export class NativeJournal {
    * not queued: a record with the same `id` is already in the log or queued
    * (dedupe), or the journal is poisoned.
    */
-  append(stream: string, data: unknown, options: { id?: string; checkpoint?: JournalCheckpoint } = {}): boolean {
+  append(stream: string, data: unknown, options: { id?: string } = {}): boolean {
     if (this.failure) return false;
     if (options.id !== undefined) {
       if (this.ids.has(options.id)) return false;
@@ -151,10 +150,15 @@ export class NativeJournal {
     }
     const seq = this.next.get(stream) ?? 0;
     this.next.set(stream, seq + 1);
-    this.queue.push({ stream, seq, data, ...(options.id !== undefined ? { id: options.id } : {}), ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}) });
+    this.queue.push({ stream, seq, data, ...(options.id !== undefined ? { id: options.id } : {}) });
     this.appended++;
     this.pump();
     return true;
+  }
+
+  /** Apply the close deadline and owner fence to pending and subsequent journal writes. */
+  checkpointOnClose(window: JournalCheckpoint): void {
+    this.closeWindow ??= window;
   }
 
   /** Append an entry to the normalized transcript. */
@@ -185,11 +189,10 @@ export class NativeJournal {
       // Let a synchronous burst of appends ride in one batch.
       await Promise.resolve();
       while (this.queue.length > 0 && !this.failure) {
-        const checkpoint = this.queue[0]!.checkpoint;
-        const split = this.queue.findIndex((record) => record.checkpoint !== checkpoint);
-        const batch = this.queue.splice(0, split < 0 ? this.queue.length : split);
+        const batch = this.queue;
+        this.queue = [];
         try {
-          await this.write(batch, checkpoint);
+          await this.write(batch);
         } catch (err) {
           this.poison(err);
           return;
@@ -220,18 +223,18 @@ export class NativeJournal {
     this.onPoison(err);
   }
 
-  private async write(queued: Queued[], checkpoint?: JournalCheckpoint): Promise<void> {
-    const guarded = checkpoint && journalCheckpoint(this.ctx, checkpoint);
+  private async write(queued: Queued[]): Promise<void> {
     const streams: JournalBatch['streams'] = {};
     for (const q of queued) {
       const part = (streams[q.stream] ??= { from: q.seq, entries: [] });
-      part.entries.push(await this.store(q, guarded));
+      part.entries.push(await this.store(q));
     }
     const n = this.n;
     const batch: JournalBatch = { v: 1, n, streams };
     const writer = this.writer;
-    const out = guarded
-      ? await guarded.batch(batch, queued.length, writer)
+    // Close can arrive while a batch is being prepared. Choose its writer at dispatch.
+    const out = this.closeWindow
+      ? await journalCheckpoint(this.ctx, this.closeWindow).batch(batch, queued.length, writer)
       : await this.ctx.effect(journalKey(n), { name: JOURNAL, replay: 'safe', input: batch }, async () => ({ n, records: queued.length, writer }));
     if ((out as { writer?: unknown } | undefined)?.writer !== writer) throw new Restart(`agentrun-kernel: journal batch ${n} was written by another drive`);
     this.n = n + 1;
@@ -239,7 +242,7 @@ export class NativeJournal {
 
   /** A record as the batch stores it, cut first (`cut`): inline, or offloaded to the blob stream (written before the
    *  batch) under the hash of its cut text. */
-  private async store(q: Queued, guarded?: ReturnType<typeof journalCheckpoint>): Promise<StoredEntry> {
+  private async store(q: Queued): Promise<StoredEntry> {
     const id = q.id !== undefined ? { id: q.id } : {};
     const data = this.cut ? this.cut(q.data) : q.data;
     // The transcript is what UIs read from the fold: it always stays inline.
@@ -250,7 +253,7 @@ export class NativeJournal {
     if (bytes <= this.inlineMax) return { ...id, data };
     const hash = await sha256Hex(text);
     if (!this.blobs.has(hash)) {
-      if (guarded) await guarded.blob(text, hash, this.pieceChars);
+      if (this.closeWindow) await journalCheckpoint(this.ctx, this.closeWindow).blob(text, hash, this.pieceChars);
       else await writeBlob(this.ctx.world, this.ctx.runId, text, { hash, pieceChars: this.pieceChars });
       this.blobs.add(hash);
     }

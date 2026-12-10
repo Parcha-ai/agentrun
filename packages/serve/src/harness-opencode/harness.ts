@@ -336,6 +336,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const deadline = Math.min(now + INTERRUPT_MS, ctx.deadline ?? Infinity);
         if (deadline > now) {
           closeCheckpoint = { signal: AbortSignal.any([ownerSignal, AbortSignal.timeout(deadline - now)]), deadline };
+          journal.checkpointOnClose(closeCheckpoint);
           return;
         }
       }
@@ -346,7 +347,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
     // The mirror: OpenCode's events for the session since the last mirror, into the log. One at a time.
     let mirroring: Promise<void> = Promise.resolve();
-    const mirror = (readSignal = signal, close?: CloseCheckpoint): Promise<void> => {
+    const mirror = (readSignal = signal): Promise<void> => {
       const run = mirroring.then(async () => {
         if (!server || !sessionID || !server.alive()) return;
         readSignal.throwIfAborted();
@@ -355,7 +356,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         if (answer.status !== 200 || !Array.isArray(answer.body)) throw new Error(`opencode: OpenCode's event history answered ${answer.status}`);
         for (const event of answer.body) {
           if (!isSyncEvent(event) || event.aggregate_id !== sessionID || event.seq <= lastSeq) continue;
-          journal.append(SYNC_STREAM, event, { id: event.id, ...(close ? { checkpoint: close } : {}) });
+          journal.append(SYNC_STREAM, event, { id: event.id });
           mirrored.push(event);
           lastSeq = event.seq;
         }
@@ -364,18 +365,18 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       mirroring = run.catch(() => undefined);
       return run;
     };
-    const barrier = async (readSignal = signal, close?: CloseCheckpoint) => {
-      await mirror(readSignal, close);
+    const barrier = async (readSignal = signal) => {
+      await mirror(readSignal);
       await journal.flush();
     };
-    const checkpoint = async (window: AbortSignal, close?: CloseCheckpoint): Promise<boolean> => {
-      const cleanup = AbortSignal.any([close ? ownerSignal : signal, window]);
+    const checkpoint = async (window: AbortSignal, driveSignal = signal): Promise<boolean> => {
+      const cleanup = AbortSignal.any([driveSignal, window]);
       if (cleanup.aborted || !server?.alive() || !sessionID) return false;
       let stop!: () => void;
       const expired = new Promise<false>((resolve) => { stop = () => resolve(false); });
       cleanup.addEventListener("abort", stop, { once: true });
       try {
-        return await Promise.race([barrier(cleanup, close).then(() => !cleanup.aborted, () => false), expired]);
+        return await Promise.race([barrier(cleanup).then(() => !cleanup.aborted, () => false), expired]);
       } finally {
         cleanup.removeEventListener("abort", stop);
       }
@@ -914,7 +915,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
     } finally {
       control?.(undefined);
-      if (closeCheckpoint) await checkpoint(closeCheckpoint.signal, closeCheckpoint);
+      if (closeCheckpoint) await checkpoint(closeCheckpoint.signal, ownerSignal);
       stopped.abort(new Error("the drive ended"));
       signal.removeEventListener("abort", stopChild);
       if (server) await closeChild(server);
