@@ -189,7 +189,8 @@ test("an unterminated answer with no copy first counts when its newline arrives"
   assert.deepEqual(usage(await parseHome(dir, { ...options, state })), [[SESSION, 1, 10, 7]]);
 });
 
-for (const stamped of [false, true]) test(`a ${stamped ? "thread-stamped " : ""}Codex fork counts its sealed copy while its parent's usage record is unsealed`, async (t) => {
+for (const kind of ["plain", "thread-stamped", "thread-stamped with an intermediate ancestor"]) test(`a ${kind} Codex fork counts its sealed copy while an ancestor's usage record is unsealed`, async (t) => {
+  const stamped = kind !== "plain";
   const dir = await tempHome(t);
   const parent = "019b76da-a800-7000-8000-00000000000a";
   const fork = "019b76da-a800-7000-8000-00000000000b";
@@ -201,9 +202,16 @@ for (const stamped of [false, true]) test(`a ${stamped ? "thread-stamped " : ""}
   const counted = codexTokens(openaiUsage(10, 0, 7), openaiUsage(stamped ? 14 : 10, 0, prior + 7), 8);
   const file = await writeJsonl(rollout(parent), [codexMeta(parent), ...turn]);
   await appendFile(file, JSON.stringify(counted));
+  const intermediate = "019b76da-a800-7000-8000-00000000000c";
+  const ancestor = kind === "thread-stamped with an intermediate ancestor" ? intermediate : parent;
+  if (ancestor === intermediate) {
+    const meta = codexMeta(intermediate);
+    const bridge = await writeJsonl(rollout(intermediate), [{ ...meta, timestamp: at(9), payload: { ...meta.payload, forked_from_id: parent } }]);
+    await utimes(bridge, 1500, 1500);
+  }
   const opened = codexMeta(fork);
   const child = await writeJsonl(rollout(fork), [
-    { ...opened, timestamp: at(10), payload: { ...opened.payload, forked_from_id: parent } },
+    { ...opened, timestamp: at(10), payload: { ...opened.payload, forked_from_id: ancestor } },
     ...(stamped ? [marker(parent, 11)] : []),
     ...[...turn, counted].map((record) => ({ ...record, timestamp: at(11) })),
     ...(stamped ? [marker(fork, 12)] : []),
