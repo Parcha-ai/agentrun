@@ -294,7 +294,7 @@ test("the adapter harnesses driven here are every one the table has: the browser
       assert.equal(adapterBinds(tool), false, `${tool} is no tool a CLI harness binds`);
       const refused = await blockersOf(env, { kind: "agentic", instructions: "Work.", harness, tools: [tool], model: named }, {}, {});
       // subagent is an agent's to name, refused as pi's; pdf_pages and llm run only in a workflow's nodes, no agent's tool.
-      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} is not a tool here: grant one of`;
+      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} runs only in a workflow's call node (capabilities' call_only): no agentic agent names it.`;
       assert.ok(refused.some((one) => one.field === "definition.tools[0]" && one.message.startsWith(words)), `${tool} is refused on ${harness} in words: ${JSON.stringify(refused)}`);
     }
   }

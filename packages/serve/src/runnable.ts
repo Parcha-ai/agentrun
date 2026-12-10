@@ -22,6 +22,7 @@ import { PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { mcpHeaderProblem } from "./mcp-gateway.js";
+import { META_TOOLS } from "./meta-tool-names.js";
 import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
 import { wireName } from "./catalog.js";
 import type { MonidPinBody } from "./store/agent-body.js";
@@ -233,7 +234,11 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
         if (blocker) out.push(blocker);
         return;
       }
-      if (!allows(BOUND_TOOLS, tool)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} is not a tool here: grant one of ${BOUND_TOOLS.join(", ")}, an MCP server's tool as mcp:<server>/<tool>, or a monid endpoint as monid:<provider>/<endpoint>.`, host: false, tool });
+      // Capabilities lists these two kinds with the server's tools, flagged (`meta`, `call_only`), and no agent names
+      // either: the refusal says which it is, so a client that offered one from that list reads why, not "no tool here".
+      if (META_TOOLS.has(tool)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} is no grant: it is a host tool over the run's own tools (capabilities' meta), which no agent names. Settings → Tools sets it for every run: allow, or deny to leave it out.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
+      else if (toolOf(tool)?.callOnly) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} runs only in a workflow's call node (capabilities' call_only): no agentic agent names it.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool });
+      else if (!allows(BOUND_TOOLS, tool)) out.push({ field: `definition.tools[${index}]`, reason: "not_an_option", message: `${tool} is not a tool here: grant one of ${BOUND_TOOLS.join(", ")}, an MCP server's tool as mcp:<server>/<tool>, or a monid endpoint as monid:<provider>/<endpoint>.`, host: false, tool });
       // A shell runs in a box; on the runner (no place names one) only what its shell here runs (runnerShell).
       // One that names no place is refused once, whatever shell tools it names: at its place (Mode 1), or at its computer
       // on a Mode 2 region with no exec.
