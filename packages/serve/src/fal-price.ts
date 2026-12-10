@@ -306,6 +306,22 @@ type TokenBilled = {
   defaults: { resolution: string; thinking: string };
   inputTokens: number;
 };
+/** A count read from a job's input, with where it was read, or why it can't be. */
+type Counted = { n: number; from: string } | { why: string };
+/** One endpoint of a token-billed model (TOKEN_BILLED): `table`, the model's rates and tokens; `outputs`, how many images
+ *  (or cutouts, layers, maps) the job makes, each held as one image; `inputImages`, how many images it sends, each held
+ *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at one token per 2 characters; `resolutions`,
+ *  the resolutions it takes (all of the table's by default); `defaults`, its own defaults where they are not the
+ *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends. */
+type TokenEndpoint = {
+  table: TokenBilled;
+  outputs: (input: Record<string, unknown>) => Counted;
+  inputImages: (input: Record<string, unknown>) => Counted;
+  texts: readonly string[];
+  resolutions?: readonly string[];
+  defaults?: Partial<TokenBilled["defaults"]>;
+  fixedThinking?: boolean;
+};
 const perMillion = (usd: number): number => usd / 1e6;
 /** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
  *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
@@ -321,27 +337,132 @@ const NANO_BANANA_3: TokenBilled = {
   defaults: { resolution: "1K", thinking: "medium" },
   inputTokens: 4000,
 };
-/** The models fal bills by token usage, each with how one image of it is quoted (tokenQuote). Only the model itself:
- *  its edit, layer, segment and upsample endpoints bill input images and cutouts that no input counts, and stay refused
- *  as its family's (TIERED_FAMILIES). */
-const TOKEN_BILLED: ReadonlyMap<string, TokenBilled> = new Map([["google/nano-banana-3", NANO_BANANA_3]]);
+/** An input image, held at the most tokens Google's Gemini 3 models take for one (its media resolution page, read
+ *  2026-12-10: 1,120 by default and at high, 2,240 at ultra_high); fal does not say which it sends. */
+const INPUT_IMAGE_TOKENS = 2240;
+const NONE: Counted = { n: 0, from: "no input images" };
+/** The URLs of `field`, a list of strings; an empty or missing list is none. */
+function urlsOf(input: Record<string, unknown>, field: string): string[] | { why: string } {
+  const given = input[field];
+  if (given === undefined || given === null) return [];
+  return Array.isArray(given) && given.every((url) => typeof url === "string" && url !== "") ? given : { why: `its ${field} is not a list of URLs` };
+}
+/** The images a job sends: each of `lists`' URLs and each of `singles` it names. */
+const imagesIn = (lists: readonly string[], singles: readonly string[]) => (input: Record<string, unknown>): Counted => {
+  let n = 0;
+  for (const field of lists) {
+    const urls = urlsOf(input, field);
+    if (!Array.isArray(urls)) return urls;
+    n += urls.length;
+  }
+  for (const field of singles) if (typeof input[field] === "string" && input[field] !== "") n += 1;
+  return n ? { n, from: plural(n, "input image") } : NONE;
+};
+/** A whole number of `field` from `min` to `max`, or `fallback` when the job leaves it out. */
+function boundedOf(input: Record<string, unknown>, field: string, min: number, max: number, fallback: number): Counted {
+  const given = input[field];
+  if (given === undefined || given === null) return { n: fallback, from: `${field} ${fallback}, its default` };
+  return Number.isInteger(given) && (given as number) >= min && (given as number) <= max ? { n: given as number, from: `${field} ${given}` } : { why: `its ${field} ${JSON.stringify(given)} is not a whole number from ${min} to ${max}` };
+}
+/** A field that sends media whose tokens grow with its length (a video's frames, a PDF's pages), which can't be
+ *  counted before the job runs: a job naming one is refused. */
+function unboundedMedia(input: Record<string, unknown>, fields: readonly string[]): { why: string } | undefined {
+  const field = fields.find((one) => input[one] !== undefined && input[one] !== null && input[one] !== "");
+  return field ? { why: `sends its ${field}, whose input tokens grow with its length, which can't be counted before it runs: it is priced only with ${field} left out` } : undefined;
+}
+/** The models fal bills by token usage, and the endpoints of them quoted here (tokenQuote), each with how its job is
+ *  counted. Nano Banana 3's endpoints bill at the model's rates (each one's model page, read 2026-12-10), with the
+ *  defaults their fal OpenAPI states (read 2026-12-10): edit, num_images images from its prompt and images; upsample, one
+ *  image per input image at 2K by default, with no thinking setting; segment, one cutout per object it names (one it
+ *  finds unnamed can't be counted), at 2K; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
+ *  and high thinking; dense-perception, one map at 2K and high thinking. svg-layering makes an SVG of any length, and
+ *  video-to-image reads a video of any length: neither is bounded by its input, and both stay refused as the family's
+ *  (TIERED_FAMILIES). */
+const NB3 = "google/nano-banana-3";
+/** The images a job asks for (num_images, 1 by default). */
+const imagesAsked = (input: Record<string, unknown>): Counted => {
+  const count = countOf(input, "images");
+  if (count) return { n: count.n, from: plural(count.n, "image") };
+  const field = input.num_images !== undefined ? "num_images" : "num_outputs";
+  return { why: `asks for ${field} ${JSON.stringify(input[field])}, not a whole number above 0` };
+};
+const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEndpoint>([
+  [NB3, { table: NANO_BANANA_3, outputs: imagesAsked, inputImages: () => NONE, texts: ["prompt", "system_prompt"] }],
+  [`${NB3}/edit`, {
+    table: NANO_BANANA_3,
+    outputs: (input) => unboundedMedia(input, ["video_url", "pdf_url"]) ?? imagesAsked(input),
+    inputImages: imagesIn(["image_urls"], ["mask_url"]),
+    texts: ["prompt", "system_prompt"],
+  }],
+  [`${NB3}/upsample`, {
+    table: NANO_BANANA_3,
+    outputs: (input) => {
+      const urls = urlsOf(input, "image_urls");
+      if (!Array.isArray(urls) || !urls.length) return { why: "names no image_urls, and it makes one output per input image" };
+      return { n: urls.length, from: plural(urls.length, "image") };
+    },
+    inputImages: imagesIn(["image_urls"], []),
+    texts: [],
+    resolutions: ["2K", "4K", "8K"],
+    defaults: { resolution: "2K" },
+    fixedThinking: true,
+  }],
+  [`${NB3}/segment`, {
+    table: NANO_BANANA_3,
+    outputs: (input) => {
+      const objects = input.objects;
+      if (!Array.isArray(objects) || !objects.length || !objects.every((one) => typeof one === "string" && one !== "")) return { why: "names no objects, and the cutouts it makes of the objects it finds can't be counted before it runs: it is priced only with objects named" };
+      return { n: objects.length, from: plural(objects.length, "cutout") };
+    },
+    inputImages: imagesIn([], ["image_url", "marked_image_url"]),
+    texts: ["prompt", "objects"],
+    defaults: { resolution: "2K" },
+  }],
+  [`${NB3}/layer-decomposition`, {
+    table: NANO_BANANA_3,
+    outputs: (input) => {
+      if (input.layers !== undefined && input.layers !== null) {
+        const layers = input.layers;
+        if (!Array.isArray(layers) || layers.length < 3 || layers.length > 6 || !layers.every((one) => typeof one === "string")) return { why: "names layers that are not 3 to 6 descriptions" };
+        return { n: layers.length, from: `${plural(layers.length, "layer")} (its layers)` };
+      }
+      const layers = boundedOf(input, "num_layers", 3, 6, 4);
+      return "why" in layers ? layers : { n: layers.n, from: `${plural(layers.n, "layer")} (${layers.from})` };
+    },
+    inputImages: imagesIn([], ["image_url"]),
+    texts: ["prompt", "layers"],
+    defaults: { resolution: "2K", thinking: "high" },
+  }],
+  [`${NB3}/dense-perception`, {
+    table: NANO_BANANA_3,
+    outputs: () => ({ n: 1, from: "1 map" }),
+    inputImages: imagesIn([], ["image_url"]),
+    texts: ["prompt", "target"],
+    defaults: { resolution: "2K", thinking: "high" },
+  }],
+]);
+/** The characters of `fields` in `input`: each a string, or a list of strings. */
+const charactersOf = (input: Record<string, unknown>, fields: readonly string[]): number =>
+  fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + text.length, 0);
 
 /** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, its thinking
  *  level's cap and its input, each at fal's rate; or why it can't be quoted. A web or image search is billed per search,
  *  and the searches a job makes can't be counted before it runs; limit_generations false lets its prompt ask for more
  *  images than num_images, each one billed. */
-function tokenQuote(table: TokenBilled, input: Record<string, unknown>): { usd: number; words: string } | { why: string } {
+function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { usd: number; words: string } | { why: string } {
+  const { table } = endpoint;
+  const defaults = { ...table.defaults, ...endpoint.defaults };
   for (const search of ["enable_web_search", "enable_image_search"]) {
     if (input[search] !== undefined && input[search] !== false) return { why: `its ${search} ${JSON.stringify(input[search])} bills each search it makes, and how many it makes can't be known before it runs: it is priced only with ${search} false or left out` };
   }
   if (input.limit_generations !== undefined && input.limit_generations !== true) return { why: `its limit_generations ${JSON.stringify(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
-  const resolution = settingOf(input, "resolution", Object.keys(table.imageTokens), table.defaults.resolution);
+  const resolution = settingOf(input, "resolution", endpoint.resolutions ?? Object.keys(table.imageTokens), defaults.resolution);
   if ("why" in resolution) return resolution;
-  const level = input.thinking_level === null ? undefined : input.thinking_level;
-  const thinking = settingOf({ thinking_level: level }, "thinking_level", Object.keys(table.thinkingTokens), table.defaults.thinking);
+  // An endpoint with no thinking setting is held at its default level, whatever the job sends: fal does not read one.
+  const level = endpoint.fixedThinking || input.thinking_level === null ? undefined : input.thinking_level;
+  const thinking = settingOf({ thinking_level: level }, "thinking_level", Object.keys(table.thinkingTokens), defaults.thinking);
   if ("why" in thinking) return thinking;
-  const said = [input.prompt, input.system_prompt].filter((text): text is string => typeof text === "string");
-  const characters = said.reduce((sum, text) => sum + text.length, 0);
+  const characters = charactersOf(input, endpoint.texts);
   const inputTokens = table.inputTokens + Math.ceil(characters / 2);
   const imageTokens = table.imageTokens[resolution.value as string]!;
   const thinkingTokens = table.thinkingTokens[thinking.value as string]!;
@@ -461,7 +582,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   add(COMPOSE, "COMPOSE", length);
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
-  for (const [endpoint, table] of TOKEN_BILLED) {
+  for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
     const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
     entries.get(endpoint)!.tokenRates = { input: million(table.rates.input), output: million(table.rates.output), image: million(table.rates.image) };
@@ -579,11 +700,16 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
   const tokens = TOKEN_BILLED.get(endpoint);
   if (tokens && unit === TOKEN_UNIT) {
-    const count = countOf(input, "images");
-    if (!count) return { unknown: `${bills}, and this job's input does not say how many images as a whole number above 0` };
+    const refused = (why: string): Units => ({ unknown: `fal bills ${endpoint} by its token usage, and this job ${why}` });
+    const count = tokens.outputs(input);
+    if ("why" in count) return refused(count.why);
+    const images = tokens.inputImages(input);
+    if ("why" in images) return refused(images.why);
     const quote = tokenQuote(tokens, input);
-    if ("why" in quote) return { unknown: `fal bills ${endpoint} by its token usage, and this job ${quote.why}` };
-    return { units: micro(quote.usd * count.n), from: `${plural(count.n, "image")} at ${quote.words}` };
+    if ("why" in quote) return refused(quote.why);
+    // Each input image is sent once, so held once, at the input rate, rounded up to the micro-dollar.
+    const imagesUsd = Math.ceil(Math.round(images.n * INPUT_IMAGE_TOKENS * tokens.table.rates.input * 1e9) / 1e3) / 1e6;
+    return { units: micro(quote.usd * count.n + imagesUsd), from: `${count.from} at ${quote.words}${images.n ? `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each` : ""}` };
   }
   // limit_generations holds a job to num_images, and is true by default in each fal OpenAPI read with it (Nano Banana
   // Pro, 2, 2.1 and lite, the Gemini image previews, Ideogram v3 layerize-text, their edits; 2026-11-23 13:13Z); false
