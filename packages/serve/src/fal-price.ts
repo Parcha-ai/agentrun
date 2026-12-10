@@ -956,13 +956,16 @@ function outputSizes(output: unknown): (readonly [number, number])[] | undefined
  *  states for each rendering_speed (`perMegapixel`; BALANCED by default), or at one rate (`perMegapixel` a number:
  *  instant, which takes no rendering_speed). fal's pricing API states it in "units" at `base` USD each. Each page's
  *  example prices a 2048 x 2048 image at 4 megapixels (fal's megapixel, MEGAPIXEL), and a megapixel begun is held whole.
- *  Its acceleration and LoRAs change no rate the page names. A job is held at its image_size (square_hd, 1024x1024,
- *  by default; a width and height up to 14142 pixels a side, its OpenAPI's ImageSize) times num_images (1 to 4).
- *  `auto`: image-to-image, whose image_size "auto" (its default) matches the input image, "capped at ~25MP, up to
- *  8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x 8192 (64 megapixels) an
- *  image and booked at the megapixels its output's images state, up to that hold (at the hold when they state none). */
+ *  Its acceleration and LoRAs change no rate the page names. A job is priced at its image_size times num_images (1 to
+ *  4): a width and height (up to 14142 pixels a side, its OpenAPI's ImageSize) exactly. A preset (square_hd by
+ *  default) renders at pixels neither its page nor its OpenAPI states, so such a job is held at IDEOGRAM_V4_PRESET
+ *  megapixels an image (2048 x 2048) and booked at the megapixels its output's images state, up to that hold (at the
+ *  hold when they state none). `auto`: image-to-image, whose image_size "auto" (its default) matches the input image,
+ *  "capped at ~25MP, up to 8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x
+ *  8192 (64 megapixels) an image and booked the same way. */
 const IDEOGRAM_V4_SIDE = 14142;
 const IDEOGRAM_V4_AUTO_SIDE = 8192;
+const IDEOGRAM_V4_PRESET = 4;
 function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false): Bound {
   return {
     unit: "units",
@@ -981,10 +984,14 @@ function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALAN
       if ("why" in count) return count;
       const size = input.image_size ?? (auto ? "auto" : "square_hd");
       const left = input.image_size === undefined ? ", its default" : "";
+      // A size it leaves to the model or to a preset: held at its most, booked at what its output states.
+      const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
       if (auto && size === "auto") {
         const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
-        const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
         return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
+      }
+      if (typeof size === "string" && Object.hasOwn(SIZES, size)) {
+        return heldIn(rate * IDEOGRAM_V4_PRESET * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state), ${count.from}`, book);
       }
       const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
       if ("why" in sized) return sized;

@@ -34,27 +34,29 @@ const ENDPOINTS = Object.keys(UNIT_PRICE);
 
 // [endpoint, input, USD]: each worked out by hand from the model page's price sentence.
 const priced = [
-  // v4: $0.0075 / $0.015 / $0.025 per megapixel (TURBO / BALANCED / QUALITY); square_hd (1024x1024, its default) is one.
-  ["ideogram/v4", { prompt: "a fox" }, 0.015],
-  ["ideogram/v4", { prompt: "a fox", rendering_speed: "TURBO", image_size: "landscape_16_9" }, 0.0075],
+  // v4: $0.0075 / $0.015 / $0.025 per megapixel (TURBO / BALANCED / QUALITY). A preset (square_hd, its default) renders
+  // at pixels neither its page nor its OpenAPI states: held at 4 megapixels an image (2048 x 2048).
+  ["ideogram/v4", { prompt: "a fox" }, 0.06],
+  ["ideogram/v4", { prompt: "a fox", rendering_speed: "TURBO", image_size: "landscape_16_9" }, 0.03],
   // The page's example: a 2048 x 2048 image is 4 megapixels, $0.10 at QUALITY; two of them $0.20.
   ["ideogram/v4", { prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 }, num_images: 2 }, 0.2],
   // A megapixel begun is billed whole: 1536x896 is 1.3 of them, so 2.
   ["ideogram/v4", { prompt: "a fox", image_size: { width: 1536, height: 896 }, acceleration: "high" }, 0.03],
-  ["ideogram/v4", { prompt: "a fox", num_images: 4, image_size: "portrait_4_3" }, 0.06],
+  ["ideogram/v4", { prompt: "a fox", num_images: 4, image_size: "portrait_4_3" }, 0.24],
   // fast: $0.00525 / $0.0105 / $0.0175 per megapixel; the page's example, 2048 x 2048 at QUALITY, $0.07.
   ["ideogram/v4/fast", { prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 } }, 0.07],
-  ["ideogram/v4/fast", { prompt: "a fox" }, 0.0105],
+  ["ideogram/v4/fast", { prompt: "a fox" }, 0.042],
   // instant: one rate, $0.0075 per megapixel; the page's example, 2048 x 2048, $0.03.
   ["ideogram/v4/instant", { prompt: "a fox", image_size: { width: 2048, height: 2048 } }, 0.03],
-  ["ideogram/v4/instant", { prompt: "a fox", num_images: 3 }, 0.0225],
+  ["ideogram/v4/instant", { prompt: "a fox", num_images: 3 }, 0.09],
   // lora: $0.01125 / $0.0225 / $0.0375 per megapixel; the page's examples at 2048 x 2048: $0.045, $0.09, $0.15.
   ["ideogram/v4/lora", { prompt: "a fox", rendering_speed: "TURBO", image_size: { width: 2048, height: 2048 }, loras: [{ path: "https://x.example/l.safetensors" }] }, 0.045],
   ["ideogram/v4/lora", { prompt: "a fox", image_size: { width: 2048, height: 2048 } }, 0.09],
   ["ideogram/v4/lora", { prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 } }, 0.15],
-  // image-to-image at a size the job names: v4's rates; its LoRA, the LoRA's.
-  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: "square_hd", rendering_speed: "QUALITY" }, 0.025],
-  ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "square_hd", num_images: 2 }, 0.045],
+  // image-to-image: v4's rates; its LoRA, the LoRA's. A preset is held at 4 megapixels an image; a width and height exactly.
+  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: "square_hd", rendering_speed: "QUALITY" }, 0.1],
+  ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "square_hd", num_images: 2 }, 0.18],
+  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: { width: 1024, height: 1024 } }, 0.015],
   // "auto" (its default) matches the input image, up to 8192 px a side: held at 8192 x 8192, 64 megapixels.
   ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG }, 0.96],
   ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "auto", rendering_speed: "QUALITY", num_images: 4 }, 9.6],
@@ -111,6 +113,27 @@ test("a job at a size it names is booked at its hold: the price of that size", a
   assert.equal(metered.holdUsd, 0.1);
   assert.equal(metered.chargeOf(done([{ url: IMG, width: 1024, height: 1024 }])), 0.1, "the size it named, not a smaller one its output states");
   assert.equal(metered.chargeOf(done([{ url: IMG }])), 0.1);
+});
+
+test("a v4 job at a preset is held at 4 megapixels an image and booked at the megapixels its output states, up to its hold", async () => {
+  const { falMeter } = await load();
+  for (const [endpoint, input, unitPrice, hold, at2048, at1024] of [
+    ["ideogram/v4", { prompt: "a fox", image_size: "square_hd" }, 0.01, 0.06, 0.06, 0.015],
+    ["ideogram/v4", { prompt: "a fox" }, 0.01, 0.06, 0.06, 0.015],
+    ["ideogram/v4/fast", { prompt: "a fox", image_size: "landscape_4_3", rendering_speed: "QUALITY" }, 0.007, 0.07, 0.07, 0.0175],
+    ["ideogram/v4/instant", { prompt: "a fox" }, 0.005, 0.03, 0.03, 0.0075],
+    ["ideogram/v4/lora", { prompt: "a fox", image_size: "portrait_16_9" }, 0.015, 0.09, 0.09, 0.0225],
+    ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: "square" }, 0.01, 0.06, 0.06, 0.015],
+    ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "square_hd" }, 0.015, 0.09, 0.09, 0.0225],
+  ]) {
+    const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice, "units"), signal);
+    assert.equal(metered.holdUsd, hold, endpoint);
+    // A preset rendered at 2048 x 2048 is 4 megapixels, not the 1 a 1024 x 1024 preset would be.
+    assert.equal(metered.chargeOf(done([{ url: IMG, width: 2048, height: 2048 }])), at2048, endpoint);
+    assert.equal(metered.chargeOf(done([{ url: IMG, width: 1024, height: 1024 }])), at1024, endpoint);
+    assert.equal(metered.chargeOf(done([{ url: IMG }])), hold, `${endpoint}: no size stated, booked at its hold`);
+    assert.equal(metered.chargeOf(done([{ url: IMG, width: 4096, height: 4096 }])), hold, `${endpoint}: never over its hold`);
+  }
 });
 
 test("an image-to-image job at auto is held at 8192 x 8192 and booked at the megapixels its output states, up to its hold", async () => {
