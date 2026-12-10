@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { storeOn } from "./store-helpers.mjs";
+import { raw } from "./store-target.mjs";
 
 test("source authority settings keys have one owner", async () => {
   const matches = [];
@@ -22,8 +24,6 @@ const canonical = value => JSON.stringify(value, (_key, item) => item && typeof 
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 
 test("source authority keeps its setting bytes, guards and conditional writes", async t => {
-  const { storeOn } = await import("./store-helpers.mjs");
-  const { raw } = await import("./store-target.mjs");
   const { StoreConstraint } = await import("../dist/store/index.js");
   const { SourceSync } = await import("../dist/source-sync/registry.js");
   const { LocalSources, sourceLocalConsent } = await import("../dist/source-sync/local.js");
