@@ -146,14 +146,35 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
     records = [...records, ...written];
     state = foldSession(key, records);
   };
-  // Appends go to the writer one at a time, in call order, so the state folds records in the order the log holds
+  // Appends go to the writer one commit at a time, in call order, so the state folds records in the order the log holds
   // them even when a submit's input and an effect's intent are written at once and a writer resolves them out of order.
+  // The appends that arrive while a commit is in flight join the next one: calls running side by side share a round
+  // trip instead of each waiting for its own. A commit is all of its records or none: one the writer refuses is written
+  // again one append at a time, so each caller gets what its own records alone would have had. A fence refuses them all.
+  type Part = { readonly records: SessionRecord[]; readonly settle: (failed: boolean, error?: unknown) => void };
   let queue: Promise<unknown> = Promise.resolve();
-  const append = (written: SessionRecord[]): Promise<void> => {
-    const run = queue.then(() => appendNow(written));
-    queue = run.catch(() => undefined);
-    return run;
+  let open: Part[] | undefined;
+  const commit = async (group: Part[]): Promise<void> => {
+    if (open === group) open = undefined;
+    try {
+      await appendNow(group.flatMap((part) => part.records));
+      for (const part of group) part.settle(false);
+      return;
+    } catch (error) {
+      if (group.length === 1 || error instanceof Restart) {
+        for (const part of group) part.settle(true, error);
+        return;
+      }
+    }
+    for (const part of group) await appendNow(part.records).then(() => part.settle(false), (error: unknown) => part.settle(true, error));
   };
+  const append = (written: SessionRecord[]): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const part: Part = { records: [...written], settle: (failed, error) => (failed ? reject(error) : resolve()) };
+      if (open) return void open.push(part);
+      const group = (open = [part]);
+      queue = queue.then(() => commit(group));
+    });
   // One drive holds the session: an intent with no outcome belongs to a process that is gone.
   const abandoned = state.effectOrder.filter((e) => e.status === "running");
   if (abandoned.length) {
