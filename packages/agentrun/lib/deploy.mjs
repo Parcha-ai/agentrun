@@ -507,7 +507,10 @@ function planLines(base, template, sha, plan, grants, setUp = new Map(), workspa
   }
   if (plan.computer) rows.push([" ", "computer", plan.computer.kind, plan.computer.provider ?? ""]);
   const width = Math.max(...rows.map(([, , name]) => name.length));
-  return [`Plan for ${base}${inWorkspace(workspace)} (${template.id}, sha256 ${sha.slice(0, 12)}):`, ...rows.map(([mark, kind, name, what]) => `  ${mark} ${kind.padEnd(8)} ${name.padEnd(width)}  ${what}`.trimEnd())];
+  // What the apply would warn of (a model with no price here under the package's budget, a key each run must bring, ...),
+  // each on a line of its own below the rows, before anything is applied. An MCP need with no server here is a row above.
+  const warned = (Array.isArray(plan.warnings) ? plan.warnings : []).filter((one) => typeof one?.message === "string" && !String(one.field ?? "").startsWith("mcp."));
+  return [`Plan for ${base}${inWorkspace(workspace)} (${template.id}, sha256 ${sha.slice(0, 12)}):`, ...rows.map(([mark, kind, name, what]) => `  ${mark} ${kind.padEnd(8)} ${name.padEnd(width)}  ${what}`.trimEnd()), ...warned.map((one) => `  ! Warning (${one.field}): ${one.message}`)];
 }
 
 /** What the command deploys: a folder's files, or an install agent's export; its lock; and, for an install agent, the
