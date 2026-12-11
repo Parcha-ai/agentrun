@@ -46,6 +46,7 @@ import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { openStep } from "../stall-profile.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
@@ -758,6 +759,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // in serve's words (notingStore); the computer's is sorted here.
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
+        // Open while it runs, for a runner's stall profile.
+        const open = openStep(told.runId, "computer.folder");
         try {
           const at = stepNow();
           held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
@@ -768,6 +771,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           const thrown = failure(error, lead, "claim-sync");
           if (!again && !isOwnWords(error) && UNANSWERED.has((error as { code?: unknown } | null)?.code)) unansweredPushes.add(thrown);
           throw thrown;
+        } finally {
+          open.close();
         }
       };
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
@@ -807,7 +812,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           }
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
-        const synced = syncOf(held, mark);
+        const synced = syncOf(held, mark, told.runId);
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;

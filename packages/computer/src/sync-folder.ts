@@ -288,9 +288,9 @@ export class FolderSync {
 	 * file above it), then empty directories, then, once every put has landed, deletes (deepest first), then the meta when
 	 * it differs from the last written. An entry of the manifest advances only once its write answered; what failed is
 	 * sent again at the next sync, and the sync fails in words naming it. `listed`: told how many entries the computer's
-	 * listing gave, once it answered (a step mark's count).
+	 * listing gave, once it answered (a step mark's count). `taken`: told the bytes this sync has read so far, at each change.
 	 */
-	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void } = {}): Promise<Result<SyncCounts>> {
+	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void } = {}): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		const at = this.#now();
 		const listed = await this.#list(signal);
@@ -364,11 +364,13 @@ export class FolderSync {
 		const take = (bytes: number): boolean => {
 			if (bytes > left) return false;
 			left -= bytes;
+			options.taken?.(SYNC_MAX_BYTES - left);
 			return true;
 		};
 		/** Bytes taken for a body never held after all (a tar that stopped before it), given back before a retry. */
 		const giveBack = (bytes: number): void => {
 			left += bytes;
+			options.taken?.(SYNC_MAX_BYTES - left);
 		};
 		// The listed files found gone when read: each wrote nothing, and while any did this sync deletes nothing, since a
 		// file that went from where it was listed may be where the manifest still has it on the sink and nowhere else yet
