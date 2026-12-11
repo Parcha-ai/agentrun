@@ -125,11 +125,9 @@ export async function putLiveViewer(store: LiveViewerStore, sealKey: Buffer, cla
   return store.liveViewers.put(claim, { kind: "browser", tag, ...(host !== undefined ? { host } : {}), port, id, sealed: sealColumn(sealKey, sealedAt.liveViewer(claim.runId, "browser", tag), token) });
 }
 
-/** Session `tag`'s hand-over goes, and no other's; with no tag, every one of the run's (its runner let its sessions go). A
- *  tag that is not a session's names no row. */
-export async function dropLiveViewer(store: LiveViewerStore, claim: Claim, tag?: string): Promise<void> {
-  if (tag === undefined) return store.liveViewers.drop(claim, "browser");
-  if (TAG.test(tag)) await store.liveViewers.drop(claim, "browser", tag);
+/** Drop only the matching viewer under this claim. */
+export async function dropLiveViewer(store: LiveViewerStore, claim: Claim, { tag, id }: ViewerReceipt): Promise<void> {
+  await store.liveViewers.drop(claim, "browser", tag, id);
 }
 
 /** Run `runId`'s row as one hand-over, checked as the files were (a viewer's path id, a session's tag, a port, a time), its
@@ -212,29 +210,86 @@ export async function computerViewerLink(store: LiveViewerStore, sealKey: Buffer
   return handover && { kind: handover.kind ?? "browser", viewer: viewerLink(runId, handover, "computer") };
 }
 
-/** The tool host's live-viewer seam on the runner (ToolHost.liveViewers: put and drop under the run's claim, the token
- *  sealed). */
-export type ViewerSeam = { put(handover: LiveHandover): Promise<unknown>; drop(tag?: string): Promise<void> };
+export type ViewerReceipt = { readonly tag: string; readonly id: string };
+export type ViewerPublication = LiveHandover & { readonly resourceId: string };
+export type ViewerSeam = { put(handover: ViewerPublication): Promise<boolean>; drop(receipt: ViewerReceipt): Promise<void> };
 
-/** Where the browser tool hands its sessions' viewers over: through `seam` (the store, under the run's claim), and nowhere
- *  else: with no seam no viewer is handed over, and nothing is written (never a file in the run's folder, the agent's
- *  workspace). `changed`: a session launched (its viewer put) or released (its own hand-over dropped, never another's);
- *  `reopened`: a kept session's viewer opened again after a restart; `released`: the run let its sessions go, every
- *  hand-over of it dropped. `liveHost`: the runner's live host, when it is on another host than its server. */
-export function sessionHandovers(seam: ViewerSeam | undefined, liveHost?: string) {
-  const put = async (handover: LiveHandover): Promise<unknown> => seam?.put(handover);
-  const drop = async (tag?: string): Promise<void> => seam?.drop(tag);
+type Publication = ViewerReceipt & {
+  resourceId: string | undefined;
+  pending: Promise<unknown>;
+  accepted: boolean;
+  dropping?: Promise<void>;
+};
+
+/** The publications owned by this host or connection, including puts that have yet to be acknowledged. */
+export function viewerPublications<P extends LiveHandover & { resourceId?: string }>(seam: {
+  put(handover: P): Promise<boolean>;
+  drop(receipt: ViewerReceipt): Promise<void>;
+} | undefined) {
+  const byReceipt = new Map<string, Publication>();
+  const keyOf = ({ tag, id }: ViewerReceipt) => JSON.stringify([tag, id]);
+  let closed = false;
+  const drop = async (receipt: ViewerReceipt) => {
+    const key = keyOf(receipt);
+    const entry = byReceipt.get(key);
+    if (!entry) return;
+    entry.dropping ??= (async () => {
+      await entry.pending.catch(() => undefined);
+      if (entry.accepted) await seam?.drop({ tag: entry.tag, id: entry.id });
+      byReceipt.delete(key);
+    })();
+    try {
+      await entry.dropping;
+    } finally {
+      delete entry.dropping;
+    }
+  };
   return {
-    changed: async (row: { session: { tag: string }; liveView: { fullscreen: string } | null }, change: string): Promise<void> => {
-      if (change === "released") return drop(row.session.tag);
-      const handover = row.liveView ? handoverOf(row.liveView.fullscreen, row.session.tag, liveHost) : undefined;
-      if (handover) await put(handover);
+    async put(handover: P): Promise<boolean> {
+      if (!seam || closed) return false;
+      const { id, tag, resourceId } = handover;
+      const key = keyOf(handover);
+      const entry = byReceipt.get(key) ?? { id, tag, resourceId, pending: Promise.resolve(), accepted: false };
+      if (entry.resourceId !== resourceId || entry.dropping) return false;
+      byReceipt.set(key, entry);
+      const pending = entry.pending.catch(() => undefined).then(async () => {
+        const accepted = await seam.put(handover);
+        entry.accepted ||= accepted;
+        return accepted;
+      });
+      entry.pending = pending;
+      try {
+        return await pending;
+      } finally {
+        if (entry.pending === pending && !entry.accepted && !entry.dropping) byReceipt.delete(key);
+      }
     },
-    reopened: async (tag: string, fullscreen: string | null | undefined): Promise<void> => {
-      const handover = fullscreen ? handoverOf(fullscreen, tag, liveHost) : undefined;
-      if (handover) await put(handover);
+    drop,
+    unknown: () => [...byReceipt.values()].some((entry) => entry.resourceId === undefined),
+    async ended(tag: string, resourceId: string | undefined): Promise<void> {
+      await Promise.all([...byReceipt.values()].filter((entry) => entry.tag === tag && entry.resourceId === resourceId).map(drop));
     },
-    released: (): Promise<void> => drop(),
+    async released(): Promise<void> {
+      closed = true;
+      await Promise.all([...byReceipt.values()].map(drop));
+    },
+  };
+}
+
+/** Publish a browser's view with its resource and retire only the publications that viewed the released resource. */
+export function sessionHandovers(seam: ViewerSeam | undefined, liveHost?: string) {
+  const publications = viewerPublications(seam);
+  const reopened = async (tag: string, resourceId: string | null, fullscreen: string | null | undefined): Promise<void> => {
+    const handover = fullscreen ? handoverOf(fullscreen, tag, liveHost) : undefined;
+    if (handover && resourceId !== null) await publications.put({ ...handover, resourceId });
+  };
+  return {
+    changed: async ({ session, liveView }: { session: { tag: string; resourceId: string | null }; liveView: { fullscreen: string } | null }, change: string): Promise<void> => {
+      if (change !== "released") return reopened(session.tag, session.resourceId, liveView?.fullscreen);
+      if (session.resourceId !== null) await publications.ended(session.tag, session.resourceId);
+    },
+    reopened,
+    released: publications.released,
   };
 }
 

@@ -4,10 +4,11 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import * as faux from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { createLiveView, liveViewProvider } from "@parcha/pi-browser/live-view";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
+import { BROWSER_SESSION_ENDED } from "../dist/browser-sessions.js";
 import { dropLiveViewer, liveViewerLink, putLiveViewer, sessionHandovers } from "../dist/browser-live.js";
 import { heldFor } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -16,7 +17,7 @@ import { queued, storeOn } from "./store-helpers.mjs";
 const KEY = randomBytes(32);
 const START = "https://example.test/start";
 
-async function viewerRun(t, { fail = null, onStatus } = {}) {
+async function viewerRun(t, { fail = null, onStatus, beforePut } = {}) {
   const { store } = await storeOn(t);
   await queued(store, "run-1");
   const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
@@ -45,8 +46,11 @@ async function viewerRun(t, { fail = null, onStatus } = {}) {
     },
   }, view);
   const handovers = sessionHandovers({
-    put: (handover) => putLiveViewer(store, KEY, claim, handover),
-    drop: (tag) => dropLiveViewer(store, claim, tag),
+    put: async (handover) => {
+      await beforePut?.();
+      return putLiveViewer(store, KEY, claim, handover);
+    },
+    drop: (receipt) => dropLiveViewer(store, claim, receipt),
   });
   let check = false;
   const browser = createBrowserExtension({
@@ -99,11 +103,11 @@ async function viewerRun(t, { fail = null, onStatus } = {}) {
     await browser.drain(harness, ctx);
   };
   const link = () => liveViewerLink(store, KEY, claim.runId, async () => true);
-  const reopen = async (tag, fullscreen) => {
-    await handovers.reopened(tag, fullscreen);
+  const reopen = async (tag, fullscreen, resourceId = tag) => {
+    await handovers.reopened(tag, resourceId, fullscreen);
     return link();
   };
-  return { backend, browserProvider, calls, changes, claim, link, release, reopen, store, turn, view };
+  return { backend, browserProvider, calls, changes, claim, handovers, link, release, reopen, store, turn, view };
 }
 
 for (const fail of ["barrier", 401, 403]) {
@@ -154,7 +158,7 @@ async function replaceView(run, { tag, resourceId }) {
   await run.browserProvider.release(ref);
   const reopened = await run.browserProvider.liveView(ref);
   assert.ok(reopened);
-  const replacement = await run.reopen(tag, reopened.fullscreen);
+  const replacement = await run.reopen(tag, reopened.fullscreen, resourceId);
   assert.ok(replacement);
   assert.notDeepEqual(replacement, first);
   return replacement;
@@ -200,7 +204,7 @@ for (const newResource of [false, true]) {
       assert.equal(next.id === original.id, !newResource);
       const reopened = await run.browserProvider.liveView(next);
       assert.ok(reopened);
-      replacement = await run.reopen(next.tag, reopened.fullscreen);
+      replacement = await run.reopen(next.tag, reopened.fullscreen, next.id);
       assert.ok(replacement);
       assert.notDeepEqual(replacement, first);
       await run.backend.provider.release(original);
@@ -221,17 +225,60 @@ test("a child publication must match the bound session's resource", { timeout: 3
   const child = () => heldFor({ store: run.store, sealKey: KEY, env: {} }, {
     claim: run.claim, run: { agentId: "agent-1" }, launch: { input: { content: "test" } },
     revision: { kind: "agentic", body: {} }, claimed: {}, viewer: { port: 45123 },
-  }, heldRedactor((text) => text), () => {}).held;
+  }, heldRedactor((text) => text), () => {});
   const receipt = { tag, id: randomBytes(16).toString("base64url") };
   const offered = { ...receipt, token: randomBytes(32).toString("base64url"), port: 9 };
-  const owner = child();
+  const side = child();
+  const owner = side.held;
   const first = await run.link();
   assert.equal(await owner.liveViewerPut({ ...offered, resourceId: "other-resource" }), false, "a mismatched resource is refused");
   assert.deepEqual(await run.link(), first);
   assert.equal(await owner.liveViewerPut({ ...offered, resourceId }), true);
-  await child().liveViewerDrop(receipt);
+  await child().held.liveViewerDrop(receipt);
   await owner.liveViewerDrop(tag);
   assert.match((await run.link()).viewer, new RegExp(receipt.id));
+  const newer = { ...offered, id: randomBytes(16).toString("base64url"), resourceId };
+  assert.equal(await owner.liveViewerPut(newer), true);
   await owner.liveViewerDrop(receipt);
+  assert.match((await run.link()).viewer, new RegExp(newer.id), "an exact drop cannot resolve the latest viewer by tag");
+  await owner.liveViewerDrop({ tag, id: newer.id });
   assert.equal(await run.link(), undefined);
+  assert.equal(await owner.liveViewerPut(offered), true, "a skewed child can publish with unknown resource");
+  await owner.liveViewerDrop(tag);
+  assert.ok(await run.link(), "a bare tag cannot delete a legacy publication");
+  const end = (id) => [[{ type: "entry", value: { kind: BROWSER_SESSION_ENDED, conversationId: ROOT_CONVERSATION_ID, data: { tag, provider_session_id: id } } }]];
+  await side.legacyViewerEnds(end(resourceId), 0);
+  await side.legacyViewerEnds(end(null), 1);
+  assert.ok(await run.link(), "uncommitted and null-resource releases cannot delete it");
+  await side.legacyViewerEnds(end(resourceId), 1);
+  assert.equal(await run.link(), undefined, "a committed terminal record closes an unknown-resource handover");
+});
+
+test("teardown keeps a same-tag handover owned by another publisher", { timeout: 30_000 }, async (t) => {
+  const run = await viewerRun(t);
+  await run.turn();
+  const [{ tag }] = run.changes;
+  const id = randomBytes(16).toString("base64url");
+  const token = randomBytes(32).toString("base64url");
+  await putLiveViewer(run.store, KEY, run.claim, { id, token, tag, port: 45123 });
+  const replacement = await run.link();
+  await run.handovers.released();
+  assert.deepEqual(await run.link(), replacement);
+});
+
+test("teardown drains a pending handover before removing its exact viewer", { timeout: 30_000 }, async (t) => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const run = await viewerRun(t, { beforePut: () => { entered.resolve(); return finish.promise; } });
+  const launched = run.turn();
+  let tornDown;
+  try {
+    await Promise.race([entered.promise, launched.then(() => assert.fail("the handover never reached put"))]);
+    tornDown = run.handovers.released();
+  } finally {
+    finish.resolve();
+    await launched;
+  }
+  await tornDown;
+  assert.equal(await run.link(), undefined, "the pending put cannot outlive teardown");
 });
