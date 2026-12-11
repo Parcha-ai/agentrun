@@ -50,6 +50,7 @@
       "/capabilities",
       "/computers",
       "/health",
+      "/openapi.json",
       "/runs",
       "/runs/{run_id}",
       "/runs/{run_id}/cancel",

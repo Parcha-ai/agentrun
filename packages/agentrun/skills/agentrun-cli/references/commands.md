@@ -1959,6 +1959,23 @@ Route: `PUT /settings/tools`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+## tools
+
+### `agentrun tools catalog`
+
+List the tools an agent may be granted on AgentRun cloud: each one's grant, the auth it needs, whether you connected it and where to connect it.
+
+Route: `GET /tools/catalog`.
+
+- `--source SOURCES` (string, this CLI's own): only these sources, comma-separated: builtin, fal, monid, composio, contextforge, custom (all by default)
+- `--q WORDS` (string, this CLI's own): only entries holding every word in their grant, name, description, provider or categories
+- `--category NAME` (string, this CLI's own): only entries with this category (for example social, finance, media)
+- `--grant GRANT` (string, this CLI's own): only the entries of exactly this grant (monid:<provider>/<endpoint> lists that endpoint's input_schema)
+- `--connected true|false` (string, this CLI's own): only the Composio toolkits you have connected (true) or have not (false); reads every page, as --all does
+- `--limit N` (string, this CLI's own): entries per page, 1 to 100 (default 20)
+- `--cursor CURSOR` (string, this CLI's own): the page after the one whose next_cursor this is
+- `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
+
 ## triggers
 
 ### `agentrun triggers create`
