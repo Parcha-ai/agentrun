@@ -7421,6 +7421,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteComputerVolume": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
+        // A protocol call on computer `runId` through POST /runs/{id}/computer/call's own handler, as the owner's: its value.
+        const callsOn = (runId: string) => async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", runId, { method, params }, store, { context: ctx }));
         if (found.name === "openHeldComputerPort") {
           // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
           // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
@@ -7433,14 +7435,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
           const run = await heldRunOf(call, id);
           refusePastCap(run, Date.now());
-          return send(res, 200, await heldRoute("callRunComputer", run.run_id, sizedCall(await bodyOf(req), sizeEnv(sizedOf(run))), store, { context: ctx }), { "cache-control": "no-store" });
+          const asked = await bodyOf(req);
+          const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx });
+          // A process.start is kept as started as /exec's is, so the computer's release keeps its end (computers-held.ts
+          // execStarted): killed and refused when that release began first.
+          const started = isObject(asked) && asked.method === "process.start" && isObject(answer) && answer.ok === true && isObject(answer.value) ? answer.value.id : undefined;
+          if (typeof started === "string") await execStarted(heldComputers, run, started, callsOn(run.run_id));
+          return send(res, 200, answer, { "cache-control": "no-store" });
         }
         if (found.name === "execHeldComputer") {
           // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
           // with the size the computer got as its env (computers-held.ts sizeEnv).
           const run = await heldRunOf(call, id);
           refusePastCap(run, Date.now());
-          const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
+          const onComputer = callsOn(run.run_id);
           const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
           // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
           // release began first (computers-held.ts execStarted).

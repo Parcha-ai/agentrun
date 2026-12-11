@@ -44,9 +44,9 @@ const NO_EXEC_FIX = {
 export type NoExecAsker = keyof typeof NO_EXEC_FIX;
 
 /** The refusal of a new agent with a shell tool and no computer, at its save or deploy, on a Mode 2 server whose Archil
- *  region `region` has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box, in the
+ *  region has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box, in the
  *  shape `asker` writes one, at the field it writes it in (a package's is agent.md's `computer`). */
-export const noExecIssue = (region: string, asker: NoExecAsker = "definition"): InputIssue => ({
+export const noExecIssue = (asker: NoExecAsker = "definition"): InputIssue => ({
   field: asker === "package" ? "computer" : "definition.computer",
   reason: "missing",
   message: `${upper(NO_SHELL_WORDS)}. ${NO_EXEC_FIX[asker]}`,
@@ -130,7 +130,7 @@ const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
  *  refuse. Undefined for one that saves. */
 export function noBoxRefusal(tools: readonly unknown[] | undefined, registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell, asker: NoExecAsker = "definition"): InputIssue | undefined {
   if (runnerShell === true || !wantsBox(tools ?? (runnerShell === false ? NEW_AGENT_TOOLS : []), flags)) return undefined;
-  if (runnerShell !== false) return noExecIssue(runnerShell.noExec, asker);
+  if (runnerShell !== false) return noExecIssue(asker);
   const fresh = newAgentPlace(registry);
   return "reason" in fresh ? noPlaceIssue(registry) : undefined;
 }
@@ -200,7 +200,7 @@ export function boxesLine(registry: readonly BoxOffer[], listed: ReadonlySet<str
 export const placesOf = (registry: readonly BoxOffer[], allow: readonly string[] | "none" = "none", runnerShell: RunnerShell = false) => {
   const fresh = newAgentPlace(registry);
   const byDefault = runnerShell === true ? { default_place: { mode: "runner" } as Place }
-    : runnerShell !== false ? { default_place: null, default_reason: noExecIssue(runnerShell.noExec).message }
+    : runnerShell !== false ? { default_place: null, default_reason: noExecIssue().message }
     : "place" in fresh ? { default_place: fresh.place } : { default_place: null, default_reason: fresh.reason };
   return { modes: [...PLACE_MODES], ...byDefault, boxes: boxAvailability(registry).map(stated), allow: allow === "none" ? [] : [...allow] };
 };

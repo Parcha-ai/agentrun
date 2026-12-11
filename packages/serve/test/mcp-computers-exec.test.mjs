@@ -246,6 +246,75 @@ test("served: a command started while its computer's release reads the ones befo
   assert.equal(read.status, 404, "nothing kept of a command refused");
 });
 
+/** Processes on held computer `box` as process.start, process.list, process.read and process.signal answer them: each
+ *  runs until the test ends it (`procs`) or a KILL does, the KILLs in `signals`. */
+function boxProcesses(box) {
+  const procs = new Map();
+  const signals = [];
+  let next = 8;
+  box.overrides["process.start"] = ({ argv }) => {
+    const id = `p${next++}`;
+    procs.set(id, { id, argv, running: true, exitCode: null, signal: null, startedAt: Date.now() });
+    return { id, pid: 70 + next };
+  };
+  box.overrides["process.read"] = ({ id, offset }) => ({ data: "", nextOffset: offset, dropped: 0, exited: !procs.get(id)?.running, size: 0 });
+  box.overrides["process.signal"] = (params) => {
+    signals.push(params);
+    const one = procs.get(params.id);
+    if (one && params.signal === "KILL") Object.assign(one, { running: false, signal: "KILL" });
+    return {};
+  };
+  const list = () => ({ processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: false, running: one.running, exitCode: one.exitCode, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 });
+  box.overrides["process.list"] = list;
+  return { procs, signals, list };
+}
+
+test("served: a server started with process.start through POST /computers/held/{id}/call is in its computer's release answer, killed by it, as a command exec started is", { timeout: 120_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const { procs, signals } = boxProcesses(seam.boxes[0]);
+  const served = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["python3", "-m", "http.server", "8000"] } });
+  assert.deepEqual([served.status, served.body.ok, served.body.value?.id], [200, true, "p8"], JSON.stringify(served.body));
+  const job = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["sleep", "75"] });
+  assert.equal(job.body.process_id, "p9", JSON.stringify(job.body));
+  Object.assign(procs.get("p9"), { running: false, exitCode: 0 });
+
+  const released = await server.api("DELETE", `/computers/held/${got.id}`);
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  assert.deepEqual(released.body.processes, [
+    { process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" },
+    { process_id: "p9", exit_code: 0, signal: null, ended_by: "itself" },
+  ], JSON.stringify(released.body));
+  assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the server before it let the computer go");
+  const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
+  assert.deepEqual([kept.status, kept.body.ended_by, kept.body.signal], [200, "release", "KILL"], JSON.stringify(kept.body));
+});
+
+test("served: a process.start through POST /computers/held/{id}/call that lands once its computer's release began is killed and refused computer_not_live, never answered and then lost", { timeout: 120_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const box = seam.boxes[0];
+  const { signals, list } = boxProcesses(box);
+  const first = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sleep", "300"] } });
+  assert.equal(first.body.value?.id, "p8", JSON.stringify(first.body));
+  // The release's first read of the processes started before it: another process.start lands on the computer then.
+  let late;
+  box.overrides["process.list"] = async () => {
+    late ??= server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sleep", "301"] } });
+    await late;
+    return list();
+  };
+  const released = await server.api("DELETE", `/computers/held/${got.id}`);
+  assert.ok(late, "the release read the process before it");
+  const lateAnswer = await late;
+  assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], JSON.stringify(lateAnswer.body));
+  assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
+  assert.deepEqual(released.body.processes, [{ process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
+  assert.equal((await server.api("GET", `/computers/held/${got.id}/exec/p9`)).status, 404, "nothing kept of a process refused");
+});
+
 /** The end GET /computers/held/run-1/exec/p1 answers for `state`'s process once it ended, as the route reads and keeps
  *  it: each stream's last EXEC_TAIL bytes, ended_by itself, kept a day from its end. */
 function routeEnd(state) {
