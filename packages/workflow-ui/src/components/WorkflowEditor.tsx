@@ -2,7 +2,7 @@ import { type EditResult, insert, type RenameResult, type WorkflowDocument } fro
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { parsePointerWarning } from "@dsl/pointer-warning";
 import { ArrowLeftRight, CircleAlert, CircleCheck, Code2, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
@@ -234,6 +234,20 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     const s = parsed.ok ? parsed.spans.get("/root") : undefined;
     if (s && area.current) area.current.scrollTop = Math.max(0, (located(s.start).line - 2) * LINE_PX);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // While the code is hidden its column has no layout and takes no scroll, so the two effects above scroll nothing. When
+  // Code shows it, the text goes to the node picked on the canvas, else, the first time, to the root.
+  const codeScrolled = useRef(false);
+  useLayoutEffect(() => {
+    const t = area.current;
+    if (!showCode || !t || !parsed.ok) return;
+    const s = chosen ? parsed.spans.get(`${chosen}/label`) ?? parsed.spans.get(chosen) : undefined;
+    const root = parsed.spans.get("/root");
+    if (s) {
+      t.setSelectionRange(s.start, s.end);
+      t.scrollTop = Math.max(0, (located(s.start).line - 4) * LINE_PX);
+    } else if (!codeScrolled.current && root) t.scrollTop = Math.max(0, (located(root.start).line - 2) * LINE_PX);
+    codeScrolled.current = true;
+  }, [showCode]); // eslint-disable-line react-hooks/exhaustive-deps
   // A reorder is a change: its nodes are moved, and the order shows in the connections between them.
   const rewired = diff ? diff.edges.added.length + diff.edges.removed.length : 0;
   const changes = diff ? diff.added.length + diff.changed.length + diff.rewritten.length + diff.removed.length + diff.moved.length + rewired : 0;
@@ -244,14 +258,16 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
   const checkWords = server.mode === "pending" ? "checking..." : "checked by the server";
   const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
-  // The header names Input and output in words only where it has room for them beside the change's summary: its own
-  // width decides, not the window's, since the section's nav and the code beside it take part of the window.
-  const [roomy, setRoomy] = useState(true);
+  // The header's words give way to their icons as it narrows: Input and output's first (under 720px), then on a phone
+  // (under 480px) the check's word and Code's, and the rules between the groups. Its own width decides, not the
+  // window's, since the section's nav and the code beside it take part of the window.
+  const [headerWidth, setHeaderWidth] = useState(Infinity);
+  const roomy = headerWidth >= 720, tight = headerWidth < 480;
   const header = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = header.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(([entry]) => setRoomy(entry.contentRect.width >= 720));
+    const ro = new ResizeObserver(([entry]) => setHeaderWidth(entry.contentRect.width));
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -338,21 +354,21 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list, which the button opens. */}
           {!showCode && !readOnly && (errors
             ? <Button type="button" variant="destructive" size="xs" className="shrink-0" onClick={() => setCodeShown(true)} title="Show the problems in the code">
-              <CircleAlert aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}</Button>
+              <CircleAlert aria-hidden />{errors}{!tight && ` ${errors === 1 ? "problem" : "problems"}`}{tight && <span className="sr-only">{errors === 1 ? " problem" : " problems"}</span>}</Button>
             : <span role="status" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"
               title={server.mode === "server" ? "The server's validator takes this workflow" : "No problems the console can see; the server checks again on save"}>
-              <CircleCheck className="size-3.5" aria-hidden />Valid
-              {warnings > 0 && <span className="inline-flex items-center gap-1 text-warning-text"><span aria-hidden className="text-muted-foreground">·</span><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>}
+              <CircleCheck className="size-3.5" aria-hidden />{tight ? <span className="sr-only">Valid</span> : "Valid"}
+              {warnings > 0 && <span className="inline-flex items-center gap-1 text-warning-text"><span aria-hidden className="text-muted-foreground">·</span><TriangleAlert className="size-3.5" aria-hidden />{warnings}{tight ? <span className="sr-only">{warnings === 1 ? " warning" : " warnings"}</span> : ` ${warnings === 1 ? "warning" : "warnings"}`}</span>}
             </span>)}
-          {!showCode && !readOnly && <span aria-hidden className="h-5 w-px shrink-0 bg-border" />}
+          {!showCode && !readOnly && !tight && <span aria-hidden className="h-5 w-px shrink-0 bg-border" />}
           <span className="flex shrink-0 items-center gap-2">
             <Button type="button" size="xs" className={cn(showCode && "border-border-strong bg-accent")} aria-pressed={showCode} aria-controls={codeId}
-              disabled={!parsed.ok} title={parsed.ok ? (showCode ? "Hide the JSON" : "Show the workflow's JSON") : "The code stays open while its JSON does not parse"} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />Code</Button>
+              disabled={!parsed.ok} title={parsed.ok ? (showCode ? "Hide the JSON" : "Show the workflow's JSON") : "The code stays open while its JSON does not parse"} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />{tight ? <span className="sr-only">Code</span> : "Code"}</Button>
             {!readOnly && nodeForm && <Button type="button" size="xs" aria-haspopup="dialog" aria-label="Input and output" title="What a run takes, and what it gives back"
               disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}><ArrowLeftRight aria-hidden />{roomy && "Input and output"}</Button>}
           </span>
           {!readOnly && <>
-            <span aria-hidden className="h-5 w-px shrink-0 bg-border" />
+            {!tight && <span aria-hidden className="h-5 w-px shrink-0 bg-border" />}
             <span role="group" aria-label="History" className="flex shrink-0">
               <Button type="button" size="xs" className="w-7 px-0" aria-label="Undo" title="Undo (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
               <Button type="button" size="xs" className="-ml-px w-7 px-0" aria-label="Redo" title="Redo (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
