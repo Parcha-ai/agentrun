@@ -22,7 +22,53 @@ const sha = value => createHash("sha256").update(value).digest("hex");
 const ownerRefusal = { code: "forbidden", message: "This source does not own the agent's sync connection." };
 const consentRefusal = { code: "forbidden", message: "Enable sync from this agent's original source machine and user profile." };
 
-async function observe(t, store, file, replacements = new Map()) {
+function traceNormalizer() {
+  const generations = new Map(), scopes = new Map();
+  const remember = (key, value) => {
+    if (typeof value !== "string") return value;
+    if (key === "generation" && /^[\w-]{32}$/.test(value) && !generations.has(value))
+      generations.set(value, `<gen-${generations.size + 1}>`);
+    if (key === "scope" && /^[a-f0-9]{64}$/.test(value) && !scopes.has(value))
+      scopes.set(value, `<scope-${scopes.size + 1}>`);
+    return value;
+  };
+  return (record, fixtureValues = []) => {
+    let json = JSON.stringify(record, function (key, value) {
+      // Discover tokens in durable rows in trace order, while retaining the original serialized row bytes.
+      if (this === record && (key === "before" || key === "after"))
+        for (const row of value) if (typeof row === "string") JSON.stringify(JSON.parse(row), remember);
+      return value === undefined ? { $absent: true } : remember(key, value);
+    });
+    for (const [actual, alias] of [...generations, ...scopes])
+      json = json.replaceAll(`"${actual}"`, `"${alias}"`).replaceAll(`\\"${actual}\\"`, `\\"${alias}\\"`);
+    for (const [actual, alias] of fixtureValues) json = json.replaceAll(actual, alias);
+    return json;
+  };
+}
+
+const normalizeTransition = traceNormalizer();
+
+test("source authority trace detects swapped generations and consent scope changes", () => {
+  const before = [
+    { generation: "a".repeat(32), scope: "1".repeat(64) },
+    { generation: "b".repeat(32), scope: "2".repeat(64) },
+  ];
+  const [old, current] = before;
+  const encoded = (expected, next) => traceNormalizer()({
+    before: before.map(row => JSON.stringify(row)), calls: [["replaceIf", [consentKey, expected, next]]],
+  });
+  const observed = JSON.parse(encoded(old, current));
+  assert.deepEqual(observed.before.map(row => JSON.parse(row)), [
+    { generation: "<gen-1>", scope: "<scope-1>" }, { generation: "<gen-2>", scope: "<scope-2>" },
+  ]);
+  assert.deepEqual(observed.calls[0][1].slice(1), observed.before.map(row => JSON.parse(row)));
+  const digest = (expected, next) => sha(encoded(expected, next));
+  const expected = digest(old, current);
+  assert.notEqual(digest({ ...old, generation: current.generation }, { ...current, generation: old.generation }), expected);
+  assert.notEqual(digest(old, { ...current, scope: old.scope }), expected);
+});
+
+async function observe(t, store, file, fixtureValues) {
   const db = await raw(file, { readOnly: true });
   t.after(() => db.close());
   let events;
@@ -67,15 +113,8 @@ async function observe(t, store, file, replacements = new Map()) {
     else assert.throws(() => { if (error) throw error; }, expected, name);
     const after = await Promise.all(keys.map(row));
     const outcome = error ? { name: error.name, code: error.code, message: error.message, details: error.details } : { value };
-    if (process.env.SOURCE_AUTHORITY_TRANSITION_TRACE === "1") {
-      let json = JSON.stringify({ name, keys, before, calls, outcome, after }, (key, item) => {
-        if (key === "generation" && typeof item === "string" && /^[\w-]{32}$/.test(item) && !replacements.has(item))
-          replacements.set(item, `<generation-${replacements.size}>`);
-        return item === undefined ? { $absent: true } : item;
-      });
-      for (const [actual, fixture] of replacements) json = json.replaceAll(actual, fixture);
-      console.log("source-authority-transition", json);
-    }
+    if (process.env.SOURCE_AUTHORITY_TRANSITION_TRACE === "1")
+      console.log("source-authority-transition", normalizeTransition({ name, keys, before, calls, outcome, after }, fixtureValues));
     return { value, before, after, calls };
   } };
 }
@@ -170,7 +209,7 @@ test("local consent public transitions preserve CLI guards and raw revoke", asyn
   const local = new LocalSources(store, { env: () => env, selected: async () => source,
     serverFacts: () => ({ env: {}, apiOnly: false, host: "127.0.0.1", tokens: 1 }) });
   const consent = await sourceLocalConsent(source, env);
-  const trace = await observe(t, store, file, new Map([[dir, "<folder>"], [machine, "<machine>"], [consent.scope, "<scope>"]]));
+  const trace = await observe(t, store, file, [[dir, "<folder>"], [machine, "<machine>"]]);
   const event = (name, work, expected) => trace.event(name, [consentKey, cliKey], work, expected);
   await event("consent absent × grant", () => local.grant(agent, consent));
   unchanged(await event("consent matching × grant", () => local.grant(agent, consent)));
