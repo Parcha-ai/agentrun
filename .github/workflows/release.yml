@@ -942,14 +942,22 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
 
-  # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once the approved publish job has
-  # published the packages and their fresh installation (fresh-install) passed. A manifest list over the two digests, each with its SBOM and max provenance: seconds.
+  # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once npm lists the release's serve: after a
+  # passed fresh installation (fresh-install), or with fresh-install skipped because publish failed on another package, once npm lists
+  # serve at the release's version (scripts/image-serve.mjs published). An install of that serve (the launcher's --vps, Docker) pulls
+  # this tag: from beta.581 to beta.610 npm refused workflow-ui (no trusted publisher), publish failed, nothing was tagged, and
+  # npm's latest serve, 0.1.0-beta.602, named an image that did not exist. A serve npm does not list fails the job, so no chart goes
+  # out for it, and a failed fresh installation still tags nothing. Then, whatever happened before, the last step fails when npm's
+  # latest serve is this release's or older and its tag does not pull (scripts/image-serve.mjs pullable). A manifest list over
+  # the two digests, each with its SBOM and max provenance: seconds.
   # :beta follows npm's latest serve, which only moves forward, so an older release's run that ends late (a re-run, a slow fresh
   # installation) never takes it back (scripts/image-beta.mjs). No concurrency group: GitHub keeps one job pending in a group and a
   # newer one cancels it, which would skip that release's chart and GitHub release.
   image-release:
     needs: [fresh-install, image]
-    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    if: >-
+      github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false && !cancelled() &&
+      needs.image.result == 'success' && (needs.fresh-install.result == 'success' || needs.fresh-install.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -981,6 +989,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.22.3'
+      - name: Check that npm lists the release's serve
+        run: node scripts/image-serve.mjs published --tag "$RELEASE_TAG"
       - name: Tag the release from the two digests
         working-directory: ${{ runner.temp }}/digests
         run: |
@@ -1018,6 +1028,9 @@ jobs:
             moved="$target"
           done
           echo "::warning::npm's latest serve changed on each of 3 reads; $IMAGE:beta names $moved"
+      - name: Check that npm's latest serve has an image that pulls
+        if: always()
+        run: node scripts/image-serve.mjs pullable --tag "$RELEASE_TAG"
 
   # The box image (packages/computer/box): what a remote computer with an Archil mount starts from, published once per
   # recipe as ghcr.io/parcha-ai/agentrun-box:<recipe hash> (box/recipe.mjs recipeHash) and tagged with the release, for
