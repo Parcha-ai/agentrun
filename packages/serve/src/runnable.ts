@@ -162,7 +162,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   const shellOnRunner = (tool: string, field: string, named: boolean): Blocker => {
     // On a Mode 2 region with no exec the runner has no shell and Docker's box can't mount Archil: a sandbox computer is
     // the one way to run the tool. With no place named, in the words its save is refused in (noExecIssue).
-    if (noExec !== undefined && !named) return { ...noExecIssue(noExec, asker), host: false, tool };
+    if (noExec !== undefined && !named) return { ...noExecIssue(asker), host: false, tool };
     if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} needs a computer, and this agent runs without one: ${NO_SHELL_WORDS}. Give it a sandbox computer to use ${tool}, or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
     const fresh = newAgentPlace(boxes);
     if (!named && !runnerShell.size && "reason" in fresh) return { ...noPlaceIssue(boxes), host: false, tool };

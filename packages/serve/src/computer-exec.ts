@@ -146,7 +146,12 @@ export type ExecRead = {
   readonly stdout: StreamTail; readonly stderr: StreamTail;
 };
 
-/** Reads process `processId`: where it is and its output's ends. */
+/** A stream a process does not have: nothing in it. */
+const NO_STREAM: StreamTail = { size: 0, from: 0, tail: Buffer.alloc(0) };
+
+/** Reads process `processId`: where it is and its output's ends. A process in a terminal (a process.start with a pty,
+ *  which only the call route sends) has one stream, the terminal's: read as its stdout, its stderr empty, as the
+ *  computer refuses a read of stdout or stderr on it. */
 export async function readExec(call: ProcessCall, processId: string, { tail = EXEC_TAIL }: { tail?: number } = {}): Promise<ExecRead> {
   const info = await processOf(call, processId);
   const running = info.running === true;
@@ -155,11 +160,12 @@ export async function readExec(call: ProcessCall, processId: string, { tail = EX
     const read = await tailOf(call, processId, name, most);
     return { size: read.size, from: read.from, tail: read.bytes };
   };
+  const terminal = info.pty === true;
   return {
     id: processId, argv: Array.isArray(info.argv) ? info.argv.map(String) : [], startedAt: Number(info.startedAt),
     endedAt: typeof info.endedAt === "number" ? info.endedAt : null, running,
     exitCode: typeof info.exitCode === "number" ? info.exitCode : null, signal: typeof info.signal === "string" ? info.signal : null,
-    stdout: await stream("stdout"), stderr: await stream("stderr"),
+    stdout: await stream(terminal ? "pty" : "stdout"), stderr: terminal ? NO_STREAM : await stream("stderr"),
   };
 }
 

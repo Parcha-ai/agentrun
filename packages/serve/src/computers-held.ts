@@ -461,7 +461,7 @@ async function sizeFileOnce(call: Dispatch, deps: ComputersDeps, run: RunRead, w
   return kept(await deps.walks.putIfAbsent(key, { file })) ?? file;
 }
 
-// The commands POST /computers/held/{id}/exec started, each kept (deps.walks) under its computer's run and its process's
+// The commands POST /computers/held/{id}/exec started, and each process.start through its /call (server.ts), each kept (deps.walks) under its computer's run and its process's
 // id: `{started_at}` once started, then with `end` once its end was kept. Its computer's release keeps the end of each
 // before it lets the computer go (one still running is killed first, its end said as the release's), and a GET of one
 // that finds it ended keeps it too. After the computer is gone, a task or a GET of the command reads that end, which the
@@ -487,7 +487,7 @@ const runProcessCall = (call: Dispatch, runId: string): ProcessCall => async (me
   return isObject(body.value) ? body.value : {};
 };
 
-// Each computer's exec gate (deps.walks, one row): the commands exec started on it, and whether its release has begun.
+// Each computer's exec gate (deps.walks, one row): the commands exec or a /call process.start started on it, and whether its release has begun.
 // Every exec start and the release change this one row by compare-and-set (putIfAbsent, replaceIf), so the store orders
 // them across servers: an exec recorded before the release closed the gate is one the release reads, and one after is
 // refused. A row of its own per computer, so no exec of one computer waits on another's.
@@ -515,7 +515,7 @@ async function gateChange(deps: ComputersDeps, runId: string, change: (gate: Gat
   }
 }
 
-/** Process `processId`, just started by POST /computers/held/{runId}/exec: kept as started (its row first, then its id
+/** Process `processId`, just started by POST /computers/held/{runId}/exec or a process.start through its /call: kept as started (its row first, then its id
  *  in the gate), so its computer's release keeps its end. When the release had closed the gate first, the process is
  *  killed (`on`, the computer's calls), its row goes, and the exec is refused (computer_not_live): no exec is answered
  *  with a process its release did not read. A computer at or past its cap (capAtOf) is let go by its runner, which closes
