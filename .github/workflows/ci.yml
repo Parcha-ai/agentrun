@@ -795,6 +795,16 @@ jobs:
           for named in /agentrun-chain/jail-via-relay /agentrun-chain/jail-via-relay-folder; do namei -l "$named"; done
           sudo touch /agentrun-trust-rows/open/file /agentrun-trust-rows/sticky/file /agentrun-trust-rows/world-writable
           sudo chmod 0777 /agentrun-trust-rows/open && sudo chmod 1777 /agentrun-trust-rows/sticky && sudo chmod 0666 /agentrun-trust-rows/world-writable
+          # A walled run's layout, as agentrun-hosted's wall makes one: a tmpfs of the run user's, a folder of its made on
+          # the way (0111), root's Codex package bound read-only beneath it, then the tmpfs remounted read-only
+          # (/agentrun-wall); and the same left read-write (/agentrun-wall-rw). walkBeyond's walled rows walk them.
+          for w in /agentrun-wall /agentrun-wall-rw; do
+            sudo mkdir -p "$w" && sudo mount -t tmpfs -o mode=0755 tmpfs "$w" && sudo mkdir -p "$w/opt/pkg"
+            sudo mount --bind /agentrun-codex/pkg "$w/opt/pkg" && sudo mount -o remount,bind,ro "$w/opt/pkg"
+            sudo chown "$(id -u):$(id -g)" "$w" "$w/opt" && sudo chmod 0111 "$w/opt"
+          done
+          sudo mount -o remount,bind,ro /agentrun-wall
+          grep -E ' /agentrun-wall' /proc/self/mountinfo
           ls -la /agentrun-codex /agentrun-codex/pkg/bin /agentrun-codex/pkg/codex-resources
           node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex /agentrun-codex/agentrun-jail /agentrun-trust-rows /agentrun-codex/pkg-unwrapped/bin/codex /agentrun-chain/jail-root-relative /agentrun-chain/codex-folder/agentrun-jail
           # The same check refuses a jail reached through a link of the run user's, mid-chain.

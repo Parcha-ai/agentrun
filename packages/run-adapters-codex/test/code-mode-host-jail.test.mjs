@@ -467,3 +467,25 @@ test('the adapter reads the setting from its process\'s environment when it is g
     delete process.env.AGENTRUN_SCRIPT_JAIL_PATH;
   }
 });
+
+// CI lays a walled run's layout out as root (.github/workflows/ci.yml): /agentrun-wall, a tmpfs of the run user's with a
+// folder of its own on the way to root's Codex package bound read-only, the tmpfs remounted read-only; /agentrun-wall-rw,
+// the same left read-write.
+const WALL = '/agentrun-wall';
+const skipWall = !existsSync(`${WALL}/opt`) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${WALL}: CI lays it out as root` : false;
+
+test("walkBeyond in a walled run's layout: its own read-only / and folders pass under no_new_privs; without it, or read-write, they're refused", { skip: skipWall }, () => {
+  const walked = (path, noNewPrivs) => {
+    const script = `import { walkBeyond } from ${JSON.stringify(new URL('../dist/host-jail.js', import.meta.url).href)}; console.log(JSON.stringify(walkBeyond(process.argv[1])))`;
+    const argv = ['--input-type=module', '-e', script, path];
+    const child = noNewPrivs ? spawnSync('setpriv', ['--no-new-privs', process.execPath, ...argv], { encoding: 'utf8' }) : spawnSync(process.execPath, argv, { encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  const uid = process.getuid();
+  const codex = `${WALL}/opt/pkg/bin/codex`;
+  assert.equal(lstatSync(WALL).uid, uid, "the wall's root is the run user's");
+  assert.deepEqual(walked(codex, true).why, undefined, JSON.stringify(walked(codex, true)));
+  assert.equal(walked(codex, false).why, `${WALL} is the run user's (uid ${uid})`, 'new privileges could remount it');
+  assert.equal(walked(`${WALL}-rw/opt/pkg/bin/codex`, true).why, `${WALL}-rw is the run user's (uid ${uid})`, 'read-write');
+});
