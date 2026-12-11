@@ -43,7 +43,7 @@ import { draftDryRunApart } from "../learn/dry-run-apart.js";
 import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, frontMatter, held as heldReadme, isHeld, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
-import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
+import { excerptShown, MIN_SECRET, redactSecrets } from "../redact/secrets.js";
 import { LEARNED_WORKFLOW_TOOL } from "../learned-workflow.js";
 import { META_TOOLS } from "../meta-tool-names.js";
 import { type CompileSkip, holdsSecret, LEARNING_LABEL, secretsShown } from "../learning.js";

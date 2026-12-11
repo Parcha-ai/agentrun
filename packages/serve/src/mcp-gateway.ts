@@ -41,7 +41,7 @@ import { budgetHost } from "./fetch-budget.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
-import { MIN_SECRET, secretShapes, valueLeft } from "./learn/secrets.js";
+import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
 import { mcpNameOf, mcpToolName } from "./tool-names.js";

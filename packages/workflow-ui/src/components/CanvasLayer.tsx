@@ -1,9 +1,11 @@
 import { insert, move, type WorkflowDocument } from "@dsl/edit";
 import { ArrowDownToLine, CircleAlert, MoreHorizontal, Plus, TriangleAlert } from "lucide-react";
-import { type CSSProperties, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Portal } from "@headlessui/react";
 import { Button } from "../ui/button";
 import { branchAdder, type InsertPoint, insertPoints, movesTo, nodeActions, nodeAt, type NodeAction, tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
+import { useScopedPortalRoot } from "../ui/scoped-portal";
 import { MARGIN, placement, viewOf } from "../lib/placement";
 import { freshBranch } from "../lib/palette";
 import type { GraphLayout } from "../lib/wfGraph";
@@ -22,17 +24,19 @@ const HALF = 10, ABOVE = 16, BELOW = 14;
 const GROUPS: NodeAction["group"][] = ["edit", "move", "wrap", "unwrap", "branch", "delete"];
 type Open = { palette: InsertPoint } | { menu: string } | { branch: string } | null;
 
-/** The editing controls drawn over the workflow's graph: a button on each node's card that selects it and drags it, the
- *  insert points between and around the nodes, the selected node's menu, the palette an insert point opens, and a mark
+/** The editing controls drawn over the workflow's graph: a button on each node's card that selects it and drags it (a
+ *  double-click, or "Edit properties" in its menu, opens its properties through `onOpen`), the insert points between and around the nodes, the selected node's menu, the palette an insert point opens, and a mark
  *  on each node with an issue. Every change is one of the DSL's pure edits, handed to `onEdit`. While a node is moved
  *  (`moving`: dragged, or "Move to…" from its menu) the insert points are the places it can go. */
-export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onEdit, issues, kinds, moving, onMoving }: {
+export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onOpen, onEdit, issues, kinds, moving, onMoving }: {
   layout: GraphLayout;
   scale: number;
   doc: WorkflowDocument;
   nodes: GraphNode[];
   selected: string | null;
   onSelect: (path: string) => void;
+  /** Opens a node's properties. Without it, a double-click only selects, and the menu has no "Edit properties". */
+  onOpen?: (path: string) => void;
   onEdit: CanvasEdit;
   issues: IssueMarks;
   kinds?: readonly string[];
@@ -116,7 +120,9 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
         return (
           <Fragment key={n.path}>
           <button type="button" data-node-path={n.path} data-node-label={name} aria-label={`${name} (${n.kind})`} aria-pressed={selected === n.path}
+            title={onOpen ? `${name}: double-click to edit its properties` : undefined}
             draggable onClick={() => { setOpen(null); onSelect(n.path); }}
+            onDoubleClick={onOpen ? () => { setOpen(null); onOpen(n.path); } : undefined}
             onDragStart={(e) => {
               setOpen(null);
               setMoving(n.path);
@@ -190,6 +196,7 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
         <NodeMenu doc={doc} node={sel} style={panelAt(anchor)} onClose={close}
           onRun={(a) => edit(a.run, { adds: a.adds })}
           onMoveTo={() => { setOpen(null); setMoving(sel.path); setFocusOn({ css: "[data-move-target]" }); }}
+          onEditProperties={onOpen ? () => { setOpen(null); onOpen(sel.path); } : undefined}
           onAddBranch={sel.kind === "route" || sel.kind === "parallel" ? () => setOpen({ branch: sel.path }) : undefined} />
       )}
     </div>
@@ -198,7 +205,12 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
 
 /** A node's menu: its actions in groups, each run first so that one the DSL refuses is held back with its refusal as
  *  its title; "Move to…" turns the insert points into the places the node can go. */
-function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch }: {
+/** Whether focus on `el` came from the keyboard, so the menu's own focus on its first item, after a click, shows no hint. */
+function focusVisible(el: EventTarget) {
+  try { return (el as HTMLElement).matches(":focus-visible"); } catch { return true; }
+}
+
+function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch, onEditProperties }: {
   doc: WorkflowDocument;
   node: GraphNode;
   style: CSSProperties;
@@ -206,26 +218,75 @@ function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch }: {
   onRun: (action: NodeAction) => void;
   onMoveTo: () => void;
   onAddBranch?: () => void;
+  onEditProperties?: () => void;
 }) {
   const actions = useMemo(() => nodeActions(doc, node).map((action) => {
     const tried = tryEdit(doc, action.run);
     return { action, refused: "refused" in tried ? tried.refused.message : null };
   }), [doc, node]);
-  const item = (key: string, words: string, onClick: () => void, refused: string | null = null, tone?: "destructive") => (
-    <Button key={key} type="button" role="menuitem" variant="ghost" size="xs" disabled={!!refused} title={refused ?? undefined}
+  // The hovered or focused item's hint, in a popover beside the menu at the item's height, on the side with room for it;
+  // with room on neither side (a phone), under the item. It floats above the page from the views' portal root, so the
+  // canvas's scrolling box never cuts it, and stays inside the window. A refused item says why there too, since it
+  // cannot take focus. A scroll moves the item away, so it hides the hint.
+  const [tip, setTip] = useState<{ key: string; hint: string; refused: string; item: DOMRect; menu: DOMRect } | null>(null);
+  const [tipAt, setTipAt] = useState<CSSProperties | null>(null);
+  const tipId = useId();
+  const portal = useScopedPortalRoot();
+  const showTip = (target: EventTarget) => {
+    const el = (target as HTMLElement).closest?.<HTMLElement>("[data-hint]");
+    const menu = el?.closest<HTMLElement>("[role=menu]");
+    if (!el || !menu) return setTip(null);
+    if (tip?.key === el.dataset.key) return; // the same item: no new render for each move over it
+    setTipAt(null);
+    setTip({ key: el.dataset.key!, hint: el.dataset.hint!, refused: el.dataset.refused ?? "", item: el.getBoundingClientRect(), menu: menu.getBoundingClientRect() });
+  };
+  // Placed once the popover is in the page (the portal mounts it a moment after the menu renders), from its own height.
+  const placeTip = (box: HTMLDivElement | null) => {
+    if (!box || !tip || tipAt) return;
+    const gap = 4, edge = 8, vw = window.innerWidth, vh = window.innerHeight;
+    const width = Math.min(240, vw - 2 * edge);
+    box.style.width = `${width}px`;
+    const height = box.offsetHeight;
+    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, hi));
+    const { item, menu } = tip;
+    const right = vw - menu.right - gap - edge >= width, left = menu.left - gap - edge >= width;
+    if (right || left) setTipAt({ left: right ? menu.right + gap : menu.left - gap - width, top: clamp(item.top, edge, vh - height - edge), width });
+    else {
+      const below = item.bottom + gap + height <= vh - edge;
+      setTipAt({ left: clamp(item.left, edge, vw - width - edge), top: below ? item.bottom + gap : Math.max(edge, item.top - gap - height), width });
+    }
+  };
+  useEffect(() => {
+    if (!tip) return;
+    const hide = () => setTip(null);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => { window.removeEventListener("scroll", hide, true); window.removeEventListener("resize", hide); };
+  }, [tip]);
+  const item = (key: string, words: string, onClick: () => void, refused: string | null = null, tone?: "destructive", hint?: string) => (
+    <Button key={key} type="button" role="menuitem" variant="ghost" size="xs" disabled={!!refused} data-key={key}
+      data-hint={hint || refused ? (hint ?? "") : undefined} data-refused={refused ?? undefined} aria-describedby={tip?.key === key ? tipId : undefined}
       className={cn("w-full justify-start", tone === "destructive" && "text-destructive-text")} onClick={onClick}>{words}</Button>
   );
   return (
-    <div role="menu" aria-label={`Menu of ${nameOf(node, node.path)}`} data-canvas-panel="" className={cn(panelClass, "absolute")} style={style}
+    <div role="menu" aria-label={`Menu of ${nameOf(node, node.path)}`} data-canvas-panel="" className={cn(panelClass, "absolute w-72")} style={style}
+      onMouseOver={(e) => showTip(e.target)} onFocus={(e) => { if (focusVisible(e.target)) showTip(e.target); }} onMouseLeave={() => setTip(null)}
       onKeyDown={(e) => panelKeys(e, onClose)} ref={(el) => { if (el && !el.contains(document.activeElement)) el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); }}>
+      {onEditProperties && <>{item("edit-properties", "Edit properties", onEditProperties, null, undefined, "Opens its label, instructions and settings in a dialog.")}<div role="separator" className="my-1 border-t" /></>}
       {GROUPS.map((group, i) => {
         const items = actions.filter((a) => a.action.group === group).map(({ action, refused }) =>
-          item(action.id, action.label, () => onRun(action), refused, group === "delete" ? "destructive" : undefined));
-        if (group === "move") items.push(item("move-to", "Move to…", onMoveTo));
+          item(action.id, action.label, () => onRun(action), refused, group === "delete" ? "destructive" : undefined, action.hint));
+        if (group === "move") items.push(item("move-to", "Move to…", onMoveTo, null, undefined, "Then pick a place on the graph, or drag the step there."));
         if (group === "branch" && onAddBranch) items.unshift(item("add-branch", "Add branch", onAddBranch));
         if (!items.length) return null;
         return <Fragment key={group}>{i > 0 && <div role="separator" className="my-1 border-t" />}{items}</Fragment>;
       })}
+      {tip && <Portal.Group target={portal}><Portal>
+        <div role="tooltip" id={tipId} data-menu-hint="" ref={placeTip}
+          className={cn(panelClass, "pointer-events-none fixed px-3 py-2 font-sans text-small normal-case tracking-normal text-foreground")}
+          style={tipAt ?? { left: 0, top: 0, visibility: "hidden" }}>
+          {tip.hint}{tip.refused && <span className="mt-1 block text-muted-foreground">Not here: {tip.refused}</span>}
+        </div></Portal></Portal.Group>}
     </div>
   );
 }

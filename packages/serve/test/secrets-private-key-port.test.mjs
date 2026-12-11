@@ -13,7 +13,7 @@
 // or long texts: secrets-private-key.test.mjs's work guards cover those.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cutSecrets, secretShapes } from "../dist/learn/secrets.js";
+import { cutSecrets, secretShapes } from "../dist/redact/secrets.js";
 import { merged } from "../dist/redact/match.js";
 
 // ---- The oracle: #3617's final rule, copied from its source at 1150c41eaf (packages/serve/src/learn/secrets.ts),

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SQLITE } from "../dist/store/dialect.js";
+import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOn } from "./store-helpers.mjs";
 import { postgresOnly } from "./store-target.mjs";
 import { catalogAt, loadSnapshot, withFreshSqlite } from "./store-schema-snapshot-support.mjs";
-import { expectedPostgres } from "./store-schema-known-differences.mjs";
+import { expectedPostgres, INTENDED_DIFFERENCES, KNOWN_DIFFERENCES } from "./store-schema-known-differences.mjs";
 import { normalizeCatalog } from "./store-schema-normalizer.mjs";
 
 test("the fresh SQLite catalog matches the store schema snapshot", async () => {
@@ -13,6 +15,80 @@ test("the fresh SQLite catalog matches the store schema snapshot", async () => {
 test("the fresh PostgreSQL catalog matches the store schema snapshot", postgresOnly("fresh PostgreSQL catalog"), async (t) => {
   const { file } = await storeOn(t);
   assert.deepEqual(await catalogAt(file), expectedPostgres(await loadSnapshot()));
+});
+
+// Moving a difference between lists leaves both catalogs unchanged. Check
+// membership separately so a stale entry cannot survive on catalog parity alone.
+function labeledPaths(entries) {
+  return entries.map(({ label, path }) => [label, path]).sort();
+}
+
+test("known differences contain only the outstanding collation and check fixes", () => {
+  assert.deepEqual(labeledPaths(KNOWN_DIFFERENCES), [
+    ["D1", "minted_tokens.columns.refused.collation"],
+    ["D2", "runners.columns.refused.collation"],
+    ["D6", "learning_items.checks"],
+    ["D7", "learning_items.checks"],
+    ["D8", "learning_saves.checks"],
+  ]);
+});
+
+test("intended differences identify the three runner widths, journal index and firing tie key", () => {
+  assert.deepEqual(labeledPaths(INTENDED_DIFFERENCES), [
+    ["D10", "trigger_firings.columns.ord"],
+    ["D3", "runners.columns.port.type"],
+    ["D4", "runners.columns.slots.type"],
+    ["D5", "runners.columns.knows.type"],
+    ["D9", "pi_entries.indexes.pi_entries_by_commit"],
+  ]);
+  for (const entry of INTENDED_DIFFERENCES) {
+    assert.ok(entry.reason.trim(), entry.path);
+    if (entry.path.startsWith("runners.")) {
+      assert.ok(entry.domain.trim(), entry.path);
+      assert.ok(entry.enforcement.trim(), entry.path);
+    }
+  }
+});
+
+// Check the projection even in a SQLite-only run. The two fresh-catalog
+// tests above separately compare each engine with its side of this contract.
+for (const field of ["port", "slots", "knows"]) {
+  test(`the runner ${field} column is nullable int64 on SQLite and nullable int32 on PostgreSQL`, async () => {
+    const sqlite = await loadSnapshot();
+    const postgres = expectedPostgres(sqlite);
+    const column = { nullable: true, default: null, collation: null };
+    assert.deepEqual(sqlite.runners.columns[field], { ...column, type: "int64" });
+    assert.deepEqual(postgres.runners.columns[field], { ...column, type: "int32" });
+  });
+}
+
+test("only PostgreSQL has the full, non-unique journal index by run and commit", async () => {
+  const sqlite = await loadSnapshot();
+  const postgres = expectedPostgres(sqlite);
+  assert.equal(Object.hasOwn(sqlite.pi_entries.indexes, "pi_entries_by_commit"), false);
+  assert.deepEqual(postgres.pi_entries.indexes.pi_entries_by_commit, {
+    keys: ["run_id", "commit_seq"],
+    unique: false,
+    predicate: null,
+  });
+});
+
+test("firing ties use SQLite's implicit rowid and PostgreSQL's generated ord", async () => {
+  const sqlite = await loadSnapshot();
+  const postgres = expectedPostgres(sqlite);
+  const columns = sqlite.trigger_firings.columns;
+  assert.equal(Object.hasOwn(columns, "ord"), false);
+  assert.equal(Object.hasOwn(columns, "rowid"), false);
+  const { tieKey } = INTENDED_DIFFERENCES.find(({ label }) => label === "D10");
+  assert.deepEqual(tieKey, { sqlite: "rowid", postgres: "ord" });
+  assert.equal(SQLITE.firingOrder, tieKey.sqlite);
+  assert.equal(postgresDialect("fixture").firingOrder, tieKey.postgres);
+  assert.deepEqual(postgres.trigger_firings.columns.ord, {
+    type: "int64",
+    nullable: false,
+    default: "generated always as identity",
+    collation: null,
+  });
 });
 
 test("catalog normalization preserves the null guard, literal text, and index bounds", () => {

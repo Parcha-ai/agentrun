@@ -23,6 +23,14 @@ import { DIFFS_DIR, folderAt, folderFailure, FolderBusy, FolderMerged, FolderUnr
 export const legacyGradesKey = (agentId: string): string => `learning.grades.${agentId}`;
 export const legacyPromotionsKey = (agentId: string): string => `learning.promotions.${agentId}`;
 
+/** The agent's two removals in purge order. Leave each write to the caller so a failed
+ *  grades removal stops the purge before it starts removing promotions. */
+export function legacyLearningRemovals(settings: Pick<Settings, "remove">, agentId: string) {
+  const grades = legacyGradesKey(agentId);
+  const promotions = legacyPromotionsKey(agentId);
+  return [() => settings.remove(grades), () => settings.remove(promotions)];
+}
+
 const queues = new Map<string, Promise<unknown>>();
 
 /** Run `runId`'s text off agent `agentId`'s legacy learning: its folder under `data` (forgetRunText: a workflow it

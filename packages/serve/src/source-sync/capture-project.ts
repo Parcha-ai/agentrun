@@ -2,7 +2,7 @@
 // task's files. The lifecycle holds its strict drain across this entire read and publishes under its claim/CAS.
 import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
-import { secretShapes } from "../learn/secrets.js";
+import { secretShapes } from "../redact/secrets.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
 import { relativeSegments, underAgents } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";

@@ -62,18 +62,18 @@ describe("AgentEditor, an agent with no web tool on purpose", () => {
   });
 });
 
-// On a phone (375 px) the name gets the row: the kind chip and revision count sit in their own row under it,
+// On a phone (375 px) the name gets the row: what the agent is sits in quiet words under it,
 // and the settings picker names the current section. New agents use the same sections.
 describe("AgentEditor, on a narrow screen", () => {
   const agent = { ...SERVED_AGENT, agent_id: "qa", kind: "agentic" as const, revision: "r1", revisions: 3, archived_at: null, definition: { version: 1, name: "QA pi", instructions: "Answer.", harness: "pi", skills: [], tools: ["read"] } };
-  it("keeps the badges together and the named Archive icon at the right of the header", () => {
+  it("puts what the agent is in words beside its name (under it on a phone), and the named Archive icon at the right", () => {
     const host = document.createElement("div");
     host.innerHTML = renderToStaticMarkup(createElement(AgentEditor, { agent, caps, step: "context", onArchive: () => {} }));
     const header = host.querySelector("header")!;
     const row = header.querySelector('[role="group"][aria-label="About this agent"]')!;
-    expect([...row.classList]).toEqual(expect.arrayContaining(["basis-full", "sm:basis-auto"]));
-    expect(row.textContent).toContain("agentic");
-    expect(row.textContent).toContain("3 revisions");
+    expect([...row.parentElement!.classList]).toEqual(expect.arrayContaining(["flex-col", "sm:flex-row"]));
+    expect(row.textContent).toMatch(/^Agent · (3 revisions|rev \d+ of 3, current)$/);
+    expect(row.className).toMatch(/\btruncate\b/);
     expect(row.textContent).not.toContain("QA pi");
     const archive = header.querySelector('button[aria-label="Archive"]')!;
     expect(archive).toBeTruthy();

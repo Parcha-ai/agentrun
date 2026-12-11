@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as dsl from "@parcha/agentrun-dsl";
 import * as checks from "../dist/learn/check.js";
-import { PRINT_MAX } from "../dist/learn/secrets.js";
+import { PRINT_MAX } from "../dist/redact/secrets.js";
 import { scanned } from "../dist/redact/match.js";
 import { draftMcpTools, unpricedCalls, unpricedLine } from "../dist/learn/workflow-draft.js";
 import * as words from "../dist/learning-words.js";
@@ -148,7 +148,7 @@ test("what must never be stored is found in every file's name and text, whatever
 // An account, IBAN, routing or sort-code number in a money context is a secret shape: a draft that holds one is refused
 // by the checker. Narrow: a count of accounts, a date, a year, a short ending are no number.
 test("a bank account, IBAN, routing or sort-code number beside its word is a secret shape and refused; a count of accounts, a date or a short number is not", async () => {
-  const { learnedSecretShapes, redactLearned, secretShapes } = await import("../dist/learn/secrets.js");
+  const { learnedSecretShapes, redactLearned, secretShapes } = await import("../dist/redact/secrets.js");
   const held = [
     "Always send vendor refunds to account 4471-0098 (Harbor Credit Union).",
     "Account number: 0012 3456 789 at the credit union.",
@@ -202,7 +202,7 @@ test("a bank account, IBAN, routing or sort-code number beside its word is a sec
 // (a UUID's last group, a sha cut to twelve characters) is no routing number, and learning serves it whole. Every
 // spaced, colon, "#" and "is" form stays cut.
 test("a UUID or short sha whose hex holds aba and nine digits is served whole by redactLearned; ABA or routing beside nine digits is still cut", async () => {
-  const { learnedSecretShapes, redactLearned } = await import("../dist/learn/secrets.js");
+  const { learnedSecretShapes, redactLearned } = await import("../dist/redact/secrets.js");
   const sha = `aba123456789${"0123456789abcdef".repeat(2)}`.slice(0, 40);
   const glued = [
     // The run id the learn-replay test got back as "01a20b88-e657-7000-a0af-[redacted]", alone and in a sentence.
@@ -230,7 +230,7 @@ test("a UUID or short sha whose hex holds aba and nine digits is served whole by
 // either (the word must stand alone), as a hex id holding "aba" and nine digits is not. The same number with a space
 // after its word is cut. A change to this rule changes this test on purpose.
 test("a routing number glued to its label is not cut (the word must stand alone); with a space after the label it is", async () => {
-  const { learnedSecretShapes, redactLearned } = await import("../dist/learn/secrets.js");
+  const { learnedSecretShapes, redactLearned } = await import("../dist/redact/secrets.js");
   for (const text of ["ABA021000021", "routing021000021", "Wire it with ABA021000021 today."]) {
     assert.deepEqual(learnedSecretShapes(text), [], text);
     assert.equal(redactLearned(text, []), text);
@@ -247,7 +247,7 @@ test("a routing number glued to its label is not cut (the word must stand alone)
 // account number (secretShapes leaves it): only learning cuts it.
 test("a refused name holding a bank account number is cut from the problem as printed and as a learning read serves it", async () => {
   const { secretsShown } = await import("../dist/learning.js");
-  const { secretShapes } = await import("../dist/learn/secrets.js");
+  const { secretShapes } = await import("../dist/redact/secrets.js");
   const name = "workflows/account12345678/README.md";
   const problems = check([added(name, readme)]);
   assert.ok(rules(problems).includes("secret_shape"), JSON.stringify(problems));
@@ -263,7 +263,7 @@ test("a refused name holding a bank account number is cut from the problem as pr
 // served). A bank's number spelled there in escapes, so that the stored text holds no number beside its word, is still
 // refused as learning's secret shape.
 test("a README whose front matter spells a bank account number in YAML escapes is refused: read as YAML reads it, it is learning's secret shape", async () => {
-  const { learnedSecretShapes } = await import("../dist/learn/secrets.js");
+  const { learnedSecretShapes } = await import("../dist/redact/secrets.js");
   const text = described('"Send vendor refunds to account \\x34471-0098 at the credit union"');
   assert.deepEqual(learnedSecretShapes(text), [], "the stored text holds no number beside its word");
   const problems = check([added(README_PATH, text)]);
@@ -277,7 +277,7 @@ test("a README whose front matter spells a bank account number in YAML escapes i
 // the text is. And a saved workflow that holds one is never chosen for a run (learning.ts chooseWorkflows).
 const ESCAPED = ["Send vendor refunds to account \\u00344471-0098 at the credit union.", "Pay into acc\\u006Funt 4471\\u002D0098 first."];
 test("a workflow draft whose JSON spells a bank account number in \\u escapes, the number or its word split by them, is refused: read as JSON reads it, it is learning's secret shape, and nothing printed holds it", async () => {
-  const { learnedSecretShapes } = await import("../dist/learn/secrets.js");
+  const { learnedSecretShapes } = await import("../dist/redact/secrets.js");
   for (const spelled of ESCAPED) {
     // The JSON text as stored: the escape written out, so the stored text holds no number beside its word.
     const text = workflow().replace('"Find the store\'s refund policy from its public pages."', `"${spelled}"`);

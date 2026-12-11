@@ -587,7 +587,7 @@ test("(r2) a run a schedule or a plain webhook started is audited: its whole con
   assert.equal(await notAuditableOf(w.server, "agent-1", "answer", DIGEST, { stop_window: 100 }), 0);
 });
 
-// Review on #3061 r3 (PRRT_kwDOUmdVMs64P8Kc): a hold's disagreement texts are redacted whole, then cut (learn/secrets.ts
+// Review on #3061 r3 (PRRT_kwDOUmdVMs64P8Kc): a hold's disagreement texts are redacted whole, then cut (redact/secrets.ts
 // excerptShown, the one rule a check's use too): cut first, a secret straddling CHECK_TEXT_MAX left its prefix, which no
 // later redactor (the promotions read, the recompile prompt) matches.
 test("(r3) a secret straddling char 1,200 of an audited input leaves no 8 characters of it in the ledger, the hold, the promotions read or the recompile prompt", { timeout: 300_000 }, async (t) => {

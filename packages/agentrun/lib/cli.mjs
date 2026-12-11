@@ -12,10 +12,10 @@
 // New race form starts one) are race.mjs's, and slack bridge (the Slack bridge, agentrun-slack, run against this
 // AgentRun) is slack.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir, constants as osConstants } from "node:os";
-import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
 import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
@@ -57,9 +57,14 @@ export function words(argv) {
   return found;
 }
 
-const HELP = () => {
+/** Every command: `keep` (served's) narrows the list to the ones the named server serves, and `note` says what it left
+ *  out or why it could not tell. */
+const HELP = ({ keep = () => true, note } = {}) => {
   const groups = new Map();
-  for (const { command, summary } of [...COMMANDS, WAIT, ...LOCAL]) groups.set(command[0], command.length === 1 ? [summary] : [...(groups.get(command[0]) ?? []), command[1]].sort());
+  for (const entry of [...COMMANDS, WAIT, ...LOCAL].filter(keep)) {
+    const { command, summary } = entry;
+    groups.set(command[0], command.length === 1 ? [summary] : [...(groups.get(command[0]) ?? []), command[1]].sort());
+  }
   const width = Math.max(...[...groups.keys()].map((noun) => noun.length));
   return [
     "Usage: npx @parcha/agentrun <command> [args] [--base-url URL] [--data DIR]",
@@ -67,10 +72,15 @@ const HELP = () => {
     "Commands (agentrun <command> --help for a command's arguments):",
     ...[...groups].map(([noun, verbs]) => `  ${noun.padEnd(width)}  ${verbs.join(", ")}`),
     `  ${"api".padEnd(width)}  METHOD PATH [${BODY}] [--header 'NAME: VALUE'], any route, PATH under the base URL (/agents)`,
+    ...(note ? ["", note] : []),
     "",
     "Any other NAME, when it comes first: agentrun NAME [args] runs the program agentrun-NAME from an absolute folder of",
     "PATH with the rest of the arguments and passes on its exit code, as git runs git-NAME; a tool adds a command by",
     "installing agentrun-NAME.",
+    "",
+    "With a server named by --base-url, AGENTRUN_BASE_URL or a sign-in, help lists only the commands that server serves,",
+    "read from its GET /openapi.json (AgentRun cloud serves fewer than a server of your own); agentrun help --all lists",
+    "every command.",
     "",
     "The server: --base-url, else AGENTRUN_BASE_URL, else base_url in $XDG_CONFIG_HOME/agentrun/config.json, else the",
     "server started on this machine with the data directory (--data, default ~/.agentrun); /v2 is added to an address",
@@ -94,11 +104,52 @@ const HELP = () => {
   ].join("\n");
 };
 
+/** How long help waits for the named server's document before it lists every command. */
+const SERVED_MS = 5_000;
+
+/** The commands the server a command would talk to serves, for help: `{ keep, note }`, keep true for a command whose
+ *  operation the server's own document (GET /openapi.json, which answers anyone) holds and does not mark
+ *  x-agentrun-serve-unsupported, and for a command with no operation of its own. Only a server named by --base-url,
+ *  AGENTRUN_BASE_URL or a sign-in is read, and no token is sent; for the server on this machine, `--all`, or a setting
+ *  that cannot be read, every command is kept. A document not read keeps every command too, its note saying why. */
+async function served(argv, env) {
+  const values = parseArgs({ args: argv, options: { ...GLOBAL, all: { type: "boolean" } }, allowPositionals: true, strict: false }).values;
+  if (values.all === true) return {};
+  let base;
+  try {
+    const named = namedOf(values, env, configOf(env));
+    base = named && checkedBase(named.given);
+  } catch {
+    return {};
+  }
+  if (!base) return {};
+  const all = "agentrun help --all lists every command.";
+  let doc;
+  try {
+    const response = await fetch(`${base}/openapi.json`, { headers: { accept: "application/json", "user-agent": CLI_USER_AGENT }, signal: AbortSignal.timeout(SERVED_MS) });
+    if (!response.ok) return { note: `Every command is listed: the server at ${base} did not give its commands (GET /openapi.json answered ${response.status}).` };
+    doc = await response.json();
+  } catch (error) {
+    return { note: `Every command is listed: the server at ${base} did not give its commands (${error?.cause?.code ?? error?.name}).` };
+  }
+  const ops = new Set();
+  for (const item of Object.values(doc?.paths ?? {})) {
+    for (const op of Object.values(item ?? {})) if (typeof op?.operationId === "string" && !op["x-agentrun-serve-unsupported"]) ops.add(op.operationId);
+  }
+  if (!ops.size) return { note: `Every command is listed: the server at ${base} answered GET /openapi.json with no operations.` };
+  const keep = (entry) => typeof entry.operationId !== "string" || ops.has(entry.operationId);
+  const hidden = [...COMMANDS, ...LOCAL].filter((entry) => !keep(entry)).length;
+  return { keep, note: hidden ? `${hidden} command${hidden === 1 ? " is" : "s are"} not listed: the server at ${base} does not serve ${hidden === 1 ? "it" : "them"} (its /openapi.json). ${all}` : undefined };
+}
+
 const usageOf = (entry) => `agentrun ${entry.command.join(" ")}${entry.pathParams.map((name) => ` ${name.toUpperCase()}`).join("")}`;
 const helpOf = (entry, flags) => {
   const width = Math.max(0, ...flags.map(([name]) => name.length));
   return [`Usage: ${usageOf(entry)}${flags.length ? " [flags]" : ""}`, "", `${entry.summary}${entry.method ? ` (${entry.method} ${entry.path})` : ""}`, ...(flags.length ? ["", ...flags.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`.trimEnd())] : [])].join("\n");
 };
+/** A route that takes bytes (application/octet-stream, or any type): its body goes with any --body-type but JSON's as given. */
+/** What --body-type's help adds for a route of bytes: a `*` route sends any type as given, an octet-stream one any but JSON. */
+const asGiven = (types) => (types.includes("*/*") ? "; any type is sent as given" : types.includes("application/octet-stream") ? "; any other than JSON is sent as given" : "");
 const defaultType = (types) => (types.includes("application/json") ? "application/json" : types.includes("*/*") ? "application/octet-stream" : types[0]);
 /** The body's type when --body-type is not given. A rawBody operation (a file's write, which also takes JSON for a
  *  browser) sends --body as its bytes, and JSON only when a field flag builds the body; any other, defaultType. */
@@ -115,7 +166,7 @@ function commandHelp(entry) {
   if (ALL.listing(entry)) flags.push(ALL.help);
   if (entry.hasBody) {
     flags.push([BODY, entry.secretBody ? "the body, from stdin or a file only: it holds a secret" : "the body, inline, from a file or from stdin; flags win over a JSON body's fields"]);
-    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
+    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${asGiven(entry.bodyTypes)}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
   const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
@@ -123,7 +174,7 @@ function commandHelp(entry) {
   return entry.example === undefined ? help : `${help}\n\nExample:\n  ${usageOf(entry)} --body '${JSON.stringify(entry.example).replace(/'/g, "'\\''")}'`;
 }
 
-const nounHelp = (noun, entries) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`)].join("\n");
+const nounHelp = (noun, entries, { keep = () => true, note } = {}) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.filter(keep).map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`), ...(note ? ["", note] : [])].join("\n");
 
 /** `file`'s JSON, or undefined when there is none. Never its text in a message: it may hold a key. */
 function readJson(file, text) {
@@ -191,13 +242,29 @@ function localToken({ data, record, env }) {
 
 /** Where the request goes and the token it carries. A token goes only with the address it came with: the local
  *  server's own token is never sent to another server. The local token is localToken's. */
-function targetOf(values, env) {
-  const data = resolve(values.data ?? join(homedir(), ".agentrun"));
+/** The CLI config file and what it holds: `{}` when there is none, refused (exit 4) when it is not a CLI config. */
+function configOf(env) {
   const configFile = join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "agentrun", "config.json");
   const config = readJson(configFile, privateFile(configFile)) ?? {};
   if (["base_url", "api_key"].some((field) => config[field] !== undefined && typeof config[field] !== "string")) {
     throw new Exit(4, `${configFile} is not a CLI config (base_url and api_key, when there, are strings); refusing it.`);
   }
+  return { configFile, config };
+}
+
+/** The setting that names the server's address (--base-url, else AGENTRUN_BASE_URL, else the config's base_url), its
+ *  value, and how to name another with it: what a refusal points at. Undefined when none does: the server on this
+ *  machine. */
+function namedOf(values, env, { configFile, config }) {
+  if (values["base-url"] !== undefined) return { setting: "--base-url", given: values["base-url"], fix: "pass --base-url the server's address" };
+  if (env.AGENTRUN_BASE_URL !== undefined) return { setting: "AGENTRUN_BASE_URL", given: env.AGENTRUN_BASE_URL, fix: "set AGENTRUN_BASE_URL to the server's address" };
+  if (config.base_url !== undefined) return { setting: `base_url in ${configFile}`, given: config.base_url, fix: "sign in to the right server with `agentrun login --to URL`" };
+  return undefined;
+}
+
+function targetOf(values, env) {
+  const data = resolve(values.data ?? join(homedir(), ".agentrun"));
+  const { configFile, config } = configOf(env);
   const recordFile = join(data, ".server.json");
   const record = readJson(recordFile, privateFile(recordFile));
   // A record whose base_url baseOf refuses is refused as a malformed one is, exit 4: the file is wrong, not the usage.
@@ -206,12 +273,8 @@ function targetOf(values, env) {
   }
   const stale = record && `The server recorded in ${recordFile} (pid ${record.pid}) is not running; start it with \`npx @parcha/agentrun\` or set AGENTRUN_BASE_URL.`;
   const local = baseOf(record?.base_url ?? DEFAULT_BASE_URL, `base_url in ${recordFile}`);
-  // The setting that names the address, and how to name another with it: what a refusal points at.
-  const named = values["base-url"] !== undefined ? { setting: "--base-url", fix: "pass --base-url the server's address" }
-    : env.AGENTRUN_BASE_URL !== undefined ? { setting: "AGENTRUN_BASE_URL", fix: "set AGENTRUN_BASE_URL to the server's address" }
-    : config.base_url !== undefined ? { setting: `base_url in ${configFile}`, fix: "sign in to the right server with `agentrun login --to URL`" }
-    : undefined;
-  const base = named ? baseOf(values["base-url"] ?? env.AGENTRUN_BASE_URL ?? config.base_url, named.setting) : local;
+  const named = namedOf(values, env, { configFile, config });
+  const base = named ? baseOf(named.given, named.setting) : local;
   // The config's token goes only to the API base its address names, by the same rule: kept with or without /v2, the
   // same server. apiBase changes no origin, so a token never reaches another one.
   let token = env.AGENTRUN_API_KEY || (config.base_url && base === apiBase(config.base_url) ? config.api_key : undefined);
@@ -383,9 +446,13 @@ async function request(client, { method, path, headers, body, type, signal, retr
   for (let since, restarts = 0; ; ) {
     try {
       const response = await client.fetch(path, { method, signal, headers: sent, body });
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (response.ok) return { response, bytes };
-      if (restartable && response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") {
+      const answered = Buffer.from(await response.arrayBuffer());
+      if (response.ok) return { response, bytes: answered };
+      // A gateway's 5xx in front of the server (a CDN's 520 page) is this CLI's `unavailable`, never its page.
+      const edge = edgeError(response, answered);
+      const bytes = edge ?? answered;
+      // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
+      if (restartable && ((response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
         const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
         if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
@@ -402,6 +469,19 @@ async function request(client, { method, path, headers, body, type, signal, retr
       throw client.unreachable(error);
     }
   }
+}
+
+/** The error this CLI gives for a 5xx that carries no AgentRun error (a 501 always does): what a gateway or CDN in front
+ *  of the server answers when it cannot get the server's answer (Cloudflare's 520 to 526, a proxy's 502), as its own
+ *  page. It is `unavailable` and retryable, as the server's own is, with the edge's request id (x-request-id, else
+ *  cf-ray) to quote; the page itself is never printed. Undefined for any other answer. */
+function edgeError(response, bytes) {
+  if (response.status < 500 || response.status === 501) return undefined;
+  const error = jsonOf(bytes)?.value?.error;
+  if (error !== null && typeof error === "object" && typeof error.code === "string") return undefined;
+  const id = [response.headers.get("x-request-id"), response.headers.get("cf-ray")].find((value) => typeof value === "string" && /^[\w.:-]{1,128}$/.test(value));
+  const message = `The server's gateway answered ${response.status} with no AgentRun error: the server may not have answered, or may not have been reached. Send it again; a start with the same Idempotency-Key starts no second run.`;
+  return Buffer.from(JSON.stringify({ error: { code: "unavailable", message, retryable: true, details: { reason: "gateway_error", status: response.status }, ...(id ? { request_id: id } : {}) } }));
 }
 
 /** A refusal's own `retry_after_ms`, 0 when it names none. */
@@ -637,7 +717,9 @@ async function command(entry, argv, env, io) {
   if (entry.secretBody) refuseInline(entry.command.join(" "), values.body);
   const fieldsGiven = entry.bodyFlags.some((f) => values[flag(f.name)] !== undefined);
   const type = values["body-type"] ?? (entry.hasBody ? defaultTypeOf(entry, fieldsGiven) : undefined);
-  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !entry.bodyTypes.includes("*/*")) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
+  // A route that takes any type (*/*) takes JSON too; one that takes octet-stream takes any type but JSON as its bytes.
+  const sentAsGiven = entry.bodyTypes.includes("*/*") || (entry.bodyTypes.includes("application/octet-stream") && !JSON_TYPE.test(type));
+  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !sentAsGiven) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
   let body = values.body === undefined ? undefined : await readBody(values.body, io.stdin);
   const fields = entry.bodyFlags.filter((f) => values[flag(f.name)] !== undefined).map((f) => [f.name, coerce(f, values[flag(f.name)])]);
   if (fields.length && !JSON_TYPE.test(type)) throw usageError(`--${flag(fields[0][0])} is a field of the JSON body, and this body is ${type}.`);
@@ -674,11 +756,23 @@ async function command(entry, argv, env, io) {
     if (!listed.length) io.stderr.write("--grant-all: the package lists no MCP tools, so none is granted.\n");
     body = withGrants(body, listed);
   }
+  // runs start: a key made for this command when none is given, so a start sent again (by --wait, or by the person with
+  // the key a failure prints) starts one run. A trigger firing's start takes none, the firing being its key.
+  const starting = entry.operationId === "createRun";
+  if (starting && headers[IDEMPOTENCY_KEY] === undefined && (body === undefined || jsonOf(body)?.value?.trigger_firing === undefined)) headers[IDEMPOTENCY_KEY] = randomUUID();
+  if (values.attach !== undefined) {
+    const firingId = body === undefined ? undefined : jsonOf(body)?.value?.trigger_firing?.firing_id;
+    const seed = headers[IDEMPOTENCY_KEY] ?? (typeof firingId === "string" && firingId ? `firing ${firingId}` : undefined);
+    const files = await attached(client, body, type, values.attach, seed);
+    if (files.code !== undefined) return files.code;
+    body = files.body;
+  }
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
+  if (!waits && starting) return keyedStart(client, req);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -691,6 +785,61 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
+const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
+
+/** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
+ *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. */
+async function keyedStart(client, req) {
+  const key = req.headers[IDEMPOTENCY_KEY];
+  try {
+    const code = await send(client, req);
+    if (code !== 0 && key !== undefined) client.io.stderr.write(`${keyLine(key)}\n`);
+    return code;
+  } catch (error) {
+    if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
+    throw error;
+  }
+}
+
+/** `runs start --attach PATH`: each file uploaded in one request (POST /files?path=NAME&sha256=HASH, its bytes the
+ *  body), named by its last part (a run's files land at inputs/NAME), its file_id added to the JSON body's file_ids
+ *  after any the body names. Each upload's Idempotency-Key is a hash of `seed` (the start's key, or its trigger
+ *  firing's id, the firing's start taking no key of its own), the file's place and its bytes' sha256: the same command
+ *  sent again with the same key or firing uploads each file once, and the upload's key stays well under the server's
+ *  255 characters however long the start's. `{ body }`, or `{ code }` once an upload was refused (its error on
+ *  stderr), no run started. */
+async function attached(client, body, type, files, seed) {
+  if (!JSON_TYPE.test(type)) throw usageError(`--attach adds to the JSON body's file_ids, and this body is ${type}.`);
+  const object = body === undefined ? {} : jsonOf(body).value;
+  if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so --attach cannot add to its file_ids.");
+  if (object.file_ids !== undefined && !Array.isArray(object.file_ids)) throw usageError("--body's file_ids is not a list, so --attach cannot add to it.");
+  const names = new Set();
+  const read = files.map((file) => {
+    const name = basename(file);
+    if (names.has(name)) throw usageError(`--attach: two files are named ${name}, and a run's files land at inputs/NAME.`);
+    names.add(name);
+    try {
+      return { file, name, bytes: readFileSync(file) };
+    } catch (error) {
+      throw usageError(`--attach ${file} cannot be read (${error.code}).`);
+    }
+  });
+  const ids = [...(object.file_ids ?? [])];
+  for (const [i, { file, name, bytes }] of read.entries()) {
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const query = new URLSearchParams({ path: name, sha256 });
+    const headers = seed === undefined ? {} : { [IDEMPOTENCY_KEY]: `attach-${createHash("sha256").update(`${seed}\n${i}\n${sha256}`).digest("hex")}` };
+    const up = await request(client, { method: "POST", path: `/files?${query}`, headers, body: bytes, type: "application/octet-stream" });
+    if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
+    // The answer is the file as reserved and where its bytes go ({file, upload}); one-step, its bytes already arrived.
+    const id = jsonOf(up.bytes)?.value?.file?.file_id;
+    if (typeof id !== "string" || !id) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
+    ids.push(id);
+  }
+  return { body: JSON.stringify({ ...object, file_ids: ids }) };
+}
 
 /** `fs ls`: the answer as `send` prints it; and when the server's list stopped short (`truncated`: past 2,000 files, or
  *  16 folders deep), a line on stderr that says so and how to list one folder, since a cut list shows no sign of it. */
@@ -760,11 +909,13 @@ async function startAndWait(client, req, agentId, timeout) {
   const same = key !== undefined ? "Idempotency-Key" : "trigger firing";
   const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again ${key !== undefined ? `with --idempotency-key ${key}` : `with the same trigger_firing${firingId ? ` (firing ${firingId})` : ""}`} to get that run rather than a second one.`;
   let reached = false;
+  // Waiting for a slot with no --timeout: each start's answer is waited for as the first one's was, not to a bound.
+  let slotted = false;
   for (let tries = 1; ; tries++) {
-    const left = Math.max(1, answered - Date.now());
+    const left = slotted ? START_ANSWER_MS : Math.max(1, answered - Date.now());
     const started = await request(client, { ...req, headers, retryable: true, signal: AbortSignal.timeout(timerMs(left)) });
     if (started.late) {
-      const said = `The server did not answer the start within ${(answered - began) / 1000} s; it may have started the run: ${again}`;
+      const said = `The server did not answer the start within ${(slotted ? left : answered - began) / 1000} s; it may have started the run: ${again}`;
       if (timeout === undefined) throw new Exit(3, said);
       return io.stderr.write(`${said}\n`), 1;
     }
@@ -788,8 +939,14 @@ async function startAndWait(client, req, agentId, timeout) {
     reached = true;
     if (started.retryAfterMs !== undefined) {
       const wait = backoff(tries, started.retryAfterMs);
-      if (Date.now() + wait < deadline) {
-        io.stderr.write(`The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+      // At the concurrency limit the start waits for a free slot until --timeout, with none for as long as it takes, as
+      // the run's own wait does: each wait the one the 429 asks for (Retry-After), backing off to 30 s at most.
+      const slot = started.response.status === 429 && jsonOf(started.bytes)?.value?.error?.details?.reason === CONCURRENCY_LIMIT;
+      if (Date.now() + wait < (slot && timeout === undefined ? Infinity : deadline)) {
+        io.stderr.write(slot
+          ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
+          : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+        slotted = slot && timeout === undefined;
         await pause(wait);
         continue;
       }
@@ -799,12 +956,24 @@ async function startAndWait(client, req, agentId, timeout) {
       io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
       return code;
     }
-    if (started.code !== undefined) return started.code;
+    if (started.code !== undefined) {
+      if (key !== undefined) io.stderr.write(`${keyLine(key)}\n`);
+      return started.code;
+    }
     const run = jsonOf(started.bytes)?.value;
     if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
     const named = () => io.stderr.write(`Run ${run.run_id} was started and goes on: wait for it with \`agentrun runs wait ${run.run_id}\`.\n`);
     return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named);
   }
+}
+
+/** The reason a 429 names when the start is over the account's concurrency limit (hosted's), which a run's end frees. */
+const CONCURRENCY_LIMIT = "concurrency_limit_exceeded";
+
+/** The runs in flight and the limit a concurrency 429 names (`details.in_flight`, `details.limit`), as words. */
+function limitOf(bytes) {
+  const { in_flight: count, limit } = jsonOf(bytes)?.value?.error?.details ?? {};
+  return Number.isInteger(count) && Number.isInteger(limit) ? `${count} of ${limit} runs in flight` : "every slot in use";
 }
 
 /** A refusal's reason for these words: its `details.reason`, else its code; a plain word or "retryable". */
@@ -919,7 +1088,7 @@ export function external(file, args, env, io, platform = process.platform) {
 
 async function run(argv, env, io) {
   const [noun, verb] = words(argv);
-  if (noun === undefined || noun === "help") return io.stdout.write(`${HELP()}\n`), 0;
+  if (noun === undefined || noun === "help") return io.stdout.write(`${HELP(await served(argv, env))}\n`), 0;
   if (noun === "api") return api(argv, env, io);
   if (noun === WAIT.command[0] && verb === WAIT.command[1]) return wait(argv, env, io);
   // A command's own verb first (deploy rollback), then the command of one word (deploy, its verb being its argument).
@@ -935,7 +1104,7 @@ async function run(argv, env, io) {
   }
   const entry = entries.find((e) => e.command.length === 1 || e.command[1] === verb);
   if (entry) return command(entry, argv, env, io);
-  if (verb === undefined) return io.stdout.write(`${nounHelp(noun, listed)}\n`), 0;
+  if (verb === undefined) return io.stdout.write(`${nounHelp(noun, listed, await served(argv, env))}\n`), 0;
   throw usageError(`agentrun ${noun} has no verb ${verb}.\n\n${nounHelp(noun, listed)}`);
 }
 

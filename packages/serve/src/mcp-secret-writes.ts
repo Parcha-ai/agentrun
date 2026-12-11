@@ -15,7 +15,7 @@
 import { composioMadeKey, recordedMade } from "./composio-made.js";
 import { COMPOSIO_TOOLKIT } from "./composio-preset.js";
 import type { InputIssue } from "./errors.js";
-import { secretShapes } from "./learn/secrets.js";
+import { secretShapes } from "./redact/secrets.js";
 import { urlOf } from "./mcp-probe.js";
 import { mcpSourceKey, savedByToken } from "./mcp-sources.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretRefusal, registerSecretWrite, registerWorkspaceSecretWrite, type SecretRequest } from "./secret-writes.js";

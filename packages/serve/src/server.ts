@@ -141,6 +141,7 @@ import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
+import { warnSchemaUnread } from "./store-schema-warning.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -191,7 +192,7 @@ import { FINAL_STATES, type ListedFilter, RUN_CHANGES_PAGE, type RunChange, type
 import { championOf, forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "./learn/promote.js";
 import { workflowNodesOf } from "./learn/workflow-nodes.js";
 import { deleteLearning } from "./learn/delete.js";
-import { forgetLegacyRunLearning, legacyGradesKey, legacyPromotionsKey } from "./learn/legacy/scrub.js";
+import { forgetLegacyRunLearning, legacyLearningRemovals } from "./learn/legacy/scrub.js";
 import { runModelRef } from "./model.js";
 import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "./local-model.js";
 import { ollamaForget, ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
@@ -309,8 +310,8 @@ import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, runDiskKey } from "./archil-settings.js";
-import { learningWorkKey } from "./learning-work.js";
+import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals, settingsComputerRoute } from "./computers.js";
 import { runningComputers } from "./computers-running.js";
@@ -319,7 +320,7 @@ import { writesHeld } from "./workspace.js";
 import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeBegun, purgeRun, purgingKey } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerHoldKey } from "./workspace/agent-computer.js";
-import { sdkRunKey } from "./sdk/runs.js";
+import { forgetSdkInbox } from "./sdk/runs.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
@@ -1769,7 +1770,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     replacedTold = true;
     sayReplaced(`another server holds this data root: waiting up to ${Math.max(1, Math.ceil((until - Date.now()) / 1000))} s for the previous server to stop`);
   };
-  const onSqlite = storeTarget(data).kind === "sqlite";
+  const target = storeTarget(data);
+  const onSqlite = target.kind === "sqlite";
+  const schemaName = onSqlite ? "main" : target.schema;
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
@@ -4146,22 +4149,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
         throw new ApiError("unavailable", `The run's folder under ${tmpdir()} could not be removed (${(error as Error)?.message ?? String(error)}). ${again}`, { retry_after_ms: 5_000 });
       });
-      // Its settings: an SDK run's row, the Archil disk it resolved to, and the learning work it started
-      // (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
-      // key copy erased before this, agent-delete.ts endLearningWork).
+      // Keep the removals sequential. A failed write stops here before the tombstone, and the next
+      // DELETE starts again at the inbox. endLearningWork has already cancelled any live children.
       // Its kept computer's row (workspace/computer-kept.ts) is left to the janitor, which deletes the computer of a run no
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
-      await store.settings.remove(sdkRunKey(runId));
-      await store.settings.remove(runDiskKey(runId));
-      await store.settings.remove(learningWorkKey(runId));
+      await forgetSdkInbox(store.settings, runId);
+      await forgetRunDisk(store.settings, runId);
+      await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
     },
     forgetAgent: async (agentId) => {
-      // The agent's folder (its runs' folders, its home, the learning folder kept from before the store's rows) and its
-      // scratch folder, and the old learning settings keys (learn/legacy/scrub.ts), as the agent's purge took them before.
-      // Through a held folder, as forgetRun's: its runs' work/ folders may still be shared with a kept computer.
+      // A kept computer can still share work/ with the agent. Remove its folder through a held
+      // handle before removing the legacy learning settings, as for an individual run above.
       await removeHeld(agentFolder(data, agentId), AGAIN);
-      for (const key of [legacyGradesKey(agentId), legacyPromotionsKey(agentId)]) await store.settings.remove(key);
+      for (const remove of legacyLearningRemovals(store.settings, agentId)) await remove();
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
@@ -6455,7 +6456,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
       // store_schema: the store's version and runner floor now, beside this build's (Store.schemaState), for a deploy's
       // skew check; left out when the store cannot say (a read that failed).
-      const state = await store.schemaState?.().catch(() => undefined);
+      const state = await store.schemaState?.().catch((error) => {
+        warnSchemaUnread("capabilities", schemaName, error, log ?? ((line) => void process.stderr.write(`agentrun-serve: ${line}\n`)));
+      });
       const storeSchema = state ? { store_schema: { version: state.version, runner_floor: state.runnerFloor, known: state.known } } : {};
       // This route answers before any bearer check, the same to every caller. A bearer this server does not take still
       // gets the answer, and the auth_failed line any other route writes for it.

@@ -679,10 +679,8 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
   return out;
 }
 
-/** The run's model and pi-ai's catalog that prices it, where its harness's model is chosen on its wire's own settings (its
- *  entry's onWire: claude-agent's, the gateway's only as its Claude default (gatewayClaudeModel); an OpenAI model reached through OpenRouter alone, which needs no
- *  OpenAI key: provider.ts modelOn). Anywhere else, the run's usual models (runModels). Shared by the per-run process
- *  (app.ts) and the store's launch resolution (runModelRef), so there is one copy. */
+/** Resolve the harness's wire model and pricing catalog. Gateway models use runModels with the chosen model pinned.
+ *  For OpenAI routed only through OpenRouter, use its OpenRouter entry when the catalog lists it. */
 export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | undefined) {
   const choice = await entry.model(env, ref, true);
   if (!choice) throw new Error(`${entry.id} does not run here.`);
@@ -713,10 +711,8 @@ function routersOf(models: Iterable<ModelRef | undefined>): Set<string> {
   return new Set([...models].flatMap((model) => (model && isRouter(model.provider, model.modelId) ? [model.modelId] : [])));
 }
 
-/** The run's model ref (provider + model id), resolved exactly as the per-run process resolved it (app.ts): a workflow's
- *  from its nodes' tiers; an agentic harness that chooses on its own wire by wireModels, else the run's usual models. The
- *  runner reads launch.model alone, so the server resolves it once, at the run's start (runs-over-store StartDeps.modelOf).
- *  Undefined when it names none. */
+/** Resolve launch.model once at startup. Workflows use their nodes' tiers. Agentic runs use wireModels when the
+ *  harness selects its own route and runModels otherwise. The result is undefined if no model was selected. */
 export async function runModelRef(env: NodeJS.ProcessEnv, revision: Revision): Promise<ModelRef | undefined> {
   if (revision.kind !== "agentic") {
     const nodes = workflowNodes(revision.body.workflow, (await import("@parcha/agentrun-dsl")).inspectWorkflow(revision.body.workflow));

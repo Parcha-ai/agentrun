@@ -109,7 +109,7 @@ function partsWithLength(schema: Json, schemas: Json): boolean {
 
 /** The input schema of `endpoint`'s submit request (POST /<endpoint>) in fal's OpenAPI `document`, its properties, the
  *  schemas its refs name and the endpoint's category; or why the document gives none. */
-function submitInputOf(document: unknown, endpoint: string): { properties: [string, Json][]; schemas: Json; category?: string } | { why: string } {
+function submitInputOf(document: unknown, endpoint: string): { properties: [string, Json][]; schemas: Json; category?: string; required: string[]; open: boolean } | { why: string } {
   if (!isObject(document) || !isObject(document.paths)) return { why: "is not an OpenAPI document with paths" };
   const meta = isObject(document.info) && isObject(document.info["x-fal-metadata"]) ? document.info["x-fal-metadata"] : {};
   if (meta.endpointId !== undefined && meta.endpointId !== endpoint) return { why: `describes ${quoted(String(meta.endpointId))}, not this endpoint` };
@@ -120,7 +120,34 @@ function submitInputOf(document: unknown, endpoint: string): { properties: [stri
   const input = isObject(body) ? resolved(body.schema, schemas) : undefined;
   if (!input || !isObject(input.properties)) return { why: `states no input schema with properties for its submit request (POST /${endpoint})` };
   const properties = Object.entries(input.properties).filter((entry): entry is [string, Json] => isObject(entry[1]));
-  return { properties, schemas, ...(category ? { category } : {}) };
+  const required = Array.isArray(input.required) ? input.required.filter((name): name is string => typeof name === "string") : [];
+  // Open: the schema lets an input carry fields it does not name (additionalProperties true or a schema).
+  const open = input.additionalProperties === true || isObject(input.additionalProperties);
+  return { properties, schemas, ...(category ? { category } : {}), required, open };
+}
+
+/** The input fields an endpoint's submit request takes, as its OpenAPI states them: each field's name, whether it is
+ *  required, its type and the start of its description; `open` where the schema lets an input carry fields it does not
+ *  name. Or why the document states none. */
+export type FalInputFields = { fields: { name: string; required: boolean; type?: string; about?: string }[]; open: boolean } | { why: string };
+
+/** The most of a field's description the fields' words carry. */
+const FIELD_ABOUT_MAX = 100;
+
+/** The input fields fal's OpenAPI `document` gives `endpoint`'s submit request, or why it gives none. Pure, as
+ *  falLengthRuleOf. */
+export function falInputFieldsOf(document: unknown, endpoint: string): FalInputFields {
+  const read = submitInputOf(document, endpoint);
+  if ("why" in read) return read;
+  const required = new Set(read.required);
+  const fields = read.properties.map(([name, schema]) => {
+    const shape = resolved(schema, read.schemas) ?? schema;
+    const type = typeof shape.type === "string" ? shape.type : undefined;
+    const text = typeof shape.description === "string" ? shape.description : typeof schema.description === "string" ? schema.description : "";
+    const about = text.replace(/\s+/g, " ").trim();
+    return { name, required: required.has(name), ...(type ? { type } : {}), ...(about ? { about: about.length > FIELD_ABOUT_MAX ? `${about.slice(0, FIELD_ABOUT_MAX - 1)}…` : about } : {}) };
+  });
+  return { fields, open: read.open };
 }
 
 /** The field whose default size fal renders a job at when its input names none. */
@@ -421,7 +448,7 @@ export const readFalOpenApi = (fetchFn?: typeof fetch): FalSchemaReader => async
 
 /** The length rules read from fal's OpenAPI, kept per endpoint, and from the same reading each endpoint's default image
  *  size (`sizeFor`) and the most a job of it can make (`worstFor`, falWorstOf). */
-export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived>; sizeFor?(endpoint: string, signal: AbortSignal): Promise<FalSizeDefault>; worstFor?(endpoint: string, signal: AbortSignal): Promise<FalWorst> };
+export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived>; sizeFor?(endpoint: string, signal: AbortSignal): Promise<FalSizeDefault>; worstFor?(endpoint: string, signal: AbortSignal): Promise<FalWorst>; inputFor?(endpoint: string, signal: AbortSignal): Promise<FalInputFields> };
 
 /** Length rules over `read`, each endpoint's reading (a rule or why none) kept `ttlMs`, at most `max` endpoints (the
  *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. Jobs that ask
@@ -430,8 +457,8 @@ export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): P
  *  no rule, whatever the read gives the others. */
 export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs = FAL_SCHEMA_TTL_MS, max = FAL_SCHEMA_CACHE_MAX }: { read?: FalSchemaReader; now?: () => number; ttlMs?: number; max?: number } = {}): FalLengthRules {
   /** One endpoint's readings of one OpenAPI document: its length rule, its default image size and the most a job of it
-   *  can make, each or why none. */
-  type Readings = { derived: FalDerived; size: FalSizeDefault; worst: FalWorst };
+   *  can make and its input fields, each or why none. */
+  type Readings = { derived: FalDerived; size: FalSizeDefault; worst: FalWorst; input: FalInputFields };
   type Read = Readings & { failed: boolean };
   const kept = new Map<string, Readings & { at: number }>();
   /** The reads under way, by endpoint, with the signal of the job that sent each. */
@@ -447,20 +474,21 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
       document = await read(endpoint, signal);
     } catch (error) {
       const why = `could not be read (${(error instanceof Error ? error.message : String(error)).slice(0, 200)})`;
-      return { derived: { why }, size: { why }, worst: { why }, failed: true };
+      return { derived: { why }, size: { why }, worst: { why }, input: { why }, failed: true };
     }
     const derived = falLengthRuleOf(document, endpoint);
     const size = falImageSizeDefaultOf(document, endpoint);
     const worst = falWorstOf(document, endpoint);
+    const input = falInputFieldsOf(document, endpoint);
     kept.delete(endpoint);
-    kept.set(endpoint, { derived, size, worst, at: now() });
+    kept.set(endpoint, { derived, size, worst, input, at: now() });
     while (kept.size > max) kept.delete(kept.keys().next().value as string);
-    return { derived, size, worst, failed: false };
+    return { derived, size, worst, input, failed: false };
   };
   /** `read`, or a refusal as soon as `signal` (the asking job's own) ends: a job that stops waiting is handed no rule,
    *  and the read goes on for any other job waiting on it. */
   const stopped = { why: "could not be read (this job was cancelled while it was read)" };
-  const cancelled: Read = { derived: stopped, size: stopped, worst: stopped, failed: true };
+  const cancelled: Read = { derived: stopped, size: stopped, worst: stopped, input: stopped, failed: true };
   const until = (read: Promise<Read>, signal: AbortSignal): Promise<Read> => {
     if (signal.aborted) return Promise.resolve(cancelled);
     return new Promise((resolve) => {
@@ -497,6 +525,7 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
     ruleFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).derived,
     sizeFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).size,
     worstFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).worst,
+    inputFor: async (endpoint, signal) => (await readingsOf(endpoint, signal)).input,
   };
 }
 
