@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
+import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
@@ -1825,15 +1826,29 @@ function withoutRunnerHeld(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+const warnedChildEndpoints = new Set<string>();
+
 /** The environment a run's process starts with: of the runner's run environment's plain values (runEnv: its secrets are
  *  not enumerable, so none is here), the ones run-env.ts names (each a setting the run's code reads; none a secret's or
  *  key-shaped, run-env-names.test.mjs holds that) and, on a faux runner, its test's faux names, and where its keys come
- *  from. */
-function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
+ *  from. Project endpoints after all claim overrides, on the copy that goes to spawn. */
+function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>, log: (line: string) => void): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   const faux = Boolean(base[FAUX_ENV]);
   for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name], faux)) env[name] = base[name];
-  return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
+  const made: NodeJS.ProcessEnv = { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
+  for (const name of Object.keys(RUN_CHILD_ENDPOINTS)) {
+    const value = made[name];
+    if (value === undefined) continue;
+    const projected = projectChildEndpoint(name, value);
+    if (projected === value) continue;
+    made[name] = projected;
+    if (!warnedChildEndpoints.has(name)) {
+      warnedChildEndpoints.add(name);
+      log(`removed URL credentials from child environment setting ${name}`);
+    }
+  }
+  return made;
 }
 
 /** The runner's side of a run's channel over `socket`. Each call of the run's process runs inside the ledger of the tool
@@ -2222,7 +2237,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
           // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
           const score = runScoreOf(options);
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) });
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
