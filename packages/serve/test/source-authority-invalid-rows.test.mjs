@@ -152,35 +152,22 @@ test("a publish retry refuses a different embedded agent found after its first C
   assert.deepEqual(await store.settings.get(key), changed);
 });
 
-test("source publish advances the stored grant even when its version is unsupported", async t => {
-  const { store, agentId, key, calls, publish, snapshotOf } = await registryFixture(t);
-  const ordinary = await publish(0, snapshotOf("First publication."));
-  const malformed = { ...ordinary, version: 0 };
-  await store.settings.put(key, malformed);
-  calls.length = 0;
-  const replace = store.settings.replaceIf;
-  t.mock.method(store.settings, "replaceIf", (...args) => {
-    assert.equal(args[0], key);
-    calls.push(["replaceIf", args.length, args[1].version, args[2].version, args[4].length]);
-    return replace.call(store.settings, ...args);
+for (const [name, version] of [["unsupported", 0], ["missing", undefined], ["string", "1"]]) {
+  test(`source publish refuses a ${name} stored grant version`, async t => {
+    const { store, key, calls, publish, snapshotOf } = await registryFixture(t);
+    const { version: _version, ...ordinary } = await publish(0, snapshotOf("First publication."));
+    const malformed = version === undefined ? ordinary : { ...ordinary, version };
+    await store.settings.put(key, malformed);
+    const stored = JSON.stringify(await store.settings.get(key));
+    calls.length = 0;
+    const replace = t.mock.method(store.settings, "replaceIf").mock;
+    await assert.rejects(publish(1, snapshotOf("Publication with an unsupported grant version.")), wrongOwner);
+    assert.deepEqual(calls.filter(([operation]) => operation !== "authorize"), []);
+    assert.equal(replace.callCount(), 0);
+    assert.equal(JSON.stringify(await store.settings.get(key)), stored);
+    assert.equal((await store.settings.get(key)).sequence, 0);
   });
-  const outcome = await publish(1, snapshotOf("Publication with an unsupported grant version.")).then(
-    value => ({ kind: "published", version: value.version, sequence: value.sequence }),
-    error => ({ kind: "refused", code: error.code, message: error.message }),
-  );
-  const stored = await store.settings.get(key);
-  trace("probe", {
-    probe: "unsupported-grant-version", embeddedAgentMatches: stored.agent_id === agentId,
-    version: [malformed.version, stored.version], sequence: [malformed.sequence, stored.sequence],
-    snapshotChanged: malformed.snapshot !== stored.snapshot, outcome, calls,
-  });
-  assert.deepEqual(outcome, { kind: "published", version: 0, sequence: 1 });
-  assert.deepEqual(calls.map(([operation]) => operation), ["authorize", "persist", "replaceIf"]);
-  assert.deepEqual(calls.at(-1), ["replaceIf", 5, 0, 0, 2]);
-  assert.equal(stored.version, 0);
-  assert.equal(stored.sequence, 1);
-  assert.notEqual(stored.snapshot, ordinary.snapshot);
-});
+}
 
 const agentId = "checkpoint-agent";
 const prior = "prior";
