@@ -823,6 +823,9 @@ test("(agree_on) a revision read that fails while the audit is settled leaves it
   w.store.agents.revision = (id) => (failing && /agreeOnOfRun/.test(new Error().stack ?? "") ? Promise.reject(new Error("the store is busy")) : revision(id));
   const served = await w.start("same-1", "What is six times seven");
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
+  // The shadow's own settle (runner/audit.ts settleWhenShadowEnded) runs in the background once both runs ended: here it
+  // finishes before the read starts failing, as it does on a loaded machine.
+  await until(async () => (await w.audits()).find((one) => one.run === "same-1"), "same-1's row, written by its shadow's settle");
   failing = true;
   const next = await w.start("same-next", "What is seven times six");
   assert.equal(next.metrics?.path, "workflow", `not held on a failed read: ${JSON.stringify(next.metrics)}`);
