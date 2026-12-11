@@ -139,13 +139,17 @@ export const COMPUTE_STRETCH_S = 300;
 export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): string => (one.resource === "gpu" ? `gpu:${one.gpuType ?? ""}` : one.resource);
 
 /** The computer and time window in bookStretch's ref, shared by the bookings of every resource in that stretch. */
-export function computeStretchKey(ref: string, tag: string): string | undefined {
+export function computeStretchOf(ref: string, tag: string): { key: string; computer: string; from: number; to: number } | undefined {
   const window = /@(\d+)-(\d+)$/.exec(ref);
   if (!window || !ref.startsWith("compute:")) return undefined;
   const suffix = `:${tag}`;
-  const computer = ref.slice(0, window.index);
-  if (!computer.endsWith(suffix)) return undefined;
-  return computer.slice(0, -suffix.length) + window[0];
+  const subject = ref.slice(0, window.index);
+  if (!subject.endsWith(suffix)) return undefined;
+  const from = Number(window[1]);
+  const to = Number(window[2]);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return undefined;
+  const computer = subject.slice(0, -suffix.length);
+  return { key: computer + window[0], computer, from, to };
 }
 
 /** One stretch of a computer's time, `ms` from `from` on the runner's clock, booked on `paid`: one owed step per priced

@@ -614,6 +614,27 @@ test("a fresh compute booking stays with the claim that made it when the runner 
   assert.deepEqual(priced.map((one) => [one.attempt, one.quantity, one.usd]), [[2, 59.97, 0.001]]);
 });
 
+test("a fully replayed compute stretch rejoins the closed computer's measured time", () => {
+  const from = ENDED - 2_628_000;
+  const until = from + 1_314_000;
+  const attempts = [claimRow(1, 1, 1, 1, from), claimRow(3, 1, 2, 100, ENDED)];
+  const rows = [interval("sbx-1", { provider: "daytona", cpus: 2, memoryMb: 4096, diskGb: 10, startedAt: from, endedAt: ENDED, bookedMs: until - from })];
+  const computeStep = (turn, tag, usd) => paid(turn, "compute", "daytona", usd, { tool: "compute", tag, owed: true, ref: `compute:daytona:sbx-1:${tag}@${from}-${until}` });
+  const entries = [
+    ...ids(1, keys()),
+    ...ids(100, [...computeStep(1, "vcpu", 0.02628), ...computeStep(2, "memory", 0.010512), ...computeStep(3, "disk", 0.0004)]),
+  ];
+
+  const { lines, total } = usageLinesOf(entries, undefined, new Map(), { rows, at: ENDED }, attempts);
+
+  assert.deepEqual(lines.filter((one) => one.meter === "compute_time").map((one) => [one.resource, one.attempt, one.quantity, one.unheld_quantity, one.usd]), [
+    ["vcpu", 1, 5256, 2628, 0.02628],
+    ["memory", 1, 10512, 5256, 0.010512],
+    ["disk", 1, 0.01, 0.005, 0.0004],
+  ]);
+  assert.deepEqual(total, { usd: 0.037192 });
+});
+
 test("a run that took its first attempt row after its earlier work (an older run's follow-up): what came before is no attempt's, billable, even when that follow-up is cut (#3351 review)", async () => {
   const { usageLinesOf, infraUsdOf, attemptTags } = await import("../dist/run-usage.js");
   const attempts = [claimRow(7, 2, 1, 100, ENDED - 600_000, { from: "running", cut: "drain" }), claimRow(9, 2, 2, 200, ENDED - 300_000)];

@@ -56,7 +56,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
-import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchKey, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
+import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchOf, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
 
 /** The meters a run's lines are on: the contract's `tokens` and `browser_time`, and this server's `tools` and
@@ -342,6 +342,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // Each booked request's attempt: the claim that wrote its first record (its hold, or its booking), never a later
   // claim's settling of it.
   const tags = attemptTags(attempts);
+  const measuredComputeAttempt = measuredComputeAttempts(computers.rows, tags.spans);
   // A browser charge is the attempt's whose claim wrote it on the root (BROWSER_CHARGED), even when its booking landed
   // under a later claim (browser-cost.ts bookRootCharges books one its process lost): the booking names it by its ref
   // (browserChargeRef, the one rule the booking takes). Read over the whole journal (`all`): a charge whose record sits in
@@ -359,12 +360,13 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     } else if (
       e.kind === RUNNER_RECORDS.request && conv(e) === paidConv && d.tool === COMPUTE_TOOL && typeof d.ref === "string"
     ) {
-      // bookOwed may finish a stretch the lost claim booked in part. Its resources share the attempt of the
-      // first journal request for that exact computer and time window.
-      const stretch = computeStretchKey(d.ref, d.tag);
+      // bookOwed can finish a stretch after its claim lost the run. Reuse an earlier resource's booking, or
+      // match the exact computer's measured time when it closed before the recording attempt could hold it.
+      const stretch = computeStretchOf(d.ref, d.tag);
       if (stretch === undefined) continue;
-      const first = stretchAt.get(stretch) ?? tags.atEntry(e.id);
-      stretchAt.set(stretch, first);
+      const recorded = tags.atEntry(e.id);
+      const first = stretchAt.get(stretch.key) ?? measuredComputeAttempt(stretch, d.tag, recorded) ?? recorded;
+      stretchAt.set(stretch.key, first);
       chargeAt.set(d.ref, first);
     }
   }
@@ -563,6 +565,33 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
 
 /** A compute line's key: its provider, its resource's tag (computeTag) and its attempt. */
 const computeKey = (provider: string, tag: string, at: AttemptTag) => `${provider}\u0000${tag}\u0000${attemptKey(at)}`;
+
+/** Find a measured attempt for an otherwise unmatched booking. A fresh booking stays with its journal attempt
+ *  when that attempt has measured time on the computer, even if the runner's stretch clock lags behind. For a
+ *  closed computer, join the booking to an earlier measured attempt only when its stretch overlaps exactly one. */
+function measuredComputeAttempts(rows: readonly ComputerIntervalRow[], spans: ReturnType<typeof attemptTags>["spans"]) {
+  const closed = new Map<string, ComputerIntervalRow>();
+  for (const row of rows) {
+    if (row.endedAt !== null) closed.set(`compute:${row.provider}:${row.providerId}`, row);
+  }
+  const measured = new Map<ComputerIntervalRow, Set<string>>();
+  return (stretch: NonNullable<ReturnType<typeof computeStretchOf>>, resource: string, recorded: AttemptTag): AttemptTag | undefined => {
+    const row = closed.get(stretch.computer);
+    if (row === undefined || row.endedAt === null) return undefined;
+    const from = Math.max(row.startedAt, stretch.from);
+    const to = Math.min(row.endedAt, stretch.to);
+    if (to <= from || !resourcesOf(row).some((one) => one.perSecond !== null && computeTag(one) === resource)) return undefined;
+    let owners = measured.get(row);
+    if (owners === undefined) {
+      owners = new Set(spans(row.startedAt, row.endedAt).map((span) => attemptKey(span.at)));
+      measured.set(row, owners);
+    }
+    if (owners.has(attemptKey(recorded))) return undefined;
+    const [first, ...rest] = spans(from, to);
+    return first && rest.every((span) => attemptKey(span.at) === attemptKey(first.at)) ? first.at : undefined;
+  };
+}
+
 const RESOURCE_ORDER: Record<ComputeResource, number> = { vcpu: 0, memory: 1, gpu: 2, disk: 3 };
 /** Up to the millionth, as the browser's seconds are. */
 const micro = (value: number) => Math.round(value * 1e6) / 1e6;
