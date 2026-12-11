@@ -2,8 +2,7 @@
 // refusal's code and words as every reader of a refusal reads them, the cap modes a run is created with, and the spend
 // and /usage meters read back from a run's entries (spentFrom, meterFiguresFrom), over marks the kernel's cap also reads.
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
-import { legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX, requestOutcomeOf } from "./legacy-cap-refusal.js";
+import { compactionAnswers, type EntryLike, legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, requestOutcomeOf, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
 import { KINDS } from "./runner/journal-kinds.js";
 import { obj } from "./timeline/util.js";
 
