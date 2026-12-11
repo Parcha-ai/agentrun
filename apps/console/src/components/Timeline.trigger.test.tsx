@@ -7,7 +7,7 @@ import type { TimelineRow } from "@/lib/v2";
 
 // A trigger's message (a webhook's input, a schedule's) is the trigger's, never the person's: serve sends it as a `phase`
 // row with `origin: "trigger"` and the summary "<Source> <its name>: <first line>" (serve's; the timeline library's
-// projector alone says "<Source> <its id>", its own test timeline-trigger-origin.test.mjs, from the same entries). The
+// projector alone says "<Source> <its id>", its own test packages/serve/test/timeline-lib-trigger-origin.test.mjs, from the same entries). The
 // console labels the row with the trigger's own words, the summary's prefix ("Webhook inbound-lead", or the id once the
 // trigger is gone), its title the first line without that prefix, and never "You".
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

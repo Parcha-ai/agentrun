@@ -20,7 +20,7 @@ import type { WorkflowCheck } from "@/workflow-ui/client";
 /** A failed request as a page says it: a refusal as the server's `code: message`, any other failure by its message. */
 export const problemOf = (e: unknown) => (e instanceof ClientError ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e));
 
-/** POST /v2/workflows/validate's answer, as the workflow views take it (workflow-ui/client.ts). */
+/** POST /v2/workflows/validate's answer, as the workflow views take it (packages/workflow-ui/src/client.ts). */
 export type { WorkflowCheck };
 
 /** A project the server found on its machine, for the owner to choose at setup: the id setup sends back, its folder, how

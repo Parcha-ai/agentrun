@@ -42,7 +42,7 @@ export interface OpenRouterOptions {
   takesImages?: (model: string) => boolean | Promise<boolean>;
   /** Sent as OpenRouter's app attribution headers when set (https://openrouter.ai/docs/app-attribution): `url` as
    *  HTTP-Referer, `title` as X-OpenRouter-Title, `categories` (at most 2 of OpenRouter's, comma separated) as
-   *  X-OpenRouter-Categories. AgentRun's server hands it AgentRun's app (agentrun-kernel host/openrouter-attribution.ts). */
+   *  X-OpenRouter-Categories. AgentRun's server hands it AgentRun's app (agentrun-kernel packages/run-adapters/src/host/openrouter-attribution.ts). */
   app?: { url?: string; title?: string; categories?: string };
   /** Whether a citation keeps its passage (default true); false keeps none, whatever the model sent. */
   includeExcerpts?: boolean;

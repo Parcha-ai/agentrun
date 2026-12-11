@@ -3,8 +3,8 @@
 // (https://www.freestyle.sh/docs), S = the freestyle npm package 0.2.24 (its src/). A VM is made, read by id, listed by
 // metadata and deleted over REST. Freestyle runs a command in a VM through exec-await, answered once the command has ended
 // with its whole output (O ExecRequest, ExecResponse), whose stdin is given whole: no live stream, so no stdio bridge.
-// Its SSH gateway takes a token in the username and publishes no host key, so a login there can't be pinned (D vms/ssh,
-// S cli/ssh.ts). So this host has no exec: its VMs dial the server (facts.connect "dial"). A VM boots a snapshot of the
+// Freestyle's SSH guide and SDK document username-token authentication. The gateway publishes no host key.
+// This host has no live exec bridge. Its VMs dial the server (facts.connect "dial"). A VM boots a snapshot of the
 // box image in the key's account, which holds agentrun-dial and which prepareImage() finds by the box recipe's digest or
 // builds once (FreestyleHost.boxSnapshot); Freestyle's API names no env and no command a VM runs at its start (O
 // CreateVmRequest), so create waits for the VM to run and starts agentrun-dial itself, in one exec-await as root that
@@ -210,7 +210,6 @@ class FreestyleHost implements MachineHost {
 	readonly facts: HostFacts = {
 		// agentrun-dial starts init as its child; nothing is started through exec.
 		daemon: "child",
-		// A guest kernel of its own per VM, on Freestyle's own VMM (S vms/types.ts experimentalGpu); unverified until the live run.
 		isolation: "vm",
 		lifetime: "janitor",
 		maxLifetimeMs: MAX_LIFETIME_MS,

@@ -1,15 +1,9 @@
 // Copyright 2026 Vercel Inc. Licensed under the Apache License, Version 2.0; see LICENSE in this package.
 // From github.com/vercel-labs/durable-harness, packages/harness-claude-code/src/env.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
-/**
- * The durable environment of the `claude` CLI in the session's VM
- * (docs/workspaces.md §5.6 "Env"). It replaces the parent's environment
- * entirely: the relay builds the child's environment from this alone (`env -i`
- * after the privilege drop), and nothing of the Function's environment is in
- * it (not its `PATH`, not a secret). A parent Claude Code session alone passes
- * about 50 `CLAUDE_*`, `ANTHROPIC_*` and `MCP_*` variables that change the
- * CLI's behavior; none reaches the child unless it is listed here.
- */
+/** The environment passed to the Claude Code subprocess.
+ * The launcher uses this map in an empty environment after dropping privileges.
+ * The map supplies the VM's program path, the session directories and the chosen model connection or login. */
 
 import { type ClaudeAgentLogin, loginEnv, personHome } from './login.js';
 import { loginUser } from './login-user.js';
@@ -88,27 +82,13 @@ export interface DurableEnvOptions {
   extra?: Readonly<Record<string, string>>;
 }
 
-/**
- * - `HOME`, `CLAUDE_CONFIG_DIR`, `TMPDIR` and the XDG dirs in the session's
- *   cache dirs, which the relay wipes before every spawn (`/var/lib/dh/s`),
- *   but `HOME` on macOS on a login: the person's (login.ts personHome);
- * - on a login, `USER` and `LOGNAME`: the user this process runs as
- *   (login-user.ts loginUser), the account of the login's Keychain item on macOS;
- * - the projects key fixed (`CLAUDE_CODE_PROJECT_DIR_NAME`), so a transcript
- *   resumes on any VM, whatever the cwd;
- * - the model through the VM's model port, with the attach's key; the
- *   credential is added in the Function, never here;
- * - no updater, telemetry, error reporting or other nonessential traffic;
- * - the CLI state the transcript mirror does not carry turned off: auto-memory,
- *   background tasks, cron, workflows, file checkpoints;
- * - no git of the CLI's own in `/workspace` (`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`):
- *   for the system prompt's git context the CLI runs `git status` there
- *   itself, outside Claude's sandbox, as the CLI's user, and git runs what
- *   the repo's config names (a clean filter, a textconv): a `.git/config`
- *   the model planted on the Drive would run with the CLI's environment
- *   (its model key) and the CLI's view of the VM (docs/workspaces.md §6).
- *   It also drops the commit and PR instructions from the prompt.
- */
+/** The CLI uses the session's config, temporary and XDG directories. A macOS directory login
+ * uses the person's home and login account for Keychain access. The fixed project key gives the
+ * transcript the same location across working directories.
+ * A session chooses one credential source: the model port, a directory login or a login token.
+ * The environment also disables background traffic and CLI features that the transcript mirror
+ * does not carry. Disabling git instructions keeps the CLI from running repository-configured
+ * git commands when it builds the prompt. */
 /** Where the pinned CLI cuts an MCP tool's description by default. */
 export const MCP_DESCRIPTION_CUT = 2048;
 

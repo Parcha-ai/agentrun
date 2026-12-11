@@ -426,11 +426,9 @@ export function nextSnapshot(before: Snapshot | undefined, change: Omit<FolderCh
 const withMain = (snapshot: Snapshot, main: string): Snapshot => JSON.parse(JSON.stringify(snapshot).replaceAll(ESCAPED_PLACEHOLDER, main)) as Snapshot;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The folder's Workspace is the one learningWorkspace (workspace/learning-workspace.ts): the local folder under the
-// data directory, made by the first write (a read makes nothing: a folder not made reads as no main yet, NOT_FOUND),
-// each level on the way checked, a link there refused as ESCAPE naming it (folderFailure reads it as a link); or the
-// claim's Archil disk at learningKey, whose end() sweeps the exec spill. folderTestHooks.workspace stands in for it in
-// tests.
+// The Workspace in packages/serve/src/learn/legacy/place.ts opens the local learning folder under the data directory.
+// The first write makes the folder. A read before then returns NOT_FOUND, and a symlink along the path returns ESCAPE.
+// Tests can supply the workspace through folderTestHooks.workspace.
 
 /** Where an agent's learning folder is: the local folder under the data directory, or the claim's Archil disk. */
 export type LearningPlace = OneLearningPlace;

@@ -97,14 +97,9 @@ export interface CodexConfigOptions {
   extra?: Record<string, TomlValue>;
 }
 
-/**
- * What a command Codex runs inherits: the core variables only (`HOME`,
- * `LOGNAME`, `PATH`, `SHELL`, `USER`, `USERNAME`, `TMPDIR`, `TEMP`, `TMP`),
- * plus `sandbox({ env })` (`set`, `codexConfig`), and never one named like
- * the harness's own (`HARNESS_*`, the provider key's placeholder among them)
- * or a token. Codex 0.160 otherwise passes its whole environment on
- * (docs/workspaces.md §5.6).
- */
+/** Codex commands inherit the core shell environment. The harness also passes explicitly
+ * configured command variables after applying the same exclusion patterns.
+ * Patterns match case-insensitively, excluding HARNESS_* names and names containing TOKEN. */
 export const SHELL_ENVIRONMENT_POLICY: Readonly<{ inherit: 'core'; exclude: readonly string[] }> = Object.freeze({ inherit: 'core', exclude: Object.freeze(['HARNESS_*', '*TOKEN*']) });
 
 /** Whether `name` matches one of the policy's `exclude` patterns (`*` globs, case-insensitive, as Codex matches them). */
@@ -146,17 +141,11 @@ export function codexConfig(options: CodexConfigOptions): Record<string, TomlVal
   return merge(base, options.extra ?? {});
 }
 
-/**
- * `config` keys the harness sets itself and an app may not (docs/workspaces.md
- * §3.3): the sandbox and approvals (which bwrap and the log's barrier rest
- * on), the commands' environment, the provider and its key (the model port),
- * trust and project config, MCP servers and notifications (they reach outside
- * the log), the features (the built-ins' switch: `builtins`), web search, and
- * the model (`model`). Also what would swap the binary or shell that does the
- * sandboxing, send traffic outside the log (`otel`, `chatgpt_base_url`), grant
- * permission profiles, keep history or snapshots outside the rollout, or read
- * a file the app names (`model_catalog_json`, `RESERVED_CONFIG_SUFFIXES`).
- */
+/** The harness reserves configuration keys that control where code runs or where data goes.
+ * They cover the sandbox, approval and trust rules, command environment, model and its provider,
+ * built-in features, MCP, notifications and web search. They also protect the binary, shell,
+ * permission profiles, telemetry destination, history, snapshots and the model catalog.
+ * The key check applies to both exact keys and reserved dotted suffixes. */
 export const RESERVED_CONFIG_KEYS: readonly string[] = Object.freeze([
   'model',
   'model_catalog_json',

@@ -408,7 +408,7 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false, s
   const failure = e.error ?? (out?.error ? `${out.error.code ? `${out.error.code}: ` : ""}${out.error.message ?? ""}` : null);
   // A cut call (stopped) says why it stopped, muted: the sibling the graph shows failed, else the words the cut left
   // (often the sibling's failure; a tool's own abort says only that it was aborted). A cut code node records only the
-  // bare word "stopped" (runner/code-wasm.ts), which says nothing past the status.
+  // bare word "stopped" (packages/serve/src/runner/code-wasm.ts), which says nothing past the status.
   const stopped = e.status === "stopped";
   const cutBy = !stopped ? null : sibling ? `Stopped when ${sibling} failed.` : failure && failure !== "stopped" ? `Stopped: ${failure}` : null;
   const failed = stopped ? null : failure;

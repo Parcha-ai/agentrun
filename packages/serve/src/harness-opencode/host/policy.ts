@@ -50,10 +50,8 @@ export interface OpenCodePolicyOptions {
   maxOutputTokens?: number;
   /** Told of each function call an answer carries, before OpenCode has that part of the answer. */
   onCall?: (call: WatchedCall) => void;
-  /** OpenCode's working directory for the drive (`opened`, once laid) and the folder the model is told of in its place
-   *  (`shown`, the host's working directory, which the session's tools take as the run's folder): the system prompt's
-   *  `<env>` lines (opencode/src/session/system.ts:76-84) name `shown`, and say no repository, as before the drive had
-   *  a folder of its own. */
+  /** The drive uses its own project directory. The environment shown to the model names the
+   * host's working directory, where the session's tools operate, and reports no repository. */
   directory?: { opened: () => string | undefined; shown: string };
 }
 

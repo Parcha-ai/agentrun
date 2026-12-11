@@ -8,7 +8,7 @@ import { type EditResult, locate, schemaUsers, setField, setSchema, type Workflo
 import { workflowGraph } from "@dsl/graph";
 import { type NodeField, nodeAt } from "./nodeFields";
 
-/** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (lib/v2.ts) is one, so
+/** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (apps/console/src/lib/v2.ts) is one, so
  *  the host hands on the answer as it is. */
 export type NodeFormCapabilities = {
   /** The model each tier of a model node runs on here. */

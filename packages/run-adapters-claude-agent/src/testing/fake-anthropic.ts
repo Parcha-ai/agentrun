@@ -2,10 +2,8 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-claude-code/test/fake-anthropic.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 /**
- * A scripted Anthropic Messages API for the real Claude Code CLI (docs/workspaces.md
- * §11.4, "the restart-on-a-new-sandbox tests"): what `query()` and the pinned
- * `claude` binary talk to in CI, with no key and no network. Grown from
- * `harness-sandbox/probes/claude-code/spawn-and-resume.mjs`'s server.
+ * A scripted Anthropic Messages API for the real Claude Code CLI.
+ * Conformance and resume tests point the pinned binary at this server instead of the provider.
  *
  * It enforces the structure the real API enforces, and answers a request that
  * breaks it with the real API's 400 (`invalid_request_error`), so a resume
@@ -23,11 +21,9 @@
  *   repeated within a message.
  *
  * What it says is the test's `reply` script, per request. Every streamed
- * reply ends with the Gateway's cost in `message_delta`
- * (`provider_metadata.gateway`, P0.18), so the gateway handler's ledger is
- * charged a real figure. Every request is logged (`requests`): method, path,
- * query, header names, `anthropic-beta`, model, and the parsed body; never an
- * authorization header's value.
+ * reply reports the configured gateway cost in `message_delta` for the gateway ledger.
+ * The request capture includes method, path, query, header names, beta options, model and body.
+ * It omits authorization and API-key values.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';

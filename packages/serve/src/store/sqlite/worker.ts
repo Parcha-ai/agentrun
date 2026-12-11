@@ -224,7 +224,7 @@ function handle(request: Request): unknown {
       db.exec("PRAGMA foreign_keys = ON");
       // Every byte a write of this connection frees (a deleted row, an overwritten value, a freed page) is zeroed in the
       // page it writes, so a purge (or any delete) leaves no copy in the file's free space once the WAL is checkpointed
-      // (sqlite/store.ts #purged). Per connection: the server's and each runner's, every one that writes, set here.
+      // (packages/serve/src/store/sqlite/store.ts #purged). Per connection: the server's and each runner's, every one that writes, set here.
       db.exec("PRAGMA secure_delete = ON");
       db.exec(`PRAGMA journal_size_limit = ${WAL_KEPT_BYTES}`);
       return null;
