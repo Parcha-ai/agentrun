@@ -42,8 +42,9 @@ export type Recommendation = { readonly tag: string; readonly why: string; reado
 export const QWEN3_DEFAULT = "qwen3:8b";
 /** Apple silicon's pick, where its Ollama runs it (MLX, on Apple silicon alone). */
 export const INKLING = "inkling-2-mini";
-/** The first Ollama that runs INKLING. */
-export const INKLING_OLLAMA = "0.40.17";
+/** The first Ollama that runs INKLING: the `requires` of its config in Ollama's registry (the config blob that
+ *  registry.ollama.ai/v2/library/inkling-2-mini/manifests/latest names), which Ollama checks before a pull. */
+export const INKLING_OLLAMA = "0.40.18";
 /** Where Ollama is installed from (ollama-provider.ts). */
 export { OLLAMA_DOWNLOAD };
 

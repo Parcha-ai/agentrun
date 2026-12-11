@@ -26,10 +26,10 @@ const facts = (machine, ollama = UP(), pulled = []) => ({ machine, ollama, pulle
 test("the recommendation over the machine's facts: Apple silicon on a new Ollama gets Inkling; everyone else the qwen3 default, a smaller one, or none, in words", () => {
   const rows = [
     // [what, facts, tag, pulled, why must match, why must not match]
-    ["Apple silicon, Ollama 0.40.17", facts(APPLE(32)), INKLING, false, new RegExp(`Apple silicon with Ollama ${INKLING_OLLAMA} runs ${INKLING}`)],
+    ["Apple silicon, Ollama 0.40.18", facts(APPLE(32)), INKLING, false, new RegExp(`Apple silicon with Ollama ${INKLING_OLLAMA} runs ${INKLING}`)],
     ["Apple silicon, a later Ollama", facts(APPLE(32), UP("0.41.2")), INKLING, false, /runs inkling-2-mini/],
-    ["Apple silicon, Ollama 0.40.16", facts(APPLE(32), UP("0.40.16")), QWEN3_DEFAULT, false, /Update Ollama to 0\.40\.17 for inkling-2-mini\./],
-    ["Apple silicon, Ollama 0.9.99", facts(APPLE(32), UP("0.9.99")), QWEN3_DEFAULT, false, /Update Ollama to 0\.40\.17 for inkling-2-mini\./],
+    ["Apple silicon, Ollama 0.40.17", facts(APPLE(32), UP("0.40.17")), QWEN3_DEFAULT, false, /Update Ollama to 0\.40\.18 for inkling-2-mini\./],
+    ["Apple silicon, Ollama 0.9.99", facts(APPLE(32), UP("0.9.99")), QWEN3_DEFAULT, false, /Update Ollama to 0\.40\.18 for inkling-2-mini\./],
     ["Apple silicon, a new Ollama, too little memory for Inkling", facts(APPLE(12)), "qwen3:4b", false, /inkling-2-mini needs 15 GiB of memory, and this Mac has 12\.0 GiB/],
     ["Linux, no GPU", facts(LINUX(32)), QWEN3_DEFAULT, false, /qwen3:8b fits this machine's 32\.0 GiB of memory \(it needs 15 GiB\)\./, /Update Ollama/],
     ["Linux, an NVIDIA GPU", facts(NVIDIA(64)), QWEN3_DEFAULT, false, /fits this machine's 64\.0 GiB/, /Update Ollama/],
@@ -58,7 +58,7 @@ test("the tags a pull takes are exactly the ones the recommendation names, each 
 });
 
 test("Ollama's version against the floor: numbers, not text; a suffix ignored; an unreadable one is not past it", () => {
-  for (const [version, past] of [["0.40.17", true], ["0.40.18", true], ["0.41.0", true], ["1.0.0", true], ["0.40.17-rc1", true], ["0.40.16", false], ["0.4.170", false], ["0.39.99", false], ["0.0.0", false], ["dev", false], ["", false]]) {
+  for (const [version, past] of [["0.40.18", true], ["0.40.19", true], ["0.41.0", true], ["1.0.0", true], ["0.40.18-rc1", true], ["0.40.17", false], ["0.40.16", false], ["0.4.170", false], ["0.39.99", false], ["0.0.0", false], ["dev", false], ["", false]]) {
     assert.equal(versionAtLeast(version, INKLING_OLLAMA), past, version);
   }
 });

@@ -38,7 +38,7 @@ const json = (res, status, value) => res.writeHead(status, { "content-type": "ap
  * The handler keeps a copy of `models`: a test changes what it lists through its `remove(tag)` (`ollama rm`), never by
  * changing the array it gave.
  */
-export function ollamaHandler({ models: given = SYNTH_MODELS, reply = () => ({ text: "Done." }), hang = false, hangOn = () => false, refuseOn = () => false, version = "0.40.17", pullable = {}, pullErrors = {}, pullHold, got = { tags: 0, show: [], chat: [], version: 0, pull: [] } } = {}) {
+export function ollamaHandler({ models: given = SYNTH_MODELS, reply = () => ({ text: "Done." }), hang = false, hangOn = () => false, refuseOn = () => false, version = "0.40.18", pullable = {}, pullErrors = {}, pullHold, got = { tags: 0, show: [], chat: [], version: 0, pull: [] } } = {}) {
   const models = [...given];
   let tagsDelayMs = 0;
   const handle = (req, res) => {
