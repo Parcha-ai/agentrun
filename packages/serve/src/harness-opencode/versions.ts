@@ -20,8 +20,10 @@ export const OPENCODE_INSTALL = `npm install --save-exact opencode-ai@${OPENCODE
  *  at or under that count). The facts' `baseInputTokens`: a save under a cap prices a least step on it. */
 export const OPENCODE_BASE_INPUT_TOKENS = 80;
 
-/** npm integrity hashes for the pinned launcher and platform packages.
- * The pin tests compare these hashes with the lockfile. */
+/**
+ * npm's integrity of the pinned launcher and of each platform package, as the registry publishes them. npm checks a
+ * download against the lockfile's copy of these; packages/serve/test/opencode-pins.test.mjs keeps the repository's lockfile equal to them.
+ */
 export const OPENCODE_NPM_INTEGRITY: Readonly<Record<string, string>> = Object.freeze({
   "opencode-ai": "sha512-tEqMvQahfhdDj8vceYpXtoIrvjPXm5XRfetWnPN5YISueU7adNx9JcUA3zZ+2GKuDVgDpGdQe1ZLtCZDjqodvA==",
   "opencode-linux-x64": "sha512-i1qh7VooLGML9xX6ud93y0JA8j/1aPeDYRKjsmYXrJX1TjIWHgBBMkEbEJPZthpWbsJg//XfBgR6Kb7+NPaJiQ==",

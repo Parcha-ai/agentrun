@@ -214,10 +214,10 @@ export async function purgeBegun(store: Pick<Store, "runs" | "settings">, runId:
   return undefined;
 }
 
-/** Purge a run and its descendant runs once all are final. An unknown run gets not_found;
- * a live run in the group gets run_not_final. Pending learning work ends first.
- * The store marks the purge before scrubbing records. On a repeat after the purge commits,
- * the remaining name and copy cleanup can run again. */
+/** Purges run `runId` with every run made from it, as the header says. 404 not_found when it is not there; 409
+ *  run_not_final, nothing purged, while it or a run made from it is live. Its learning work still going is ended first
+ *  (endLearningWork). A purged run's only work is its name's take-out and forgetCopies again, which find nothing left
+ *  once a purge finished it; its store scrub was marked before the purge changed a row (packages/serve/src/store/sqlite/store.ts #purging). */
 export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<void> {
   const run = await host.store.runs.get(runId);
   if (!run) throw new ApiError("not_found", `no run ${runId}`);

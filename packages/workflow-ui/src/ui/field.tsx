@@ -1,8 +1,9 @@
 import * as React from "react";
 import { cn } from "../lib/cn";
 
-// Workflow views provide their own Field, Input, Textarea and Checkbox.
-// The workflow and console forms share the markup conventions checked by the node form tests.
+// A copy of the console's field (apps/console/src/components/ui/field.tsx), reduced to what the workflow views use, so they import nothing
+// of the console's: the Field round a control, the one-line Input, the Textarea and the Checkbox. A change there that these share goes
+// here too; apps/console/src/workflowNodeForm.test.tsx holds their markup to the console's.
 
 /** What a Field tells the control inside it: its id (the label points at it), what describes it, and whether it is
  *  refused. A control outside a Field gets nothing and takes its own props. */

@@ -158,7 +158,8 @@ export function reseededLaunchOf(deps: ReseedDeps): (runId: string, epoch: numbe
       if (wrote === undefined) return row;
       if (!wrote) return CLAIM_GONE;
     }
-    // Use the learning value just written in the returned launch body. No second read can change what this start uses.
+    // As the store wrote it (packages/serve/src/store/sqlite/run-launch.ts writeLaunchLearning): the body's learning member replaced, nothing read
+    // back, so the run runs on exactly the start it wrote.
     return { ...row, body: { ...((row.body as Record<string, unknown> | null) ?? {}), learning: written } };
   };
 }

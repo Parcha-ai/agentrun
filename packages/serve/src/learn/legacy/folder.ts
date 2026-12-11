@@ -426,9 +426,11 @@ export function nextSnapshot(before: Snapshot | undefined, change: Omit<FolderCh
 const withMain = (snapshot: Snapshot, main: string): Snapshot => JSON.parse(JSON.stringify(snapshot).replaceAll(ESCAPED_PLACEHOLDER, main)) as Snapshot;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The learning workspace uses the local data folder or the claim's Archil disk.
-// A local read does not create a folder. Walking to the folder checks every component and refuses a symlink.
-// Ending an Archil workspace sweeps the temporary exec files. Tests can supply the workspace through folderTestHooks.
+// The folder's Workspace is the one learningWorkspace (packages/serve/src/learn/legacy/place.ts): the local folder under the
+// data directory, made by the first write (a read makes nothing: a folder not made reads as no main yet, NOT_FOUND),
+// each level on the way checked, a link there refused as ESCAPE naming it (folderFailure reads it as a link); or the
+// claim's Archil disk at learningKey, whose end() sweeps the exec spill. folderTestHooks.workspace stands in for it in
+// tests.
 
 /** Where an agent's learning folder is: the local folder under the data directory, or the claim's Archil disk. */
 export type LearningPlace = OneLearningPlace;

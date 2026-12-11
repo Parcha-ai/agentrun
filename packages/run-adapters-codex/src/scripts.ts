@@ -219,8 +219,8 @@ export interface NestedFact {
   tool: string;
   /** The session's own record (the effect of `tool:<id>`): none when the call never started. */
   store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: { kept: number; whole: number } };
-  /** The recovery note marks a safe tool call that a crash cut off as retryable.
-   * It tells the model that it can repeat the call. */
+  /** What the harness's recovery note of the same turn calls it (the kernel's one rule, packages/run-adapters/src/process/recovery.ts): `retryable` is a
+   *  safe tool's call that a crash cut off, which the note tells the model is safe to repeat. */
   told?: "completed" | "failed" | "interrupted" | "retryable" | "running";
   rollout?: RolloutNested;
   /** The host parked the call for a person's approval (`parkedKey`'s record): it did not run, whatever its record says. */
@@ -434,9 +434,11 @@ export function recoveredRowText(output: string, failed: boolean): string {
   return opener ? output.slice(opener.length) : output;
 }
 
-/** The last nested call determines whether a recovered exec failed. A missing call,
- * a refused or cut call, and an error result all count as failure.
- * A call that ran and answered successfully can be resumed. */
+/** Whether a cut-off `exec` answered with its recovered output (execRecovery) failed, by the rule a codemode script stopped
+ *  and run again follows on every other harness (serve's packages/serve/src/runner/meta-tools.ts endedWith): it failed when its last call did
+ *  not run (a person refused it, or a park was never answered), was cut off before it reported, or failed; or when it made
+ *  no call of its own. A script whose last call ran and answered (one that parked and was allowed, too) was stopped and
+ *  resumed, not failed. `own`: its calls, in order. */
 export function recoveredFailed(own: readonly NestedFact[]): boolean {
   const last = own.at(-1);
   if (!last) return true;

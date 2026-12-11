@@ -52,9 +52,11 @@ const LOGIN_HARNESSES: readonly string[] = Object.freeze([LOGIN_HARNESS]);
 export const CLAUDE_LOGIN_PROVIDER = "claude-login";
 /** The model a run on the login gets when it names none. */
 export const LOGIN_DEFAULT_MODEL = "anthropic/claude-sonnet-5-5";
-/** A login handles an unspecified model or an anthropic/ model for its harness.
- * A model routed through another provider uses that provider's key. The server uses the rule for model
- * routing and runner availability, and the console mirrors it for display. */
+/** Whether a run of the login's harness that names `model` goes on the login: one naming none (it gets
+ *  LOGIN_DEFAULT_MODEL, Anthropic's) or one of Anthropic's own (`anthropic/<id>`). Any other, Anthropic's through
+ *  OpenRouter (`openrouter/anthropic/<id>`) included, goes on its provider's key whatever the login says. providerFor
+ *  puts a run on the login by this rule, and loginOnRunnerOnly offers the move to the runner by it. The console reads no
+ *  server code: its apps/console/src/lib/claudeLogin.ts loginServes copies this, and both tests name the same cases. */
 export const loginServes = (model: string | undefined): boolean => !model || model.startsWith("anthropic/");
 
 /** Where the login is: AgentRun's own directory in its data (`agentrun`, the default), or this machine's own Claude Code

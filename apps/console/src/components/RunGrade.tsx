@@ -8,7 +8,7 @@ import { underWay } from "@/lib/learning";
 import { problem } from "@/lib/problem";
 import type { GradeAnswer, GradeBody, Run, RunGraded } from "@/lib/v2";
 
-/** The server's limit for a grade label. Generated API types carry the string type without its length bound. */
+/** The reviewer's words' longest, as the server takes them (`label`). A copy of serve's LABEL_MAX (packages/serve/src/learn/promote.ts): the generated types carry no maxLength. */
 export const WORDS_MAX = 4000;
 
 /** Whether a grade teaches the run's agent: the run learns, and not as a run that only uses what was learned (`use`: it

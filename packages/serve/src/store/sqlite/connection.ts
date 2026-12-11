@@ -112,9 +112,9 @@ export interface TransactionOptions {
   readonly lazy?: boolean;
 }
 
-/** The shared store connection contract for SQLite and PostgreSQL.
- * Statements use question-mark parameters. A statement with an expected write rolls the
- * transaction back if it changes no row, as when a claim fence no longer matches. */
+/** The store's connection as its shared domain code (store.ts here, run-patch.ts, packages/serve/src/store/journal/storage.ts) uses it, whichever
+ *  database is under it: this file's Connection on SQLite, packages/serve/src/store/postgres/connection.ts on Postgres. Statements take `?`
+ *  parameters; a statement's `expect` (a fence, a final run) rolls its transaction back when it changes no row. */
 export interface StoreConnection {
   readonly dialect: Dialect;
   /** Where this connection's data is (Store.where): an identity two connections to the same data share and two to

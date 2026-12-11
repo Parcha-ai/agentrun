@@ -1,5 +1,6 @@
 import { cn } from "../lib/cn";
 
+// A copy of the console's switch (apps/console/src/components/ui/switch.tsx), so the workflow views import nothing of the console's.
 
 /** An on/off switch in the AgentRun skin: square, a 1px border, the primary colour when on. A button with role
  *  "switch", so Space and Enter flip it and a screen reader says its state; `label` names it when no text does. */

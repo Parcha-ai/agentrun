@@ -320,9 +320,10 @@ export async function placeOffers(env: NodeJS.ProcessEnv, options: PlaceOffersOp
 /** What each available box reaches, from the server's host list (`allow`, box-settings.ts boxAllowOf). A local box's
  *  computers through their egress proxy (an allowlist), with the Docker host's own addresses it refuses when the server
  *  runs in a container (`local.hostAddresses`), or unavailable where `local.refused` says Docker can't run a computer
- *  here (box-paths.ts dockerComputerRefusal, docker-host-addresses.ts noHostAddresses).
- *  Hosted boxes advertise an allowlist where the provider can enforce it. With `allow` none, the offer describes a box
- *  without network access. */
+ *  here (box-paths.ts dockerComputerRefusal, docker-host-addresses.ts noHostAddresses). A vendor's box as its provider's
+ *  network forms say: the list where its computers keep to one, through the egress proxy their init starts
+ *  (@parcha/agentrun-computer's packages/computer/src/hosted/network.ts); nothing where they make no network but none, as the claim narrows
+ *  them (computer-deps.ts networkOf), saying so. With `allow` none, none has a network. */
 export function withNetworks(offers: readonly BoxOffer[], allow: readonly string[] | "none", local: { refused?: string; hostAddresses?: readonly string[]; faux?: boolean } = {}): BoxOffer[] {
   return offers.map((offer): BoxOffer => {
     if (!offer.available) return offer;
