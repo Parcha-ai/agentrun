@@ -5,6 +5,12 @@ import { mock, test } from "node:test";
 const START = Date.parse("2026-12-11T12:00:00Z");
 // Set the mock before importing the providers, which bind node:timers/promises at import time.
 mock.timers.enable({ apis: ["Date", "setTimeout"], now: START });
+// Use the same clock for the provider deadline and its wait, including on a loaded CI worker.
+mock.method(AbortSignal, "timeout", (ms) => {
+  const deadline = new AbortController();
+  setTimeout(() => deadline.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
+  return deadline.signal;
+});
 const { DecisionProviderError } = await import("@parcha/agentrun-dsl");
 const { anthropicProvider, openrouterProvider, parallelProvider } = await import("../dist/index.js");
 
