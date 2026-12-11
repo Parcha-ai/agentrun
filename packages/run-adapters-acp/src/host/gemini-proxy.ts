@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
@@ -802,6 +802,23 @@ export function interruptedReplies(most = 16): InterruptedReplies {
   };
 }
 
+/** A stopped request's input counted at the gateway (ProviderPolicy.countStoppedInput): LiteLLM's Gemini countTokens
+ *  (`/v1beta/models/{model}:countTokens`), sent the request's contents, system instruction and tools, which it hands to
+ *  the provider's own count. Its answer is read only when the provider counted (`litellm_count_source: "provider"`):
+ *  the gateway's local estimate, or no source, is no count, and the stop keeps its bound. */
+export const geminiStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(\/v1beta\/models\/[^/:]+):(?:streamGenerateContent|generateContent)$/.exec(path);
+    return sent ? `${sent[1]}:countTokens` : undefined;
+  },
+  body: (body) => ({
+    contents: Array.isArray(body.contents) ? body.contents : [],
+    ...(isPlain(body.systemInstruction) ? { systemInstruction: body.systemInstruction } : {}),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.totalTokens === "number" ? answer.totalTokens : undefined),
+};
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
@@ -843,7 +860,8 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     filtered,
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
-    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
+    // A gateway's stop with no usage is billed at the host's figure: its input counted there (geminiStoppedCounter).
+    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal, countStoppedInput: geminiStoppedCounter }),
     ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords), againOf: againAfterRefusal(options.capWords) } : {}),
     ...(options.capCutWords ? { capCutAnswer: capCutAnswer(options.capCutWords) } : {}),
   };
