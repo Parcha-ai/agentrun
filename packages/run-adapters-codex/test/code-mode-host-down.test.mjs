@@ -441,6 +441,37 @@ function completed(r) {
   assert.equal(r.error, undefined);
 }
 
+/** A clock the test moves (the adapter's `clock`, which times the host's silence): it stands still between `advance`s, and a
+ *  timer fires only when one takes the clock to its time. `armed()` resolves once a timer waits on it. */
+function manualClock() {
+  let now = Date.now();
+  const timers = new Set();
+  let waiting = Promise.withResolvers();
+  const clock = {
+    now: () => now,
+    setTimeout(fire, ms) {
+      const timer = { fire, at: clock.now() + ms };
+      timers.add(timer);
+      waiting.resolve();
+      return timer;
+    },
+    clearTimeout(timer) {
+      timers.delete(timer);
+      if (!timers.size) waiting = Promise.withResolvers();
+    },
+    armed: () => waiting.promise,
+    advance(ms) {
+      now += ms;
+      for (const timer of [...timers]) {
+        if (timer.at > clock.now() || !timers.delete(timer)) continue;
+        if (!timers.size) waiting = Promise.withResolvers();
+        timer.fire();
+      }
+    },
+  };
+  return clock;
+}
+
 const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
 /** A script's progress: `n` notify()s, `ms` apart. */
 const NOTIFY_JS = (n, ms) => `for (let i = 1; i <= ${n}; i++) { notify(\`Read \${i}/${n} threads\`); await new Promise((r) => setTimeout(r, ${ms})); }`;
@@ -718,6 +749,20 @@ describe('live', { concurrency: true }, () => {
   const STAND_IN = { standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses' } } };
 
   describe('the stand-in app-server', { concurrency: true }, () => {
+    // The adapter's own bound on a quiet host, on a clock the test moves: an exec Codex never answers fails the turn when
+    // the clock reaches HOST_SILENCE_MS past the script's yield, and not a millisecond before.
+    test("an exec Codex leaves unanswered fails the turn once the adapter's clock is HOST_SILENCE_MS past its yield, never before", { timeout: 30_000 }, async () => {
+      const clock = manualClock();
+      const yieldMs = 1_000;
+      const ending = turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`, run: { ...STAND_IN, clock } });
+      await clock.armed();
+      clock.advance(yieldMs + HOST_SILENCE_MS - 1);
+      const early = await Promise.race([ending.then(() => 'ended'), new Promise((r) => setTimeout(r, 1_000, 'open'))]);
+      assert.equal(early, 'open', "the turn ended before the clock reached the host's allowed silence");
+      clock.advance(1);
+      failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((yieldMs + HOST_SILENCE_MS) / 1000)} s$`));
+    });
+
     test('the code-mode host turned off: the exec Codex answers "code-mode host is disabled" fails the turn, naming the host', { timeout: 60_000 }, async () => {
       failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN }), /code-mode host is disabled/);
     });
