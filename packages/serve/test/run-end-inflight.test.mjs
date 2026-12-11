@@ -38,6 +38,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endRepairKey } = await import("../dist/runner/end-repair.js");
 const { RunFinal } = await import("../dist/store/store.js");
 const { CLOSE_MS, Gate, KernelFault } = await import("../dist/runner/loop.js");
+const { ClaimRefused } = await import("../dist/runner/loop-contract.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 after(closeOpenSessions);
 
@@ -1064,9 +1065,10 @@ for (const resumeBeforeCut of [true, false]) {
   });
 }
 
-for (const mode of ["answered", "cut", "writer", "admission"]) {
+for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
   test(`a faulted pass's late booking leaves the retry's request to its own end (${mode})`, { timeout: 45_000 }, async (t) => {
-    const oldWriter = mode === "writer";
+    const earlyEnd = mode === "early end";
+    const oldWriter = mode === "writer" || earlyEnd;
     const oldAdmission = mode === "admission";
     const held = holdRequestSpend(t, 4);
     const flush = oldAdmission ? delayCompactionFlush(t, () => {}) : undefined;
@@ -1104,9 +1106,13 @@ for (const mode of ["answered", "cut", "writer", "admission"]) {
     const got = await endedRun(t, {
       cap: 5, answer: () => Promise.resolve(), waitForCompaction: oldWriter, storeOf: flush?.storeOf ?? held.tapStore, last: { call: "read_page" },
       // The kernel's handoffs use the runner, run ID and session key. Each fixture has its own store but reuses run-1.
-      runnerName: `runner-booking-${mode}`,
+      runnerName: `runner-booking-${mode.replace(" ", "-")}`,
       beforeLast: () => withinAdmissionTest(oldWriter ? oldWriting.promise : flush?.flushing ?? held.entered),
       afterEnd: async () => {
+        if (earlyEnd) {
+          finishOldWrite.resolve();
+          await withinAdmissionTest(oldWriteFinished.promise, "the old writer to settle");
+        }
         finishSideWrite.resolve();
         if (oldAdmission) await withinAdmissionTest(held.result, "the old admission to finish after the new end");
         await sideBooking?.catch((error) => {
@@ -1161,10 +1167,19 @@ for (const mode of ["answered", "cut", "writer", "admission"]) {
                 oldWriting.resolve();
                 await finishOldWrite.promise;
               },
+              awaitingBookings() {
+                if (!earlyEnd || !ending) return;
+                order.push("end waited for the previous booking");
+                finishOldWrite.resolve();
+              },
             },
           };
         }
         retryOpened.resolve();
+        if (earlyEnd) {
+          ending = true;
+          throw new ClaimRefused("the replacement computer did not open");
+        }
         return {
           ...shortBound(spec),
           bookingWriteMs: oldWriter ? 4_000 : 300,
@@ -1235,6 +1250,23 @@ for (const mode of ["answered", "cut", "writer", "admission"]) {
         };
       },
     }).finally(() => { flush?.release(); held.release(); sideResponse.resolve(); retryOpened.resolve(); finishOldWrite.resolve(); finishSideWrite.resolve(); });
+    if (earlyEnd) {
+      assert.equal(got.row.state, "failed");
+      assert.match(got.row.summary, /replacement computer did not open/);
+      assert.deepEqual(epochs, [1, 1]);
+      assert.equal(got.requests.length, 3, "the retry never sent");
+      assert.deepEqual(got.summaries, [1], "the first pass sent the compaction");
+      const prior = bookingOf(got.closedEntries).find(({ request }) => request?.turn === 4);
+      assert.ok(prior.request.heldUsd > 0);
+      assert.equal(await oldWriteFinished.promise, "refused");
+      assert.equal(got.row.costUsd, null);
+      assert.equal(got.view.cost.usd, null);
+      assert.equal(got.view.cost.unpriced, 1);
+      assert.deepEqual(prior.turns, [], "the sealed writer has no settlement");
+      assert.ok(order.includes("end waited for the previous booking"), JSON.stringify({ order, turns: prior.turns, cost: got.view.cost, warned: got.warned }));
+      assert.ok(got.warned.some((line) => line.includes("requests still out at the run's end could not be booked cut")), "the end attempted the previous pass's cut");
+      return;
+    }
     assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
     assert.deepEqual(epochs, [1, 1], "the fault restarted inside the same claim");
     assert.equal(got.summaries.includes(1), oldWriter, "only the prior writer mode sent a first-pass compaction");
