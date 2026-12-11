@@ -353,6 +353,7 @@ test("a turn that lost its runner three times in a row is not resumed a fourth t
   // The callback has run, and the event can follow once the revision read resumes.
   queueMicrotask(releaseRevision.resolve);
   assert.deepEqual(ended, [RUN], "what earlier claims left is ended with the run (runEnded)");
+  await until(() => events.some((event) => event.type === "ended" && event.runId === RUN), "the runner emitted the run's ended event");
   assert.deepEqual(events.filter((event) => event.type === "ended").map((event) => [event.runId, event.status]), [[RUN, "failed"]]);
   const row = await failedRun(server);
   assert.deepEqual(loops.claims.map((claim) => claim.runner), ["runner-a", "runner-b", "runner-c"], "runner-d started no loop");
