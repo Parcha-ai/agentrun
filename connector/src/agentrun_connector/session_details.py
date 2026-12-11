@@ -10,7 +10,15 @@ import re
 
 from .native_usage import native_file, native_root
 from .codex_usage import MAX_READ_BYTES
-from .harnesses import EXTRA_HARNESSES, extract_extra_entries, extract_jsonl_row_entries, harness_root, safe_open_file
+from .harnesses import (
+    EXTRA_HARNESSES,
+    _opencode_legacy_entries_from_messages,
+    _read_opencode_legacy_page,
+    extract_extra_entries,
+    extract_jsonl_row_entries,
+    harness_root,
+    safe_open_file,
+)
 
 MAX_ENTRIES = 24
 MAX_TEXT = 16384
@@ -343,12 +351,73 @@ def _read_extra_jsonl_page(candidate, previous, secrets):
         return batch, state
 
 
+def _read_opencode_legacy_details_page(candidate, previous, secrets):
+    """Stream redacted entries across bounded legacy OpenCode JSON message/part pages."""
+    is_same_mode = previous.get('mode') == 'opencode_legacy'
+    legacy_cursor = dict(previous.get('legacy_cursor') or {}) if is_same_mode else {}
+    entry_offset = int(previous.get('entry_offset', 0)) if is_same_mode else 0
+    sent_ids = set(previous.get('sent_ids', []))
+    new_sent = list(previous.get('sent_ids', []))
+    max_position = int(previous.get('max_position', -1))
+
+    _, messages, next_legacy = _read_opencode_legacy_page(
+        Path(candidate.usage_path), harness_root('opencode'), legacy_cursor
+    )
+    extracted = _opencode_legacy_entries_from_messages(messages)
+    start_idx = entry_offset if 0 <= entry_offset <= len(extracted) else 0
+    batch = []
+    size = 0
+    consumed = start_idx
+    full = False
+    for idx in range(start_idx, len(extracted)):
+        stamp, ident, bidx, raw_detail = extracted[idx]
+        eid, detail = _prepare_extra_entry(candidate, ident, bidx, raw_detail, secrets)
+        if eid in sent_ids:
+            consumed = idx + 1
+            continue
+        position = max_position + 1
+        if position > (1 << 53) - 1:
+            full = True
+            break
+        detail.update(entry_id=eid, position=position)
+        item_size = len(json.dumps(detail)) + 1200
+        if len(batch) >= MAX_ENTRIES or (batch and size + item_size > MAX_PAGE_WIRE):
+            full = True
+            break
+        size += item_size
+        batch.append((stamp, detail))
+        sent_ids.add(eid)
+        new_sent.append(eid)
+        max_position = position
+        consumed = idx + 1
+
+    if full and consumed < len(extracted):
+        out_cursor = legacy_cursor
+        out_offset = consumed
+    else:
+        out_cursor = next_legacy
+        out_offset = 0
+
+    if not batch and out_cursor == legacy_cursor and out_offset == entry_offset:
+        return [], previous
+    state = {
+        'mode': 'opencode_legacy',
+        'legacy_cursor': out_cursor,
+        'entry_offset': out_offset,
+        'sent_ids': new_sent[-4096:],
+        'max_position': max_position,
+    }
+    return batch, state
+
+
 def read_page(candidate, previous, secrets):
     """A cursor carries file identity, offset and next block. It never contains conversation content."""
     if not candidate.usage_path or not candidate.native_id or not candidate.project_path:
         return [], previous
     if candidate.harness in EXTRA_HARNESSES:
         try:
+            if candidate.harness == 'opencode' and Path(candidate.usage_path).suffix == '.json':
+                return _read_opencode_legacy_details_page(candidate, previous, secrets)
             if candidate.harness in ('pi', 'antigravity', 'copilot') or (
                 candidate.harness == 'goose' and Path(candidate.usage_path).suffix != '.db'
             ):
