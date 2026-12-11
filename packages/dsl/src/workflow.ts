@@ -2,7 +2,7 @@ import { observerSnapshot } from "./observer-snapshot.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual, types as utilTypes } from "node:util";
 import { predicateMatches, getPath, MECHANICAL_PREDICATE_NAMES, quoteCheck, type AcceptPredicate } from "./predicates.js";
-import { DECISION_NODE_FIELDS, DECISION_TIMEOUT_MAX_MS, WORKFLOW_NODE_KINDS, NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, WORKFLOW_PREDICATES, FIELD_TYPES, THINKING_LEVELS, MODEL_TIERS, AGENT_CONTEXTS, CALL_TRANSPORTS, CALL_RETRY_CLASSES, EFFECT_FAILURE_CODES, PROSE_ARTIFACT_TYPES, isPrototypeName, type WorkflowNodeKind } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, WORKFLOW_NODE_KINDS, NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, WORKFLOW_PREDICATES, THINKING_LEVELS, MODEL_TIERS, AGENT_CONTEXTS, CALL_TRANSPORTS, CALL_RETRY_CLASSES, EFFECT_FAILURE_CODES, PROSE_ARTIFACT_TYPES, isPrototypeName, type WorkflowNodeKind } from "./vocabulary.js";
 import { validateAnswers, answerConfidence, answersSidecar, answersToValue, compileQuestions, refusedQuestions, SYSTEM_ONE_LIMITS, type AnswersSidecar, type CompiledQuestions, type ConfidenceSource, type SystemOneAnswer, type SystemOneQuestion } from "./system-one.js";
 import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEvidence, type DecisionProvider } from "./decision-provider.js";
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
@@ -11,6 +11,7 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
+import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing, unusedImageTokens } from "./workflow-predicate-diagnostics.js";
 import { checkTerminalRendering, containsReportNode, workflowWarnings } from "./workflow-validation.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
 import { isRecord } from "./record.js";
@@ -565,89 +566,6 @@ export class EffectFailure extends Error {
 }
 
 const PREDICATES: ReadonlySet<string> = new Set(WORKFLOW_PREDICATES);
-
-/** Whether one dotted state path is the other or lies under it. */
-const pathsOverlap = (a: string, b: string): boolean => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
-
-function predicateShapeErrors(pred: { predicate: string; path?: string; values?: unknown; n?: unknown; type?: unknown; of?: unknown; instructions?: unknown; gte?: unknown; state?: unknown; field?: unknown; pages?: unknown }): string[] {
-  const out: string[] = [];
-  if (pred.predicate === "in") {
-    if (!String(pred.path || "").trim()) out.push("in needs a path");
-    if (!Array.isArray(pred.values) || !pred.values.length || pred.values.some((v) => !["string", "number", "boolean"].includes(typeof v))) out.push("in needs a non-empty values list of strings, numbers, or booleans");
-  }
-  if (pred.predicate === "gte" || pred.predicate === "lt") {
-    if (!String(pred.path || "").trim()) out.push(`${pred.predicate} needs a path`);
-    if (typeof pred.n !== "number" || !Number.isFinite(pred.n)) out.push(`${pred.predicate} needs a finite number n`);
-  }
-  if (pred.predicate === "field_type") {
-    if (!String(pred.path || "").trim()) out.push("field_type needs a path");
-    if (!(FIELD_TYPES as readonly unknown[]).includes(pred.type)) out.push(`field_type needs a type of ${FIELD_TYPES.join("|")}, not ${JSON.stringify(pred.type) ?? "none"}`);
-  }
-  if (pred.predicate === "quote_missing") {
-    const path = String(pred.path || "").trim();
-    if (!path) out.push("quote_missing needs a path (the quote, or the list of them)");
-    if (pred.field !== undefined && !(typeof pred.field === "string" && pred.field.trim())) out.push("quote_missing.field must name the quote in each item: a non-empty path");
-    const pages = pred.pages;
-    if (!Array.isArray(pages) || !pages.length || pages.some((page) => typeof page !== "string" || !page.trim())) out.push("quote_missing needs pages: a non-empty list of state paths holding the text of the pages this run fetched");
-    // A page path that is the quotes, or holds them, or sits inside them, finds every quote in itself.
-    else if (path) for (const page of pages as string[]) if (pathsOverlap(page, path)) out.push(`quote_missing reads its quotes as a page: pages names "${page}", which overlaps path "${path}"`);
-  }
-  if (pred.predicate === "not" && !isRecord(pred.of)) out.push(`not needs "of", one mechanical predicate`);
-  if (pred.predicate === "ask") {
-    if (typeof pred.instructions !== "string" || !pred.instructions.trim()) out.push("ask needs instructions (the yes/no question)");
-    // A yes/no gate sits above the fence: at 0.5 or below it would hold on an answer that is not a
-    // yes, and a dry run's synthesized 0.5 could satisfy it.
-    if (pred.gte !== undefined && !(typeof pred.gte === "number" && pred.gte > 0.5 && pred.gte <= 1)) out.push("ask.gte must be in (0.5, 1]");
-    if (pred.state !== undefined && !isRecord(pred.state)) out.push("ask.state must be an object map");
-    for (const problem of decisionFieldProblems(pred as unknown as Record<string, unknown>)) out.push(`ask.${problem}`);
-    // Without a state the question sees the whole workflow state, which a token may sit in: only a given state is checked.
-    if (pred.state !== undefined) for (const token of unusedImageTokens((pred as { images?: unknown }).images, [pred.state, pred.instructions, (pred as { criteria?: unknown }).criteria])) out.push(`ask.images token ${JSON.stringify(token)} appears in neither its state nor its question`);
-  }
-  return out;
-}
-
-/** The problems with a decision's provider, model and timeoutMs, each naming its field; the schema refuses an evidence
- *  mode it does not list. */
-function decisionFieldProblems(raw: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  if (raw.provider !== undefined && !(typeof raw.provider === "string" && /^[a-z][a-z0-9_:.-]*$/.test(raw.provider))) out.push("provider must name a decision provider: lowercase letters, digits and _ : . -");
-  if (raw.model !== undefined && !(typeof raw.model === "string" && raw.model.trim())) out.push("model must be a non-empty string");
-  if (raw.timeoutMs !== undefined && !(Number.isSafeInteger(raw.timeoutMs) && (raw.timeoutMs as number) > 0 && (raw.timeoutMs as number) <= DECISION_TIMEOUT_MAX_MS)) {
-    out.push(`timeoutMs must be a whole number of milliseconds from 1 to ${DECISION_TIMEOUT_MAX_MS}`);
-  }
-  if (raw.images !== undefined) {
-    const images = raw.images;
-    if (!isRecord(images) || !Object.keys(images).length) out.push("images must be a non-empty object map of token -> image reference");
-    else for (const [token, reference] of Object.entries(images as Record<string, unknown>)) {
-      if (!token.trim() || /["\\\u0000-\u001f]/.test(token)) out.push(`images token ${JSON.stringify(token)} must be plain, non-empty text (no quotes, backslashes or control characters)`);
-      if (typeof reference !== "string" || !reference.trim()) out.push(`images.${token} must be an image reference: a non-empty string, such as "{item.page_image}"`);
-    }
-  }
-  return out;
-}
-
-/** The predicate under any number of `not`s: the one that reads a value. */
-function negated(pred: unknown): unknown {
-  while (pred && typeof pred === "object" && (pred as { predicate?: unknown }).predicate === "not") pred = (pred as { of?: unknown }).of;
-  return pred;
-}
-
-/** The image tokens of a decision node that appear in none of `texts` (its state, its questions' text): a provider sends an
- *  image only where the request names it. */
-function unusedImageTokens(images: unknown, texts: unknown[]): string[] {
-  if (!isRecord(images)) return [];
-  const haystack = JSON.stringify(texts) ?? "";
-  return Object.keys(images).filter((token) => token.trim() && !haystack.includes(JSON.stringify(token).slice(1, -1)));
-}
-
-function resultPathMissing(shape: unknown, dotted: string): boolean {
-  let cursor: any = shape;
-  for (const segment of dotted.split(".")) {
-    if (!isRecord(cursor) || !(segment in cursor)) return true;
-    cursor = cursor[segment];
-  }
-  return false;
-}
 
 /** Whether a field's schema lists the value itself: its own `const`, or a member of its own `enum`, or the same in the
  *  schema a local `$ref` names in the root schema's `definitions` or `$defs`, or in any `anyOf` or `oneOf` branch, at any
