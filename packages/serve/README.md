@@ -1109,8 +1109,9 @@ Where a new agent with no place goes, by mode:
   still runs in a box alone, so naming one with no place is refused at the tool.
 - **Mode 2 on an Archil region with no serverless exec (`gcp-us-central1`), Docker or not: bash needs a box.** The
   runner has no shell there and Docker's box can't mount Archil, so a new agent with a shell tool and no computer is
-  refused at `definition.computer`, "bash needs a box (a sandbox computer): …", and `default_place` is `null` with
-  those words in `default_reason` ([where `bash` runs](#computers)).
+  refused at `definition.computer`, "Agents without a computer have no shell on this server. Give the agent a sandbox
+  computer to use bash: …", and `default_place` is `null` with those words in `default_reason` ([where `bash`
+  runs](#computers)). What an agent's owner or its run is told never names the region; the start banner does.
 
 A definition that names its place, the runner included, a workflow, and one whose tools need no shell save as before in
 every mode, and so does a package that names its tools (`tools: []` included) or its computer list. An agent saved
@@ -2079,9 +2080,9 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
   exec above; `gcp-us-central1` has none, so in Mode 2 there a run with no computer that mounts its folder has no shell,
   as in Mode 1, and Docker's box can't mount Archil. Give the agent a sandbox computer, or leave `bash` out of its
   tools. A new agent with `bash` (or another shell tool) and no computer is refused at its save or its `agentrun
-  deploy`, `422 input_invalid` at `definition.computer`: "bash needs a box (a sandbox computer): this server's Archil
-  region gcp-us-central1 has no serverless exec, …". One that names the runner (or computer kind `none`) is refused at
-  the tool: "bash runs only in a box, …". An agent saved with `bash` and no computer before is refused at each run,
+  deploy`, `422 input_invalid` at `definition.computer`: "Agents without a computer have no shell on this server. Give
+  the agent a sandbox computer to use bash: …". One that names the runner (or computer kind `none`) is refused at the
+  tool: "bash needs a computer, and this agent runs without one: …". An agent saved with `bash` and no computer before is refused at each run,
   `409 agent_not_runnable`, in the first words, and no run starts. `capabilities.places.default_place` is `null` there, with
   those words in `default_reason`, and `bash` shows unavailable.
 
@@ -4931,7 +4932,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /templates`, `POST /templates/{name}/apply` | [Templates](#templates), this server's own routes (`x-agentrun-serve: "templates/1"`): the template packages it ships, and an apply that makes one's agent and triggers, all or nothing. |
 | `GET /marketplace/templates` | [Templates](#templates), this server's own route (`x-agentrun-serve: "marketplace/1"`): marketplace.agentrun.ai's templates as this server read them, each with the package here that it is. |
 | `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its twenty-two tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
-| `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
+| `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does; `browser_time` their browser sessions' time; and `compute_time` (`computemeter/1`) the time of the computers they made, what each run's ledger booked for it (the sum of its `GET /runs/{id}/usage` `compute_time` lines), in dollars alone. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
 
 Quotes answer `501 unsupported_here` naming the feature. Home export and import (`GET` and `PUT /agents/{id}/home`) and
 `POST /runs/{id}/kill` are not served here either: they answer `501 unsupported_here` naming `home.export`,

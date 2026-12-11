@@ -44,7 +44,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdtemp, readdir, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { noExecWords } from "../archil-settings.js";
+import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { GITHUB_WEB, type GithubPull, githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { COMMAND_MAX_MS } from "../workspace/archil-exec.js";
@@ -439,7 +439,7 @@ export async function prCheckoutForClaim(
   return prCheckout(common);
 }
 
-/** A claim's checkout on a Mode 2 server whose Archil region `region` has no serverless exec (archil-settings.ts
+/** A claim's checkout on a Mode 2 server whose Archil region has no serverless exec (archil-settings.ts
  *  noExecRegionOf), where the disk runs no command (its every exec answers "Exec is not enabled"): made as
  *  prCheckoutForClaim makes it, the same script and the token on its stdin, in the run's computer through its own exec,
  *  once it has mounted the run's folder (`mounted.workspace`: the run's Workspace attached to it, run-tools.ts
@@ -453,7 +453,6 @@ export async function checkoutWhereNoExec(
   deps: Parameters<typeof prCheckoutForClaim>[0],
   run: string,
   mounted: { readonly workspace: Workspace; readonly fresh: boolean } | undefined,
-  region: string,
   launch: Parameters<typeof prCheckoutForClaim>[3],
   redact: { hold(values: readonly string[]): void },
   signal: AbortSignal | undefined,
@@ -463,7 +462,7 @@ export async function checkoutWhereNoExec(
 ): Promise<PrCheckout> {
   if (mounted?.fresh) return prCheckoutForClaim(deps, run, mounted.workspace, launch, redact, signal, held, kind);
   const instead = kind === "pull_request" ? "Read the change through the GitHub tools if you have them." : "Read it through the GitHub tools if you have them, else say that you could not read it.";
-  const where = `${noExecWords(region)}, so the server checks a repository out only in a computer that mounts the run's folder`;
+  const where = `${NO_SHELL_WORDS}, so the server checks a repository out only in a computer that mounts the run's folder`;
   if (mounted) {
     // The computer may have run the agent's code (a kept sandbox, the agent's own, a paired one): no token goes into it.
     const why = `${where}, and the run's computer is not one this claim started (a sandbox kept through a wait, the agent's own computer or a paired one): it may already have run the agent's code, so the server hands it no GitHub token`;
@@ -472,7 +471,7 @@ export async function checkoutWhereNoExec(
     // either way, with no look at the folder (a computer's stat has no deadline of its own).
     return noCheckout(`No checkout was made: ${why}. A ${CHECKOUT_DIR}/ folder in the run's folder, if there is one, is not this claim's checkout: an earlier claim's, whose removal failed, so it may be stale. ${instead}`);
   }
-  say?.(`No checkout in repo/: ${where}, and this run has none. Give the agent a sandbox computer (a box) to get its checkout.`);
+  say?.(`No checkout in repo/: ${where}, and this run has none. Give the agent a sandbox computer to get its checkout.`);
   return noCheckout(`No checkout was made, so there is no ${CHECKOUT_DIR}/ folder: ${where}, and this run has none. ${instead}`);
 }
 

@@ -3,7 +3,7 @@
 // it renders) over the same entries in log order; only where the entries come from changes, so no money behaviour differs
 // (the money-parity rule). A run with no journal spends 0.
 import type { Context } from "@earendil-works/chord/context";
-import { type Meters, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
+import { type MeterFigures, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
 import type { JournalReadOptions, PurgeKept, Store } from "../store/store.js";
 import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
@@ -81,7 +81,7 @@ async function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): Promise
 }
 
 /** A run's /usage meters, with each meter's known dollars. */
-type KnownMeters = Meters & { known: { tokens: number; browser: number; others: number } };
+type KnownMeters = MeterFigures;
 
 /** /usage's meters for a run that ended, over the one store's journal (design 2.1): cap.ts meterFiguresFrom over A's
  *  entries, with the run's paid tool charges folded back from its paid-tools session (journal.ts withPaidCosts) as the
@@ -112,10 +112,15 @@ async function parallelDecisionsOn(store: Store, runId: string, raw: Awaited<Ret
 /** metersOverStore's figures over `raw`, the run's entries, before its Parallel decisions join its tools meter. */
 async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>): Promise<KnownMeters> {
   if (!raw.length) {
-    // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept).
+    // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept). A purge
+    // kept before computer time was a meter of its own kept none apart (the field absent, never null: null is an unknown
+    // charge, kept as it is): its computers' time is in its `others`, as it read.
     const kept = await purgeKept(store, runId);
-    if (kept) return kept.meters as KnownMeters;
-    return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, others: 0, known: { tokens: 0, browser: 0, others: 0 } };
+    if (kept) {
+      const meters = kept.meters as KnownMeters;
+      return { ...meters, compute: meters.compute === undefined ? 0 : meters.compute, known: { ...meters.known, compute: meters.known.compute ?? 0 } };
+    }
+    return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, compute: 0, others: 0, known: { tokens: 0, browser: 0, compute: 0, others: 0 } };
   }
   const figures = await meterFiguresFromYielding(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
