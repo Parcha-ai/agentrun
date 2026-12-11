@@ -1451,7 +1451,7 @@ for (const c of CASES) {
 }
 
 test("valueLeft: a held value only a view finds, wholly inside a cut in place, is not left; split by a cut's edge, it is", async () => {
-  // New with valueLeft (learn/secrets.ts): imported where it is read, so the cases above still run on a build without it.
+  // New with valueLeft (redact/secrets.ts): imported where it is read, so the cases above still run on a build without it.
   const { valueLeft } = await import("../dist/redact/secrets.js");
   const address = `https://h.example/feed/me%40h.example/${P24.join("")}/basic.ics`;
   assert.equal(valueLeft(`see ${address} ok`, [address, decodeURIComponent(address)]), false);

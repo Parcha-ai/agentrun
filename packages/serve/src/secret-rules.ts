@@ -1464,7 +1464,7 @@ const SECRETLINT = rule("secretlint", "format", async (text, ctx) => (await ctx.
 // ---------- held
 
 /** Every place a held value stands in `text`: each form, hex and folded identifier redact/match.ts cuts in place
- *  (cutSpans over learn/secrets.ts heldNeedles), and each form split by one run of blanks (blankSplitPlaces). A form found
+ *  (cutSpans over redact/secrets.ts heldNeedles), and each form split by one run of blanks (blankSplitPlaces). A form found
  *  nowhere as it stands (partly encoded, split twice) is still seen by valueMatcher over what is left. */
 export function heldSpans(text: string, values: readonly string[]): Span[] {
   const needles = heldNeedles(values);

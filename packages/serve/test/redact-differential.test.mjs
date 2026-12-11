@@ -1,4 +1,4 @@
-// redact/match.ts against the redactor it replaced (fixtures/secrets-before.mjs, learn/secrets.ts as built before it),
+// redact/match.ts against the redactor it replaced (fixtures/secrets-before.mjs, redact/secrets.ts as built before it),
 // over random texts made of held values in each form the matcher finds (as written, split, JSON-escaped, base64, hex,
 // percent-encoded, a pointer's hex folded), secret shapes' own pieces, whitespace, separators and a few characters NFKC
 // changes. Seeded, so a failure names a text that fails again. Both must cut the same, but for one difference the new

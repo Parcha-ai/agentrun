@@ -65,7 +65,7 @@ export const cutPasses = { count: 0 };
 const SHOWN = 2000;
 
 /** `text`, a run's error as serve shows it, with no held secret in it: the one rule learning's checker uses
- *  (learn/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
+ *  (redact/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
  *  and secret-shaped text), over `secrets`, the values the server holds and handed its run.
  *
  *  Only the head serve can show is read: SHOWN characters, plus room for the longest held value in its widest encoded

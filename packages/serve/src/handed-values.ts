@@ -119,7 +119,7 @@ export function handedSecretValues(handed: { readonly mcp?: unknown; readonly mo
   return launchValuesIn(JSON.stringify({ ...(handed.mcp !== undefined ? { mcp: handed.mcp } : {}), ...(handed.model !== undefined ? { model: { key: handed.model } } : {}), ...(handed.keys !== undefined ? { keys: handed.keys } : {}) }));
 }
 
-/** `value` with every string in it cut of `values` alone (each in every form redactSecrets finds it, learn/secrets.ts
+/** `value` with every string in it cut of `values` alone (each in every form redactSecrets finds it, redact/secrets.ts
  *  heldSpans; a string where one still shows in another form is "[redacted]" whole), and nothing else changed: no secret
  *  shape is cut, no length blanks it. What the server writes of a start or a message (its input, which a run's title is
  *  read from, its text) is cut so of what that start or message hands, so no read after the run's end erased those

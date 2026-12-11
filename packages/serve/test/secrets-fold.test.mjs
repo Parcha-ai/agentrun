@@ -1,4 +1,4 @@
-// learning's matcher (learn/secrets.ts valueMatcher, and redactSecrets, which cuts what it finds) finds a sign-in
+// learning's matcher (redact/secrets.ts valueMatcher, and redactSecrets, which cuts what it finds) finds a sign-in
 // pointer however its hex identifier is written: a Browserbase context `ctx/<uuid>` or a Kernel profile
 // `agentrun-<hex>`, uppercased, its dashes dropped, both at once, or split by dashes where it had none. Each maximal run
 // of a value's hex digits and separators ([-_:.]) holding at least 16 hex digits is folded (lowercased, separators

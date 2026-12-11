@@ -1,4 +1,4 @@
-// The three JWT shapes this repository reads text with, each its own spec: serve's (learn/secrets.ts through
+// The three JWT shapes this repository reads text with, each its own spec: serve's (redact/secrets.ts through
 // redact/match.ts: three parts of 8 characters or more), the console's credential gate (apps/console/credential-gate.mjs
 // credentialKind: 10, 10 and 16) and the computer's phone words (packages/computer screen-watch.ts redactWords: a first
 // part and a dot, then anything of a part's characters, so a token cut short is cut too). Each starts at the first
