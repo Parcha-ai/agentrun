@@ -217,11 +217,12 @@ mkdir -p out
 # Map. --wait prints the run once it ends: exit 0 completed, 1 failed (a failed run is kept: the reducer sees it).
 # An input with no run printed (a refused start, no server) or one waiting on a person (exit 8) fails its sh, so
 # xargs and this script stop before the reduce. Running the script again sends each start with the same
-# --idempotency-key, which replays a run that already started instead of starting a second one.
-tr '\n' '\0' < inputs.txt | xargs -0 -n 1 -P 4 sh -c '
-  key="map-$(printf %s "$1" | shasum -a 256 | cut -c1-32)"
+# --idempotency-key, which replays a run that already started instead of starting a second one. Each input is its
+# line number and its text, so a line given twice is two runs and two results.
+awk '{ print NR; print }' inputs.txt | tr '\n' '\0' | xargs -0 -n 2 -P 4 sh -c '
+  key="map-$1-$(printf %s "$2" | shasum -a 256 | cut -c1-32)"
   run=$(agentrun runs start "$MAPPER" --idempotency-key "$key" --wait \
-    --body "$(jq -n --arg c "$1" "{input: {content: \$c}}")") && code=0 || code=$?
+    --body "$(jq -n --arg c "$2" "{input: {content: \$c}}")") && code=0 || code=$?
   [ "$code" -le 1 ] || exit 1
   printf "%s\n" "$run" | jq -ce "select(.run_id) | {run_id, status, result}" > "out/$key.json"
 ' _
