@@ -345,6 +345,8 @@ export function script(spec, session = {}) {
   if (/The second turn answers nothing\./.test(text)) return [{ say: "Answer 1.", usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
   // A first turn that ends of its own accord with nothing to show, after a write; the turn after it answers.
   if (/The first turn writes, then answers nothing\./.test(text)) return [{ call: "write", args: { path: "note.md", content: "noted" }, usd: 0.001 }, { end: true, usd: 0.001 }, { say: "Went on.", usd: 0.001 }, { end: true, usd: 0.001 }];
+  // A first turn that says a line, writes, then ends with nothing to show after the write; every turn after it shows nothing.
+  if (/The first turn says a line, writes, then answers nothing\./.test(text)) return [{ calls: [{ call: "write", args: { path: "note.md", content: "noted" }, say: "Let me write it." }], usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
   // Every turn ends with nothing to show.
   if (/Every turn answers nothing\./.test(text)) return [{ end: true, usd: 0.001 }, { end: true, usd: 0.001 }, { end: true, usd: 0.001 }];
   // The harness halts its first turn (as a spend cap of its own does): the turn ends failed, naming why.
