@@ -7,6 +7,7 @@ import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
+import { forgetSourceAuthority } from "./source-sync/store.js";
 import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
 import { SnapshotError, validateSourceSnapshot } from "./source-sync/snapshots.js";
 import { cliAdoptionResolver } from "./source-sync/adoption.js";
@@ -4164,11 +4165,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
-      // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);
-      for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
-        for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
-      }
+      await forgetSourceAuthority(store.settings, agentId);
       await forgetKept("agent", agentId);
     },
     // The replay runs of its input, its audit's shadow run and a learning run it names (the store's), and its audit's shadow
