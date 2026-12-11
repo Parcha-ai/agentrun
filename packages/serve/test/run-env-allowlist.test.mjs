@@ -144,8 +144,8 @@ test("no secret reaches a run's process from its runner's environment: a compute
 /** A run's process environment, as the kernel holds it, as an object. */
 const envOf = (environ) => Object.fromEntries(environ.split("\0").filter(Boolean).map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)]));
 
-const URL_LOGIN = "fixture%40person";
-const URL_PASSWORD = "fixture%3Apassword";
+const URL_LOGIN = encodeURIComponent("fixture@person");
+const URL_PASSWORD = encodeURIComponent("fixture:password");
 const userinfo = (address) => address.replace("://", `://${URL_LOGIN}:${URL_PASSWORD}@`);
 const refusalOf = (name) => (error) => {
   assert.equal(error.message, `The child environment setting ${name} has an invalid endpoint or unsupported credentials.`);
