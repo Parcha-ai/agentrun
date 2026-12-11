@@ -140,12 +140,35 @@ for (const transport of ['HTTP', 'broker']) test(`remote ${transport} completion
 });
 
 test('expired remote dispatch is never replayed and cancellation reaches the source',async t=>{
- const s=await setup(t);let now=Date.now();const broker=new RemoteConnectors(s.store,()=>now);
- const first=broker.request(s.native,'send',{prompt:'Once only'});const rejected=assert.rejects(first,/expired|unknown/);
- let command;for(let i=0;i<30&&!command;i++){command=(await broker.poll(s.id,{worker_id:'worker-1'})).commands[0];if(!command)await pause(10);}
- assert.ok(command);now+=31_000;
- const second=await broker.poll(s.id,{worker_id:'worker-2'});assert.equal(second.commands.length,0);assert.ok(second.cancelled.includes(command.command_id));
- await rejected;
+ const s=await setup(t), broker=new RemoteConnectors(s.store);
+ const entered=Promise.withResolvers(), resume=Promise.withResolvers();
+ const read=s.store.settings.get;
+ let held=false;
+ t.mock.method(s.store.settings,'get',async key=>{
+  if(!held && key.startsWith('native.remote.command.')){held=true;entered.resolve(key);await resume.promise;}
+  return read(key);
+ });
+ const stopFirst=new AbortController();
+ const first=broker.request(s.native,'send',{prompt:'Once only'},{signal:stopFirst.signal});
+ let command;
+ try {
+  const key=await Promise.race([entered.promise,first]);
+  [command]=(await broker.poll(s.id,{worker_id:'worker-1'})).commands;
+  assert.ok(command);
+  // Age the stored lease while the requester is held, so the poll and the store use the same clock.
+  const row=await read(key);
+  assert.equal(await s.store.settings.replaceIf(key,row,{...row,lease_expires_at:Date.now()-1}),true);
+  const second=await broker.poll(s.id,{worker_id:'worker-2'});
+  assert.equal(second.commands.length,0);
+  assert.ok(second.cancelled.includes(command.command_id));
+ } catch(error) {
+  stopFirst.abort();
+  throw error;
+ } finally {
+  resume.resolve();
+  await first.catch(()=>undefined);
+ }
+ await assert.rejects(first,/expired|unknown/);
  await assert.rejects(broker.complete(s.id,command.command_id,{lease_token:command.lease_token,result:{}}),e=>e.code==='precondition_failed');
  const abort=new AbortController();const waiting=broker.request(s.native,'send',{prompt:'Cancelled'},{signal:abort.signal});const stopped=assert.rejects(waiting,/abort/i);
  let next;for(let i=0;i<30&&!next;i++){next=(await broker.poll(s.id,{worker_id:'worker-2'})).commands[0];if(!next)await pause(10);}
