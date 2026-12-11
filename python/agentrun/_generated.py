@@ -9363,7 +9363,7 @@ class _GetObservationsResponseSessionsItemRequired(TypedDict):
     connector_id: str
     source_id: str
     external_session_id: str
-    harness: Literal["claude", "codex"]
+    harness: Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
     activity: Literal["unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"]
     reported_activity: Literal["unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"]
     connection_state: Literal["online", "offline", "disconnected"]

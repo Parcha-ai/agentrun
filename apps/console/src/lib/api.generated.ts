@@ -3978,7 +3978,7 @@ export interface operations {
         connector_id: string;
         source_id: string;
         external_session_id: string;
-        harness: "claude" | "codex";
+        harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
         activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
         reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
         connection_state: "online" | "offline" | "disconnected";

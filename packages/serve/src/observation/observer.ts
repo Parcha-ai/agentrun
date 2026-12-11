@@ -270,7 +270,7 @@ function checkMode(
     refuse(403, "connector_source_denied");
   if (
     row.ingestion_mode === "otlp" &&
-    (sources.some((s) => s.mode !== "harness") ||
+    (sources.some((s) => s.mode !== "harness" || nativeObservationProtocol(s.harness)?.otlp !== true) ||
       new Set(sources.map((s) => s.harness)).size !== sources.length)
   )
     refuse(422, "connector_invalid");
@@ -421,7 +421,7 @@ export class Observations {
       !/^[A-Za-z0-9_.+\-]{1,64}$/.test(b.cli_version) ||
       !Array.isArray(b.adapters) ||
       b.adapters.length < 1 ||
-      b.adapters.length > 2 ||
+      b.adapters.length > NATIVE_OBSERVATION_HARNESSES.length ||
       !["polling", "otlp"].includes(b.ingestion_mode ?? "polling")
     )
       refuse(422, "connector_invalid");

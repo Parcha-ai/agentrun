@@ -21,7 +21,7 @@ test("polling connectors negotiate a common usage scope that survives restart an
   assert.equal(usage.polling, true);
   assert.equal(usage.measurement_ids, true);
   assert.equal(usage.cumulative_request, true);
-  assert.deepEqual([...usage.supported_harnesses].sort(), ["claude", "codex"]);
+  assert.deepEqual([...usage.supported_harnesses].sort(), ["antigravity", "claude", "codex", "copilot", "cursor", "goose", "opencode", "pi"]);
   const other = (await s.request("POST", "/connectors", registration("polling"))).body;
   const heartbeat = `/connectors/${s.connector.id}/heartbeat`;
   const scope = (await s.scoped("heartbeat", {})).body.usage_scope;
@@ -228,4 +228,25 @@ test("polling capabilities advertise cost_usd and usage validation accepts finit
     });
     assert.equal((await s.scoped("events", { selections_revision: 1, events: [bad] })).status, 422);
   }
+});
+
+test("polling connectors register all 8 harnesses and report cumulative usage for extended harnesses", async (t) => {
+  const s = await receiver(t);
+  const allHarnesses = ["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"];
+  const pairing = {
+    ...registration("polling"),
+    adapters: allHarnesses.map(h => ({ harness: h, adapter_version: "1", activity: "lifecycle" })),
+    selections: [{ source_id: "src-pi", harness: "pi", mode: "harness", external_session_id: null, include_future_sessions: true }],
+  };
+  const registered = await s.request("POST", "/connectors", pairing);
+  assert.equal(registered.status, 200);
+  const ev = pollingEvent(1, { model: "anthropic/claude-sonnet-5-5", input_tokens: 120, output_tokens: 30, cost_usd: 0.0031 }, {
+    usage_id: "e".repeat(64), usage_mode: "cumulative_request", source_id: "src-pi",
+    metadata: { harness: "pi", activity: "working" },
+  });
+  const ingest = await s.request("POST", `/connectors/${registered.body.connector.id}/events`, {
+    selections_revision: 1, events: [ev],
+  }, registered.body.credential);
+  assert.equal(ingest.status, 200);
+  assert.deepEqual(ingest.body.accepted_event_ids, [ev.event_id]);
 });

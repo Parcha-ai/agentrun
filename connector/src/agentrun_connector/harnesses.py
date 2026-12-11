@@ -230,23 +230,185 @@ def _text_of(value):
     return ""
 
 
-def _read_jsonl_safe(path, root, max_bytes=MAX_READ_BYTES * 4):
+def _tail_anchor(handle, offset):
+    if offset <= 0:
+        return ""
+    handle.seek(max(0, offset - 128))
+    return sha256(handle.read(min(offset, 128))).hexdigest()
+
+
+def _read_jsonl_chunk(path, root, checkpoint=None, *, max_bytes=None):
+    """Read up to max_bytes of complete JSONL lines from a saved byte offset with inode/anchor safety."""
+    prev = checkpoint if isinstance(checkpoint, dict) else {}
+    chunk_limit = (MAX_READ_BYTES * 4) if max_bytes is None else max_bytes
     rows = []
     try:
-        with safe_open_file(path, root) as (handle, _):
-            data = handle.read(max_bytes)
+        with safe_open_file(path, root) as (handle, info):
+            same = (
+                (prev.get("device"), prev.get("inode")) == (info.st_dev, info.st_ino)
+                and isinstance(prev.get("offset"), int)
+                and 0 <= prev["offset"] <= info.st_size
+            )
+            if same and prev["offset"] > 0:
+                same = prev.get("anchor") == _tail_anchor(handle, prev["offset"])
+            if same:
+                offset = prev["offset"]
+                line_no = int(prev.get("line", 0))
+                skipping = bool(prev.get("skipping", False))
+                meta = dict(prev.get("meta") or {})
+            else:
+                offset = 0
+                line_no = 0
+                skipping = False
+                meta = {}
+            handle.seek(offset)
+            read_bytes = 0
+            while read_bytes < chunk_limit:
+                raw = handle.readline(MAX_READ_BYTES)
+                if not raw:
+                    break
+                read_bytes += len(raw)
+                if not raw.endswith(b"\n"):
+                    if len(raw) == MAX_READ_BYTES:
+                        offset = handle.tell()
+                        skipping = True
+                        continue
+                    break
+                offset = handle.tell()
+                if skipping:
+                    skipping = False
+                    continue
+                stripped = raw.strip()
+                if stripped:
+                    try:
+                        obj = json.loads(stripped)
+                        if isinstance(obj, dict):
+                            rows.append((line_no, obj))
+                    except (ValueError, UnicodeError, RecursionError):
+                        pass
+                line_no += 1
+            next_state = {
+                "device": info.st_dev,
+                "inode": info.st_ino,
+                "offset": offset,
+                "line": line_no,
+                "anchor": _tail_anchor(handle, offset),
+                "skipping": skipping,
+                "meta": meta,
+            }
+            return rows, next_state
     except (OSError, ValueError):
-        return rows
-    for line in data.splitlines():
-        if not line.strip():
+        return rows, dict(prev)
+
+
+def _read_jsonl_safe(path, root, max_bytes=None):
+    rows, _ = _read_jsonl_chunk(path, root, None, max_bytes=max_bytes)
+    return [obj for _, obj in rows]
+
+
+_OPENCODE_REASONING_SPLIT = (1, 3, 16)
+
+
+def _opencode_before_split(version):
+    if not isinstance(version, str):
+        return False
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", version.strip())
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) < _OPENCODE_REASONING_SPLIT
+
+
+def _opencode_token_counts(tokens, version=None):
+    if not isinstance(tokens, dict):
+        return None
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    raw_in = _safe_int(tokens.get("input"))
+    raw_out = _safe_int(tokens.get("output"))
+    if raw_in is None or raw_out is None:
+        return None
+    reasoning = _safe_int(tokens.get("reasoning")) or 0
+    cr = _safe_int(cache.get("read")) or 0
+    cw = _safe_int(cache.get("write")) or 0
+    total = _safe_int(tokens.get("total"))
+    left = (total - raw_in - cr - cw) if total is not None else -1
+    holds_reasoning = _opencode_before_split(version)
+    out = left if left >= raw_out else (raw_out if holds_reasoning else raw_out + reasoning)
+    inp = raw_in + cr + cw
+    if inp + out == 0:
+        return None
+    return {"input_tokens": inp, "output_tokens": out, "cache_read_tokens": cr, "cache_write_tokens": cw}
+
+
+def _opencode_db_version(conn, tables, session_id):
+    for table in ("session_v2", "session"):
+        if table not in tables:
             continue
         try:
-            obj = json.loads(line)
-        except (ValueError, UnicodeError, RecursionError):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if "version" not in cols:
+                continue
+            row = conn.execute(f"SELECT version FROM {table} WHERE id = ?", (session_id,)).fetchone()
+            if row and isinstance(row["version"], str) and row["version"].strip():
+                return row["version"].strip()
+        except sqlite3.Error:
             continue
-        if isinstance(obj, dict):
-            rows.append(obj)
-    return rows
+    return None
+
+
+def _safe_storage_child(base_dir, name):
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", "..") or "\x00" in name:
+        return None
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return None
+    child = base_dir / name
+    if child.is_symlink() or not child.is_dir():
+        return None
+    return child
+
+
+def _read_opencode_legacy_messages(session_path, root):
+    """Read legacy OpenCode JSON storage message/part directories safely under root."""
+    session_data = _read_json_safe(session_path, root)
+    if not isinstance(session_data, dict):
+        return None, []
+    session_version = session_data.get("version") if isinstance(session_data.get("version"), str) else None
+    storage_dir = root / "storage"
+    if not storage_dir.is_dir() or storage_dir.is_symlink():
+        return session_version, []
+    msg_dir = _safe_storage_child(storage_dir / "message", session_path.stem)
+    if msg_dir is None:
+        return session_version, []
+    part_root = storage_dir / "part"
+    messages = []
+    try:
+        msg_files = sorted(p for p in msg_dir.iterdir() if p.suffix == ".json" and not p.is_symlink())[:2000]
+    except OSError:
+        return session_version, []
+    for msg_file in msg_files:
+        msg = _read_json_safe(msg_file, root)
+        if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
+            continue
+        parts = []
+        part_dir = _safe_storage_child(part_root, msg_file.stem)
+        if part_dir is not None:
+            try:
+                part_files = sorted(p for p in part_dir.iterdir() if p.suffix == ".json" and not p.is_symlink())[:256]
+            except OSError:
+                part_files = []
+            for part_file in part_files:
+                part = _read_json_safe(part_file, root)
+                if isinstance(part, dict):
+                    parts.append(part)
+        parts.sort(key=lambda p: (
+            (p.get("time", {}).get("start") if isinstance(p.get("time"), dict) else None) or 0,
+            str(p.get("id") or ""),
+        ))
+        messages.append((msg, parts))
+    messages.sort(key=lambda item: (
+        (item[0].get("time", {}).get("created") if isinstance(item[0].get("time"), dict) else None) or 0,
+        str(item[0].get("id") or ""),
+    ))
+    return session_version, messages
 
 
 def _cursor_root_ids(blob_bytes):
@@ -657,7 +819,7 @@ def discover_extra_rows(harness, since):
 # Deduplicated token + cost extraction for extra harnesses
 # ---------------------------------------------------------------------------
 
-def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model, counts, cost_usd, since):
+def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model, counts, cost_usd, since, *, seed_if_unseen=False):
     """Track per-request cumulative readings across restarts and multi-chunk updates."""
     if not valid_model(model):
         return None
@@ -705,20 +867,21 @@ def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model,
     when = _parse_iso(occurred_at) or datetime.now(timezone.utc)
     # Truncate pairing start to whole seconds so CLIs emitting second-precision ISO timestamps in the pairing second are counted.
     before_pairing = since is not None and when.timestamp() < int(since)
-    if before_pairing and not saved.get("reported"):
+    seed_only = (before_pairing and not saved.get("reported")) or (seed_if_unseen and not saved)
+    if seed_only:
         baseline = dict(merged)
         base_cost = merged_cost or 0.0
 
     new_state = {
         "counts": merged,
         "baseline": baseline,
-        "reported": bool(saved.get("reported")) or not before_pairing,
+        "reported": bool(saved.get("reported")) or (not before_pairing and not seed_only),
     }
     if merged_cost is not None:
         new_state["cost_usd"] = merged_cost
         new_state["baseline_cost_usd"] = base_cost
     db.execute("INSERT OR REPLACE INTO harness_requests VALUES (?,?,?)", (key_hash, candidate.id, json.dumps(new_state)))
-    if before_pairing:
+    if before_pairing or seed_only:
         return None
 
     cumulative = {f: max(0, merged[f] - baseline.get(f, 0)) for f in merged}
@@ -743,13 +906,14 @@ def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model,
     }
 
 
-def _pi_usage(db, candidate, since):
+def _pi_usage(db, candidate, since, checkpoint=None):
     if not candidate.usage_path:
-        return []
-    rows = _read_jsonl_safe(candidate.usage_path, harness_root("pi"))
+        return [], {}
+    rows, next_state = _read_jsonl_chunk(candidate.usage_path, harness_root("pi"), checkpoint)
     events = []
-    current_model = candidate.model
-    for idx, obj in enumerate(rows):
+    meta = next_state.setdefault("meta", {})
+    current_model = meta.get("model") or candidate.model
+    for line_no, obj in rows:
         if obj.get("type") == "model_change":
             prov, mid = obj.get("provider"), obj.get("modelId")
             if isinstance(prov, str) and isinstance(mid, str):
@@ -778,7 +942,7 @@ def _pi_usage(db, candidate, since):
         total_in = inp + cr + cw
         cost_obj = usage.get("cost")
         cost_usd = _safe_cost(cost_obj.get("total")) if isinstance(cost_obj, dict) else _safe_cost(usage.get("cost_usd"))
-        req_key = obj.get("id") or f"line:{idx}"
+        req_key = obj.get("id") or f"line:{line_no}"
         when = msg.get("timestamp") or obj.get("timestamp")
         ev = _commit_harness_request(
             db, "pi", candidate, req_key, when, current_model,
@@ -787,20 +951,24 @@ def _pi_usage(db, candidate, since):
         )
         if ev:
             events.append(ev)
-    return events
+    if current_model:
+        meta["model"] = current_model
+    return events, next_state
 
 
 def _opencode_usage(db, candidate, since):
     if not candidate.usage_path:
         return []
     path = Path(candidate.usage_path)
+    root = harness_root("opencode")
     events = []
     if path.suffix == ".db":
-        conn = _open_sqlite_ro(path, harness_root("opencode"))
+        conn = _open_sqlite_ro(path, root)
         if conn is None:
             return []
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            session_version = _opencode_db_version(conn, tables, candidate.native_id)
             if "session_message" in tables:
                 for r in conn.execute(
                     "SELECT id, data, time_created FROM session_message WHERE session_id = ? ORDER BY time_created ASC",
@@ -809,22 +977,16 @@ def _opencode_usage(db, candidate, since):
                     data = _loads_dict(r["data"])
                     if data.get("role") != "assistant":
                         continue
-                    tokens = data.get("tokens")
-                    if not isinstance(tokens, dict):
+                    counts = _opencode_token_counts(data.get("tokens"), version=data.get("version") or session_version)
+                    if not counts:
                         continue
                     prov = data.get("providerID") or data.get("provider")
                     mid = data.get("modelID") or data.get("model")
                     model = _sanitize_model(f"{prov}/{mid}" if prov and mid else str(mid or ""))
-                    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                    cr = _safe_int(cache.get("read")) or 0
-                    cw = _safe_int(cache.get("write")) or 0
-                    inp = (_safe_int(tokens.get("input")) or 0) + cr + cw
-                    out = (_safe_int(tokens.get("output")) or 0) + (_safe_int(tokens.get("reasoning")) or 0)
                     cost_usd = _safe_cost(data.get("cost"))
                     ev = _commit_harness_request(
                         db, "opencode", candidate, f"v2:{r['id']}", r["time_created"], model,
-                        {"input_tokens": inp, "output_tokens": out, "cache_read_tokens": cr, "cache_write_tokens": cw},
-                        cost_usd, since,
+                        counts, cost_usd, since,
                     )
                     if ev:
                         events.append(ev)
@@ -833,7 +995,11 @@ def _opencode_usage(db, candidate, since):
                 for r in conn.execute("SELECT id, data, time_created FROM message WHERE session_id = ?", (candidate.native_id,)):
                     d = _loads_dict(r["data"])
                     prov, mid = d.get("providerID"), d.get("modelID")
-                    msg_models[r["id"]] = (_sanitize_model(f"{prov}/{mid}" if prov and mid else str(mid or "")), r["time_created"])
+                    msg_models[r["id"]] = (
+                        _sanitize_model(f"{prov}/{mid}" if prov and mid else str(mid or "")),
+                        r["time_created"],
+                        d.get("version"),
+                    )
                 for r in conn.execute(
                     "SELECT id, message_id, data, time_created FROM part WHERE session_id = ? ORDER BY time_created ASC",
                     (candidate.native_id,),
@@ -841,20 +1007,14 @@ def _opencode_usage(db, candidate, since):
                     d = _loads_dict(r["data"])
                     if d.get("type") != "step-finish":
                         continue
-                    tokens = d.get("tokens")
-                    if not isinstance(tokens, dict):
+                    model, msg_ts, msg_ver = msg_models.get(r["message_id"], (None, r["time_created"], None))
+                    counts = _opencode_token_counts(d.get("tokens"), version=msg_ver or session_version)
+                    if not counts:
                         continue
-                    model, msg_ts = msg_models.get(r["message_id"], (None, r["time_created"]))
-                    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                    cr = _safe_int(cache.get("read")) or 0
-                    cw = _safe_int(cache.get("write")) or 0
-                    inp = (_safe_int(tokens.get("input")) or 0) + cr + cw
-                    out = (_safe_int(tokens.get("output")) or 0) + (_safe_int(tokens.get("reasoning")) or 0)
                     cost_usd = _safe_cost(d.get("cost"))
                     ev = _commit_harness_request(
                         db, "opencode", candidate, f"v1:{r['id']}", r["time_created"] or msg_ts, model,
-                        {"input_tokens": inp, "output_tokens": out, "cache_read_tokens": cr, "cache_write_tokens": cw},
-                        cost_usd, since,
+                        counts, cost_usd, since,
                     )
                     if ev:
                         events.append(ev)
@@ -862,23 +1022,59 @@ def _opencode_usage(db, candidate, since):
             pass
         finally:
             conn.close()
+    elif path.suffix == ".json":
+        session_version, messages = _read_opencode_legacy_messages(path, root)
+        for msg, parts in messages:
+            if msg.get("role") != "assistant":
+                continue
+            prov = msg.get("providerID") or msg.get("provider")
+            mid = msg.get("modelID") or msg.get("model")
+            model = _sanitize_model(f"{prov}/{mid}" if prov and mid else str(mid or ""))
+            mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+            msg_ts = mtime.get("completed") or mtime.get("created")
+            ver = msg.get("version") or session_version
+            saw_step = False
+            for pidx, part in enumerate(parts):
+                if part.get("type") != "step-finish":
+                    continue
+                counts = _opencode_token_counts(part.get("tokens"), version=ver)
+                if not counts:
+                    continue
+                saw_step = True
+                ptime = part.get("time") if isinstance(part.get("time"), dict) else {}
+                pts = ptime.get("end") or ptime.get("start") or msg_ts
+                step_id = part.get("id") or f"{msg.get('id')}:{pidx}"
+                ev = _commit_harness_request(
+                    db, "opencode", candidate, f"json:{step_id}",
+                    pts, model, counts, _safe_cost(part.get("cost")), since,
+                )
+                if ev:
+                    events.append(ev)
+            if not saw_step:
+                counts = _opencode_token_counts(msg.get("tokens"), version=ver)
+                if counts:
+                    ev = _commit_harness_request(
+                        db, "opencode", candidate, f"json:{msg.get('id')}",
+                        msg_ts, model, counts, _safe_cost(msg.get("cost")), since,
+                    )
+                    if ev:
+                        events.append(ev)
     return events
 
 
-def _goose_usage(db, candidate, since):
+def _goose_usage(db, candidate, since, checkpoint=None):
     if not candidate.usage_path:
-        return []
+        return [], {}
     path = Path(candidate.usage_path)
     root = harness_root("goose")
     events = []
     if path.suffix == ".db":
         conn = _open_sqlite_ro(path, root)
         if conn is None:
-            return []
+            return [], checkpoint if isinstance(checkpoint, dict) else {}
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "sessions" in tables:
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
                 row = conn.execute("SELECT * FROM sessions WHERE id = ?", (candidate.native_id,)).fetchone()
                 if row:
                     rdict = dict(row)
@@ -886,10 +1082,25 @@ def _goose_usage(db, candidate, since):
                     out = _safe_int(rdict.get("accumulated_output_tokens") or rdict.get("output_tokens"))
                     model = _sanitize_model(rdict.get("model") or rdict.get("model_name") or "goose/default")
                     cost_usd = _safe_cost(rdict.get("total_cost_usd") or rdict.get("cost_usd"))
+                    created_dt = _parse_iso(rdict.get("created_at"))
+                    if created_dt is None and "messages" in tables:
+                        mcols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+                        ts_col = "created_timestamp" if "created_timestamp" in mcols else ("timestamp" if "timestamp" in mcols else None)
+                        if ts_col:
+                            first_row = conn.execute(
+                                f"SELECT min({ts_col}) AS first_ts FROM messages WHERE session_id = ?",
+                                (candidate.native_id,),
+                            ).fetchone()
+                            if first_row:
+                                created_dt = _parse_iso(first_row["first_ts"])
+                    created_before_pairing = (
+                        since is not None and created_dt is not None and created_dt.timestamp() < int(since)
+                    )
                     if inp is not None and out is not None and (inp + out > 0):
                         ev = _commit_harness_request(
                             db, "goose", candidate, "session-total", rdict.get("updated_at") or rdict.get("created_at"),
                             model, {"input_tokens": inp, "output_tokens": out}, cost_usd, since,
+                            seed_if_unseen=created_before_pairing,
                         )
                         if ev:
                             events.append(ev)
@@ -897,10 +1108,12 @@ def _goose_usage(db, candidate, since):
             pass
         finally:
             conn.close()
+        return events, checkpoint if isinstance(checkpoint, dict) else {}
     else:
-        rows = _read_jsonl_safe(path, root)
-        model = _sanitize_model(candidate.model or "goose/default")
-        for idx, obj in enumerate(rows):
+        rows, next_state = _read_jsonl_chunk(path, root, checkpoint)
+        meta = next_state.setdefault("meta", {})
+        model = _sanitize_model(meta.get("model") or candidate.model or "goose/default")
+        for line_no, obj in rows:
             if isinstance(obj.get("model"), str):
                 model = _sanitize_model(obj["model"]) or model
             usage = obj.get("usage") or obj.get("token_usage")
@@ -917,12 +1130,14 @@ def _goose_usage(db, candidate, since):
                     if cw is not None:
                         counts["cache_write_tokens"] = cw
                     ev = _commit_harness_request(
-                        db, "goose", candidate, obj.get("id") or f"line:{idx}",
+                        db, "goose", candidate, obj.get("id") or f"line:{line_no}",
                         obj.get("timestamp") or obj.get("created"), model, counts, cost_usd, since,
                     )
                     if ev:
                         events.append(ev)
-    return events
+        if model:
+            meta["model"] = model
+        return events, next_state
 
 
 def _cursor_usage(db, candidate, since):
@@ -989,13 +1204,14 @@ def _cursor_usage(db, candidate, since):
     return events
 
 
-def _antigravity_usage(db, candidate, since):
+def _antigravity_usage(db, candidate, since, checkpoint=None):
     if not candidate.usage_path:
-        return []
-    rows = _read_jsonl_safe(candidate.usage_path, harness_root("antigravity"))
+        return [], {}
+    rows, next_state = _read_jsonl_chunk(candidate.usage_path, harness_root("antigravity"), checkpoint)
     events = []
-    last_model = _sanitize_model(candidate.model)
-    for idx, obj in enumerate(rows):
+    meta = next_state.setdefault("meta", {})
+    last_model = _sanitize_model(meta.get("model") or candidate.model)
+    for line_no, obj in rows:
         rtype = obj.get("type")
         if rtype not in ("PLANNER_RESPONSE", "CHECKPOINT", "MODEL_RESPONSE"):
             continue
@@ -1016,23 +1232,26 @@ def _antigravity_usage(db, candidate, since):
             counts["cache_write_tokens"] = cw
         cost_usd = _safe_cost(obj.get("cost_usd"))
         step = obj.get("step_index")
-        req_key = f"step:{step}" if isinstance(step, int) else f"line:{idx}"
+        req_key = f"step:{step}" if isinstance(step, int) else f"line:{line_no}"
         ev = _commit_harness_request(
             db, "antigravity", candidate, req_key, obj.get("created_at") or obj.get("timestamp"),
             model, counts, cost_usd, since,
         )
         if ev:
             events.append(ev)
-    return events
+    if last_model:
+        meta["model"] = last_model
+    return events, next_state
 
 
-def _copilot_usage(db, candidate, since):
+def _copilot_usage(db, candidate, since, checkpoint=None):
     if not candidate.usage_path:
-        return []
-    rows = _read_jsonl_safe(candidate.usage_path, harness_root("copilot"))
+        return [], {}
+    rows, next_state = _read_jsonl_chunk(candidate.usage_path, harness_root("copilot"), checkpoint)
     events = []
-    seen_assistant_usage = False
-    for idx, obj in enumerate(rows):
+    meta = next_state.setdefault("meta", {})
+    seen_assistant_usage = bool(meta.get("seen_assistant_usage", False))
+    for line_no, obj in rows:
         rtype = obj.get("type")
         data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
         ts = obj.get("timestamp")
@@ -1052,7 +1271,7 @@ def _copilot_usage(db, candidate, since):
             if cw is not None:
                 counts["cache_write_tokens"] = cw
             seen_assistant_usage = True
-            req_key = obj.get("id") or data.get("apiCallId") or f"usage:{idx}"
+            req_key = obj.get("id") or data.get("apiCallId") or f"usage:{line_no}"
             ev = _commit_harness_request(
                 db, "copilot", candidate, req_key, ts, model, counts, _safe_cost(data.get("cost")), since
             )
@@ -1089,27 +1308,34 @@ def _copilot_usage(db, candidate, since):
                 )
                 if ev:
                     events.append(ev)
-    return events
+    meta["seen_assistant_usage"] = seen_assistant_usage
+    return events, next_state
 
 
-def extra_harness_usage(db, candidate, since):
+def extra_harness_usage_with_state(db, candidate, since, checkpoint=None):
+    prev = checkpoint if isinstance(checkpoint, dict) else {}
     try:
         h = candidate.harness
         if h == "pi":
-            return _pi_usage(db, candidate, since)
+            return _pi_usage(db, candidate, since, prev)
         if h == "opencode":
-            return _opencode_usage(db, candidate, since)
+            return _opencode_usage(db, candidate, since), prev
         if h == "goose":
-            return _goose_usage(db, candidate, since)
+            return _goose_usage(db, candidate, since, prev)
         if h == "cursor":
-            return _cursor_usage(db, candidate, since)
+            return _cursor_usage(db, candidate, since), prev
         if h == "antigravity":
-            return _antigravity_usage(db, candidate, since)
+            return _antigravity_usage(db, candidate, since, prev)
         if h == "copilot":
-            return _copilot_usage(db, candidate, since)
-        return []
+            return _copilot_usage(db, candidate, since, prev)
+        return [], prev
     except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, UnicodeError, RecursionError, OverflowError):
-        return []
+        return [], prev
+
+
+def extra_harness_usage(db, candidate, since):
+    events, _ = extra_harness_usage_with_state(db, candidate, since, {})
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -1126,50 +1352,84 @@ def _make_tool(kind, call_id, text, name=None, error=None):
     return entry
 
 
+def _extract_pi_row(idx, obj):
+    out = []
+    if obj.get("type") != "message" or not isinstance(obj.get("message"), dict):
+        return out
+    msg = obj["message"]
+    dt = _parse_iso(msg.get("timestamp") or obj.get("timestamp")) or datetime.now(timezone.utc)
+    stamp = _iso_utc(dt)
+    ident = obj.get("id") or f"pi:{idx}"
+    role = msg.get("role")
+    if role == "user":
+        text = _text_of(msg.get("content"))
+        if text.strip():
+            out.append((stamp, ident, 0, {"type": "user", "text": text}))
+    elif role == "toolResult":
+        text = _text_of(msg.get("content"))
+        out.append((
+            stamp, ident, 0,
+            _make_tool("tool_result", msg.get("toolCallId"), text, msg.get("toolName"), bool(msg.get("isError")) if "isError" in msg else None),
+        ))
+    elif role == "assistant":
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            out.append((stamp, ident, 0, {"type": "assistant", "text": content}))
+        elif isinstance(content, list):
+            for bidx, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                    out.append((stamp, ident, bidx, {"type": "assistant", "text": block["text"]}))
+                elif block.get("type") in ("toolCall", "tool_use"):
+                    args = block.get("arguments", block.get("input", {}))
+                    args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+                    out.append((stamp, ident, bidx, _make_tool("tool_call", block.get("id"), args_txt, block.get("name"))))
+    return out
+
+
 def _extract_pi_entries(candidate):
     rows = _read_jsonl_safe(candidate.usage_path, harness_root("pi"))
     out = []
     for idx, obj in enumerate(rows):
-        if obj.get("type") != "message" or not isinstance(obj.get("message"), dict):
-            continue
-        msg = obj["message"]
-        dt = _parse_iso(msg.get("timestamp") or obj.get("timestamp")) or datetime.now(timezone.utc)
-        stamp = _iso_utc(dt)
-        ident = obj.get("id") or f"pi:{idx}"
-        role = msg.get("role")
-        if role == "user":
-            text = _text_of(msg.get("content"))
-            if text.strip():
-                out.append((stamp, ident, 0, {"type": "user", "text": text}))
-        elif role == "toolResult":
-            text = _text_of(msg.get("content"))
-            out.append((
-                stamp, ident, 0,
-                _make_tool("tool_result", msg.get("toolCallId"), text, msg.get("toolName"), bool(msg.get("isError")) if "isError" in msg else None),
-            ))
-        elif role == "assistant":
-            content = msg.get("content")
-            if isinstance(content, str) and content.strip():
-                out.append((stamp, ident, 0, {"type": "assistant", "text": content}))
-            elif isinstance(content, list):
-                for bidx, block in enumerate(content):
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
-                        out.append((stamp, ident, bidx, {"type": "assistant", "text": block["text"]}))
-                    elif block.get("type") in ("toolCall", "tool_use"):
-                        args = block.get("arguments", block.get("input", {}))
-                        args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
-                        out.append((stamp, ident, bidx, _make_tool("tool_call", block.get("id"), args_txt, block.get("name"))))
+        out.extend(_extract_pi_row(idx, obj))
     return out
 
 
 def _extract_opencode_entries(candidate):
     path = Path(candidate.usage_path)
+    root = harness_root("opencode")
     out = []
+    if path.suffix == ".json":
+        _, messages = _read_opencode_legacy_messages(path, root)
+        for msg, parts in messages:
+            role = msg.get("role", "assistant")
+            mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+            mts = mtime.get("created")
+            for pidx, pdata in enumerate(parts):
+                pid = str(pdata.get("id") or f"{msg.get('id')}:p{pidx}")
+                ptime = pdata.get("time") if isinstance(pdata.get("time"), dict) else {}
+                stamp = _iso_utc(_parse_iso(ptime.get("start") or mts) or datetime.now(timezone.utc))
+                ptype = pdata.get("type")
+                if ptype == "text" and isinstance(pdata.get("text"), str) and pdata["text"].strip():
+                    if pdata.get("synthetic") is True or pdata.get("ignored") is True:
+                        continue
+                    out.append((stamp, pid, 0, {"type": "user" if role == "user" else "assistant", "text": pdata["text"]}))
+                elif ptype == "tool":
+                    state = pdata.get("state") if isinstance(pdata.get("state"), dict) else {}
+                    cid = pdata.get("callID") or pid
+                    tname = pdata.get("tool")
+                    inp = state.get("input", pdata.get("input", {}))
+                    inp_txt = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False, separators=(",", ":"))
+                    out.append((stamp, pid, 0, _make_tool("tool_call", cid, inp_txt, tname)))
+                    if "output" in state or "error" in state:
+                        err = state.get("status") == "error" or bool(state.get("error"))
+                        res_txt = str(state.get("error") if err else state.get("output", ""))
+                        out.append((stamp, pid, 1, _make_tool("tool_result", cid, res_txt, tname, err)))
+        return out
     if path.suffix != ".db":
         return out
-    conn = _open_sqlite_ro(path, harness_root("opencode"))
+    conn = _open_sqlite_ro(path, root)
     if conn is None:
         return out
     try:
@@ -1241,37 +1501,45 @@ def _extract_opencode_entries(candidate):
     return out
 
 
+def _emit_goose_message(out, ident, role, content, ts):
+    stamp = _iso_utc(_parse_iso(ts) or datetime.now(timezone.utc))
+    if isinstance(content, str) and content.strip():
+        out.append((stamp, ident, 0, {"type": "user" if role == "user" else "assistant", "text": content}))
+        return
+    if not isinstance(content, list):
+        return
+    for bidx, block in enumerate(content):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+            out.append((stamp, ident, bidx, {"type": "user" if role == "user" else "assistant", "text": block["text"]}))
+        elif btype in ("toolRequest", "tool_use", "tool_call"):
+            tcall = block.get("toolCall") if isinstance(block.get("toolCall"), dict) else block
+            val = tcall.get("value") if isinstance(tcall.get("value"), dict) else tcall
+            args = val.get("arguments", val.get("input", {}))
+            args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+            out.append((stamp, ident, bidx, _make_tool("tool_call", block.get("id") or val.get("id"), args_txt, val.get("name"))))
+        elif btype in ("toolResponse", "tool_result"):
+            tres = block.get("toolResult") if isinstance(block.get("toolResult"), dict) else block
+            status = tres.get("status")
+            err = status == "error" or bool(tres.get("isError") or block.get("is_error"))
+            val = tres.get("value", tres.get("content", ""))
+            txt = _text_of(val) if not isinstance(val, str) else val
+            out.append((stamp, ident, bidx, _make_tool("tool_result", block.get("id") or block.get("tool_use_id"), txt, block.get("name"), err)))
+
+
+def _extract_goose_row(idx, obj):
+    out = []
+    role = obj.get("role")
+    if role in ("user", "assistant"):
+        _emit_goose_message(out, obj.get("id") or f"goose:{idx}", role, obj.get("content"), obj.get("created") or obj.get("timestamp"))
+    return out
+
+
 def _extract_goose_entries(candidate):
     path = Path(candidate.usage_path)
     out = []
-
-    def emit_message(ident, role, content, ts):
-        stamp = _iso_utc(_parse_iso(ts) or datetime.now(timezone.utc))
-        if isinstance(content, str) and content.strip():
-            out.append((stamp, ident, 0, {"type": "user" if role == "user" else "assistant", "text": content}))
-            return
-        if not isinstance(content, list):
-            return
-        for bidx, block in enumerate(content):
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
-                out.append((stamp, ident, bidx, {"type": "user" if role == "user" else "assistant", "text": block["text"]}))
-            elif btype in ("toolRequest", "tool_use", "tool_call"):
-                tcall = block.get("toolCall") if isinstance(block.get("toolCall"), dict) else block
-                val = tcall.get("value") if isinstance(tcall.get("value"), dict) else tcall
-                args = val.get("arguments", val.get("input", {}))
-                args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
-                out.append((stamp, ident, bidx, _make_tool("tool_call", block.get("id") or val.get("id"), args_txt, val.get("name"))))
-            elif btype in ("toolResponse", "tool_result"):
-                tres = block.get("toolResult") if isinstance(block.get("toolResult"), dict) else block
-                status = tres.get("status")
-                err = status == "error" or bool(tres.get("isError") or block.get("is_error"))
-                val = tres.get("value", tres.get("content", ""))
-                txt = _text_of(val) if not isinstance(val, str) else val
-                out.append((stamp, ident, bidx, _make_tool("tool_result", block.get("id") or block.get("tool_use_id"), txt, block.get("name"), err)))
-
     root = harness_root("goose")
     if path.suffix == ".db":
         conn = _open_sqlite_ro(path, root)
@@ -1292,16 +1560,14 @@ def _extract_goose_entries(candidate):
                         parsed = json.loads(raw_c) if isinstance(raw_c, str) and raw_c[:1] in ("[", "{") else raw_c
                     except ValueError:
                         parsed = raw_c
-                    emit_message(f"goose:{r['id'] or idx}", r["role"] or "assistant", parsed, r["ts"])
+                    _emit_goose_message(out, f"goose:{r['id'] or idx}", r["role"] or "assistant", parsed, r["ts"])
         except sqlite3.Error:
             pass
         finally:
             conn.close()
     else:
         for idx, obj in enumerate(_read_jsonl_safe(path, root)):
-            role = obj.get("role")
-            if role in ("user", "assistant"):
-                emit_message(obj.get("id") or f"goose:{idx}", role, obj.get("content"), obj.get("created") or obj.get("timestamp"))
+            out.extend(_extract_goose_row(idx, obj))
     return out
 
 
@@ -1375,44 +1641,91 @@ def _extract_cursor_entries(candidate):
     return out
 
 
+def _extract_antigravity_row(idx, obj, pending_calls):
+    out = []
+    rtype = obj.get("type")
+    dt = _parse_iso(obj.get("created_at") or obj.get("timestamp")) or datetime.now(timezone.utc)
+    stamp = _iso_utc(dt)
+    ident = f"agy:{obj.get('step_index', idx)}"
+    if rtype == "USER_INPUT":
+        txt = _text_of(obj.get("content"))
+        if txt.strip():
+            out.append((stamp, ident, 0, {"type": "user", "text": txt}))
+    elif rtype in ("PLANNER_RESPONSE", "ASSISTANT_RESPONSE", "MODEL_RESPONSE"):
+        bidx = 0
+        txt = _text_of(obj.get("response") or obj.get("content"))
+        if txt.strip():
+            out.append((stamp, ident, bidx, {"type": "assistant", "text": txt}))
+            bidx += 1
+        for tcall in obj.get("tool_calls") if isinstance(obj.get("tool_calls"), list) else []:
+            if not isinstance(tcall, dict):
+                continue
+            tname = tcall.get("name") or "tool"
+            cid = tcall.get("id") or f"{ident}:tc:{bidx}"
+            args = tcall.get("args", tcall.get("arguments", {}))
+            args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+            pending_calls.append([cid, tname])
+            if len(pending_calls) > 64:
+                del pending_calls[:-64]
+            out.append((stamp, ident, bidx, _make_tool("tool_call", cid, args_txt, tname)))
+            bidx += 1
+    elif rtype in ("GENERIC", "TOOL_RESULT"):
+        txt = _text_of(obj.get("content"))
+        if txt.strip():
+            if pending_calls:
+                cid, tname = pending_calls.pop(0)
+                err = obj.get("status") == "ERROR" or bool(obj.get("is_error"))
+                out.append((stamp, ident, 0, _make_tool("tool_result", cid, txt, tname, err)))
+            elif rtype == "TOOL_RESULT":
+                out.append((stamp, ident, 0, _make_tool("tool_result", obj.get("tool_call_id") or ident, txt, obj.get("tool_name"))))
+    return out
+
+
 def _extract_antigravity_entries(candidate):
     rows = _read_jsonl_safe(candidate.usage_path, harness_root("antigravity"))
     out = []
     pending_calls = []
     for idx, obj in enumerate(rows):
-        rtype = obj.get("type")
-        dt = _parse_iso(obj.get("created_at") or obj.get("timestamp")) or datetime.now(timezone.utc)
-        stamp = _iso_utc(dt)
-        ident = f"agy:{obj.get('step_index', idx)}"
-        if rtype == "USER_INPUT":
-            txt = _text_of(obj.get("content"))
-            if txt.strip():
-                out.append((stamp, ident, 0, {"type": "user", "text": txt}))
-        elif rtype in ("PLANNER_RESPONSE", "ASSISTANT_RESPONSE", "MODEL_RESPONSE"):
-            bidx = 0
-            txt = _text_of(obj.get("response") or obj.get("content"))
-            if txt.strip():
-                out.append((stamp, ident, bidx, {"type": "assistant", "text": txt}))
-                bidx += 1
-            for tcall in obj.get("tool_calls") if isinstance(obj.get("tool_calls"), list) else []:
-                if not isinstance(tcall, dict):
-                    continue
-                tname = tcall.get("name") or "tool"
-                cid = tcall.get("id") or f"{ident}:tc:{bidx}"
-                args = tcall.get("args", tcall.get("arguments", {}))
-                args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
-                pending_calls.append((cid, tname))
-                out.append((stamp, ident, bidx, _make_tool("tool_call", cid, args_txt, tname)))
-                bidx += 1
-        elif rtype in ("GENERIC", "TOOL_RESULT"):
-            txt = _text_of(obj.get("content"))
-            if txt.strip():
-                if pending_calls:
-                    cid, tname = pending_calls.pop(0)
-                    err = obj.get("status") == "ERROR" or bool(obj.get("is_error"))
-                    out.append((stamp, ident, 0, _make_tool("tool_result", cid, txt, tname, err)))
-                elif rtype == "TOOL_RESULT":
-                    out.append((stamp, ident, 0, _make_tool("tool_result", obj.get("tool_call_id") or ident, txt, obj.get("tool_name"))))
+        out.extend(_extract_antigravity_row(idx, obj, pending_calls))
+    return out
+
+
+def _extract_copilot_row(idx, obj, call_names):
+    out = []
+    rtype = obj.get("type")
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+    stamp = _iso_utc(_parse_iso(obj.get("timestamp")) or datetime.now(timezone.utc))
+    ident = obj.get("id") or f"copilot:{idx}"
+    if rtype == "user.message":
+        txt = _text_of(data.get("content") or data.get("text"))
+        if txt.strip():
+            out.append((stamp, ident, 0, {"type": "user", "text": txt}))
+    elif rtype == "assistant.message":
+        bidx = 0
+        txt = _text_of(data.get("content") or data.get("text"))
+        if txt.strip():
+            out.append((stamp, ident, bidx, {"type": "assistant", "text": txt}))
+            bidx += 1
+        for treq in data.get("toolRequests") if isinstance(data.get("toolRequests"), list) else []:
+            if not isinstance(treq, dict):
+                continue
+            cid = treq.get("toolCallId") or treq.get("id") or f"{ident}:tc:{bidx}"
+            tname = treq.get("name") or "tool"
+            call_names[cid] = tname
+            if len(call_names) > 128:
+                for old_key in list(call_names.keys())[:-128]:
+                    call_names.pop(old_key, None)
+            args = treq.get("arguments", {})
+            args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+            out.append((stamp, ident, bidx, _make_tool("tool_call", cid, args_txt, tname)))
+            bidx += 1
+    elif rtype == "tool.execution_complete":
+        cid = data.get("toolCallId") or data.get("id") or ident
+        tname = data.get("toolName") or call_names.get(cid)
+        res = data.get("result")
+        txt = _text_of(res.get("content") if isinstance(res, dict) else res)
+        err = (not data["success"]) if isinstance(data.get("success"), bool) else None
+        out.append((stamp, ident, 0, _make_tool("tool_result", cid, txt, tname, err)))
     return out
 
 
@@ -1421,38 +1734,22 @@ def _extract_copilot_entries(candidate):
     out = []
     call_names = {}
     for idx, obj in enumerate(rows):
-        rtype = obj.get("type")
-        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-        stamp = _iso_utc(_parse_iso(obj.get("timestamp")) or datetime.now(timezone.utc))
-        ident = obj.get("id") or f"copilot:{idx}"
-        if rtype == "user.message":
-            txt = _text_of(data.get("content") or data.get("text"))
-            if txt.strip():
-                out.append((stamp, ident, 0, {"type": "user", "text": txt}))
-        elif rtype == "assistant.message":
-            bidx = 0
-            txt = _text_of(data.get("content") or data.get("text"))
-            if txt.strip():
-                out.append((stamp, ident, bidx, {"type": "assistant", "text": txt}))
-                bidx += 1
-            for treq in data.get("toolRequests") if isinstance(data.get("toolRequests"), list) else []:
-                if not isinstance(treq, dict):
-                    continue
-                cid = treq.get("toolCallId") or treq.get("id") or f"{ident}:tc:{bidx}"
-                tname = treq.get("name") or "tool"
-                call_names[cid] = tname
-                args = treq.get("arguments", {})
-                args_txt = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, separators=(",", ":"))
-                out.append((stamp, ident, bidx, _make_tool("tool_call", cid, args_txt, tname)))
-                bidx += 1
-        elif rtype == "tool.execution_complete":
-            cid = data.get("toolCallId") or data.get("id") or ident
-            tname = data.get("toolName") or call_names.get(cid)
-            res = data.get("result")
-            txt = _text_of(res.get("content") if isinstance(res, dict) else res)
-            err = (not data["success"]) if isinstance(data.get("success"), bool) else None
-            out.append((stamp, ident, 0, _make_tool("tool_result", cid, txt, tname, err)))
+        out.extend(_extract_copilot_row(idx, obj, call_names))
     return out
+
+
+def extract_jsonl_row_entries(harness, line_no, obj, meta):
+    if harness == "pi":
+        return _extract_pi_row(line_no, obj)
+    if harness == "goose":
+        return _extract_goose_row(line_no, obj)
+    if harness == "antigravity":
+        pending = meta.setdefault("pending_calls", [])
+        return _extract_antigravity_row(line_no, obj, pending)
+    if harness == "copilot":
+        names = meta.setdefault("call_names", {})
+        return _extract_copilot_row(line_no, obj, names)
+    return []
 
 
 def extract_extra_entries(candidate):

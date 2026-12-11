@@ -12,7 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from .codex_usage import read_usage
-from .harnesses import EXTRA_HARNESSES, extra_harness_usage
+from .harnesses import EXTRA_HARNESSES, extra_harness_usage_with_state
 from .native_usage import claude_usage
 from .session_labels import label
 from .session_details import read_page
@@ -154,8 +154,10 @@ class Queue:
                     usage_events = claude_usage(self.db, candidate, since)
                     self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, '{}'))
                 elif candidate.harness in EXTRA_HARNESSES:
-                    usage_events = extra_harness_usage(self.db, candidate, since)
-                    self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, '{}'))
+                    saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
+                    prev_state = json.loads(saved[0]) if saved and saved[0] else {}
+                    usage_events, next_state = extra_harness_usage_with_state(self.db, candidate, since, prev_state)
+                    self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, json.dumps(next_state)))
                 else:
                     saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
                     state, usage_events = read_usage(candidate, json.loads(saved[0]) if saved else None, since=since, measurement_ids=usage_workspace is not None)

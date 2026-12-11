@@ -1,5 +1,6 @@
 """Read explicitly approved text and tool traffic from a single native transcript."""
 
+import copy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -9,7 +10,7 @@ import re
 
 from .native_usage import native_file, native_root
 from .codex_usage import MAX_READ_BYTES
-from .harnesses import EXTRA_HARNESSES, extract_extra_entries
+from .harnesses import EXTRA_HARNESSES, extract_extra_entries, extract_jsonl_row_entries, harness_root, safe_open_file
 
 MAX_ENTRIES = 24
 MAX_TEXT = 16384
@@ -210,12 +211,111 @@ def _read_extra_page(candidate, previous, secrets):
     return batch, state
 
 
+def _sanitize_jsonl_meta(meta, secrets):
+    cleaned = {}
+    pending = meta.get('pending_calls')
+    if isinstance(pending, list):
+        cleaned['pending_calls'] = [
+            [str(item[0])[:128], clean(str(item[1]), secrets)[:256]]
+            for item in pending[-64:]
+            if isinstance(item, (list, tuple)) and len(item) == 2
+        ]
+    names = meta.get('call_names')
+    if isinstance(names, dict):
+        cleaned['call_names'] = {
+            str(k)[:128]: clean(str(v), secrets)[:256]
+            for k, v in list(names.items())[-128:]
+        }
+    return cleaned
+
+
+def _read_extra_jsonl_page(candidate, previous, secrets):
+    """Stream redacted entries with byte offsets for JSONL extra harnesses (pi, goose jsonl, antigravity, copilot)."""
+    batch = []
+    with safe_open_file(candidate.usage_path, harness_root(candidate.harness)) as (f, info):
+        same = (
+            previous.get('mode') == 'extra_jsonl'
+            and (previous.get('device'), previous.get('inode')) == (info.st_dev, info.st_ino)
+            and isinstance(previous.get('offset'), int)
+            and 0 <= previous['offset'] <= info.st_size
+            and (previous['offset'] == 0 or previous.get('anchor') == anchor(f, previous))
+        )
+        if same:
+            state = copy.deepcopy(previous)
+            state.setdefault('meta', {})
+            state.setdefault('line', 0)
+            state.setdefault('block', 0)
+            state.setdefault('max_position', -1)
+        else:
+            state = {
+                'mode': 'extra_jsonl',
+                'device': info.st_dev,
+                'inode': info.st_ino,
+                'offset': 0,
+                'block': 0,
+                'line': 0,
+                'max_position': int(previous.get('max_position', -1)),
+                'meta': {},
+            }
+        f.seek(state['offset'])
+        read = size = 0
+        while read < MAX_READ_BYTES:
+            offset, block, line_no = state['offset'], state['block'], state['line']
+            raw = f.readline(MAX_READ_BYTES)
+            read += len(raw)
+            if not raw:
+                break
+            if not raw.endswith(b'\n'):
+                if len(raw) == MAX_READ_BYTES:
+                    state.update(offset=f.tell(), skipping=True, block=0)
+                break
+            next_offset = f.tell()
+            if state.pop('skipping', False):
+                state.update(offset=next_offset, block=0)
+                continue
+            try:
+                row = json.loads(raw)
+            except (ValueError, UnicodeError, RecursionError):
+                state.update(offset=next_offset, line=line_no + 1, block=0)
+                continue
+            if not isinstance(row, dict):
+                state.update(offset=next_offset, line=line_no + 1, block=0)
+                continue
+            meta_before = copy.deepcopy(state['meta'])
+            entries = extract_jsonl_row_entries(candidate.harness, line_no, row, state['meta'])
+            for entry_idx in range(block, len(entries)):
+                stamp, ident, bidx, raw_detail = entries[entry_idx]
+                eid, detail = _prepare_extra_entry(candidate, ident, bidx, raw_detail, secrets)
+                position = state['max_position'] + 1
+                if position > (1 << 53) - 1:
+                    state.update(offset=offset, line=line_no, block=entry_idx, meta=_sanitize_jsonl_meta(meta_before, secrets))
+                    state['anchor'] = anchor(f, state)
+                    return batch, state
+                detail.update(entry_id=eid, position=position)
+                item_size = len(json.dumps(detail)) + 1200
+                if len(batch) >= MAX_ENTRIES or (batch and size + item_size > MAX_PAGE_WIRE):
+                    state.update(offset=offset, line=line_no, block=entry_idx, meta=_sanitize_jsonl_meta(meta_before, secrets))
+                    state['anchor'] = anchor(f, state)
+                    return batch, state
+                size += item_size
+                batch.append((stamp, detail))
+                state['max_position'] = position
+            state.update(offset=next_offset, line=line_no + 1, block=0)
+        state['meta'] = _sanitize_jsonl_meta(state['meta'], secrets)
+        state['anchor'] = anchor(f, state)
+        return batch, state
+
+
 def read_page(candidate, previous, secrets):
     """A cursor carries file identity, offset and next block. It never contains conversation content."""
     if not candidate.usage_path or not candidate.native_id or not candidate.project_path:
         return [], previous
     if candidate.harness in EXTRA_HARNESSES:
         try:
+            if candidate.harness in ('pi', 'antigravity', 'copilot') or (
+                candidate.harness == 'goose' and Path(candidate.usage_path).suffix != '.db'
+            ):
+                return _read_extra_jsonl_page(candidate, previous, secrets)
             return _read_extra_page(candidate, previous, secrets)
         except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
             return [], previous

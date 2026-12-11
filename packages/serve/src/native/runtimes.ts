@@ -6,6 +6,7 @@ type ObservationProtocol = {
   readonly usageEvents: readonly string[];
   readonly requireCacheUsage: boolean;
   readonly cumulativeRequestUsage: boolean;
+  readonly otlp: boolean;
 };
 
 export const NATIVE_RUNTIME_FACTS = Object.freeze({
@@ -23,6 +24,7 @@ export const NATIVE_RUNTIME_FACTS = Object.freeze({
       usageEvents: Object.freeze(["api_request", "claude_code.api_request"]),
       requireCacheUsage: true,
       cumulativeRequestUsage: true,
+      otlp: true,
     } as const satisfies ObservationProtocol),
   } as const),
   codex: Object.freeze({
@@ -39,9 +41,30 @@ export const NATIVE_RUNTIME_FACTS = Object.freeze({
       usageEvents: Object.freeze(["codex.response_usage"]),
       requireCacheUsage: false,
       cumulativeRequestUsage: false,
+      otlp: true,
     } as const satisfies ObservationProtocol),
   } as const),
 });
+
+const EMPTY_EVENTS = Object.freeze({}) as Readonly<Record<string, "working" | "unknown">>;
+const EMPTY_USAGE_EVENTS = Object.freeze([]) as readonly string[];
+const pollingProtocol = <T extends string>(id: T) => Object.freeze({
+  id,
+  activityEvents: EMPTY_EVENTS,
+  usageEvents: EMPTY_USAGE_EVENTS,
+  requireCacheUsage: false,
+  cumulativeRequestUsage: true,
+  otlp: false,
+} as const satisfies ObservationProtocol);
+
+const POLLING_OBSERVATION_PROTOCOLS = Object.freeze([
+  pollingProtocol("pi"),
+  pollingProtocol("opencode"),
+  pollingProtocol("goose"),
+  pollingProtocol("cursor"),
+  pollingProtocol("antigravity"),
+  pollingProtocol("copilot"),
+] as const);
 
 export type NativeRuntime = keyof typeof NATIVE_RUNTIME_FACTS;
 export const NATIVE_CLAUDE_POLICY_UNRESOLVED = "Claude policy sources include settings or agent definitions whose effective selection could not be fully captured. Native tasks remain available; automatic learning is unavailable.";
@@ -54,15 +77,18 @@ export const isNativeRuntime = (value: unknown): value is NativeRuntime =>
   typeof value === "string" && Object.hasOwn(NATIVE_RUNTIME_FACTS, value);
 
 /** Native telemetry names are wire identifiers, independent of the managed harness that would execute a run. */
-export type NativeObservationHarness = (typeof NATIVE_RUNTIME_FACTS)[NativeRuntime]["observation"]["id"];
+export type NativeObservationHarness =
+  | (typeof NATIVE_RUNTIME_FACTS)[NativeRuntime]["observation"]["id"]
+  | (typeof POLLING_OBSERVATION_PROTOCOLS)[number]["id"];
+const ALL_OBSERVATION_PROTOCOLS: readonly ObservationProtocol[] = Object.freeze([
+  ...NATIVE_RUNTIMES.map(runtime => NATIVE_RUNTIME_FACTS[runtime].observation),
+  ...POLLING_OBSERVATION_PROTOCOLS,
+]);
 export const NATIVE_OBSERVATION_HARNESSES = Object.freeze(
-  NATIVE_RUNTIMES.map(runtime => NATIVE_RUNTIME_FACTS[runtime].observation.id),
+  ALL_OBSERVATION_PROTOCOLS.map(protocol => protocol.id as NativeObservationHarness),
 );
 const OBSERVATION_PROTOCOLS: Readonly<Record<string, ObservationProtocol>> = Object.freeze(
-  Object.fromEntries(NATIVE_RUNTIMES.map(runtime => {
-    const protocol = NATIVE_RUNTIME_FACTS[runtime].observation;
-    return [protocol.id, protocol];
-  })),
+  Object.fromEntries(ALL_OBSERVATION_PROTOCOLS.map(protocol => [protocol.id, protocol])),
 );
 export const nativeObservationProtocol = (value: unknown): ObservationProtocol | undefined =>
   typeof value === "string" && Object.hasOwn(OBSERVATION_PROTOCOLS, value) ? OBSERVATION_PROTOCOLS[value] : undefined;
