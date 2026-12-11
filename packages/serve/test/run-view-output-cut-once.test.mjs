@@ -39,6 +39,7 @@ const workflow = {
 // Values of 24 characters in no secret's shape, made at runtime.
 const HELD = ["Zq8V", "bN3x", "LmT6", "pR2w", "Yk9H", "sD4f"].join("");
 const LATER = ["Wt5N", "hQ2c", "Jr8M", "vX3e", "Pd6K", "gB7s"].join("");
+const OTHER = ["Kc4T", "mW9r", "Fh2Q", "xV7n", "Ls3D", "jP8y"].join("");
 
 /** About 120 KiB of report: CJK and emoji between ASCII words, with what each decoder family reads (a percent byte, a
  *  "+", an entity, a JSON escape, quotes), so every view of it is read; LATER once, near its end. */
@@ -49,7 +50,7 @@ function reportText() {
   return `${text} key ${LATER} end`;
 }
 
-/** run-1, a completed workflow run whose output is `report`, in a fresh store: the server's store. */
+/** run-1 and run-2, two completed workflow runs whose output is `report`, in a fresh store: the server's store. */
 async function completedRun(t, report) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-view-cut-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -62,7 +63,7 @@ async function completedRun(t, report) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "a doc" }, title: "A report", place: { mode: "runner" } } });
+  for (const id of ["run-1", "run-2"]) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "a doc" }, title: "A report", place: { mode: "runner" } } });
   const fetch = scriptedOrigin([{ call: "submit", args: { report } }]);
   const providerOf = () => ({
     modelId: MODEL.id, api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"o"}`,
@@ -71,12 +72,12 @@ async function completedRun(t, report) {
   runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf, env: {} })), name: "runner-a", ...TIMING });
   const from = Date.now();
   for (;;) {
-    const row = await server.runs.get("run-1");
-    if (["ended", "failed", "stopped"].includes(row.state) && row.runner === null) {
-      assert.equal(row.state, "ended", `the run ends: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+    const rows = await Promise.all(["run-1", "run-2"].map((id) => server.runs.get(id)));
+    if (rows.every((row) => ["ended", "failed", "stopped"].includes(row.state) && row.runner === null)) {
+      for (const row of rows) assert.equal(row.state, "ended", `the run ends: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
       break;
     }
-    assert.ok(Date.now() - from < 20_000, "the run ends within 20 s");
+    assert.ok(Date.now() - from < 30_000, "the runs end within 30 s");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return server;
@@ -94,22 +95,29 @@ test("a run's listing and its end's notice never cut the output they do not keep
   const server = await completedRun(t, report);
   const deps = (held) => ({ origin: ORIGIN, serverSecrets: () => held });
 
-  // The full view serves the output, cut of the values held now. Read first, so the kept answer and input the summaries
-  // would share are already kept: what the summaries read after it is their own.
-  const first = await counted(() => viewOverStore(server, "run-1", deps([HELD])));
-  assert.equal(first.out.status, "completed");
-  assert.deepEqual(first.out.result.output, { report }, "nothing held is in the report: it is served whole");
-  assert.ok(first.chars > report.length, `its first read cuts the output: read ${first.chars} chars of a ${report.length}-char output`);
-
-  for (const [name, build] of [["listing", () => listingOverStore(server, "run-1", deps([HELD]))], ["notice", () => summaryOverStore(server, "run-1", deps([HELD]))]]) {
-    const { chars, out } = await counted(build);
+  // Each summary of run-1 first, while nothing of it is kept under its value set, against the first full view of run-2 (the
+  // same run again) under that set: both cut the run's rows once for the set (the report is in them, as the call that
+  // made it), and the view cuts the output too. A summary that cut the output would read as much as the view; one that
+  // does not reads the rows' cut alone. Then the same summary again: with the rows' cut kept, it reads almost nothing.
+  for (const [name, held, build] of [["listing", [HELD], listingOverStore], ["notice", [HELD, OTHER], summaryOverStore]]) {
+    const { chars, out } = await counted(() => build(server, "run-1", deps(held)));
+    const view = await counted(() => viewOverStore(server, "run-2", deps(held)));
+    assert.deepEqual(view.out.result.output, { report }, "nothing held is in the report: run-2's view serves it whole");
+    assert.ok(chars < view.chars / 2, `the ${name}'s build never cuts the output it does not keep: read ${chars} chars, where a view that cuts it read ${view.chars}`);
+    const repeat = await counted(() => build(server, "run-1", deps(held)));
+    assert.ok(repeat.chars < report.length / 10, `the ${name} built again reads almost nothing: read ${repeat.chars} chars of a ${report.length}-char output`);
     assert.ok(out, `the ${name} is built`);
     const item = name === "listing" ? out.item : out;
     assert.equal(item.status, "completed", `the ${name} reads the run's status`);
     assert.equal(item.title, "A report", `the ${name} keeps the run's title`);
     assert.ok(!("result" in item) && !("input" in item), `the ${name} keeps no output or input`);
-    assert.ok(chars < report.length / 10, `the ${name}'s build never reads the output it does not keep: read ${chars} chars of a ${report.length}-char output`);
   }
+
+  // The full view of run-1 serves the output, cut of the values held now (the rows' cut under them kept by the listing).
+  const first = await counted(() => viewOverStore(server, "run-1", deps([HELD])));
+  assert.equal(first.out.status, "completed");
+  assert.deepEqual(first.out.result.output, { report }, "nothing held is in the report: it is served whole");
+  assert.ok(first.chars > report.length, `its first read cuts the output: read ${first.chars} chars of a ${report.length}-char output`);
 
   // A second read of the unchanged run, under the same values: the output's cut is kept.
   const again = await counted(() => viewOverStore(server, "run-1", deps([HELD])));
