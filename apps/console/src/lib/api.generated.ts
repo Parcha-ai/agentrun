@@ -4369,6 +4369,7 @@ export interface operations {
         input_preview: string | null;
         result_preview: string | null;
         result_size_bytes: number | null;
+        billable_units?: number | null;
       }[];
       dropped: number;
     };

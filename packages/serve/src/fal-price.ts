@@ -26,6 +26,7 @@ import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } fr
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
 import { voiceSeconds } from "./media-duration.js";
+import { imageFileName, imageSize, type ImagePixels } from "./image-size.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
 import { RATE_TABLES } from "./fal-rate-tables.js";
@@ -75,7 +76,7 @@ export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undef
 /** fal's image_size presets, in pixels. */
 const SIZES: Record<string, readonly [number, number]> = { square_hd: [1024, 1024], square: [512, 512], portrait_4_3: [768, 1024], portrait_16_9: [576, 1024], landscape_4_3: [1024, 768], landscape_16_9: [1024, 576] };
 /** A unit as one of it reads: "per image". */
-const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", seconds: "second", minutes: "minute", hours: "hour", audios: "audio", videos: "video", outputs: "output", samples: "sample", "compute seconds": "compute second", requests: "request", generations: "generation" };
+const ONE: Record<string, string> = { images: "image", megapixels: "megapixel", "processed megapixels": "processed megapixel", seconds: "second", minutes: "minute", hours: "hour", audios: "audio", videos: "video", outputs: "output", samples: "sample", "compute seconds": "compute second", requests: "request", generations: "generation" };
 const oneOf = (unit: string): string => ONE[unit] ?? unit;
 /** Units fal counts only once the job has run. */
 const AFTER_ONLY = new Set(["compute seconds", "1m tokens"]);
@@ -189,8 +190,9 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
 
 /** The talking heads fal bills per second of the video they make, which runs as long as the voice they lip-sync: fal's
  *  OpenAPI (read 2026-11-23) gives OmniHuman v1.5's output `duration` as "Duration of audio input/video output as used
- *  for billing", and Fabric's video is its voice's picture. Such a job is held at that voice's length in whole seconds,
- *  as fal bills them. The length is read from the audio at its audio_url alone (https only, under VOICE_MAX_BYTES), as
+ *  for billing", and Fabric's video is its voice's picture. Such a job is held at the next whole second past that voice's
+ *  length (pastEnd: its video's last frame can run past the voice), and settled at the length its output states in
+ *  whole seconds, as fal bills them. The length is read from the audio at its audio_url alone (https only, under VOICE_MAX_BYTES), as
  *  long as it plays (media-duration.ts voiceSeconds: an MP3 or a PCM WAV), never from a length its header or its input
  *  states, never from its image.
  *  The voice is read once here and fetched again by fal, so a host that served this read a short voice and fal a long
@@ -201,9 +203,9 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
 const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/bytedance/omnihuman/v1.5"]);
 
 /** The endpoints whose input and OpenAPI give fal's price for a job no bound, each with why, in words that complete
- *  "fal bills <endpoint> ...". Every job of one is refused (rateOf), and never held at a count, a length rule or its
- *  OpenAPI's worst case (pricedJob; worstJob, which reads rateOf first, refuses them too): none of those is a bound for
- *  it, and a hold under fal's cost could miss it by a whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
+ *  "fal bills <endpoint> ...". Every job of one is refused by name (refusedByName), and never held at a count, a length
+ *  rule or its OpenAPI's worst case: none of those is a bound for it, and a hold under fal's cost could miss it by a
+ *  whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
  *  tokens made of it), and a video's length is never read here: its only length is its header's, which whoever sends
  *  the job wrote. A length read from the video would bound the LTX 2.5 ones.
  *
@@ -226,6 +228,11 @@ const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/b
  *  bill each second of a video_url their OpenAPI sets no longest for (alpha-gen's 3072 frames, at no least frame rate,
  *  is none), and the H3 Max three bill seconds or tokens their input does not count.
  *
+ *  Gemini Omni Flash v1.2 reference-to-video (its model page, read 2026-12-10): per second of output video by resolution,
+ *  and "Input text, reference images, and reference videos contribute billable input tokens; text and thought output
+ *  tokens are also charged in addition to video generation", at a rate for output tokens the page does not state. Its
+ *  text- and image-to-video bill input tokens alone, at $1.50 per million, and are priced from their rate tables.
+ *
  *  LTX 2.5 upscale has a bound, and is refused all the same: billed per second of its input video by the resolution it
  *  upscales to ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), at most 2401, 601 and 241 frames at no less than 1 fps. Held
  *  at that most, every job would book $180 to $289 at fal's list price, a 5-second clip that costs fal $0.40 among
@@ -242,8 +249,94 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["lightricks/ltx-2.5/upscale", "per second of its input video ($0.08 at 1080p, $0.30 at 4k, $1.20 at 8k), whose length serve doesn't read, and the most its OpenAPI takes (2401, 601 and 241 frames at no less than 1 fps) would book $180 to $289 on every job, a 5-second clip's $0.40 among them"],
   ["minimax/h3-max/recast", "per second of its output (5 s at least) and per 1,000 tokens of its input video, and \"each recast shot counts as at least 2.5 s\": its video_url (5 to 30 s) may hold any number of shots, so the seconds billed have no bound"],
   ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
+  ["google/gemini-omni-flash/v1.2/reference-to-video", "per second of its output at its resolution's rate, for its input tokens at $1.50 per million, and for the \"text and thought output tokens\" it makes, at a rate its model page does not state, so no hold is known to cover them"],
+  ...["openai/gpt-image-2", "openai/gpt-image-2/edit"].map((endpoint) => [endpoint, "by its token usage, and its reasoning, billed as text output at $10 per 1M tokens, has no limit: its model page (read 2026-12-10) says it thinks \"for variable amounts of time depending on the complexity of the prompt\", and neither that page, its OpenAPI nor OpenAI's model page states a most"] as const),
+  ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, "by its token usage, \"reported text output, including reasoning\" among it at $10 per 1M tokens (its model page, read 2026-12-10), and no reasoning_effort caps that reasoning: neither the page, its OpenAPI nor OpenAI's model page states a most"] as const)),
+  ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/edit`, "by its token usage, and each of its reference images (image_urls, which it needs, up to 16) as image input at $8 per 1M tokens: its model page (read 2026-12-10) gives only \"about $0.012\" for a 3840x2160 one, and neither it, its OpenAPI nor OpenAI's image docs state how an input image is resized or the most tokens it takes"] as const),
+  // Image models fal states in "units" whose output follows an input image's size, which is not read here (their model
+  // pages and OpenAPI, read 2026-12-10).
+  ...["adjust/image", "denoise/image", "restore/image", "sharpen/image", "upscale/image/creative", "upscale/image/generative", "upscale/image/precision"].map(
+    (path) => [`topaz/${path}`, "$0.08 per started 2 to 24 megapixels of its output (by model), and its output is its input image's size (an upscaler's times upscale_factor, up to 4), which no input names and its OpenAPI does not cap; its output states no size to book it at"] as const,
+  ),
+  ["topaz/upscale/image/transparent", "$0.08 per started 24 megapixels of its output, 4x its input image a side, up to 8000 pixels: held at that most (32000 x 32000, $3.44) every job would book $3.44, as its output states no size, a 1024 x 1024 image's $0.08 among them"],
+  ...["edit", "flash/edit"].map((path) => [`microsoft/mai-image-2.7/${path}`, "by its token usage, its input images' among it ($8 per 1M image input tokens; Flash $2.50), and up to 5 input images of a size no input names and its OpenAPI does not cap, so their tokens have no bound"] as const),
+  ...["text-to-image", "edit", "highspeed/text-to-image", "highspeed/edit"].map((path) => [`minimax/h3-image/${path}`, "by MiniMax's token usage (input text, input image and output image tokens; its model page, read 2026-12-10), and neither that page nor MiniMax's pricing page states the image tokens an image of a size takes, and its prompt expansion (on by default, its tokens billed as input text) writes text no input caps"] as const),
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
+  // OpenRouter's video routers (fal's model pages and OpenAPI, read 2026-12-10; "units" at $1): the job names the model
+  // it routes to, "Charged based on actual token usage" of that model, plus any web searches it makes.
+  ...["openrouter/router/video", "openrouter/router/video/enterprise"].map(
+    (endpoint) => [endpoint, "at the price of the model its `model` field routes to (\"charged based on actual token usage\", its OpenAPI), in fal's generic units: no rate here is that model's, and no field bounds the tokens it reads from the videos it is given or writes"] as const,
+  ),
+  // FILM and RIFE interpolate frames between two images, DWPose draws the pose in one image (fal's model pages, read
+  // 2026-12-10). get_pricing states them in "seconds"; each page bills "per compute second", the time the job runs.
+  ...["fal-ai/film", "fal-ai/rife"].map(
+    (endpoint) => [endpoint, "per compute second ($0.0013, its model page), the time the job runs, which no input states: num_frames (up to 64) and fps (up to 60) set the frames it makes, not how long it computes them"] as const,
+  ),
+  ["fal-ai/dwpose", "per compute second ($0.0006, its model page), the time the job runs on the image it is given, which no input states or bounds"],
 ]);
+
+/** The endpoints that are sessions, not jobs, each with why, in words that complete "<endpoint> is ...". None is listed
+ *  (falRateDecided, so falPricedBy and offerOf), none is found by the gateway tool with estimates on or off (falFind),
+ *  and a job naming one is refused by name before anything is read or sent, at an operator's price too (falJob) and on
+ *  every pricer (pricedJob, rateOf). Unlike NO_BOUND's, which fal runs as jobs whose cost nothing bounds, these need a
+ *  session product: fal bills each per second for as long as its session stays open, which the session's own client
+ *  decides. Each read from fal's queue OpenAPI (its x-fal-metadata: websocketUrl and about) and model page, 2026-12-10:
+ *  - Bria background removal realtime, Decart Lucy 2.5, 2.6 and Lucy 2 try-on realtime: a websocket at
+ *    wss://fal.run/<endpoint> that relays WebRTC signaling for a live camera feed ("Signaling relay only; media flows
+ *    peer-to-peer between the browser and Decart").
+ *  - Kotoba streaming STT and STS realtime_voice: speech streamed in "over a WebSocket connection", transcribed or
+ *    translated while it is still streaming.
+ *  - Grok voice realtime: a "Bidirectional proxy for Grok's realtime speech-to-speech agent" over a websocket, up to
+ *    xAI's one-hour session.
+ *  - Vast Eden Live 14B and 5B: its one call is "Start Session", a WebRTC offer (sdp, ice_servers), with no output.
+ *  - HeyGen Video Agent v2 and v3: an agent that decides the video it makes from a prompt, "Billed per second of output
+ *    video ($0.0333/s)"; its input names no length and its OpenAPI states no longest.
+ *  fal's one-shot jobs the same plan grouped with them stay jobs, refused where their price is unknown: Fabric's text
+ *  endpoint (a talking video as long as the speech made of its text), Moondream next detection and FLUX 3 draft-enhance. */
+const HIDDEN: ReadonlyMap<string, string> = new Map([
+  ...["bria/video/background-removal/realtime", "decart/lucy-2-5/realtime", "decart/lucy-2-6/realtime", "decart/lucy2-vton/realtime"].map(
+    (endpoint) => [endpoint, "a realtime session endpoint, not a job: a websocket that relays WebRTC signaling for a live camera feed, billed per second for as long as the session stays open"] as const,
+  ),
+  ...["kotoba-technologies/kotoba-streaming-stt/v1/realtime", "kotoba-technologies/kotoba-sts/v1/realtime_voice"].map(
+    (endpoint) => [endpoint, "a realtime session endpoint, not a job: speech streamed over a websocket and transcribed or translated as it arrives, billed per second for as long as the session stays open"] as const,
+  ),
+  ["xai/grok-voice/realtime", "a realtime session endpoint, not a job: a websocket proxy for xAI's realtime voice agent, billed per second for as long as the session stays open (up to an hour)"],
+  ...["vast/eden-live-14b-video", "vast/eden-live-5b-video"].map(
+    (endpoint) => [endpoint, "a realtime session endpoint, not a job: its call starts a live WebRTC video session (an SDP offer), billed per second for as long as the session stays open"] as const,
+  ),
+  ...["fal-ai/heygen/v2/video-agent", "fal-ai/heygen/v3/video-agent"].map(
+    (endpoint) => [endpoint, "an agent session endpoint, not a job: HeyGen's Video Agent decides how long a video it makes, billed per second of it, and neither its input nor its OpenAPI names a longest"] as const,
+  ),
+]);
+/** Why `endpoint` is a session, not a job (HIDDEN), in words that complete "<endpoint> is ...", or undefined. */
+export const falHidden = (endpoint: string): string | undefined => HIDDEN.get(endpoint);
+
+/** The endpoints a job of which is priced only where it names `field`: left out, the length fal bills follows its input
+ *  media, which nothing fal states caps and serve does not read, so such a job is refused by name, estimates on or off
+ *  (never held at a worst case), with `why`, words that complete "this job leaves out <field>, and ...".
+ *  - Sonilo v1.1 video-to-music and video-to-video-music (fal's model pages and OpenAPI, read 2026-12-10): "$0.009 per
+ *    second of output and per sample"; duration, left out, scores "the rest of the video". Its OpenAPI caps duration
+ *    and start_offset at 600 s each, and states no longest video. */
+const NAME_TO_PRICE: ReadonlyMap<string, { field: string; why: string }> = new Map(
+  ["sonilo/v1.1/video-to-music", "sonilo/v1.1/video-to-video-music"].map((endpoint) => [endpoint, { field: "duration", why: "left out, it scores the rest of the input video, and nothing fal states caps that video's length: name duration (1 to 600 s; start_offset moves where that segment starts) and the job is priced exactly" }] as const),
+);
+
+/** Why a job of `endpoint` is refused by name, in words, or undefined: the one check of the endpoints this file refuses
+ *  by name, each with its reason. Every job of a session (HIDDEN) or of an endpoint whose cost nothing bounds (NO_BOUND);
+ *  with `input`, a job that leaves out the field its price needs (NAME_TO_PRICE), fal billing it per `unit`. None of
+ *  these is ever priced, estimated or held at a worst case (pricedJob), and only the first two have no rate (rateOf,
+ *  falRateDecided): a Sonilo job that names its duration is priced exactly. */
+function refusedByName(endpoint: string, job?: { input: unknown; unit: string }): string | undefined {
+  const hidden = HIDDEN.get(endpoint);
+  if (hidden) return `${endpoint} is ${hidden}`;
+  const unbounded = NO_BOUND.get(endpoint);
+  if (unbounded) return `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost`;
+  const needs = job ? NAME_TO_PRICE.get(endpoint) : undefined;
+  if (needs && isObject(job!.input) && (job!.input[needs.field] === undefined || job!.input[needs.field] === null)) {
+    return `fal bills ${endpoint} per ${oneOf(job!.unit)}, and this job leaves out ${needs.field}, and ${needs.why}`;
+  }
+  return undefined;
+}
 
 /** `input`'s `field`, or `fallback` (its default) when the job leaves it out, if it is one of the values `named`
  *  (compared exactly: the string "false" is not false); else why not, in words. */
@@ -377,28 +470,33 @@ const TOKEN_UNIT = "units";
  *  `thinking`, the thinking levels it takes (null: its default); `outputLimit`, the most output tokens one model
  *  request makes (its images, text and thinking: Google's model page for it), which bounds the text and thinking a
  *  request can bill, none of which its input states; `inputTokens`, the input held for one image beyond its prompt,
- *  whose own tokens are held at one per 2 characters. */
+ *  whose own tokens are held at their UTF-8 bytes (textBytes). `inputLimit`: the most input tokens one model request takes
+ *  (Google's model page), which caps the input a request is held at, and holds a request that sends images at all of
+ *  it, whatever their size (in place of INPUT_IMAGE_TOKENS an image). A null thinking level is the model's thinking
+ *  left off. */
 type TokenBilled = {
   rates: { input: number; output: number; image: number };
   imageTokens: Readonly<Record<string, number>>;
-  thinking: readonly string[];
+  thinking: readonly (string | null)[];
   outputLimit: number;
-  defaults: { resolution: string; thinking: string };
+  defaults: { resolution: string; thinking: string | null };
   inputTokens: number;
+  inputLimit?: number;
 };
 /** A count read from a job's input, with where it was read, or why it can't be. */
 type Counted = { n: number; from: string } | { why: string };
 /** One endpoint of a token-billed model (TOKEN_BILLED): `table`, the model's rates and tokens; `outputs`, how many images
  *  (or cutouts, layers, maps) the job makes, each held as one image; `inputImages`, how many images it sends, each held
- *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at one token per 2 characters; `resolutions`,
+ *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at a token per UTF-8 byte (textBytes); `resolutions`,
  *  the resolutions it takes (all of the table's by default); `defaults`, its own defaults where they are not the
  *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends;
  *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its text and thinking (up to the output
  *  limit, less its images) and its input text are held once for the job (else each output is a round of its own, as
  *  num_images is with limit_generations, and holds all three); `inputsPerOutput`, an endpoint that sends its input
  *  images again with each output's round, so they are held once per output (else once for the job);
- *  `allAtImageRate`, an endpoint whose output no input bounds (an SVG of any length), its whole output limit held at
- *  the output image rate, the highest of its output rates, in place of its resolution's image tokens. */
+ *  `allAtImageRate`, an endpoint whose output no input bounds (an SVG of any length, the cutouts of objects it finds
+ *  itself), its whole output limit held at the output image rate, the highest of its output rates, in place of its
+ *  resolution's image tokens: always, or for the jobs it says. */
 type TokenEndpoint = {
   table: TokenBilled;
   outputs: (input: Record<string, unknown>) => Counted;
@@ -409,8 +507,10 @@ type TokenEndpoint = {
   fixedThinking?: boolean;
   oneRequest?: boolean;
   inputsPerOutput?: boolean;
-  allAtImageRate?: boolean;
+  allAtImageRate?: boolean | ((input: Record<string, unknown>) => boolean);
 };
+/** Whether a job of `endpoint` is held at the model's whole output limit at the image rate (allAtImageRate). */
+const allAt = (endpoint: TokenEndpoint, input: Record<string, unknown>): boolean => (typeof endpoint.allAtImageRate === "function" ? endpoint.allAtImageRate(input) : endpoint.allAtImageRate === true);
 const perMillion = (usd: number): number => usd / 1e6;
 /** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
  *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
@@ -439,6 +539,21 @@ const NANO_BANANA_3: TokenBilled = {
  *  above 1 each image is its own generation, its prompt and, on the edit, every input image counted once per output
  *  image. Held at that and booked at the cost fal reports, up to the hold (unitsAfter, chargeOfJob). */
 const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 }, outputLimit: 32768 };
+/** Nano Banana Lite (google/nano-banana-lite and its edit; Google's Gemini 3.1 Flash Lite Image), fal's model pages read
+ *  2026-12-10: "Text tokens (per 1M): $0.3125 input, $1.875 output. Image tokens (per 1M): $0.3125 input, $37.50
+ *  output. Output images are generated at a fixed 1K (1024x1024px)" (each Google's rate × 1.25), in "units" of $1.
+ *  Google's model and pricing pages (read 2026-12-10): a 1K output image is 1,120 tokens, the output token limit 4,096
+ *  and the input limit 65,536, thinking off by default (its OpenAPI: thinking_level left out) or minimal or high. Its
+ *  output reports no cost, so a job is booked at its hold. */
+const NANO_BANANA_LITE: TokenBilled = {
+  rates: { input: perMillion(0.3125), output: perMillion(1.875), image: perMillion(37.5) },
+  imageTokens: { "1K": 1120 },
+  thinking: [null, "minimal", "high"],
+  outputLimit: 4096,
+  defaults: { resolution: "1K", thinking: null },
+  inputTokens: 4000,
+  inputLimit: 65536,
+};
 /** An input image, held at the most tokens Google's Gemini 3 models take for one (its media resolution page, read
  *  2026-12-10: 1,120 by default and at high, 2,240 at ultra_high); fal does not say which it sends. */
 const INPUT_IMAGE_TOKENS = 2240;
@@ -475,14 +590,16 @@ function unboundedMedia(input: Record<string, unknown>, fields: readonly string[
 /** The models fal bills by token usage, and the endpoints of them quoted here (tokenQuote), each with how its job is
  *  counted. Nano Banana 3's endpoints bill at the model's rates (each one's model page, read 2026-12-10), with the
  *  defaults their fal OpenAPI states (read 2026-12-10): edit, num_images images from its prompt and images; upsample, one
- *  image per input image at 2K by default, with no thinking setting; segment, one cutout per object it names (one it
- *  finds unnamed can't be counted), at 2K; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
+ *  image per input image at 2K by default, with no thinking setting; segment, one cutout per object it names, at 2K, or,
+ *  naming none (its prompt or marked_image_url says what to cut out), the cutouts it finds, which no input counts, all
+ *  in its one request: held at the model's whole output limit at the output image rate; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
  *  and high thinking; dense-perception, one map at 2K and high thinking; svg-layering (its model page and OpenAPI, read
  *  2026-12-10, its output reporting usage.cost, "the cost of the request"), one layered SVG in one request, at 1K and
  *  medium thinking by default: an SVG of any length, so its output is held at the model's whole output limit at the
  *  output image rate, the highest output rate, and its input on top. video-to-image reads a video of any
  *  length: not bounded by its input, it stays refused as the family's (TIERED_FAMILIES). Nano Banana 2.1 and its edit
- *  are quoted at NANO_BANANA_21. */
+ *  are quoted at NANO_BANANA_21; Nano Banana Lite and its edit at NANO_BANANA_LITE, its edit's input images, of any
+ *  number, held at the rest of the model's input limit. */
 const NB3 = "google/nano-banana-3";
 /** The images a job asks for (num_images, 1 by default). */
 const imagesAsked = (input: Record<string, unknown>): Counted => {
@@ -518,12 +635,14 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     oneRequest: true,
     outputs: (input) => {
       const objects = input.objects;
-      if (!Array.isArray(objects) || !objects.length || !objects.every((one) => typeof one === "string" && one !== "")) return { why: "names no objects, and the cutouts it makes of the objects it finds can't be counted before it runs: it is priced only with objects named" };
+      if (!named(objects)) return { n: 1, from: "the cutouts of the objects it finds (it names no objects)" };
+      if (!Array.isArray(objects) || !objects.every((one) => typeof one === "string" && one !== "")) return { why: `names objects ${jsonOf(objects).slice(0, 200)}, not a list of descriptions` };
       return { n: objects.length, from: plural(objects.length, "cutout") };
     },
     inputImages: imagesIn([], ["image_url", "marked_image_url"]),
     texts: ["prompt", "objects"],
     defaults: { resolution: "2K" },
+    allAtImageRate: (input) => !named(input.objects),
   }],
   [`${NB3}/layer-decomposition`, {
     table: NANO_BANANA_3,
@@ -565,10 +684,20 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     texts: ["prompt", "system_prompt"],
     inputsPerOutput: true,
   }],
+  ["google/nano-banana-lite", { table: NANO_BANANA_LITE, outputs: imagesAsked, inputImages: () => NONE, texts: ["prompt", "system_prompt"] }],
+  ["google/nano-banana-lite/edit", {
+    table: NANO_BANANA_LITE,
+    outputs: imagesAsked,
+    inputImages: imagesIn(["image_urls"], []),
+    texts: ["prompt", "system_prompt"],
+    inputsPerOutput: true,
+  }],
 ]);
-/** The characters of `fields` in `input`: each a string, or a list of strings. */
-const charactersOf = (input: Record<string, unknown>, fields: readonly string[]): number =>
-  fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + text.length, 0);
+/** The UTF-8 bytes of the text in `fields` of `input` (each a string, or a list of strings): the most tokens that text
+ *  can be, as every token a byte-level tokenizer makes is one byte or more, whatever the script (a CJK character is
+ *  three bytes and may be a token of its own). */
+const textBytes = (input: Record<string, unknown>, fields: readonly string[]): number =>
+  fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + new TextEncoder().encode(text).length, 0);
 
 /** The text and thinking tokens a request making `images` output image tokens is held at, under the model's output
  *  `limit`: the rest of the limit. Images past the limit would mean the limit does not count them, so the whole limit
@@ -592,10 +721,10 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   const level = endpoint.fixedThinking || input.thinking_level === null ? undefined : input.thinking_level;
   const thinking = settingOf({ thinking_level: level }, "thinking_level", table.thinking, defaults.thinking);
   if ("why" in thinking) return thinking;
-  const characters = charactersOf(input, endpoint.texts);
-  const inputTokens = table.inputTokens + Math.ceil(characters / 2);
-  const imageTokens = endpoint.allAtImageRate ? table.outputLimit : table.imageTokens[resolution.value as string]!;
-  const held = endpoint.allAtImageRate ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
+  const inputTokens = Math.min(table.inputTokens + textBytes(input, endpoint.texts), table.inputLimit ?? Infinity);
+  const whole = allAt(endpoint, input);
+  const imageTokens = whole ? table.outputLimit : table.imageTokens[resolution.value as string]!;
+  const held = whole ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
   const textTokens = textHeld(imageTokens, table.outputLimit);
   // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
   const usd = Math.ceil(Math.round((imageTokens * table.rates.image + textTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
@@ -632,8 +761,8 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
 /** The families fal bills by their settings: an endpoint is in one when it is the family's id or under it. Ideogram v4
  *  (by rendering_speed and megapixels), v4.5 (by quality) and v4.6 (by quality and size), which get_pricing states in
  *  "units": their text-to-image, fast, instant, LoRA and image-to-image endpoints and the edits are priced from their
- *  pages' rates (BOUNDED, read 2026-12-10); v4's tiling, tiling LoRA and trainer, and any endpoint fal adds to them, stay
- *  refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
+ *  pages' rates (BOUNDED, read 2026-12-10), with v4's tiling and tiling LoRA; v4's trainer, and any endpoint fal adds to
+ *  them, stay refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
  *  of that family stays refused. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
@@ -658,7 +787,7 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
  *  (RATE_TIERS), nor of one rate (ONE_RATE), whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
  *  out the size or length its model would default (unitsBefore). */
 export function falRateDecided(endpoint: string): boolean {
-  if (NO_BOUND.has(endpoint)) return false;
+  if (refusedByName(endpoint)) return false;
   if (BOUNDED.has(endpoint) || RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
   return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
 }
@@ -717,9 +846,11 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
   for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
   for (const endpoint of NO_BOUND.keys()) add(endpoint, "NO_BOUND");
+  for (const endpoint of HIDDEN.keys()) add(endpoint, "HIDDEN");
+  for (const endpoint of SPOKEN_TEXT.keys()) add(endpoint, "SPOKEN_TEXT", ["1000 characters"]);
   for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
-    const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
+    const million = (rate: number) => Math.round(rate * 1e12) / 1e6;
     entries.get(endpoint)!.tokenRates = { input: million(table.rates.input), output: million(table.rates.output), image: million(table.rates.image) };
   }
   return {
@@ -734,8 +865,8 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
-  const unbounded = NO_BOUND.get(endpoint);
-  if (unbounded) return { unknown: `fal bills ${endpoint} ${unbounded}, so no hold is known to cover its cost` };
+  const byName = refusedByName(endpoint);
+  if (byName) return { unknown: byName };
   if (TOKEN_BILLED.has(endpoint)) {
     return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
   }
@@ -782,6 +913,15 @@ export const FAL_MEDIA_READ = { httpsOnly: true, maxRedirects: 0 } as const;
 /** How a job's input media on another host is read before it is copied to fal's storage (falMeter): https only, under
  *  VOICE_MAX_BYTES, following no redirect. The bytes read are the bytes uploaded and measured, read once. */
 export const COPIED_MEDIA_READ = { maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 } as const;
+/** The most of an input image on fal's own media read for its size: its header (imageSize) is within its first bytes, a
+ *  JPEG's frame header after any EXIF, ICC or XMP segments. One whose header is not within them is unread. */
+export const IMAGE_HEAD_BYTES = 2 * 1024 * 1024;
+/** How an input image on fal's own media is read for its size: its first IMAGE_HEAD_BYTES (cut, never refused for its
+ *  size), https only, following no redirect (as FAL_MEDIA_READ). An image on another host is read whole
+ *  (COPIED_MEDIA_READ): those bytes are measured and copied to fal's storage. */
+export const IMAGE_HEAD_READ = { maxBytes: IMAGE_HEAD_BYTES, httpsOnly: true, maxRedirects: 0, cut: true } as const;
+/** The most pixels a side of an input image may state: a header stating none, or more, is refused as absurd. */
+export const IMAGE_SIDE_MAX = 100_000;
 
 /** The largest file fal's upload_file takes as base64 `data` (its tool description: "files up to 64KB"); a larger one
  *  goes by a signed PUT (`prepare_upload`). */
@@ -796,7 +936,7 @@ export const FAL_DATA_MAX_BYTES = 64_000;
 async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2], upload: MediaUploader | undefined, signal: AbortSignal): Promise<{ url: string } | { why: string }> {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const wav = data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WAVE";
-  const fileName = wav ? "input.wav" : "input.mp3";
+  const fileName = imageFileName(bytes) ?? (wav ? "input.wav" : "input.mp3");
   const put = data.byteLength > FAL_DATA_MAX_BYTES;
   if (put && !upload) return { why: `the file is ${data.byteLength} bytes, over the ${FAL_DATA_MAX_BYTES} upload_file takes as data, and this server can't PUT it to fal's storage` };
   const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });
@@ -877,23 +1017,26 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
- *  input field of the audio whose length sets the job's (a talking head's voice, the track a video is made to), read
- *  before the call as long as it plays (as BY_INPUT_MEDIA's media is: on fal's own media, or copied there) and given to
- *  `of` (Heard). A video's length is never read (its only length is its header's): a bound billed by one holds the
- *  longest its OpenAPI takes. */
-type Bound = { unit: string; base: number; of: (input: Record<string, unknown>, heard?: Heard) => Held; heard?: "audio_url" };
-/** The length of a job's audio as read before the call (Bound.heard): `seconds` as it plays, or `unread`, why not, in
- *  words that complete "this job ...". */
-type Heard = { seconds: number } | { unread: string };
+ *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
+ *  there) and given to `of` (Heard): "audio_url", the field of the audio whose length sets the job's (a talking head's
+ *  voice, the track a video is made to), read as long as it plays; `images`, the fields of the images (each a URL or a
+ *  list of them) whose sizes set the job's, read from their headers. A video's length is never read (its only length
+ *  is its header's): a bound billed by one holds the longest its OpenAPI takes. */
+type Bound = { unit: string; base: number; of: (input: Record<string, unknown>, heard?: Heard) => Held; heard?: "audio_url" | { images: readonly string[] } };
+/** A job's media as read before the call (Bound.heard): `seconds`, its audio's length as it plays; `images`, each named
+ *  image's width and height by its field, in the order named (none for a field the job leaves out); or `unread`, why
+ *  not, in words that complete "this job ...". */
+type Heard = { seconds: number } | { images: Readonly<Record<string, readonly ImagePixels[]>> } | { unread: string };
 
 /** The short side, in pixels, of each resolution Seedance names. */
 const SEEDANCE_SIDE: Readonly<Record<string, number>> = { "480p": 480, "720p": 720, "1080p": 1080, "4k": 2160 };
 /** Seedance 2.0 and 2.5 (fal's model pages and OpenAPI, read 2026-12-10): billed per 1,000 tokens, "(height of output
  *  video * width of output video * duration * 24) / 1024", at the rate its page states for each resolution (`rates`).
- *  fal reports no usage after the job, so a job is held and booked at its bound: its resolution as named (or its
- *  default, 720p), its duration as named (4 s to `longest`; "auto", its default, leaves the length to the model and is
- *  refused), and a frame no larger than its resolution's short side squared times 21/9 (the widest aspect ratio it
- *  names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
+ *  fal reports no usage after the job (its OpenAPI output states no length or usage, read 2026-12-10), so a job is
+ *  held and booked at its bound: its resolution as named (or its default, 720p), its duration as named (4 s to
+ *  `longest`), or, for "auto" (its default, which leaves the length to the model), `longest`, the most its OpenAPI's
+ *  duration takes (15 s on 2.0, 30 s on 2.5), and a frame no larger than its resolution's short side squared times 21/9
+ *  (the widest aspect ratio it names), which no aspect ratio at that resolution exceeds. Refused: a job with video_urls
  *  (fal bills each input video's length too, which is not read here) or with draft set (its rate is not decided here). */
 function seedance(rates: Readonly<Record<string, number>>, longest: number): Bound {
   const resolutions = Object.keys(rates);
@@ -906,15 +1049,15 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const resolution = settingOf(input, "resolution", resolutions, "720p");
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
-      // "auto", its default, leaves the length to the model: what fal bills is known only after the job.
-      if (asked === "auto") return { why: `leaves its duration to the model ("auto", its default), so the length fal bills is known only after the job: it is priced only with a duration named, a whole number of seconds from 4 to ${longest}` };
+      // "auto", its default, leaves the length to the model: held at the longest it takes.
+      const auto = asked === "auto";
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
-      if (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest) return { why: `asks for duration ${JSON.stringify(asked)}, not a whole number of seconds from 4 to ${longest}` };
-      const seconds = named as number;
+      if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${JSON.stringify(asked)}, not a whole number of seconds from 4 to ${longest}` };
+      const seconds = auto ? longest : (named as number);
       const side = SEEDANCE_SIDE[resolution.value as string]!;
       const pixels = Math.ceil((side * side * 21) / 9);
       const tokens = Math.ceil((pixels * seconds * 24) / 1024);
-      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, duration ${seconds} s` };
+      return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}` };
     },
   };
 }
@@ -962,6 +1105,9 @@ export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: 
   ["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
 );
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
+/** Seedance 2.0 mini (text-, image- and reference-to-video): "$0.007 per 1,000 tokens for both 480p and 720p" (each
+ *  model page, read 2026-12-10). */
+const SEEDANCE_20_MINI = { "480p": 0.007, "720p": 0.007 };
 const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.008 };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
 
@@ -1005,8 +1151,10 @@ function outputSizes(output: unknown): (readonly [number, number])[] | undefined
  *  megapixels an image (2048 x 2048) and booked at the megapixels its output's images state, up to that hold (at the
  *  hold when they state none). `auto`: image-to-image, whose image_size "auto" (its default) matches the input image,
  *  "capped at ~25MP, up to 8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x
- *  8192 (64 megapixels) an image and booked the same way. A job that expands its prompt is refused
- *  (IDEOGRAM_EXPANSION), after its own settings are checked. */
+ *  8192 (64 megapixels) an image and booked the same way. `unit`: the unit fal's pricing API states it in; one it states
+ *  per image (tiling, at `base` an image, which its page's per-megapixel rates do not match) holds and books each image
+ *  at the dearer of the two, so neither is undercut. A job that expands its prompt is refused (IDEOGRAM_EXPANSION),
+ *  after its own settings are checked. */
 const IDEOGRAM_V4_SIDE = 14142;
 const IDEOGRAM_V4_AUTO_SIDE = 8192;
 const IDEOGRAM_V4_PRESET = 4;
@@ -1020,7 +1168,10 @@ const IDEOGRAM_EXPANSION: FieldRule = {
   or_absent: true,
   why: `expansion_model "Medium" (its default) or "Large" adds a prompt-expansion fee whose amount fal does not state (its OpenAPI, read 2026-12-10: "'None' disables prompt expansion and skips its fee"): pass expansion_model "None" and the job is priced exactly at its per-megapixel rate`,
 };
-function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false): Bound {
+function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false, unit = "units"): Bound {
+  // An image's USD at `rate` a megapixel: never under fal's price an image, where it states one.
+  const least = unit === "images" ? base : 0;
+  const floor = least ? `, at least $${base} an image (fal's price an image)` : "";
   const held = (input: Record<string, unknown>): Held => {
     let rate: number;
     let speed = "";
@@ -1036,21 +1187,22 @@ function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALAN
     const size = input.image_size ?? (auto ? "auto" : "square_hd");
     const left = input.image_size === undefined ? ", its default" : "";
     // A size it leaves to the model or to a preset: held at its most, booked at what its output states.
-    const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
+    const image = (mp: number) => Math.max(rate * mp, least);
+    const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + image(megapixels(width, height)), 0);
     if (auto && size === "auto") {
       const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
-      return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
+      return heldIn(image(most) * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side)${floor}, ${count.from}`, book);
     }
     if (typeof size === "string" && Object.hasOwn(SIZES, size)) {
-      return heldIn(rate * IDEOGRAM_V4_PRESET * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state), ${count.from}`, book);
+      return heldIn(image(IDEOGRAM_V4_PRESET) * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state)${floor}, ${count.from}`, book);
     }
     const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
     if ("why" in sized) return sized;
     const each = megapixels(sized.pixels[0], sized.pixels[1]);
-    return heldIn(rate * each * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left}), ${count.from}`);
+    return heldIn(image(each) * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left})${floor}, ${count.from}`);
   };
   return {
-    unit: "units",
+    unit,
     base,
     of: (input) => {
       const job = held(input);
@@ -1162,6 +1314,129 @@ const RECAST_PRO = sourceSeconds(0.05, { "480p": 0.12, "720p": 0.24, "1080p": 0.
  *  OpenAPI); get_pricing states it in units of $0.14. Held and booked at 60 input and 15 output seconds: 75 seconds at
  *  half the per-second rate. */
 const HAPPY_HORSE_EDIT = sourceSeconds(0.14, { "720p": 0.14, "1080p": 0.28 }, "1080p", 75, "up to 60 s of input and 15 s of output");
+/** The tokens a prompt can be at most: its UTF-8 bytes (every token is one byte or more) and 100 more, for whatever
+ *  framing the provider adds. Why not, when `field` is not a string. */
+const PROMPT_FRAMING = 100;
+function promptTokens(input: Record<string, unknown>, field: string): Counted {
+  const given = input[field];
+  if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given)?.slice(0, 100)}, not a string` };
+  const n = textBytes(input, [field]) + PROMPT_FRAMING;
+  return { n, from: `its ${field}'s ${n - PROMPT_FRAMING} bytes and ${PROMPT_FRAMING} more` };
+}
+/** A request whose total the provider rounds "up to the closest hundredth of a cent": held $0.0001 over its tokens. */
+const ROUNDING_USD = 0.0001;
+
+/** GPT Image 2.5 Flare and Sunburst, text to image (fal's model pages and OpenAPI, read 2026-12-10), in "units"
+ *  of $1: billed by token usage, "Image tokens (per 1M): $8.00 input ... $30.00 output", text input $5.00, "rounded up to
+ *  the closest hundredth of a cent ($0.0001)". The page's table states one image's output cost at six sizes and each
+ *  quality (high by default; "With quality: auto the model picks the quality, so the cost can reach the max column"),
+ *  and "Your total cost per request is the table price plus" its prompt text, "each extra image when num_images is above
+ *  1", and partial images when streaming (no endpoint here streams). Its edits bill reference images whose tokens no
+ *  page bounds: refused (NO_BOUND). A size is generated at its width and height rounded down to multiples of 16
+ *  ("1920x1080 ... is generated as 1920x1072"); one the table names is held at its row. Any other, and "auto" (the
+ *  model picks), is held at 2880x2880, the largest square its sizes allow (at most 3840 a side and 8,294,400 pixels),
+ *  whose row GPT Image 2.6's page states: square sizes take the most tokens, and 2.5's image tokens are 2.6's at high
+ *  and above and fewer at low and medium. Its prompt is held at promptTokens. Its output reports no usage: booked at
+ *  its hold. */
+const GPT_IMAGE_QUALITY = ["low", "medium", "high", "xhigh", "max"];
+const GPT_IMAGE_25: Readonly<Record<string, readonly number[]>> = {
+  "1024x768": [0.00402, 0.00903, 0.03612, 0.0642, 0.14445],
+  "1024x1024": [0.00588, 0.01317, 0.05268, 0.09366, 0.21072],
+  "1024x1536": [0.00474, 0.01029, 0.04116, 0.07377, 0.16464],
+  "1920x1072": [0.00441, 0.00951, 0.03945, 0.07014, 0.1578],
+  "2560x1440": [0.00615, 0.01434, 0.05529, 0.09828, 0.2211],
+  "3840x2160": [0.01113, 0.02595, 0.10008, 0.1779, 0.40026],
+};
+const GPT_IMAGE_LARGEST = [0.08304, 0.14682, 0.1779, 0.31626, 0.71157];
+const GPT_IMAGE_SIDE = 3840;
+const GPT_IMAGE_25_TEXT: Bound = byDollars(TOKEN_UNIT, 1, (input) => {
+  const quality = settingOf(input, "quality", ["auto", ...GPT_IMAGE_QUALITY], "high");
+  if ("why" in quality) return { why: `has a rate ${quality.why}` };
+  const column = GPT_IMAGE_QUALITY.indexOf(quality.value === "auto" ? "max" : (quality.value as string));
+  const count = imagesUpTo(input, 10);
+  if ("why" in count) return count;
+  const prompt = promptTokens(input, "prompt");
+  if ("why" in prompt) return prompt;
+  const size = input.image_size ?? "landscape_4_3";
+  const left = input.image_size === undefined ? ", its default" : "";
+  let row: readonly number[] | undefined;
+  let at: string;
+  if (size === "auto") at = `image_size "auto" (the model's pick)`;
+  else {
+    const sized = sizeOf(size, GPT_IMAGE_SIDE);
+    if ("why" in sized) return sized;
+    const [width, height] = sized.pixels.map((side) => Math.floor(side / 16) * 16);
+    row = GPT_IMAGE_25[`${width}x${height}`];
+    at = `${sized.words}${left}${row ? `, generated at ${width}x${height}` : ", a size its table does not name"}`;
+  }
+  const image = (row ?? GPT_IMAGE_LARGEST)[column]!;
+  const usd = image * count.n + prompt.n * 5e-6 + ROUNDING_USD;
+  return { usd, words: `$${image} an image at ${quality.words} (its column ${GPT_IMAGE_QUALITY[column]}), ${at}${row ? "" : ", held at 2880x2880"}, ${count.from}, up to ${prompt.n} prompt tokens (${prompt.from}) at $5 per 1M, and $${ROUNDING_USD} for its rounding` };
+});
+
+/** MAI Image 2.7 and its Flash, text to image (fal's model pages and OpenAPI, read 2026-12-10), in "units" of $1:
+ *  billed by token usage, "$5 per million text input tokens and $34 per million image output tokens" (Flash: $1.75 and
+ *  $10), "A 1024 x 1024 output uses 1,024 image tokens", "rounded up to the nearest $0.0001". One image a job, at most
+ *  4,194,304 pixels (2048 x 2048; its OpenAPI): held at 4,096 image tokens whatever its size, its prompt at
+ *  promptTokens, and $0.0001 for its rounding. Its output reports no usage: booked at its hold. `rates`: USD per 1M
+ *  tokens. */
+const MAI_IMAGE_TOKENS = 4096;
+const maiImage = (rates: { text: number; image: number }): Bound =>
+  byDollars(TOKEN_UNIT, 1, (input) => {
+    const resolution = settingOf(input, "resolution", ["1K", "2K"], "1K");
+    if ("why" in resolution) return { why: `has a size ${resolution.why}` };
+    const prompt = promptTokens(input, "prompt");
+    if ("why" in prompt) return prompt;
+    const usd = (MAI_IMAGE_TOKENS * rates.image + prompt.n * rates.text) / 1e6 + ROUNDING_USD;
+    return { usd, words: `${MAI_IMAGE_TOKENS} image tokens at most (2048 x 2048, its largest) at $${rates.image} per 1M, up to ${prompt.n} prompt tokens (${prompt.from}) at $${rates.text} per 1M, and $${ROUNDING_USD} for its rounding` };
+  });
+
+/** Moondream 3 segment (fal-ai/moondream3-preview/segment; its fal model page, read 2026-12-10): "$0.40 per million input
+ *  tokens, and $3.50 per million output tokens", in "units" of $1. Its model card (read 2026-12-10) states a usable
+ *  context of 32K tokens, its input and output together: held at 32,768 tokens at the output rate. Its output reports the
+ *  tokens it used (usage_info), booked at fal's rates up to its hold. */
+const MOONDREAM3_CONTEXT = 32768;
+const MOONDREAM3_SEGMENT: Bound = {
+  unit: TOKEN_UNIT,
+  base: 1,
+  of: () => {
+    const book = (output: unknown) => {
+      const usage = isObject(output) && isObject(output.usage_info) ? output.usage_info : undefined;
+      const [input, made] = [usage?.input_tokens, usage?.output_tokens];
+      return Number.isInteger(input) && Number.isInteger(made) && (input as number) >= 0 && (made as number) >= 0 ? ((input as number) * 0.4 + (made as number) * 3.5) / 1e6 : undefined;
+    };
+    return heldIn((MOONDREAM3_CONTEXT * 3.5) / 1e6, 1, `${MOONDREAM3_CONTEXT} tokens at most (its 32K context, input and output) at $3.50 per 1M, the dearer rate`, book);
+  },
+};
+/** The width and height a completed job's one output image states (its `image`), or none. */
+function outputImageSize(output: unknown): readonly [number, number] | undefined {
+  const image = isObject(output) && isObject(output.image) ? output.image : undefined;
+  return image && positive(image.width) && positive(image.height) ? [image.width as number, image.height as number] : undefined;
+}
+/** An upscaler billed by the size of the one image it makes, which follows its input image's (not read here): held at
+ *  the dearest its output can cost (`most`, `words` saying why) and booked at the size its output states (`at`, the USD
+ *  of a width and height), up to that hold. In "units" of `base`. */
+const byOutputSize = (base: number, most: number, words: string, at: (width: number, height: number) => number): Bound => ({
+  unit: TOKEN_UNIT,
+  base,
+  of: () => heldIn(most, base, words, (output) => {
+    const size = outputImageSize(output);
+    return size ? at(size[0], size[1]) : undefined;
+  }),
+});
+/** Bria upscale exact (bria/upscale/image/exact; its fal model page and OpenAPI, read 2026-12-10, in "units" of $0.08):
+ *  "$0.08 for output images up to 24 MP, $0.16 for outputs above 24 MP and up to 48 MP, and $0.24 for outputs above 48
+ *  MP and up to 72 MP"; its OpenAPI: "A result past 70 megapixels is lowered to fit". Held at $0.24; booked at its
+ *  output's tier, in megapixels of 1,000,000 pixels (the more of them). */
+const BRIA_UPSCALE_EXACT = byOutputSize(0.08, 0.24, "an output of at most 70 megapixels, in the $0.24 tier (48 to 72 MP)", (width, height) => {
+  const mp = (width * height) / 1e6;
+  return mp <= 24 ? 0.08 : mp <= 48 ? 0.16 : 0.24;
+});
+/** Kandinsky image super-resolution v2 (kandinsky/image-sr/v2; its fal model page and OpenAPI, read 2026-12-10, in
+ *  "units" of $0.001): "$0.001 per output megapixel (1024×1024 pixels), rounded up to the next whole megapixel"; "The
+ *  output's longest side is at most 8192 pixels". Held at 8192 x 8192, 64 megapixels; booked at its output's. */
+const KANDINSKY_IMAGE_SR = byOutputSize(0.001, megapixels(8192, 8192) * 0.001, "an output of at most 8192 x 8192, 64 megapixels at $0.001 each", (width, height) => megapixels(width, height) * 0.001);
+
 /** A bound whose most a job costs is in USD (`usd`), held as that many units of fal's `unit` at `base` USD each, rounded
  *  up (heldIn): the rate tables' and the bounds fal's pricing API states in units of a price. */
 function byDollars(unit: string, base: number, usd: (input: Record<string, unknown>) => Dollars): Bound {
@@ -1170,12 +1445,13 @@ function byDollars(unit: string, base: number, usd: (input: Record<string, unkno
     base,
     of: (input) => {
       const most = usd(input);
-      return "why" in most ? most : heldIn(most.usd, base, most.words);
+      return "why" in most ? most : heldIn(most.usd, base, most.words, most.book);
     },
   };
 }
-/** A bound's most USD, in words, or why it has none. */
-type Dollars = { usd: number; words: string } | { why: string };
+/** A bound's most USD, in words, or why it has none. `book`: the USD its completed output costs at the same rates, read
+ *  from what the output states (the length or sizes it left to the model, the images it returns; Held's book). */
+type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
 const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
   let n = 0;
@@ -1214,10 +1490,13 @@ function areaKey(setting: RateSetting, value: unknown): { key: string; words: st
 }
 /** A model's rates from its fal model page and OpenAPI (fal-rate-tables.ts): `rates` in USD per `per` (a job, an output,
  *  a second), keyed by each setting's value as JSON writes it, joined with "|" in `settings` order, and the length last
- *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names; `extras`, what it adds for each
+ *  for `per_length`; `count`, the outputs a job asks for; `seconds`, the length it names (`auto`: a job naming "auto" or
+ *  null for it, or leaving it out with no default stated, hands the length to the model, and is held at `max` and booked
+ *  at the length its output states, up to that hold: tableHeld); `extras`, what it adds for each
  *  input it bills (`per_output`: for each output too; `skip_first`: the first is free); `fixed_usd`, what it adds once;
  *  `refuse_when`, the inputs that leave its price to what the job makes, each refused (`null`: given as null). `base` is fal's price of one
- *  `unit`, as its pricing API states it. */
+ *  `unit`, as its pricing API states it. `booked_by`: a model billed per output its output lists (its page: "per returned
+ *  output image"), held at the count it asks for at most and booked at the images its output returns, at the rate held. */
 export type RateTable = {
   id: string;
   unit: string;
@@ -1226,11 +1505,12 @@ export type RateTable = {
   rates: Readonly<Record<string, number>>;
   per: "job" | "output" | "second";
   count: { field: string; default: number | null; min: number; max: number } | null;
-  seconds: { field: string; default: number | string | null; min: number; max: number; least: number | null; string: boolean } | null;
+  seconds: { field: string; default: number | string | null; min: number; max: number; least: number | null; string: boolean; auto?: boolean } | null;
   per_length: { field: string; default: unknown } | null;
   extras: readonly { what: string; lists: readonly string[]; singles: readonly string[]; usd: number; per_output: boolean; skip_first: boolean }[];
   fixed_usd: number;
   refuse_when: readonly FieldRule[];
+  booked_by?: "images";
   quote: string;
 };
 const jsonOf = (value: unknown): string => JSON.stringify(value);
@@ -1298,14 +1578,28 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     if (table.per === "output") words.push(`${table.count.field} ${count}${input[table.count.field] === undefined ? ", its default" : ""}`);
   }
   let times = table.per === "output" ? count : 1;
+  // A length the model picks: the whole seconds its completed output states, when it states one.
+  let picked: ((output: unknown) => number | undefined) | undefined;
   if (table.per === "second") {
     const length = table.seconds!;
     const raw = input[length.field] ?? length.default;
-    if (raw === undefined || raw === null) return { why: `leaves out ${length.field}, and its OpenAPI states no default: the length fal bills is known only after the job` };
-    const seconds = typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
-    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${jsonOf(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
-    times = Math.max(Math.ceil(seconds), length.least ?? 0);
-    words.push(`${length.field} ${seconds} s${input[length.field] === undefined ? ", its default" : ""}${times > Math.ceil(seconds) ? `, billed at least ${times} s` : ""}`);
+    if (length.auto && (raw === undefined || raw === null || raw === "auto")) {
+      // "auto", null or left out: the model picks the length, at most the longest its OpenAPI takes. Held there, and
+      // booked at the length its output states (unitsAfter), up to that hold.
+      times = Math.max(length.max, length.least ?? 0);
+      const given = input[length.field];
+      words.push(`${length.field} ${given === undefined ? "left out" : jsonOf(given)}: the model picks the length, held at the longest its OpenAPI takes, ${times} s`);
+      picked = (output) => {
+        const stated = unitsAfter("seconds", output);
+        return stated === undefined ? undefined : Math.max(wholeSeconds(stated), length.least ?? 0);
+      };
+    } else {
+      if (raw === undefined || raw === null) return { why: `leaves out ${length.field}, and its OpenAPI states no default: the length fal bills is known only after the job` };
+      const seconds = typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
+      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${jsonOf(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
+      times = Math.max(Math.ceil(seconds), length.least ?? 0);
+      words.push(`${length.field} ${seconds} s${input[length.field] === undefined ? ", its default" : ""}${times > Math.ceil(seconds) ? `, billed at least ${times} s` : ""}`);
+    }
   }
   let extraUsd = 0;
   for (const extra of table.extras) {
@@ -1317,7 +1611,19 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     words.push(`$${extra.usd} for each of ${n} ${extra.what}${extra.per_output ? ` × ${count}` : ""}`);
   }
   const usd = rate * times + extraUsd + table.fixed_usd;
-  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}` };
+  // Booked at what its output states, up to the hold: the length a model picked (seconds.auto), or the images it
+  // returns (booked_by), each at the rate it was held at; extras billed per output are not booked so, and keep it at
+  // its hold.
+  const lengthOf = picked;
+  const perOutput = table.extras.some((extra) => extra.per_output);
+  const book = lengthOf ? (output: unknown) => {
+    const seconds = lengthOf(output);
+    return seconds === undefined ? undefined : rate * seconds + extraUsd + table.fixed_usd;
+  } : table.booked_by === "images" && table.per === "output" && !perOutput ? (output: unknown) => {
+    const images = isObject(output) && Array.isArray(output.images) ? output.images.length : undefined;
+    return images ? rate * images + extraUsd + table.fixed_usd : undefined;
+  } : undefined;
+  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}${book && !lengthOf ? ", booked at the images its output returns" : ""}`, ...(book ? { book } : {}) };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
@@ -1378,12 +1684,16 @@ const UNIT_USD = 1;
 /** `seconds` in whole seconds, rounded up: rounded to the microsecond first, so a length a float leaves a hair over a
  *  whole second is that second. */
 const wholeSeconds = (seconds: number): number => Math.ceil(Math.round(seconds * 1e6) / 1e6);
+/** The seconds a video whose length follows an audio of `seconds` is held at: the next whole second past it (floor + 1,
+ *  rounded to the microsecond first), as the video's last frame can run past the audio's end, so an audio of exactly
+ *  10 s holds 11 s and one of 9.4 s holds 10. An audio-only output or input keeps its length rounded up. */
+const pastEnd = (seconds: number): number => Math.floor(Math.round(seconds * 1e6) / 1e6) + 1;
 
 /** A talking head fal bills per second of the video it makes, which runs as long as the audio at its audio_url (`heard`,
  *  read as it plays), at the rate its model page states for its resolution (`rates`, `fallback` its default), in whole
  *  seconds rounded up. `script`: the endpoint can speak a text prompt in a stock voice instead, whose length follows the
  *  speech it makes, which no input bounds (the prompt has no maximum length in its OpenAPI): such a job is refused. From
- *  fal's model pages and OpenAPI (read 2026-12-10):
+ *  fal's model pages and OpenAPI (read 2026-12-10). Held at the next whole second past the audio's length (pastEnd).
  *  - HeyGen Avatar 6 (identity-, image- and ref-video-to-video): "Billing is calculated per second of video generated,
  *    at $0.10 per second for 1080p and $0.145 per second for 2K. Video length follows the input speech audio" (or, on
  *    identity-to-video, the input audio or, for a text script, the generated speech; with an audio_url, "prompt and
@@ -1403,10 +1713,10 @@ const spoken = (rates: Readonly<Record<string, number>>, fallback: string, scrip
       return { why: script ? "names no audio_url: a prompt spoken in a stock voice makes a video as long as the speech it makes, which no input bounds (the prompt has no maximum length in fal's OpenAPI), so it is priced only with an audio_url, whose length sets the video's" : "names no audio_url, whose length sets the video's" };
     }
     // An audio_url whose length could not be read is refused: no longest audio is held for these.
-    if (!heard || "unread" in heard) return { why: heard?.unread ?? "names an audio_url whose length was not read" };
+    if (!heard || !("seconds" in heard)) return { why: heard && "unread" in heard ? heard.unread : "names an audio_url whose length was not read" };
     const rate = rates[resolution.value as string]!;
-    const seconds = wholeSeconds(heard.seconds);
-    return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, its audio_url's length in whole seconds`);
+    const seconds = pastEnd(heard.seconds);
+    return heldIn(rate * seconds, UNIT_USD, `$${rate} a second × ${seconds} s: ${resolution.words}, the next whole second past its audio_url's length, as its video's last frame can run past the audio`);
   },
 });
 const AVATAR_6 = { "1080p": 0.1, "2k": 0.145 };
@@ -1455,46 +1765,460 @@ const SUBTITLES: Bound = {
   },
 };
 
-/** A rate a second for a job's settings, and the most seconds its OpenAPI lets its media run at them. */
-type MediaRate = { rate: number; words: string; longest: number } | { why: string };
-/** An endpoint fal bills per second of the media it is given (or of the video it makes, as long as that media), in
- *  "units" at `base` USD each (its pricing API's rate), at `at`'s rate for the job's settings. With `heard`, its audio:
- *  held at that audio's length as it plays (Bound.heard) in whole seconds, rounded up, or, where that can't be read,
- *  at the most its OpenAPI lets it run (`longest`), which fal refuses past. Without, its video, whose length is not
- *  read: held at that most. */
-function byMediaLength(base: number, at: (input: Record<string, unknown>) => MediaRate, heard?: "audio_url"): Bound {
+/** A rate for a job's settings, in USD per `per` seconds of its media (1 by default: a rate a second), and the most
+ *  seconds its OpenAPI lets that media run at them (`longest`; none stated, an audio whose length can't be read is
+ *  refused). `over`: the rate is `times` higher for media billed past `seconds`. */
+type MediaRate = { rate: number; words: string; longest?: number; over?: { seconds: number; times: number } } | { why: string };
+/** How an endpoint billed by the length of its media rounds it, from its model page: up to whole `step`s of seconds
+ *  (`per`'s by default: a rate a minute bills whole minutes where the page states no finer step), `least` seconds at
+ *  the least. `video`: its output is a video whose length follows the media, held at the next whole second past the
+ *  media's length (pastEnd) before it is rounded to its step. */
+type MediaSteps = { per?: number; step?: number; least?: number; video?: boolean };
+/** An endpoint fal bills by the length of the media it is given (or of an output as long as that media), in `unit` at
+ *  `base` USD each (its pricing API's unit and rate: "units" unless named), at `at`'s rate for the job's settings,
+ *  rounded as `steps` says. With `heard`, its audio: held at that audio's length as it plays (Bound.heard), or, where
+ *  that can't be read, at the most its OpenAPI lets it run (`longest`), which fal refuses past; where its OpenAPI states
+ *  no most, refused. Without, its video, whose length is not read: held at that most. */
+function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?: string; base: number; at: (input: Record<string, unknown>) => MediaRate; heard?: "audio_url"; steps?: MediaSteps }): Bound {
+  const { per = 1, step = per, least = 0, video = false } = steps;
+  const each = per === 1 ? "a second" : per === 60 ? "a minute" : per === 3600 ? "an hour" : `per ${per} s`;
+  const whole = step === 1 ? "whole seconds" : step === 60 ? "whole minutes" : step === 3600 ? "whole hours" : `steps of ${step} s`;
   return {
-    unit: "units",
+    unit,
     base,
     ...(heard ? { heard } : {}),
     of: (input, length) => {
       const rate = at(input);
       if ("why" in rate) return { why: `has a rate ${rate.why}` };
       const read = length && "seconds" in length ? length.seconds : undefined;
-      const seconds = read === undefined ? rate.longest : wholeSeconds(read);
+      const unread = length && "unread" in length ? length.unread : `names no ${heard ?? "media"}, whose length sets the job's`;
+      if (read === undefined && rate.longest === undefined) return { why: `${unread}, and fal's OpenAPI for it states no longest ${heard ?? "media"} to hold it at` };
+      // Rounded to the microsecond first, so a length a float leaves a hair over a whole step is that step.
+      const media = read ?? rate.longest!;
+      const played = video ? pastEnd(media) : Math.round(media * 1e6) / 1e6;
+      const seconds = Math.max(least, Math.ceil(played / step) * step);
+      const times = rate.over && seconds > rate.over.seconds ? rate.over.times : 1;
       const how = !heard
         ? "the longest source its OpenAPI takes, as a video's length is not read (its only length is its header's)"
         : read === undefined
-          ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${length && "unread" in length ? length.unread : `names no ${heard}`}`
-          : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, in whole seconds`;
-      return heldIn(rate.rate * seconds, base, `$${rate.rate} a second for ${rate.words} × ${seconds} s, ${how}`);
+          ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${unread}`
+          : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, ${video ? "to the next whole second past it (its video's last frame can run past the audio), " : ""}in ${whole}${least ? `, ${least} s at the least` : ""}`;
+      const over = times === 1 ? "" : ` × ${times} past ${rate.over!.seconds} s`;
+      return heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
     },
   };
 }
 /** A rate by one setting (`rates`, by value; `fallback`, its default; none: the job must name it), each with the most
  *  seconds its OpenAPI takes at it. */
-const mediaRate = (field: string, rates: Readonly<Record<string, { rate: number; longest: number }>>, fallback?: string) => (input: Record<string, unknown>): MediaRate => {
+const mediaRate = (field: string, rates: Readonly<Record<string, { rate: number; longest?: number }>>, fallback?: string, also: Omit<Extract<MediaRate, { rate: number }>, "rate" | "words"> = {}) => (input: Record<string, unknown>): MediaRate => {
   const setting = settingOf(input, field, Object.keys(rates), fallback);
-  return "why" in setting ? setting : { ...rates[setting.value as string]!, words: setting.words };
+  return "why" in setting ? setting : { ...also, ...rates[setting.value as string]!, words: setting.words };
 };
+/** One rate at any setting, and the most seconds its OpenAPI lets the media run (none: unbounded). */
+const oneRate = (rate: number, longest?: number) => (): MediaRate => ({ rate, words: "its one rate", ...(longest !== undefined ? { longest } : {}) });
 /** LTX 2.5 audio-to-video (fal's model pages and OpenAPI, read 2026-12-10; its pricing API states each in "units" at
  *  $0.01): "$0.13 per second of input audio at 1080p" fast, "$0.17" pro, at any setting. Its audio_url "must be between
  *  2 and 20 seconds; pro models support a maximum of 10 seconds". Billed by the second, held in whole ones. */
-const ltxAudioToVideo = (rate: number, longest: number): Bound => byMediaLength(0.01, () => ({ rate, words: "its one rate (1080p)", longest }), "audio_url");
+const ltxAudioToVideo = (rate: number, longest: number): Bound => byMediaLength({ base: 0.01, at: () => ({ rate, words: "its one rate (1080p)", longest }), heard: "audio_url" });
 /** MiniMax H3 Max relight (fal's model page and OpenAPI, read 2026-12-10; "units" at $0.05): billed "per second of
  *  generated video, which matches the source video length": $0.05 at 480P, $0.08 at 768P (the default), $0.16 at 1080P
  *  and $0.32 at 2K. Its video_url is a "source video up to 15 seconds long". */
-const H3_RELIGHT = byMediaLength(0.05, mediaRate("resolution", { "480P": { rate: 0.05, longest: 15 }, "768P": { rate: 0.08, longest: 15 }, "1080P": { rate: 0.16, longest: 15 }, "2K": { rate: 0.32, longest: 15 } }, "768P"));
+const H3_RELIGHT = byMediaLength({ base: 0.05, at: mediaRate("resolution", { "480P": { rate: 0.05, longest: 15 }, "768P": { rate: 0.08, longest: 15 }, "1080P": { rate: 0.16, longest: 15 }, "2K": { rate: 0.32, longest: 15 } }, "768P") });
+
+/** The endpoints fal bills by the length of an audio they are given, or of an output that runs as long as it, where the
+ *  model page or the OpenAPI says so (each read 2026-12-10; `unit` and `base`, the pricing API's unit and rate as each
+ *  page's billing states it). Each job is held at that audio's length as it plays (Bound.heard: an MP3's frames or a
+ *  PCM WAV's samples, read before the call, on fal's own media or copied there), at the page's rate for its settings,
+ *  in the steps the page rounds to (where it states none, up to a whole unit of its rate), and booked at that hold; a
+ *  video whose length follows the audio, at the next whole second past the audio's length (pastEnd). An
+ *  audio whose length can't be read is held at the longest its OpenAPI takes, or refused where it states none.
+ *  A model page that states a rate a second or a minute and does not say of what (Demucs, DeepFilterNet 3, Cohere and
+ *  fal's speech-to-text, ElevenLabs' voice changer, the Chatterbox speech-to-speech pair, Kling AI Avatar v1, HeyGen
+ *  Avatar 3 to 5, VEED's lipsyncs and avatars, Fabric 1.0 fast, SAM Audio's text-guided separate) is not one of them:
+ *  an audio's length is not known to be what it bills.
+ *  - OmniHuman and OmniHuman v2: their OpenAPI's output `duration` is the "Duration of audio input/video output as used
+ *    for billing", $0.14 and $0.105 a second (no rounding stated: whole seconds). OmniHuman's audio "must be under 30s";
+ *    v2's runs "between 4 and 300 seconds".
+ *  - Kling AI Avatar v2 Pro and Standard ($0.115 and $0.0562 a second): "Output Duration: Matches audio length. Video
+ *    automatically scaled to audio file duration", and Standard's "per-second pricing ... scales linearly with audio
+ *    duration". No longest audio is stated.
+ *  - sync-3 image-to-video: "$0.1333 per output second" ($8 a minute, its pricing API's), and its audio_url: "The output
+ *    video matches its duration". No longest audio is stated.
+ *  - MiniMax H3 Max lip-sync ("units" at $0.05, $0.05 a second at 480P, $0.08 at 768P, its default, $0.16 at 1080P and
+ *    $0.32 at 2K, per second of generated video; "A 1.2x multiplier is added to videos over 15 seconds"): its audio_url
+ *    "Supports up to 15 minutes. The output video matches the supplied audio duration".
+ *  - PixVerse VibeMV ($0.06 a second at 720p, its default, $0.09 at 1080p): "Audio is billed in whole seconds, rounded
+ *    up, with a 10-second minimum and a 6-minute maximum"; its audio_url runs 10 seconds to 6 minutes.
+ *  - VEED Clean Audio ($0.0125 a minute): "1 unit = 1 minute of input audio. The duration is rounded to whole seconds,
+ *    then up to the next full minute; minimum 1 unit"; its audio_url "Up to 30 minutes".
+ *  - Kotoba STT: "$0.25 per hour of input audio; billed per input audio second"; its audio_url "Up to 2 minutes".
+ *  - ElevenLabs Scribe v2: "$0.008 per minute of input audio. If keyterm is used, your request will cost 30% more" (its
+ *    OpenAPI's keyterms: "Adds 30% premium"); no rounding stated, so whole minutes. No longest audio is stated.
+ *  - ElevenLabs forced alignment ("units" at $0.22): "$0.22 per hour of audio input. It will be rounded upwards to the
+ *    nearest hour"; its audio "can be up to 10 hours long".
+ *  - SAM Audio span-separate ("units" at $0.05): "billed $0.05 per 30s of output audio ... $0.025 per 30s per additional
+ *    reranking candidate" (1 to 7), and its output, trim_to_span left false, "returns the full audio length" (true
+ *    trims it to the spans, shorter). No longest audio is stated. */
+/** A video whose length follows its audio, in whole seconds past it. */
+const VIDEO: MediaSteps = { video: true };
+const AUDIO_LENGTH: ReadonlyMap<string, Bound> = new Map<string, Bound>([
+  ["fal-ai/bytedance/omnihuman", byMediaLength({ unit: "seconds", base: 0.14, at: oneRate(0.14, 30), heard: "audio_url", steps: VIDEO })],
+  ["bytedance/omnihuman/v2", byMediaLength({ unit: "seconds", base: 0.105, at: oneRate(0.105, 300), heard: "audio_url", steps: VIDEO })],
+  ["fal-ai/kling-video/ai-avatar/v2/pro", byMediaLength({ unit: "seconds", base: 0.115, at: oneRate(0.115), heard: "audio_url", steps: VIDEO })],
+  ["fal-ai/kling-video/ai-avatar/v2/standard", byMediaLength({ unit: "seconds", base: 0.0562, at: oneRate(0.0562), heard: "audio_url", steps: VIDEO })],
+  ["fal-ai/sync-lipsync/v3/image-to-video", byMediaLength({ unit: "minutes", base: 8, at: oneRate(8), heard: "audio_url", steps: { ...VIDEO, per: 60, step: 1 } })],
+  [
+    "minimax/h3-max/lip-sync/image-to-video",
+    byMediaLength({ unit: "seconds", base: 0.05, at: mediaRate("resolution", { "480P": { rate: 0.05 }, "768P": { rate: 0.08 }, "1080P": { rate: 0.16 }, "2K": { rate: 0.32 } }, "768P", { longest: 900, over: { seconds: 15, times: 1.2 } }), heard: "audio_url", steps: VIDEO }),
+  ],
+  ["pixverse/music-video/vibemv", byMediaLength({ unit: "seconds", base: 0.06, at: mediaRate("resolution", { "720p": { rate: 0.06 }, "1080p": { rate: 0.09 } }, "720p", { longest: 360 }), heard: "audio_url", steps: { least: 10 } })],
+  ["veed/clean-audio", byMediaLength({ unit: "minutes", base: 0.0125, at: oneRate(0.0125, 1800), heard: "audio_url", steps: { per: 60, least: 60 } })],
+  ["kotoba-technologies/kotoba-stt/v1/speech-to-text", byMediaLength({ unit: "seconds", base: 0.0000694444, at: oneRate(0.25, 120), heard: "audio_url", steps: { per: 3600, step: 1 } })],
+  ["fal-ai/elevenlabs/speech-to-text/scribe-v2", byMediaLength({ unit: "minutes", base: 0.008, at: scribeRate, heard: "audio_url", steps: { per: 60 } })],
+  ["fal-ai/elevenlabs/forced-alignment", byMediaLength({ unit: "units", base: 0.22, at: oneRate(0.22, 36_000), heard: "audio_url", steps: { per: 3600 } })],
+  ["fal-ai/sam-audio/span-separate", byMediaLength({ unit: "units", base: 0.05, at: samRate, heard: "audio_url", steps: { per: 30 } })],
+]);
+/** Scribe v2's rate: $0.008 a minute, 30% more with keyterms (any but an empty list or none). */
+function scribeRate(input: Record<string, unknown>): MediaRate {
+  const keyed = input.keyterms !== undefined && input.keyterms !== null && !(Array.isArray(input.keyterms) && input.keyterms.length === 0);
+  return keyed ? { rate: 0.0104, words: "keyterms, 30% more" } : { rate: 0.008, words: "no keyterms" };
+}
+/** SAM Audio span-separate's rate: $0.05 per 30 s, and $0.025 per 30 s for each reranking candidate past the first. */
+function samRate(input: Record<string, unknown>): MediaRate {
+  const given = input.reranking_candidates ?? 1;
+  if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > 7) return { why: `its reranking_candidates sets, and ${jsonOf(input.reranking_candidates)} is not a whole number from 1 to 7` };
+  const extra = (given as number) - 1;
+  return { rate: 0.05 + 0.025 * extra, words: `reranking_candidates ${given}${input.reranking_candidates === undefined ? ", its default" : ""}` };
+}
+
+/** The inputs of H3 Max reference-to-video whose reference tokens no input bounds, each with why, in words that
+ *  complete "its reference tokens ..." (its model page's pricing section, read 2026-12-10). */
+const H3_UNBOUNDED_REFERENCES: readonly (readonly [string, string])[] = [
+  ["reference_video_urls", "follow each clip's frames at its own frame rate (\"source frame rate matters\"), which nothing caps"],
+  ["reference_audio_urls", "are stated only approximately (\"approximately 80 tokens per second ... Exact usage can vary\")"],
+  ["reference_conditions", "are those of whatever it lists, reference videos and audio among them"],
+  ...["image_url", "middle_image_url", "end_image_url"].map((field) => [field, "count the output canvas's tokens, (width ÷ 32) × (height ÷ 32), and the canvas follows the first frame's shape, which nothing caps"] as const),
+  ["target_audio_url", "are not stated for a target audio track, nor whether it counts any"],
+];
+/** The most reference tokens one reference image counts on H3 Max: "1,024 tokens" square, 1,376 at 4:3, 1,824 at 16:9 and
+ *  2,560 at 5:2, the widest of the shapes it accepts ("from 2:5 to 5:2"), whatever the output's resolution. */
+const H3_IMAGE_TOKENS = 2560;
+/** MiniMax H3 Max reference-to-video (https://fal.ai/models/minimax/h3-max/reference-to-video, its pricing section and
+ *  OpenAPI, read 2026-12-10): "Output generation is billed using the requested duration (`duration`) and selected
+ *  resolution", $0.05 a second at 480P, $0.08 at 768P (its default) and $0.16 at 1080P, for a duration of 0.92 to 15 s
+ *  (5 by default), plus "Reference cost = max(0, reference tokens − 4,096) × $0.02 / 1,000", not rounded to blocks. Each
+ *  of its reference_image_urls (up to 9) is held at H3_IMAGE_TOKENS. Any input whose tokens nothing bounds
+ *  (H3_UNBOUNDED_REFERENCES) is refused. Its output reports reference_tokens but no cost, so a job is booked at its hold.
+ *  H3 Max Turbo reference-to-video (https://fal.ai/models/minimax/h3-max-turbo/reference-to-video, read 2026-12-10):
+ *  "$0.025 per second at 480p, $0.04 per second at 768p, and $0.08 per second at 1080p ... The first 4,096 reference
+ *  tokens are included; additional reference tokens cost $0.024 per 1K tokens", while get_pricing states $0.05 a second,
+ *  a rate its page names for no resolution: each is held at the higher. Its page states no tokens a reference counts
+ *  (`imageTokens` none), so a job naming any reference is refused, reference images too; one naming none is priced.
+ *  get_pricing states both per second at $0.05. */
+function h3Reference(rates: Readonly<Record<string, number>>, perThousand: number, imageTokens?: number): Bound {
+  return byDollars("seconds", 0.05, (input) => {
+    const resolution = settingOf(input, "resolution", Object.keys(rates), "768P");
+    if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+    const seconds = input.duration ?? 5;
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0.92 || seconds > 15) return { why: `names duration ${jsonOf(input.duration)}, not a number of seconds from 0.92 to 15` };
+    const unbounded = [...H3_UNBOUNDED_REFERENCES, ...(imageTokens === undefined ? [["reference_image_urls", "are not stated on its model page"] as const] : [])].find(([field]) => named(input[field]));
+    if (unbounded) return { why: `names ${unbounded[0]}, whose reference tokens ${unbounded[1]}: it is priced only without it` };
+    const images = itemsIn(["reference_image_urls"])(input);
+    if ("why" in images) return images;
+    if (images.n > 9) return { why: `names ${images.n} reference_image_urls, over the 9 its OpenAPI takes` };
+    const tokens = images.n * (imageTokens ?? 0);
+    const surcharge = (Math.max(0, tokens - 4096) * perThousand) / 1000;
+    const rate = rates[resolution.value as string]!;
+    const usd = rate * seconds + surcharge;
+    const references = images.n ? `, and ${plural(images.n, "reference image")} at up to ${imageTokens} tokens each, ${tokens} tokens, ${Math.max(0, tokens - 4096)} past the 4,096 included at $${perThousand} per 1,000` : ", and no reference tokens";
+    return { usd, words: `$${rate} a second × ${seconds} s (${resolution.words}, duration ${seconds} s${input.duration === undefined ? ", its default" : ""})${references}` };
+  });
+}
+
+/** The pixels in a megapixel of a model whose page does not state its own: a million, the larger count of a size than
+ *  1024 x 1024's (MEGAPIXEL), so a size is never held at fewer megapixels than fal could bill it at. */
+const MILLION = 1_000_000;
+/** A size's whole megapixels of `pixels` each, rounded up (a megapixel begun is billed whole, the larger reading where a
+ *  page does not say). */
+const wholeMegapixels = (size: ImagePixels, pixels: number): number => Math.ceil(Math.round(((size.width * size.height) / pixels) * 1e6) / 1e6);
+/** A size with each side rounded up to a multiple of 64: a model that rounds its output's sides to the multiple of 8,
+ *  16, 32 or 64 it works in makes it no larger than this. */
+const aligned = (size: ImagePixels): ImagePixels => ({ width: Math.ceil(size.width / 64) * 64, height: Math.ceil(size.height / 64) * 64 });
+const shownSize = (size: ImagePixels): string => `${size.width}x${size.height}`;
+/** The sizes a completed job's output states for its images (`images`, or one `image`), each a width and height; none
+ *  when it states no image, or one without both. */
+function outputImages(output: unknown): ImagePixels[] | undefined {
+  if (!isObject(output)) return undefined;
+  const images = Array.isArray(output.images) && output.images.length ? output.images : isObject(output.image) ? [output.image] : undefined;
+  if (!images?.every((image) => isObject(image) && positive(image.width) && positive(image.height))) return undefined;
+  return images.map((image) => ({ width: image.width as number, height: image.height as number }));
+}
+
+/** An output image's size from a job's input and its input images' sizes (one, for byInputImage), and how, in words;
+ *  or why it can't be known. */
+type OutputSize = (input: Record<string, unknown>, images: readonly ImagePixels[]) => { size: ImagePixels; words: string } | { why: string };
+/** The output is the input image's size (a restorer, a background remover, a fill or an edit that keeps its canvas). */
+const sameSize: OutputSize = (_input, [image]) => ({ size: image!, words: `its input image's ${shownSize(image!)}` });
+/** The input image's size times `field`, a number from `min` to `max` (no `max`: none), `fallback` by default. */
+const timesFactor = (field: string, fallback: number, min: number, max?: number): OutputSize => (input, [image]) => {
+  const given = input[field] ?? fallback;
+  if (typeof given !== "number" || !Number.isFinite(given) || given < min || (max !== undefined && given > max)) return { why: `names ${field} ${jsonOf(input[field])}, not a number from ${min}${max === undefined ? " up" : ` to ${max}`}` };
+  const size = { width: Math.ceil(image!.width * given), height: Math.ceil(image!.height * given) };
+  return { size, words: `its input image's ${shownSize(image!)} × ${field} ${given}${input[field] === undefined ? ", its default" : ""}` };
+};
+/** SeedVR2's image upscalers (OpenAPI, read 2026-12-10): upscale_mode "factor" (its default) multiplies the dimensions
+ *  by upscale_factor (1 to 10, 2 by default); "target" calculates the factor from target_resolution (720p, 1080p, its
+ *  default, 1440p or 2160p), which the schema does not say is the short side: the largest reading, the short side
+ *  scaled to it (never below 1×), is held. */
+const SEEDVR_TARGETS: Readonly<Record<string, number>> = { "720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160 };
+const seedvrSize: OutputSize = (input, images) => {
+  const mode = input.upscale_mode ?? "factor";
+  if (mode === "factor") return timesFactor("upscale_factor", 2, 1, 10)(input, images);
+  if (mode !== "target") return { why: `names upscale_mode ${jsonOf(mode)}, not factor or target` };
+  const target = input.target_resolution ?? "1080p";
+  const side = typeof target === "string" ? SEEDVR_TARGETS[target] : undefined;
+  if (side === undefined) return { why: `names target_resolution ${jsonOf(target)}, not one of ${Object.keys(SEEDVR_TARGETS).join(", ")}` };
+  const [image] = images;
+  const factor = Math.max(1, side / Math.min(image!.width, image!.height));
+  return { size: { width: Math.ceil(image!.width * factor), height: Math.ceil(image!.height * factor) }, words: `its input image's ${shownSize(image!)} with its short side at target_resolution ${target}` };
+};
+/** An image_size the job names (one of fal's presets, or a width and height up to 14142 pixels, fal's ImageSize), or,
+ *  where it names none (or "auto", where `auto`), its input image's size. */
+const sizedOrSame = (auto: boolean): OutputSize => (input, images) => {
+  const size = input.image_size;
+  if (size === undefined || size === null || (auto && size === "auto")) return sameSize(input, images);
+  const named = sizeOf(size, 14142);
+  return "why" in named ? named : { size: { width: named.pixels[0], height: named.pixels[1] }, words: named.words };
+};
+/** FLUX Kontext's resolution_mode (OpenAPI, read 2026-12-10): "match_input" (its default) "will attempt to use the same
+ *  resolution as the input image ... adjusted to be compatible with the model's requirements (e.g. dimensions must be
+ *  multiples of 16 and within supported limits)"; "auto" and the aspect ratios pick a size from "a predefined set"
+ *  whose pixels fal does not state, so a job naming one is refused. */
+const kontextSize: OutputSize = (input, images) => {
+  const mode = input.resolution_mode ?? "match_input";
+  return mode === "match_input" ? sameSize(input, images) : { why: `names resolution_mode ${jsonOf(mode)}, which picks a size from a set whose pixels fal does not state (only match_input, its default, is priced: the input image's size)` };
+};
+/** An outpaint's canvas: its input image's size grown by the margins it names (`fields`: left, right, top, bottom, each
+ *  a whole number from 0 to `most`). The image is held at the larger of its two orientations (a JPEG fal turns upright
+ *  by its EXIF orientation swaps them), so the canvas is never held smaller than fal makes it. */
+const outpainted = (most: number, [left, right, top, bottom]: readonly [string, string, string, string]): OutputSize => (input, [image]) => {
+  const margins = [left, right, top, bottom].map((field) => input[field] ?? 0);
+  const bad = margins.findIndex((margin) => !Number.isInteger(margin) || (margin as number) < 0 || (margin as number) > most);
+  if (bad >= 0) return { why: `names ${[left, right, top, bottom][bad]} ${jsonOf(margins[bad])}, not a whole number of pixels from 0 to ${most}` };
+  const [l, r, t, b] = margins as number[];
+  const grown = (w: number, h: number) => ({ width: w + l! + r!, height: h + t! + b! });
+  const [one, other] = [grown(image!.width, image!.height), grown(image!.height, image!.width)];
+  const size = one.width * one.height >= other.width * other.height ? one : other;
+  return { size, words: `its input image's ${shownSize(image!)} grown by ${l} + ${r} by ${t} + ${b} pixels` };
+};
+
+/** A model fal bills per megapixel of its output, whose output is sized from its input image (`size`): no image_size
+ *  sets it, or one the job may leave out. Held at that size, each side rounded up to a multiple of 64 (aligned), in whole
+ *  megapixels of `pixels` each, at `rate` (its model page's) times the images it asks for (num_images, 1 to `most`; none
+ *  where it takes no count), and booked at its output's own sizes at the same rate, up to that hold. `field`: the input
+ *  image field read (Bound.heard). */
+function byInputImage(rate: number, size: OutputSize, { most = 0, field = "image_url", pixels = MILLION }: { most?: number; field?: string; pixels?: number } = {}): Bound {
+  return {
+    unit: "megapixels",
+    base: rate,
+    heard: { images: [field] },
+    of: (input, heard) => {
+      if (!heard || "unread" in heard) return { why: heard && "unread" in heard ? heard.unread : `names no ${field}, whose size sets the output's` };
+      if (!("images" in heard)) return { why: `names no ${field}, whose size sets the output's` };
+      const images = heard.images[field] ?? [];
+      if (!images.length) return { why: `names no ${field}, whose size sets the output's` };
+      const count = most ? imagesUpTo(input, most) : { n: 1, from: "1 image" };
+      if ("why" in count) return count;
+      // A field fal takes one image in, named as a list, is held at the largest of them.
+      const largest = images.reduce((most, image) => (image.width * image.height > most.width * most.height ? image : most));
+      const out = size(input, [largest]);
+      if ("why" in out) return out;
+      const held = aligned(out.size);
+      const each = wholeMegapixels(held, pixels);
+      const book = (output: unknown) => outputImages(output)?.reduce((sum, image) => sum + wholeMegapixels(image, pixels) * rate, 0);
+      const unit = pixels === MILLION ? "a million pixels" : "1024 x 1024";
+      return heldIn(rate * each * count.n, rate, `$${rate} a megapixel × ${plural(each, "megapixel")} an image (${out.words}, held at ${shownSize(held)}, in whole megapixels of ${unit}), × ${count.from}`, book);
+    },
+  };
+}
+
+/** FLUX.2's endpoints, which fal bills per "processed megapixel": each input image's megapixels and each output's, of
+ *  1024 x 1024 each (FLUX.2 [pro]'s page: "1 megapixel is 1024 × 1024 pixels"; each page prices a 1024x1024 image at one
+ *  megapixel and rounds up). `rate`, a megapixel's (`first`: the first output megapixel's, where it is dearer). `size`,
+ *  its output's size from the job (sizedFlux2); `field`, its input images (none: text-to-image). Its inputs are billed
+ *  as read (a page that resizes them to a megapixel bills no more than that), whole each. A job of more than one image
+ *  is held at its inputs again with each, the larger reading, as the pages do not say. Booked at its hold. `loras`: a
+ *  job with LoRAs is held at 2.5×, the most fal's page adds for them (FLUX.2 [dev] LoRA edit: "LoRAs over 2GB in size
+ *  will accrue an extra 50% charge per GB ... The max limit is now 5GB"), as their size is not read. */
+function flux2(rate: number, size: OutputSize, { first = rate, field, most = 0, loras = false }: { first?: number; field?: string; most?: number; loras?: boolean } = {}): Bound {
+  return {
+    unit: "processed megapixels",
+    base: first,
+    ...(field ? { heard: { images: [field] } } : {}),
+    of: (input, heard) => {
+      if (heard && "unread" in heard) return { why: heard.unread };
+      const images = field && heard && "images" in heard ? heard.images[field] ?? [] : [];
+      if (field && !images.length) return { why: `names no ${field}, the images it edits` };
+      const count = most ? imagesUpTo(input, most) : { n: 1, from: "1 image" };
+      if ("why" in count) return count;
+      const out = size(input, images);
+      if ("why" in out) return out;
+      const output = wholeMegapixels(aligned(out.size), MEGAPIXEL);
+      const inputs = images.reduce((sum, image) => sum + wholeMegapixels(image, MEGAPIXEL), 0);
+      const each = output + inputs;
+      const total = each * count.n;
+      const times = loras && Array.isArray(input.loras) && input.loras.length ? 2.5 : 1;
+      const usd = (first + rate * (total - 1)) * times;
+      const tier = first === rate ? `$${rate} a megapixel` : `$${first} the first megapixel and $${rate} each after`;
+      const inWords = images.length ? ` and ${plural(inputs, "megapixel")} of its ${plural(images.length, "input image")} (${images.map(shownSize).join(", ")})` : "";
+      return heldIn(usd, first, `${tier} × ${plural(total, "processed megapixel")}: ${plural(output, "megapixel")} of output (${out.words}, held at ${shownSize(aligned(out.size))})${inWords}${count.n > 1 ? `, × ${count.from}` : ""}${times > 1 ? ", × 2.5 for its LoRAs, the most fal adds for their size" : ""}`);
+    },
+  };
+}
+/** A FLUX.2 output's size: the image_size the job names (a preset or a width and height), else `missing`'s. */
+const sizedFlux2 = (missing: "input" | "refuse" | "input or 2048"): OutputSize => (input, images) => {
+  const size = input.image_size;
+  if (size !== undefined && size !== null && size !== "auto") {
+    const named = sizeOf(size, 14142);
+    return "why" in named ? named : { size: { width: named.pixels[0], height: named.pixels[1] }, words: named.words };
+  }
+  if (missing === "refuse" || !images.length) return { why: `names image_size ${jsonOf(size ?? "auto")}: the model sets the output's size, which fal does not state` };
+  const largest = images.reduce((most, image) => (image.width * image.height > most.width * most.height ? image : most));
+  if (missing === "input") return { size: largest, words: `its largest input image's ${shownSize(largest)}, as no image_size is named` };
+  // Its OpenAPI states sizes "between 512 and 2048 pixels" a side but not the size it makes with none: the larger of
+  // 2048 x 2048 and its largest input image.
+  const most = largest.width * largest.height > 2048 * 2048 ? largest : { width: 2048, height: 2048 };
+  return { size: most, words: `${shownSize(most)}, the larger of its OpenAPI's largest size (2048 x 2048) and its largest input image, as no image_size is named` };
+};
+
+/** fal's Patina (model page, read 2026-12-10): "$0.01 plus $0.01 per megapixel, per output map. For example, a 1024x1024
+ *  input image generating all 5 map types will cost $0.06": each map at its input image's size (megapixels of 1024 x
+ *  1024, as the example prices one), maps from its `maps` list (all five by default). Booked at its hold. */
+const PATINA_MAPS = 5;
+const PATINA: Bound = {
+  unit: "megapixels",
+  base: 0.01,
+  heard: { images: ["image_url"] },
+  of: (input, heard) => {
+    if (!heard || "unread" in heard || !("images" in heard)) return { why: heard && "unread" in heard ? heard.unread : "names no image_url, whose size sets the maps'" };
+    const [image] = heard.images.image_url ?? [];
+    if (!image) return { why: "names no image_url, whose size sets the maps'" };
+    const maps = input.maps ?? Array.from({ length: PATINA_MAPS });
+    if (!Array.isArray(maps) || !maps.length) return { why: `names maps ${jsonOf(input.maps)}, not a list of maps` };
+    const each = wholeMegapixels(aligned(image), MEGAPIXEL);
+    return heldIn(0.01 + 0.01 * each * maps.length, 0.01, `$0.01 a request and $0.01 a megapixel of each of ${plural(maps.length, "map")} × ${plural(each, "megapixel")} (its input image's ${shownSize(image)}, held at ${shownSize(aligned(image))})`);
+  },
+};
+
+/** SperidLabs' Iris-Z depth-to-image (model pages, read 2026-12-10): "Billing is calculated per megapixel of the
+ *  generated image, rounded up to the next whole megapixel. A square output at the 1024 or 512 resolution tier is at
+ *  most 1 MP ...; outputs above 1 MP count as 2 MP." The depth map's aspect ratio is kept, which is not read: held at 2
+ *  megapixels, the most its page bills, and booked at its output's size (of 1024 x 1024, as the page's 1024x1024 is
+ *  one megapixel), up to it. */
+const irisZ = (rate: number): Bound => ({
+  unit: "megapixels",
+  base: rate,
+  of: () => heldIn(rate * 2, rate, `$${rate} a megapixel × 2 megapixels, the most its page bills an output ("outputs above 1 MP count as 2 MP")`, (output) => outputImages(output)?.reduce((sum, image) => sum + Math.min(2, wholeMegapixels(image, MEGAPIXEL)) * rate, 0)),
+});
+
+/** The models fal bills per megapixel (or processed megapixel) of an output whose size follows its input image, each
+ *  read from that image's header before the call (byInputImage, flux2, PATINA). Each rate is its fal model page's
+ *  (read 2026-12-10). Where the page or OpenAPI states how the output is sized, that is cited; where it states nothing
+ *  (an image-to-image or restoration model with no size field), the output is held at the input image's size, the
+ *  size such a model makes, each side rounded up to a multiple of 64, and booked at the sizes its output states. */
+const INPUT_IMAGE_SIZED: ReadonlyArray<readonly [string, Bound]> = [
+  // Restorers, background removal and colorization: no size field; the output is the input image's size.
+  ["fal-ai/ben/v2/image", byInputImage(0.025, sameSize)],
+  ["fal-ai/ddcolor", byInputImage(0.001, sameSize)],
+  ["fal-ai/nafnet/deblur", byInputImage(0.0225, sameSize)],
+  ["fal-ai/nafnet/denoise", byInputImage(0.0225, sameSize)],
+  // Upscalers, at the factor the job names (OpenAPI: Clarity's upscale_factor 1 to 4, Crystal's scale_factor 1 to 200,
+  // CodeFormer's upscale_factor from 1, each 2 by default).
+  ["fal-ai/clarity-upscaler", byInputImage(0.03, timesFactor("upscale_factor", 2, 1, 4))],
+  ["clarityai/crystal-upscaler", byInputImage(0.016, timesFactor("scale_factor", 2, 1, 200))],
+  ["fal-ai/codeformer", byInputImage(0.0021, timesFactor("upscale_factor", 2, 1))],
+  ["fal-ai/seedvr/upscale/image", byInputImage(0.001, seedvrSize)],
+  ["fal-ai/seedvr/upscale/image/seamless", byInputImage(0.0025, seedvrSize)],
+  // Fills keep the input image's canvas (OpenAPI: the mask "Needs to match the dimensions of the input image").
+  ["fal-ai/flux-pro/v1/fill", byInputImage(0.05, sameSize, { most: 4 })],
+  ["fal-ai/flux-pro/v1/fill-finetuned", byInputImage(0.06, sameSize, { most: 4 })],
+  ["bria/genfill/v2", byInputImage(0.04, sameSize)],
+  ["fal-ai/flux-kontext-lora/inpaint", byInputImage(0.035, sameSize, { most: 4 })],
+  ["fal-ai/flux-kontext/dev", byInputImage(0.025, kontextSize, { most: 4 })],
+  ["fal-ai/flux-kontext-lora", byInputImage(0.035, kontextSize, { most: 4 })],
+  // Image-to-image with no size field: the output is the input image's size.
+  ["fal-ai/flux-1/dev/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux-1/krea/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux-1/srpo/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux/dev/image-to-image", byInputImage(0.03, sameSize, { most: 4 })],
+  ["fal-ai/flux/krea/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["fal-ai/flux/srpo/image-to-image", byInputImage(0.025, sameSize, { most: 4 })],
+  ["rundiffusion-fal/juggernaut-flux/base/image-to-image", byInputImage(0.035, sameSize, { most: 4 })],
+  ["rundiffusion-fal/juggernaut-flux/pro/image-to-image", byInputImage(0.055, sameSize, { most: 4 })],
+  // An image_size the job may leave out (FLUX General, no default) or leave "auto" (Z-Image Turbo, its default): then
+  // the input image's size.
+  ["fal-ai/flux-general/image-to-image", byInputImage(0.075, sizedOrSame(false), { most: 10 })],
+  ["fal-ai/flux-general/inpainting", byInputImage(0.075, sizedOrSame(false), { most: 10 })],
+  ...([["controlnet", 0.0065], ["controlnet/lora", 0.01], ["image-to-image", 0.005], ["image-to-image/lora", 0.0085], ["inpaint", 0.01], ["inpaint/lora", 0.0115]] as const).map(([path, rate]) => [`fal-ai/z-image/turbo/${path}`, byInputImage(rate, sizedOrSame(true), { most: 4 })] as const),
+  // Outpaint (OpenAPI): margins of 0 to 700 pixels a side; zoom_out_percentage scales the image down within its
+  // original size, so it does not grow the canvas.
+  ["fal-ai/image-apps-v2/outpaint", byInputImage(0.035, outpainted(700, ["expand_left", "expand_right", "expand_top", "expand_bottom"]), { most: 4 })],
+  ["fal-ai/patina", PATINA],
+  ["speridlabs/iris-z/depth-to-image", irisZ(0.14)],
+  ["speridlabs/iris-z/small/depth-to-image", irisZ(0.05)],
+  // FLUX.2, per processed megapixel (pages, read 2026-12-10): [dev] edit $0.012, flash $0.005, turbo $0.008, LoRA
+  // $0.021 ("Input images will be resized to 1MP"; image_size "between 512 and 2048 pixels", flash and turbo
+  // square_hd by default); the LoRA gallery $0.021 ("If not provided, the size of the input image will be used");
+  // [flex] $0.05 "on both input and output side"; [pro] "$0.03 for the first megapixel of output, plus $0.015 per extra
+  // megapixel of input and output"; [max] edit "The first processed megapixel will cost $0.07. Each additional
+  // megapixel will cost $0.03. Input images counted as processed megapixel". [pro], [flex] and [max] edits' image_size
+  // "auto" ("determined by the model") is refused.
+  ["fal-ai/flux-2/edit", flux2(0.012, sizedFlux2("input or 2048"), { field: "image_urls", most: 4 })],
+  ["fal-ai/flux-2/flash/edit", flux2(0.005, sizedFlux2("input or 2048"), { field: "image_urls", most: 4 })],
+  ["fal-ai/flux-2/turbo/edit", flux2(0.008, sizedFlux2("input or 2048"), { field: "image_urls", most: 4 })],
+  ["fal-ai/flux-2/lora/edit", flux2(0.021, sizedFlux2("input or 2048"), { field: "image_urls", most: 4, loras: true })],
+  ...["add-background", "apartment-staging", "face-to-full-portrait", "multiple-angles", "virtual-tryon"].map((path) => [`fal-ai/flux-2-lora-gallery/${path}`, flux2(0.021, sizedFlux2("input"), { field: "image_urls", most: 4 })] as const),
+  ["fal-ai/flux-2-flex", flux2(0.05, sizedFlux2("refuse"))],
+  ["fal-ai/flux-2-flex/edit", flux2(0.05, sizedFlux2("refuse"), { field: "image_urls" })],
+  ["fal-ai/flux-2-pro", flux2(0.015, sizedFlux2("refuse"), { first: 0.03 })],
+  ["fal-ai/flux-2-pro/edit", flux2(0.015, sizedFlux2("refuse"), { first: 0.03, field: "image_urls" })],
+  ["fal-ai/flux-2-max/edit", flux2(0.03, sizedFlux2("refuse"), { first: 0.07, field: "image_urls" })],
+  // FLUX.2 [pro] outpaint: its canvas, the input image grown by expand_* (0 to 2048 pixels each), and its input.
+  ["fal-ai/flux-2-pro/outpaint", flux2(0.015, outpainted(2048, ["expand_left", "expand_right", "expand_top", "expand_bottom"]), { first: 0.03, field: "image_url" })],
+];
+
+/** The frames one FramePack section adds: a latent window of 9, 4 frames a latent. A job of num_frames makes
+ *  round(num_frames / 36) sections (at least one) and a first frame, 36 × sections + 1 frames (the demos above). */
+const FRAMEPACK_SECTION = 36;
+/** FramePack, F1 and first-last-frame on fal (fal's model pages and OpenAPI, read 2026-12-10): "$0.0333 per second of
+ *  generated video" at 480p, its default. Its OpenAPI's resolution: "720p generations cost 1.5x more than 480p
+ *  generations", which reads as 1.5 times or as 2.5 times: held at the higher, $0.08325, until a page states the rate.
+ *  num_frames, 30 to `most` (900; 1800 for first-last-frame; `fallback` its default), sets the length: held at
+ *  num_frames rounded up to whole sections, plus the first frame, at `fps`, in whole seconds rounded up (the page states
+ *  no rounding, so a part second is held as a whole one). Rounding the sections up, not to the nearest, holds at least
+ *  the frames the sampler makes. Its output states no length (a video file only), so a job is booked at its hold.
+ *  `fps`: 30 for FramePack and F1, whose sampler saves every video at 30 fps (the FramePack demos, demo_gradio.py and
+ *  demo_gradio_f1.py: `save_bcthw_as_mp4(..., fps=30)`), as fal's sample output for their default 180 frames plays
+ *  (181 frames at 30 fps, 6.03 s; https://fal.ai/models/fal-ai/framepack). First-last-frame's page sample plays at
+ *  16 fps (81 frames, 5.06 s; https://fal.ai/models/fal-ai/framepack/flf2v), so it is held at 16, the longer. */
+function framePack(most: number, fallback: number, fps: number): Bound {
+  const rates: Readonly<Record<string, number>> = { "480p": 0.0333, "720p": 0.08325 };
+  return {
+    unit: "seconds",
+    base: rates["480p"]!,
+    of: (input) => {
+      const resolution = settingOf(input, "resolution", Object.keys(rates), "480p");
+      if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
+      const given = input.num_frames;
+      const asked = given ?? fallback;
+      if (!Number.isInteger(asked) || (asked as number) < 30 || (asked as number) > most) return { why: `names num_frames ${jsonOf(given)}, not a whole number from 30 to ${most}` };
+      const frames = Math.ceil((asked as number) / FRAMEPACK_SECTION) * FRAMEPACK_SECTION + 1;
+      const seconds = wholeSeconds(frames / fps);
+      const which = `num_frames ${asked}${given === undefined || given === null ? ", its default" : ""}`;
+      return { units: seconds, rate: rates[resolution.value as string]!, words: `${resolution.words}, ${which}: up to ${frames} frames (whole sections of ${FRAMEPACK_SECTION} and a first frame) at ${fps} fps, held as ${seconds} s` };
+    },
+  };
+}
 
 /** How falPricedBy names a bounded endpoint's pricing (BOUNDED): the most its input (its length, count and settings)
  *  lets a job cost. */
@@ -1502,14 +2226,15 @@ export const BOUNDED_BY = "the most its input lets it cost";
 /** The endpoints held at a bounded maximum, each with its bound. Seedance 2.5's draft/complete names no duration (it
  *  completes a draft of unknown length) and is not here. */
 const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
-  ...["fast/text-to-video", "fast/image-to-video", "fast/reference-to-video", "mini/text-to-video", "mini/image-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20, 15)] as const),
-  ["bytedance/seedance-2.0/mini/reference-to-video", seedance({ "480p": 0.007, "720p": 0.007 }, 15)],
+  ...["fast/text-to-video", "fast/image-to-video", "fast/reference-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20, 15)] as const),
+  ...["mini/text-to-video", "mini/image-to-video", "mini/reference-to-video"].map((path) => [`bytedance/seedance-2.0/${path}`, seedance(SEEDANCE_20_MINI, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's
-  // rates. A v4 job is priced only with its prompt expansion off (IDEOGRAM_EXPANSION). v4's tiling, tiling LoRA and
-  // trainer stay refused as the family's (TIERED_FAMILIES).
+  // rates; v4's tiling and tiling LoRA in fal's "images" (its pricing API) at their pages' per-megapixel rates. A v4 job
+  // is priced only with its prompt expansion off (IDEOGRAM_EXPANSION). v4's trainer stays refused as the family's
+  // (TIERED_FAMILIES).
   ["ideogram/v4", ideogramV4(0.01, IDEOGRAM_V4)],
   ["ideogram/v4/fast", ideogramV4(0.007, { TURBO: 0.00525, BALANCED: 0.0105, QUALITY: 0.0175 })],
   ["ideogram/v4/instant", ideogramV4(0.005, 0.0075)],
@@ -1520,10 +2245,25 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["ideogram/v4.5/edit", byQuality({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 })],
   ["ideogram/v4.6", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.1 }, { low: 0.06, medium: 0.12, high: 0.2 }, false)],
   ["ideogram/v4.6/edit", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 }, { low: 0.06, medium: 0.2, high: 0.6 }, true)],
+  ["ideogram/v4/tiling", ideogramV4(0.04, { TURBO: 0.03, BALANCED: 0.06, QUALITY: 0.1 }, false, "images")],
+  ["ideogram/v4/tiling/lora", ideogramV4(0.045, { TURBO: 0.03375, BALANCED: 0.0675, QUALITY: 0.1125 }, false, "images")],
   ["fal-ai/vidu/image-to-video", viduVideo(4)],
   ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
   ["fal-ai/vidu/reference-to-video", viduVideo(8)],
   ["fal-ai/vidu/template-to-video", VIDU_TEMPLATE],
+  ["fal-ai/framepack", framePack(900, 180, 30)],
+  ["fal-ai/framepack/f1", framePack(900, 180, 30)],
+  ["fal-ai/framepack/flf2v", framePack(1800, 240, 16)],
+  // The rate tables. Among them, each model page and OpenAPI read 2026-12-10:
+  //  - FLUX 3 and 3.1 video (3.1's fast too: $0.10, $0.20, $0.26 and $0.39 a second at 720p, 1080p, 1440p and 4K; its
+  //    reference-to-video $0.11, $0.21, $0.28, $0.42), LTX 2.5 text- and image-to-video, and ElevenLabs sound effects v2
+  //    and v3 ($0.002 a second, fal's pricing API): a duration of "auto" (their default) or none is the model's to pick,
+  //    held at the longest their OpenAPI takes (20 s; LTX pro 10 s; 22 s and 30 s) and booked at the length the output
+  //    states, up to that hold (seconds.auto). FLUX 3.1's pages also offer a limited-time discount: held at list.
+  //  - Gemini Omni Flash v1.2 text- and image-to-video: $0.0273, $0.0819, $0.1229 and $0.2457 a second at 360p, 720p
+  //    (its default), 1080p and 4k, "You will also be charged for input tokens at a rate of $1.50 per million tokens
+  //    (tokens of text / image / video)": held at the model's input limit, "Maximum input tokens: 131,072" (Google Cloud's
+  //    Gemini Omni 1.2 Flash model page, read 2026-12-10), $0.196608 a job (fixed_usd).
   ...RATE_TABLES.map((table) => [table.id, table.id === LTX13 ? atFrameRate(tableBound(table)) : tableBound(table)] as const),
   ["fal-ai/smart-resize", smartResize],
   ...["image-to-video", "ref-video-to-video"].map((path) => [`heygen/avatar-6/${path}`, spoken(AVATAR_6, "1080p")] as const),
@@ -1537,11 +2277,143 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["lightricks/ltx-2.5/audio-to-video/fast", ltxAudioToVideo(0.13, 20)],
   ["lightricks/ltx-2.5/audio-to-video/pro", ltxAudioToVideo(0.17, 10)],
   ["minimax/h3-max/relight", H3_RELIGHT],
+  ["minimax/h3-max/reference-to-video", h3Reference({ "480P": 0.05, "768P": 0.08, "1080P": 0.16 }, 0.02, H3_IMAGE_TOKENS)],
+  ["minimax/h3-max-turbo/reference-to-video", h3Reference({ "480P": 0.05, "768P": 0.05, "1080P": 0.08 }, 0.024)],
   ...["", "/image-to-video", "/reference-to-video"].map((path) => [`google/gemini-omni-flash${path}`, omniFlash(omniDuration)] as const),
   ["google/gemini-omni-flash/edit", omniFlash(() => ({ n: 15, from: "as long as its video_url, up to 15 s" }))],
   ["fal-ai/recast-pro", RECAST_PRO],
   ["alibaba/happy-horse/video-edit", HAPPY_HORSE_EDIT],
+  ...INPUT_IMAGE_SIZED,
+  ...AUDIO_LENGTH,
+  ...["flare", "sunburst"].map((tier) => [`openai/gpt-image-2.5/${tier}/text-to-image`, GPT_IMAGE_25_TEXT] as const),
+  ["microsoft/mai-image-2.7/text-to-image", maiImage({ text: 5, image: 34 })],
+  ["microsoft/mai-image-2.7/flash/text-to-image", maiImage({ text: 1.75, image: 10 })],
+  ["fal-ai/moondream3-preview/segment", MOONDREAM3_SEGMENT],
+  ["bria/upscale/image/exact", BRIA_UPSCALE_EXACT],
+  ["kandinsky/image-sr/v2", KANDINSKY_IMAGE_SR],
 ]);
+
+/** The text of a job fal bills per 1000 characters (SPOKEN_TEXT): `fields`, its input's fields of text, each counted
+ *  where the job gives it as a string (left out or null: `defaults`, the characters of its OpenAPI default, else none);
+ *  `lists`, its fields holding a list of objects, each item's `texts` counted (`must`, the one each item has to give);
+ *  `says`, the fields that hold what it speaks, one of which a job has to give (or default), with at least one
+ *  character in all; `wide`, a CJK character (Han, kana, Hangul, CJK and full-width punctuation) counted as two. A field
+ *  given as anything but text is refused, never left out of the count. */
+type SpokenText = {
+  fields: readonly string[];
+  lists?: readonly { field: string; texts: readonly string[]; must?: string; item: string }[];
+  says: readonly string[];
+  defaults?: Readonly<Record<string, number>>;
+  wide?: true;
+};
+/** A CJK character, held as two where a text-to-speech provider bills it so (SpokenText.wide). */
+const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]/gu;
+const spokenText = (fields: readonly string[], more: Omit<SpokenText, "fields" | "says"> & { says?: readonly string[] } = {}): SpokenText => ({ fields, says: more.says ?? [fields[0]!], ...more });
+/** Each endpoint fal bills per 1000 characters, with the text it is billed by, from its OpenAPI and model page (each read
+ *  2026-12-10). The pages state a rate "per 1000 characters" (Async's: "billed by the length of the input text") and
+ *  name no field: a field that is spoken, or that steers the speech and is sent to the model with it (an instruction,
+ *  a style, a reference transcript, the text around it, a speaker's alias), is counted, so a provider that bills it
+ *  too is covered. No page states how a part of 1000 is billed (ElevenLabs' eleven-v3 page bills a 500-character
+ *  paragraph $0.05, half its $0.10; the others state the rate alone), so a job is held in whole thousands begun: a
+ *  short job may be held at up to one unit over, never under. An endpoint billed per 1000 characters that is not named
+ *  here is refused: which of its fields fal counts is not known until its schema and page are read.
+ *  - Kokoro (9 languages): `prompt`, the only text (American English's defaults to "", which speaks nothing).
+ *  - MiniMax Speech 2.6 and 2.8 (HD, Turbo): `prompt`, up to 10,000 characters, its pause markers (<#0.5#>) and
+ *    interjections counted as written; MiniMax Speech 02 and preview 2.5: `text`. fal's pages do not say how a CJK
+ *    character counts, and resellers of MiniMax's speech bill one as two characters, so one is held as two.
+ *  - Gemini 3.1 Flash TTS: `prompt` (up to 50,000), `style_instructions` ("prepended to the prompt") and each
+ *    speaker's speaker_id. Gemini 3.8 Flash and Flash Lite TTS: `prompt` for one speaker, or `turns` (each turn's text,
+ *    speaker_id and style_instructions) for a dialogue, `style_instructions`, and each speaker's speaker_id.
+ *  - Async TTS Pro: `transcript`. F5-TTS: `gen_text` and `ref_text` (the reference audio's transcript, when given).
+ *  - Chatterbox HD: `text`, which defaults to a 269-character passage.
+ *  - Qwen 3 TTS: `text`, `prompt` and `reference_text`; its voice design `text` and `prompt`; Qwen Audio 3.1 Plus `text`
+ *    and `instruction`; ByteDance Seed TTS v3 and Seed Speech 2: `text` and `voice_instruction`; ElevenLabs
+ *    multilingual v2 and turbo v2.5: `text`, `previous_text` and `next_text`; ElevenLabs' dialogue: each of `inputs`'
+ *    text; the rest: `text`.
+ *  Kotoba TTS bills per 1000 UTF-8 bytes on a websocket whose OpenAPI names no input, and is not here. */
+const SPOKEN_TEXT: ReadonlyMap<string, SpokenText> = new Map<string, SpokenText>([
+  ...["american-english", "brazilian-portuguese", "british-english", "french", "hindi", "italian", "japanese", "mandarin-chinese", "spanish"].map((language) => [`fal-ai/kokoro/${language}`, spokenText(["prompt"])] as const),
+  ...["2.6-hd", "2.6-turbo", "2.8-hd", "2.8-turbo"].map((model) => [`fal-ai/minimax/speech-${model}`, spokenText(["prompt"], { wide: true })] as const),
+  ...["speech-02-hd", "speech-02-turbo", "preview/speech-2.5-hd", "preview/speech-2.5-turbo"].map((model) => [`fal-ai/minimax/${model}`, spokenText(["text"], { wide: true })] as const),
+  ["fal-ai/gemini-3.1-flash-tts", spokenText(["prompt", "style_instructions"], { lists: [{ field: "speakers", texts: ["speaker_id"], item: "speaker" }] })],
+  ...["google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts"].map(
+    (endpoint) =>
+      [
+        endpoint,
+        spokenText(["prompt", "style_instructions"], {
+          lists: [
+            { field: "turns", texts: ["text", "speaker_id", "style_instructions"], must: "text", item: "turn" },
+            { field: "speakers", texts: ["speaker_id"], item: "speaker" },
+          ],
+          says: ["prompt", "turns"],
+        }),
+      ] as const,
+  ),
+  ["async/tts-pro/v1.0", spokenText(["transcript"])],
+  ["fal-ai/f5-tts", spokenText(["gen_text", "ref_text"])],
+  ["resemble-ai/chatterboxhd/text-to-speech", spokenText(["text"], { defaults: { text: 269 } })],
+  ...["text-to-speech/0.6b", "text-to-speech/1.7b"].map((model) => [`fal-ai/qwen-3-tts/${model}`, spokenText(["text", "prompt", "reference_text"])] as const),
+  ["fal-ai/qwen-3-tts/voice-design/1.7b", spokenText(["text", "prompt"])],
+  ["alibaba/qwen-audio-3.1-tts/plus", spokenText(["text", "instruction"])],
+  ...["bytedance/seed-tts/v3", "fal-ai/bytedance/seed-speech/tts/v2"].map((endpoint) => [endpoint, spokenText(["text", "voice_instruction"])] as const),
+  ...["multilingual-v2", "turbo-v2.5"].map((model) => [`fal-ai/elevenlabs/tts/${model}`, spokenText(["text", "previous_text", "next_text"])] as const),
+  ["fal-ai/elevenlabs/text-to-dialogue/eleven-v3", spokenText([], { lists: [{ field: "inputs", texts: ["text"], must: "text", item: "line" }], says: ["inputs"] })],
+  ...[
+    "alibaba/qwen-audio-3-tts",
+    "elevenlabs/tts/eleven-v4",
+    "elevenlabs/tts/eleven-v4-turbo",
+    "fal-ai/chatterbox/text-to-speech",
+    "fal-ai/chatterbox/text-to-speech/multilingual",
+    "fal-ai/elevenlabs/tts/eleven-v3",
+    "fal-ai/inworld-tts",
+    "fal-ai/orpheus-tts",
+    "heygen/heygen-voice",
+    "heygen/heygen-voice/turbo",
+    "xai/tts/v1",
+  ].map((endpoint) => [endpoint, spokenText(["text"])] as const),
+]);
+
+/** The characters a job of `spoken` is billed by, and the fields they came from; else why they can't be counted. */
+function spokenCharacters(spoken: SpokenText, input: Record<string, unknown>): { n: number; from: string } | { why: string } {
+  const count = (text: string) => text.length + (spoken.wide ? (text.match(WIDE)?.length ?? 0) : 0);
+  let n = 0;
+  let says = false;
+  const from: string[] = [];
+  for (const field of spoken.fields) {
+    const given = input[field];
+    if (given === undefined || given === null) {
+      const fallback = spoken.defaults?.[field];
+      if (fallback === undefined) continue;
+      n += fallback;
+      says ||= spoken.says.includes(field);
+      from.push(`${field} (its default, ${fallback})`);
+      continue;
+    }
+    if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given).slice(0, 100)}, which is not text` };
+    n += count(given);
+    says ||= spoken.says.includes(field);
+    from.push(field);
+  }
+  for (const list of spoken.lists ?? []) {
+    const given = input[list.field];
+    if (given === undefined || given === null) continue;
+    if (!Array.isArray(given) || !given.every(isObject)) return { why: `names ${list.field} ${jsonOf(given).slice(0, 100)}, which is not a list of objects` };
+    for (const item of given) {
+      for (const field of list.texts) {
+        const text = item[field];
+        if ((text === undefined || text === null) && field !== list.must) continue;
+        if (typeof text !== "string") return { why: `names a ${list.item} ${text === undefined || text === null ? `with no ${field}` : `whose ${field} ${jsonOf(text).slice(0, 100)} is not text`}` };
+        n += count(text);
+      }
+    }
+    says ||= spoken.says.includes(list.field) && given.length > 0;
+    from.push(plural(given.length, list.item));
+  }
+  if (!says) return { why: `has no ${spoken.says.join(" or ")} to count` };
+  // fal's price of a job that speaks nothing is not stated: it is refused, never held at $0.
+  if (n === 0) return { why: `has no characters in its ${from.join(", ")} to speak` };
+  return { n, from: `the ${n} characters of its ${from.join(", ")}${spoken.wide ? ", a CJK character counted as two" : ""}` };
+}
 
 /** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
  *  rule fal's OpenAPI gives an endpoint whose length no rule here reads (derivesLength), or why it gives none; none read,
@@ -1559,8 +2431,10 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     if ("why" in images) return refused(images.why);
     const quote = tokenQuote(tokens, input);
     if ("why" in quote) return refused(quote.why);
-    const { rates } = tokens.table;
-    const sent = images.n ? `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each` : "";
+    const { rates, inputLimit } = tokens.table;
+    // A model with an input limit holds the images a request sends at the rest of it, whatever their number or size.
+    const imageInput = !images.n ? 0 : inputLimit ? inputLimit - quote.tokens.input : images.n * INPUT_IMAGE_TOKENS;
+    const sent = !images.n ? "" : inputLimit ? `, and ${plural(images.n, "input image")} at up to ${imageInput} tokens (the rest of the model's ${inputLimit} input limit)` : `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each`;
     // Rounded up to the micro-dollar, so a quote is never a hair under the tokens it holds.
     const upMicro = (perMillionUsd: number) => Math.ceil(Math.round(perMillionUsd * 1e3) / 1e3) / 1e6;
     if (tokens.oneRequest) {
@@ -1568,12 +2442,12 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
       // tokens) and its input are held once, each output's image tokens apart.
       const { image, input: text } = quote.tokens;
       const thinking = textHeld(count.n * image, tokens.table.outputLimit);
-      const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + images.n * INPUT_IMAGE_TOKENS) * rates.input) * 1e6);
-      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${tokens.allAtImageRate ? "" : " each"}, up to ${thinking} text and thinking tokens and ${text} input tokens once${sent}` };
+      const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + imageInput) * rates.input) * 1e6);
+      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${allAt(tokens, input) ? "" : " each"}, up to ${thinking} text and thinking tokens and ${text} input tokens once${sent}` };
     }
     // Each input image is sent once, so held once, at the input rate; or once per output, for an endpoint that sends
     // them again with each output's round (inputsPerOutput).
-    const imagesUsd = upMicro(images.n * INPUT_IMAGE_TOKENS * rates.input * 1e6);
+    const imagesUsd = upMicro(imageInput * rates.input * 1e6);
     const rounds = tokens.inputsPerOutput ? count.n : 1;
     return { units: micro(quote.usd * count.n + imagesUsd * rounds), from: `${count.from} at ${quote.words}${sent}${images.n && tokens.inputsPerOutput ? ", for each image" : ""}` };
   }
@@ -1613,10 +2487,12 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     return { units: (given as number) * times.n, from: `${count.field} ${given}${also}` };
   }
   if (unit === "1000 characters") {
-    const lines = typeof input.text === "string" ? [input.text] : Array.isArray(input.inputs) ? input.inputs.map((line) => (isObject(line) ? line.text : undefined)) : [];
-    if (!lines.length || !lines.every((line): line is string => typeof line === "string")) return { unknown: `${bills}, and this job's input has no text to count` };
-    const characters = lines.reduce((sum, line) => sum + line.length, 0);
-    return { units: characters / 1000, from: `the ${characters} characters of its ${typeof input.text === "string" ? "text" : plural(lines.length, "line")}` };
+    const spoken = SPOKEN_TEXT.get(endpoint);
+    if (!spoken) return { unknown: `${bills}, and no counted field named for this endpoint: which of its fields fal counts is not decided here` };
+    const characters = spokenCharacters(spoken, input);
+    if ("why" in characters) return { unknown: `${bills}, and this job ${characters.why}` };
+    // Whole thousands begun: no page states how a part of 1000 is billed (SPOKEN_TEXT).
+    return { units: Math.ceil(characters.n / 1000), from: `${characters.from}, held in whole thousands` };
   }
   if (unit === "seconds" || unit === "minutes") {
     const per = unit === "minutes" ? 60 : 1;
@@ -1696,8 +2572,9 @@ function bodyOf(result: Record<string, unknown>): unknown {
 const shown = (n: number) => String(micro(n));
 
 /** How a MediaReader reads: under `maxBytes` (lower than its own cap; never higher), with `httpsOnly` refusing http
- *  on the first hop and at every redirect, and following at most `maxRedirects` (0 to 5; default 5). */
-export type MediaRead = { maxBytes?: number; httpsOnly?: boolean; maxRedirects?: number };
+ *  on the first hop and at every redirect, and following at most `maxRedirects` (0 to 5; default 5). With `cut`, a file
+ *  over `maxBytes` is not refused: its first `maxBytes` are read (an image's header), the rest never. */
+export type MediaRead = { maxBytes?: number; httpsOnly?: boolean; maxRedirects?: number; cut?: boolean };
 /** The bytes of a job's input media at `url`, read before the job is sent; it throws when they can't be read. */
 export type MediaReader = (url: string, signal: AbortSignal, read?: MediaRead) => Promise<Uint8Array>;
 
@@ -1717,11 +2594,12 @@ export const publicMediaUpload = (guard: () => Promise<Omit<PublicFetchOptions, 
 /** A MediaReader over the public-host guard web_fetch and web_save download through (`guard`: their fetch options),
  *  within web_save's size cap and download slots. */
 export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal" | "httpsOnly" | "maxRedirects">>, slots: SaveSlots = SERVER_SLOTS): MediaReader => async (url, signal, read = {}) => {
-  const { publicDownload } = await import("@parcha/pi-browser");
+  const { publicDownload, publicHead } = await import("@parcha/pi-browser");
   const bound = AbortSignal.any([signal, AbortSignal.timeout(MEDIA_TIMEOUT_MS)]);
   const release = await slots.take(bound);
   try {
-    const file = await publicDownload(url, { ...(await guard()), maxBytes: Math.min(read.maxBytes ?? SAVE_MAX_BYTES, SAVE_MAX_BYTES), httpsOnly: read.httpsOnly === true, maxRedirects: read.maxRedirects, signal: bound, userAgent: FETCH_USER_AGENT });
+    // A read that wants only a file's start (`cut`: an image's header) reads its first bytes; any other, the whole file.
+    const file = await (read.cut ? publicHead : publicDownload)(url, { ...(await guard()), maxBytes: Math.min(read.maxBytes ?? SAVE_MAX_BYTES, SAVE_MAX_BYTES), httpsOnly: read.httpsOnly === true, maxRedirects: read.maxRedirects, signal: bound, userAgent: FETCH_USER_AGENT });
     if (!file.bytes) throw new Error(`the host answered ${file.status}`);
     return file.bytes;
   } finally {
@@ -1730,10 +2608,16 @@ export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBy
 };
 
 /** The endpoints fal bills by a length rounded up to a whole step, in seconds: the talking heads in whole seconds
- *  (TALKING_HEADS), ElevenLabs Music and dubbing in whole minutes (fal's model pages, read 2026-11-23: music "will be
- *  rounded up to the closest minute", dubbing "based on the closest minute after rounding upwards"). A job of one is
- *  held, and settled, at its length rounded up to that step. */
-const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const), ["fal-ai/elevenlabs/music", 60], ["fal-ai/elevenlabs/dubbing", 60]]);
+ *  (TALKING_HEADS, held at the next whole second past their voice), ElevenLabs Music and dubbing in whole minutes (fal's
+ *  model pages, read 2026-11-23: music "will be rounded up to the closest minute", dubbing "based on the closest minute
+ *  after rounding upwards"), and ElevenLabs speech-to-text ("$0.03 per minute"), audio isolation ("$0.1 per minute")
+ *  and sync-lipsync v2 ("$3 per minute of video") in whole minutes too: their pages (read 2026-12-10) state a rate a
+ *  minute and no fractional or per-second billing, so the minute is not split. A job of one is held, and settled, at
+ *  its length rounded up to that step. */
+const BILLING_STEP: ReadonlyMap<string, number> = new Map([
+  ...[...TALKING_HEADS].map((endpoint) => [endpoint, 1] as const),
+  ...["fal-ai/elevenlabs/music", "fal-ai/elevenlabs/dubbing", "fal-ai/elevenlabs/speech-to-text", "fal-ai/elevenlabs/audio-isolation", "fal-ai/sync-lipsync/v2"].map((endpoint) => [endpoint, 60] as const),
+]);
 
 /** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS);
  *  `units`: the units it was priced at (in whole steps for one billed so).
@@ -1789,16 +2673,15 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (!("holdUsd" in quote)) return null;
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
-  if (after === undefined) {
-    // A job held at the most a size it left to the model can be: booked at the sizes its output states, up to the hold.
+  // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
+  // reads of its output (the length or sizes it left to the model), else at its hold.
+  if (after === undefined || (quote.bounded && quote.unit !== TOKEN_UNIT)) {
+    // A job held at the most a size or length it left to the model can be: booked at what its output states, up to the hold.
     const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
     return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
   }
   // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
   if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
-  // A bounded job's hold is priced at its settings' own rates, which get_pricing's one rate is not: an output's length
-  // or count at that rate would book it under its price, so it is booked at its hold.
-  if (quote.bounded) return quote.holdUsd;
   return micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
 }
 
@@ -1912,24 +2795,31 @@ async function playedOnFal(media: MediaReader | undefined, url: string, signal: 
 /** The copies a meter made on fal's storage, by the sha256 of their bytes (falMeter). */
 type Copies = Map<string, Promise<{ url: string } | { why: string }>>;
 
-/** The longest the media at `urls` play (voiceSeconds), each read once through `media`: a file on fal's own media with
- *  FAL_MEDIA_READ, one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal),
- *  unless `copied` holds the same bytes copied before. Every length is read before anything is uploaded. Else the URL
- *  whose length could not be read, or the one whose copy failed. */
-async function played(urls: readonly string[], { media, upload, copied, ask }: { media: MediaReader | undefined; upload: MediaUploader | undefined; copied: Copies; ask: Parameters<McpMeter["quote"]>[2] }, signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
+/** How a file is measured for a job's price: read through the MediaReader with `onFal` when it is on fal's own media
+ *  (a file elsewhere is read whole, COPIED_MEDIA_READ, as its bytes are copied), and measured from those bytes by `of`
+ *  (none: unread). */
+type Measure<T> = { onFal: MediaRead; of: (bytes: Uint8Array) => T | undefined };
+/** What `measured` reads of a job's media: each file's measure by its URL, and the copies made on fal's storage; else
+ *  the URL that could not be read or measured, or the one whose copy failed. */
+type Measured<T> = { read: Map<string, T>; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string };
+/** The media at `urls` measured by `measure`, each read once through `media`: a file on fal's own media with
+ *  `measure.onFal`, one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read
+ *  (copyToFal), unless `copied` holds the same bytes copied before. Every file is measured before anything is uploaded.
+ *  The one reading of a job's input media: a voice's length (played), an image's size (seenImages). */
+async function measured<T>(urls: readonly string[], measure: Measure<T>, { media, upload, copied, ask }: { media: MediaReader | undefined; upload: MediaUploader | undefined; copied: Copies; ask: Parameters<McpMeter["quote"]>[2] }, signal: AbortSignal): Promise<Measured<T>> {
   const files = await Promise.all([...new Set(urls)].map(async (url) => {
     const onFal = onFalMedia(url) !== undefined;
     try {
-      const bytes = media ? await media(url, signal, onFal ? FAL_MEDIA_READ : COPIED_MEDIA_READ) : undefined;
-      const seconds = bytes && voiceSeconds(bytes);
-      return bytes && seconds ? { url, onFal, bytes, seconds } : { unread: url };
+      const bytes = media ? await media(url, signal, onFal ? measure.onFal : COPIED_MEDIA_READ) : undefined;
+      const value = bytes && measure.of(bytes);
+      return bytes && value !== undefined ? { url, onFal, bytes, value } : { unread: url };
     } catch {
       return { unread: url };
     }
   }));
   const unread = files.find((file): file is { unread: string } => "unread" in file);
   if (unread) return unread;
-  const read = files as { url: string; onFal: boolean; bytes: Uint8Array; seconds: number }[];
+  const read = files as { url: string; onFal: boolean; bytes: Uint8Array; value: T }[];
   const copies = new Map<string, string>();
   for (const file of read.filter((one) => !one.onFal)) {
     const sum = createHash("sha256").update(file.bytes).digest("hex");
@@ -1942,8 +2832,19 @@ async function played(urls: readonly string[], { media, upload, copied, ask }: {
     }
     copies.set(file.url, copy.url);
   }
-  return { seconds: Math.max(...read.map((file) => file.seconds)), copies };
+  return { read: new Map(read.map((file) => [file.url, file.value])), copies };
 }
+
+/** The longest the media at `urls` play (voiceSeconds: never a length a header states), measured (measured). */
+async function played(urls: readonly string[], context: Parameters<typeof measured>[2], signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
+  const read = await measured(urls, { onFal: FAL_MEDIA_READ, of: (bytes) => voiceSeconds(bytes) || undefined }, context, signal);
+  return "read" in read ? { seconds: Math.max(...read.read.values()), copies: read.copies } : read;
+}
+
+/** The width and height each image at `urls` states in its header (imageSize: a PNG, JPEG or WebP), measured
+ *  (measured): on fal's own media only its first IMAGE_HEAD_BYTES are read. */
+const seenImages = (urls: readonly string[], context: Parameters<typeof measured>[2], signal: AbortSignal): Promise<Measured<ImagePixels>> =>
+  measured(urls, { onFal: IMAGE_HEAD_READ, of: imageSize }, context, signal);
 
 /** How a job's media is read for its price: `played`, the longest its input media play (a copy of each on another host
  *  made on fal's storage), `playedOnFal`, how long a talking head's voice plays; `lengthRule`, the length rule fal's
@@ -1951,6 +2852,8 @@ async function played(urls: readonly string[], { media, upload, copied, ask }: {
  *  must be on fal's own media, and nothing is copied. */
 type JobReads = {
   played: (urls: readonly string[]) => ReturnType<typeof played>;
+  /** Each input image's width and height, as its header states them (seenImages). */
+  seen: (urls: readonly string[]) => ReturnType<typeof seenImages>;
   playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
   lengthRule: (endpoint: string) => Promise<FalDerived>;
   onlyFalMedia: boolean;
@@ -2077,9 +2980,12 @@ function ratedOf(endpoint: string, price: { unitPrice: number; unit: string }, r
  *  rate by its settings (rateOf), its units from its input (unitsBefore) and, where fal bills its media's length, from that
  *  media as read through `reads`; else why it is unpriceable. */
 async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
+  // Refused by name (a session, an endpoint whose cost nothing bounds, a job missing the field its price needs): never
+  // priced, and never held at a worst case, which could miss it by a whole job.
+  const byName = refusedByName(endpoint, { input: job.input, unit: price.unit });
+  if (byName) return { job, why: byName };
   const exact = await exactJob(job, endpoint, price, reads);
-  // An endpoint whose cost nothing bounds (NO_BOUND) is never held at a worst case: one could miss it by a whole job.
-  return "why" in exact && reads.estimate && !NO_BOUND.has(endpoint) ? worstJob(exact, endpoint, price, reads) : exact;
+  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
@@ -2102,13 +3008,14 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
     if ("unread" in read) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and the length ${read.unread.slice(0, 200)} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` };
     if ("uncopied" in read) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and ${read.uncopied.slice(0, 200)} is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` };
     if (read.copies.size) copies = read.copies;
-    units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
+    units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: `${units.media.length > 1 ? "the longest of its input media" : "its input media's length"}, ${micro(read.seconds)} s read before the call` };
   }
   if ("voice" in units) {
     // The length the voice plays (voiceSeconds), never one its header states: whoever sends the job made the file.
     const seconds = await reads.playedOnFal(units.voice);
     if (typeof seconds !== "number") return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of the voice at its audio_url, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
-    units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: "its voice at audio_url, read before the call" };
+    // Its video's last frame can run past the voice: held at the next whole second past the voice's length.
+    units = { units: pastEnd(seconds) / (price.unit === "minutes" ? 60 : 1), from: `its voice at audio_url, ${micro(seconds)} s read before the call, to the next whole second past it` };
   }
   if ("unknown" in units) return { job, why: units.unknown };
   const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(endpoint) : undefined;
@@ -2118,27 +3025,74 @@ async function exactJob(job: FalJob, endpoint: string, price: { unitPrice: numbe
   return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
 }
 
-/** The length the audio at `input`'s `field` plays, read through `reads` before the call (played: an MP3's frames or a
- *  PCM WAV's samples, never a length a file's header states, as whoever sends the job made the file), and the copy made
- *  of it on fal's storage when it was on another host; else why not. A file off fal's own media is not read on a route
- *  that copies none (onlyFalMedia). */
-async function heardLength(input: Record<string, unknown>, field: string, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> }> {
-  const url = input[field];
-  if (!named(url)) return { heard: { unread: `names no ${field}, whose length sets the job's` } };
-  if (typeof url !== "string") return { heard: { unread: `names ${field} ${jsonOf(url).slice(0, 200)}, which is not a URL` } };
-  if (reads.onlyFalMedia && onFalMedia(url) === undefined) return { heard: { unread: `names ${field} ${url.slice(0, 200)}, whose length sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
-  const read = await reads.played([url]);
-  if ("unread" in read) return { heard: { unread: `names ${field} ${read.unread.slice(0, 200)}, whose length sets the job's, and the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` } };
-  if ("uncopied" in read) return { heard: { unread: `names ${field} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
-  return { heard: { seconds: read.seconds }, ...(read.copies.size ? { copies: read.copies } : {}) };
+/** The image URLs `input` names in each of `fields` (a URL, or a list of them; none where it leaves one out), or why
+ *  one is neither. */
+function imageUrls(input: Record<string, unknown>, fields: readonly string[]): { urls: Record<string, string[]> } | { why: string } {
+  const urls: Record<string, string[]> = {};
+  for (const field of fields) {
+    const given = input[field];
+    const list = given === undefined || given === null ? [] : Array.isArray(given) ? given : [given];
+    if (!list.every((url): url is string => typeof url === "string" && url !== "")) return { why: `names ${field} ${jsonOf(given).slice(0, 200)}, which is not ${Array.isArray(given) ? "a list of URLs" : "a URL"}` };
+    urls[field] = list;
+  }
+  return { urls };
+}
+
+/** What a bound reads of a job's media before the call (Bound.heard), handed to its `of`: the length its audio_url plays
+ *  (played: an MP3's frames or a PCM WAV's samples, never a length a file's header states, as whoever sends the job made
+ *  the file), or the width and height each image it names states in its header (seen: a PNG's IHDR, a JPEG's frame
+ *  header, a WebP's VP8, VP8L or VP8X chunk; a decoder makes the image at that size, so it can't be larger than stated).
+ *  Both through the one reader (measured), on the same terms: the job's settings are checked first, at the least it
+ *  could read (0 s, or a 1 x 1 image for each image it names), so a job they leave unpriceable reads and copies nothing;
+ *  a file off fal's own media is not read on a route that copies none (onlyFalMedia); one on another host is copied to
+ *  fal's storage, and the call leaves naming the copy (`copies`). What could not be read is handed on as `unread`, for
+ *  `of` to hold the longest its OpenAPI takes or to refuse; an image stating no pixels, or more than IMAGE_SIDE_MAX a
+ *  side, is refused as absurd. Else `why` the job's settings leave it unpriceable. */
+async function heardOf(bound: Bound, wanted: NonNullable<Bound["heard"]>, input: Record<string, unknown>, reads: JobReads): Promise<{ heard: Heard; copies?: ReadonlyMap<string, string> } | { why: string }> {
+  const audio = wanted === "audio_url";
+  let urls: string[];
+  let images: Record<string, string[]> = {};
+  if (audio) {
+    const settings = bound.of(input, { seconds: 0 });
+    if ("why" in settings) return settings;
+    const url = input[wanted];
+    if (!named(url)) return { heard: { unread: `names no ${wanted}, whose length sets the job's` } };
+    if (typeof url !== "string") return { heard: { unread: `names ${wanted} ${jsonOf(url).slice(0, 200)}, which is not a URL` } };
+    urls = [url];
+  } else {
+    const listed = imageUrls(input, wanted.images);
+    if ("why" in listed) return listed;
+    images = listed.urls;
+    const settings = bound.of(input, { images: Object.fromEntries(Object.entries(images).map(([field, list]) => [field, list.map(() => ({ width: 1, height: 1 }))])) });
+    if ("why" in settings) return settings;
+    urls = Object.values(images).flat();
+    if (!urls.length) return { heard: { images: images as Record<string, never[]> } };
+  }
+  const noun = audio ? wanted : "the image";
+  const sets = audio ? "length" : "size";
+  const elsewhere = reads.onlyFalMedia ? urls.find((url) => onFalMedia(url) === undefined) : undefined;
+  if (elsewhere !== undefined) return { heard: { unread: `names ${noun} ${elsewhere.slice(0, 200)}, whose ${sets} sets the job's, and it is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its ${sets} is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` } };
+  const read = audio ? await reads.played(urls) : await reads.seen(urls);
+  if ("unread" in read) {
+    const how = audio ? "the length it plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)" : "its width and height could not be read from it (a PNG, JPEG or WebP header is read; any other format is not)";
+    return { heard: { unread: `names ${noun} ${read.unread.slice(0, 200)}, whose ${sets} sets the job's, and ${how}` } };
+  }
+  if ("uncopied" in read) return { heard: { unread: `names ${noun} ${read.uncopied.slice(0, 200)}, which is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` } };
+  const copies = read.copies.size ? { copies: read.copies } : {};
+  if ("seconds" in read) return { heard: { seconds: read.seconds }, ...copies };
+  for (const [url, size] of read.read) {
+    if (![size.width, size.height].every((side) => Number.isInteger(side) && side >= 1 && side <= IMAGE_SIDE_MAX)) {
+      return { heard: { unread: `names the image ${url.slice(0, 200)}, whose header states ${size.width} x ${size.height} pixels, not from 1 to ${IMAGE_SIDE_MAX} pixels a side: refused as absurd` } };
+    }
+  }
+  return { heard: { images: Object.fromEntries(Object.entries(images).map(([field, list]) => [field, list.map((url) => read.read.get(url)!)])) }, ...copies };
 }
 
 /** One job of a bounded endpoint (BOUNDED), held at its bound: its units at the rate its model page states for its
  *  settings, scaled up by as much as get_pricing's rate has risen past the one its bound was decided at (never down), so
  *  a price fal raises raises the hold. Booked at that hold unless its output states the units fal billed (unitsAfter).
- *  A bound that needs its audio's length (`heard`) reads it (heardLength) as a job billed by its input media's is read:
- *  on fal's own media (onlyFalMedia), or copied there, the call leaving naming the copy. Its settings are checked first
- *  (its bound at 0 s), so a job they leave unpriceable reads and copies nothing. */
+ *  A bound that reads its media (`heard`: its audio's length, its images' sizes) reads it through heardOf, settings
+ *  first, on fal's own media (onlyFalMedia) or copied there, the call leaving naming the copy. */
 async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
   if (price.unit !== bound.unit) return { job, why: `get_pricing states ${endpoint} per ${oneOf(price.unit)}, and its bound was decided per ${oneOf(bound.unit)}` };
   if (!isObject(job.input)) return { job, why: `fal bills ${endpoint} per ${oneOf(bound.unit)}, and this job has no input to bound them from` };
@@ -2146,9 +3100,9 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   let heard: Heard | undefined;
   let copies: ReadonlyMap<string, string> | undefined;
   if (bound.heard) {
-    const settings = bound.of(job.input, { seconds: 0 });
-    if ("why" in settings) return refused(settings.why);
-    ({ heard, copies } = await heardLength(job.input, bound.heard, reads));
+    const read = await heardOf(bound, bound.heard, job.input, reads);
+    if ("why" in read) return refused(read.why);
+    ({ heard, copies } = read);
   }
   const held = bound.of(job.input, heard);
   if ("why" in held) return refused(held.why);
@@ -2188,6 +3142,7 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
   const reads: JobReads = {
     // Every file on fal's own media (onlyFalMedia), so none is copied and no fal call is made.
     played: (urls) => played(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
+    seen: (urls) => seenImages(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
     playedOnFal: (url) => playedOnFal(media, url, live),
     lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
     worst: (endpoint) => worstOf(lengths, endpoint, live),
@@ -2275,6 +3230,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     if ("why" in price) return { job, why: price.why };
     const quoted = await pricedJob(job, job.endpoint, price, {
       played: (urls) => played(urls, { media, upload, copied, ask }, signal),
+      seen: (urls) => seenImages(urls, { media, upload, copied, ask }, signal),
       playedOnFal: (url) => playedOnFal(media, url, signal),
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
       worst: (endpoint) => worstOf(lengths, endpoint, signal),
@@ -2296,14 +3252,13 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
-      // The call as it leaves when a job's media was copied to fal's storage (McpQuote.args): that job's audio_url and
-      // video_url name fal's copy, and the rest of the call is as the agent made it.
+      // The call as it leaves when a job's media was copied to fal's storage (McpQuote.args): each of that job's fields
+      // naming a copied URL (audio_url, video_url, image_url, or one of a list, image_urls) names fal's copy of the same
+      // bytes, and the rest of the call is as the agent made it.
       const leavingInput = (copies: ReadonlyMap<string, string>, input: Record<string, unknown>): Record<string, unknown> => {
         const moved = { ...input };
-        for (const field of ["audio_url", "video_url"]) {
-          const url = input[field];
-          if (typeof url === "string" && copies.has(url)) moved[field] = copies.get(url);
-        }
+        const copyOf = (url: unknown) => (typeof url === "string" && copies.has(url) ? copies.get(url) : url);
+        for (const [field, value] of Object.entries(input)) moved[field] = Array.isArray(value) ? value.map(copyOf) : copyOf(value);
         return moved;
       };
       const copiesAt = (at: number): ReadonlyMap<string, string> | undefined => (quotes[at] as Partial<Priced> | undefined)?.copies;

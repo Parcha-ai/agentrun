@@ -74,10 +74,11 @@ for (const [endpoint, input, rate] of heads) {
   });
 }
 
-test("a talking head's voice of a whole number of seconds is billed at exactly that many", async () => {
+test("a talking head's voice of a whole number of seconds is held at the next whole second past it", async () => {
+  // A video's last frame can run past the audio: 10.000 s of voice may make a video fal bills at 11 s, so it holds 11.
   const { falQuote } = await load();
   const quote = await falQuote(`${HEYGEN}/image-to-video`, { image_url: IMAGE, audio_url: VOICE }, UNITS, { media: media(10) });
-  assert.equal(quote.usd, 1, quote.words);
+  assert.equal(quote.usd, 1.1, quote.words);
 });
 
 test("a talking head is scaled up when get_pricing states more than $1 a unit, never down", async () => {
@@ -122,7 +123,7 @@ test("a talking head's voice on another host is copied to fal's storage on the M
   };
   const quote = await falMeter({ media: async (url) => (assert.equal(url, elsewhere), wav) }).quote("run_model", { endpoint_id: `${HEYGEN}/turbo/image-to-video`, input: { image_url: IMAGE, audio_url: elsewhere } }, ask, signal);
   assert.equal(quote.unpriceable, undefined, quote.unpriceable);
-  assert.equal(quote.holdUsd, 0.15);
+  assert.equal(quote.holdUsd, 0.2, "3 s of voice, held at 4 s as its video's last frame can run past the audio");
   assert.equal(quote.args?.input.audio_url, "https://v3.fal.media/files/up/voice.wav");
 });
 
