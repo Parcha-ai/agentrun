@@ -1084,6 +1084,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
   const held: Held = {
+    browserHold: async () => browserHoldWriter(store.settings, claim),
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
       if (!projectGate || !placed || !source) throw new ClaimRefused("This claim has no matching placed source project.");
@@ -1315,7 +1316,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const recipe = harness === undefined || modelRefused ? undefined : planRecipeOf(deps.env, harness);
       return recipe?.keys.length && typeof digest === "string" ? openHarnessKeys(store, sealKey, { ...recipe, digest }) : {};
     },
-    browserHold: async () => browserHoldWriter(store.settings, claim),
     // The process says only that a session's viewer is ready (its tag, path id and token); where it answers is the
     // listener this runner made and handed it (reads.viewer), never an address the process names.
     liveViewerPut: async (said) => {

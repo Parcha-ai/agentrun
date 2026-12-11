@@ -11,7 +11,6 @@ import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
 import type { PlaneBrowsers } from "./plane-browser.js";
 import type { LiveHandover } from "../browser-live.js";
-import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
@@ -28,6 +27,7 @@ import type { EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 import type { LearnedFirst } from "./learned-first.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { PaidBooking } from "../paid-calls.js";
+import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
@@ -162,8 +162,6 @@ export interface Held {
   /** The host's keys of the decision providers `providers` (claim-secrets.ts hostDecisionKeys): of the providers the
    *  claim's learned workflows' questions name, as the runner chose them (learnedFirst), alone. */
   decisionKeys(providers: readonly string[]): Promise<Record<string, string>>;
-  /** The writer for one binding of the claim's browser take. Its receipts stay in the parent. */
-  browserHold(): Promise<BrowserHoldWriter>;
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: LiveHandover): Promise<boolean>;
   liveViewerDrop(tag?: string): Promise<void>;
@@ -201,6 +199,8 @@ export interface Held {
   codexStateSeed(): Promise<HeldStateSeed | undefined>;
   /** The claim's computer (workspace/computer-for-claim.ts), made and held by the runner. */
   computer(ask: HeldComputerAsk): Promise<unknown>;
+  /** The writer for one binding of the claim's browser take. Its receipts stay in the parent. */
+  browserHold(): Promise<BrowserHoldWriter>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:
    *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through. */
   archil(): Promise<{ readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
