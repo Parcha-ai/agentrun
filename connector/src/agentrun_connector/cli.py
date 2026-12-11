@@ -286,10 +286,12 @@ def _connect(args, state):
     try:
         registered = request(api_origin, token, "POST", "/connectors", body)
     except APIError as error:
-        detail = error.payload.get("detail", {})
-        if error.status != 409 or not isinstance(detail, dict) or detail.get("code") != "connector_reauthentication_required":
+        refusal = error.payload.get("error", error.payload.get("detail"))
+        if error.status != 409 or not isinstance(refusal, dict) or refusal.get("code") != "connector_reauthentication_required":
             raise
-        connector_id = detail.get("connector_id", "")
+        # Hosted v2 puts the authorized identifier in error.details; OSS carries it directly in detail.
+        context = refusal.get("details") if "error" in error.payload else refusal
+        connector_id = context.get("connector_id") if isinstance(context, dict) else None
         if not isinstance(connector_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", connector_id):
             raise ValueError("invalid_response") from None
         suffix = "?" + urlencode({"workspace_id": workspace})

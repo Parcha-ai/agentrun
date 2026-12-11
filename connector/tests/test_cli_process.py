@@ -107,6 +107,7 @@ class Peer:
         self.redirect_to = None
         self.rate_limit = False
         self.lose_registration = False
+        self.registration_refusal = None
         self.registration_body = None
         self.malformed_response = None
         self.truncated_response = None
@@ -225,6 +226,8 @@ class Peer:
             if self.connector is not None:
                 if self.registration_body["operation_id"] == body["operation_id"] and self.registration_body != body:
                     return 409, {"detail": {"code": "idempotency_conflict"}}
+                if self.registration_refusal is not None:
+                    return 409, self.registration_refusal
                 return 409, {"detail": {"code": "connector_reauthentication_required", "connector_id": self.connector["id"]}}
             self.registration_body = body
             self.connector = {"id": "connector-test", "workspace_id": body["workspace_id"], "ingestion_mode": body["ingestion_mode"],
@@ -2048,6 +2051,18 @@ class CliProcessTests(unittest.TestCase):
         self.assertNotIn("Destination workspace ID", defaulted.stdout)
         self.assertEqual(peer.registration_body["workspace_id"], "personal:test")
 
+    def test_reauthentication_requires_the_destination_to_supply_a_valid_connector_id(self):
+        peer = self.peer()
+        selected = self.enroll(peer)
+        for details in [None, "connector-test", {"connector_id": "../moved"}, {"connector_id": 7}, {}]:
+            with self.subTest(details=details):
+                peer.registration_refusal = {"error": {"code": "connector_reauthentication_required", "details": details}}
+                peer.requests.clear()
+                result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
+                                  "--credential-file", self.credential(peer.origin), "--select", selected["id"], "--yes", "--no-start")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any("/rotate-credential" in request[1] for request in peer.requests))
+
     def test_lost_enrollment_response_reuses_operation_only_for_identical_approved_request(self):
         # Recovery must handle changed consent after an ambiguous enrollment response.
         for changed in [False, True]:
@@ -2057,6 +2072,9 @@ class CliProcessTests(unittest.TestCase):
                 rows = json.loads(self.cli("discover").stdout)["sessions"]
                 credential = self.credential(peer.origin)
                 peer.lose_registration = True
+                if changed:
+                    peer.registration_refusal = {"error": {"code": "connector_reauthentication_required",
+                                                          "details": {"connector_id": "connector-test"}}}
                 arguments = ("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
                              "--credential-file", credential, "--yes", "--no-start")
                 failed = self.cli(*arguments, "--select", rows[0]["id"])
