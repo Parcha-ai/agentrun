@@ -288,3 +288,94 @@ test("checkpoint acknowledgement public transitions check a whole batch before w
   assert.deepEqual(later.value, [{ run_id: second.run_id, entry_id: 3, status: "uncertain" }]);
   unchanged(later);
 });
+
+const authorityStore = await import("../dist/source-sync/store.js");
+const directSource = { runtime: "codex", machine_id: "fixture-machine", project: "/fixture/project", selector: { kind: "project" } };
+
+test("registry transition table refuses an invalid grant except raw turn-off", async t => {
+  const { store: { settings } } = await storeOn(t);
+  const guard = { key: "fixture.generation-proof", fields: { generation: "current" } };
+  await settings.put(guard.key, guard.fields);
+  const authority = { source: directSource, captureRevision: "capture", guards: [guard] };
+  const move = event => authorityStore.transitionSource(settings, agent, event);
+  const on = await move({ kind: "grant", authority });
+  assert.deepEqual(await move({ kind: "grant", authority }), on);
+  await assert.rejects(move({ kind: "grant", authority: { ...authority, source: { ...directSource, project: "/other" } } }), {
+    code: "forbidden", message: "This agent already has a different authorized source.",
+  });
+  const bad = { ...on, enabled: "yes", opaque: "preserve witness" };
+  await settings.put(registry, bad);
+  const invalid = await authorityStore.readSource(settings, agent);
+  for (const event of [
+    { kind: "toggle", enabled: true, guards: [guard] },
+    { kind: "publish", input: { generation: on.generation, sequence: 0, snapshot: { source: directSource } }, guards: [guard] },
+    { kind: "failed", input: { generation: on.generation, sequence: 0, code: "source_changed" }, guards: [guard] },
+  ]) await assert.rejects(move({ ...event, stored: invalid }), ownerRefusal, event.kind);
+  assert.deepEqual(await settings.get(registry), bad);
+  const off = await move({ kind: "toggle", stored: invalid, enabled: false });
+  assert.deepEqual(await settings.get(registry), { ...bad, enabled: false, generation: off.generation, sequence: -1 });
+  const stored = await authorityStore.readSource(settings, agent);
+  assert.equal(stored.status, "valid");
+  await assert.rejects(move({ kind: "toggle", stored, enabled: true }), /durable revocation guard/);
+  assert.equal((await move({ kind: "toggle", stored, enabled: true, guards: [guard] })).enabled, true);
+});
+
+test("local transition table refuses invalid re-grant and keeps its raw revoke", async t => {
+  const { store: { settings } } = await storeOn(t);
+  const guard = { key: "fixture.cli-proof", fields: { active: true } };
+  await settings.put(guard.key, guard.fields);
+  const grant = { kind: "grant", consent: { scope: "fixture", source: directSource, capture_revision: "capture" }, guards: [guard] };
+  const move = event => authorityStore.transitionLocal(settings, agent, event);
+  await move({ ...grant, stored: await authorityStore.readLocal(settings, agent) });
+  const on = await settings.get(consentKey);
+  const bad = { ...on, active: "yes", opaque: "preserve witness" };
+  await settings.put(consentKey, bad);
+  const invalid = await authorityStore.readLocal(settings, agent);
+  await assert.rejects(move({ ...grant, stored: invalid }), consentRefusal);
+  assert.deepEqual(await settings.get(consentKey), bad);
+  assert.equal(await move({ kind: "revoke", stored: invalid }), true);
+  const off = await authorityStore.readLocal(settings, agent);
+  assert.deepEqual(off.row, { ...bad, active: false, generation: off.row.generation });
+  await settings.put(guard.key, { active: false });
+  await assert.rejects(move({ ...grant, stored: off }), StoreConstraint);
+  assert.deepEqual(await settings.get(consentKey), off.raw);
+  await settings.put(guard.key, guard.fields);
+  await move({ ...grant, stored: off });
+  assert.equal((await settings.get(consentKey)).active, true);
+});
+
+test("tool transition table binds only an eligible destination", async t => {
+  const { store } = await storeOn(t);
+  const tool = { name: "fixture", transport: "http", url: "https://tools.example.invalid/mcp", credentials: [],
+    selection: { dialect: "exact", allow: null, deny: [] }, resources: [] };
+  const row = await store.mcp.put({ name: "fixture", url: tool.url, auth: "none", tools: [], sealed: null });
+  const bind = (source, destination) => authorityStore.transitionToolBinding(store.settings, agent, source, row.name, destination);
+  const read = () => authorityStore.readToolBinding(store.settings, agent, tool.name);
+  await assert.rejects(bind(tool, undefined), { code: "input_invalid", message: "Connect and verify the destination tool server first." });
+  assert.equal((await read()).status, "absent");
+  await bind(tool, row);
+  const before = await read();
+  assert.equal(before.row.server, row.name);
+  await assert.rejects(bind({ ...tool, url: "https://other.example.invalid/mcp" }, row), {
+    code: "input_invalid", message: "This source tool needs a verified destination equivalent before it can move.",
+  });
+  assert.deepEqual(await read(), before);
+});
+
+test("acknowledgement transition table validates the whole set before writing", async t => {
+  const { store: { settings } } = await storeOn(t);
+  const conflict = { run_id: "first", entry_id: 1, status: "conflict" };
+  const pending = { run_id: "second", entry_id: 2, status: "pending" };
+  const wanted = new Set([JSON.stringify(["second", 2, null]), JSON.stringify(["first", 1, null])]);
+  const move = issues => authorityStore.transitionCheckpointAcks(settings, agent, wanted, issues);
+  const check = id => authorityStore.readCheckpointAck(settings, agent, id);
+  for (const issues of [[conflict, pending], [conflict, { ...pending, entry_id: 3, status: "uncertain" }]]) {
+    await assert.rejects(move(issues), { code: "precondition_failed", message: "The project receipts changed. Refresh and review them before continuing." });
+    assert.equal((await check(conflict.run_id)).status, "absent");
+    assert.equal((await check(pending.run_id)).status, "absent");
+  }
+  const uncertain = { ...pending, status: "uncertain" };
+  await move([conflict, uncertain]);
+  assert.deepEqual((await check(conflict.run_id)).raw, conflict);
+  assert.deepEqual((await check(uncertain.run_id)).raw, uncertain);
+});
