@@ -165,12 +165,12 @@ test("a child can use only its own binding and never writes a browser hold throu
   await take(current, "x".repeat(4096), 1);
   await take(current, "first", 1, "tomorrow");
   assert.equal(await text(), undefined, "oversized or malformed requests write nothing");
-  await assert.rejects(call("settings.put", [key, held("first", claim.epoch)]), /of another run or agent/);
+  await assert.rejects(call("settings.put", [key, held("first", claim.epoch)]), { name: "ClaimRefused", message: "a run's process may not call the store's settings.put" });
   assert.equal(await text(), undefined, "a legacy child cannot put a takeover");
   await take(current, "first", 1);
   await current.held(old.binding, "first", false, T0, 1);
   await handback(current, "first", 2);
-  await assert.rejects(call("settings.remove", [key]), /of another run or agent/);
+  await assert.rejects(call("settings.remove", [key]), { name: "ClaimRefused", message: "a run's process may not call the store's settings.remove" });
   assert.deepEqual(await call("settings.get", [key]), held("first", claim.epoch));
   await handback(current, "first", 1);
   assert.equal(await text(), undefined);

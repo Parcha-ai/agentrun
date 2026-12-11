@@ -645,7 +645,8 @@ const browserTool: ToolEntry = {
     // The browser's take as the server reads it: written in order, and none from an earlier process of the run kept.
     const holdWriter = !atRunner && host.store && host.claim ? browserHoldWriter(host.store.settings, host.claim) : undefined;
     const childHold = atRunner?.browserHold().catch(() => undefined);
-    const waitWriter = host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
+    const waitWriter = atRunner ? await atRunner.browserWait().catch(() => undefined)
+      : host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim) : undefined;
     const hands = person.personHands({
       gates,
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),

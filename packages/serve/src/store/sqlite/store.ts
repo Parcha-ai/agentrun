@@ -8,6 +8,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmS
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
+import { stoppedByPerson } from "../store.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
 import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
@@ -2838,6 +2839,40 @@ class SqliteStore implements Store {
           return await tx.runCounted(
             "UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?", change.value, at, key, change.expected,
           ) === 1;
+        });
+      },
+      browserWaitText: async (runId) =>
+        (await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", waitEndedKey(runId)))?.value,
+      moveBrowserWait: async (runId, change) => {
+        const key = waitEndedKey(runId);
+        if (change.kind === "clear") {
+          const [result] = await db.write([{ sql: "DELETE FROM settings WHERE key = ? AND value = ?", params: [key, change.expected] }]);
+          return result!.changes === 1;
+        }
+        return db.transaction(async (tx) => {
+          if (change.kind === "screen") {
+            // A reopen's non-key update must wait for this read and delete.
+            const row = await tx.get<Pick<RunRow, "state" | "outcome"> & { imported_from: string | null; kind: string }>(
+              `SELECT state, outcome, imported_from, COALESCE((SELECT kind FROM revisions WHERE id = runs.revision_id), 'agentic') AS kind
+               FROM runs WHERE id = ? AND purged_at IS NULL${d.claimOneLock}`, runId,
+            );
+            if (!row) return false;
+            const final = row.state === "ended" || row.state === "failed" || (row.state === "stopped" &&
+              !stoppedByPerson({ state: row.state, outcome: row.outcome, importedFrom: row.imported_from === null ? null : JSON.parse(row.imported_from) }, row.kind));
+            // The API also reads cancelled from the request while the runner is still cutting the turn.
+            if (!final && !await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'cancel' AND refused IS NULL LIMIT 1", runId)) return false;
+            return await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, change.expected) === 1;
+          }
+          if (change.claim.runId !== runId) return false;
+          const at = await underClaim(tx, change.claim, now).catch((error: unknown) => {
+            if (error instanceof Fenced) return undefined;
+            throw error;
+          });
+          if (at === undefined) return false;
+          if (change.expected === undefined) return await tx.runCounted(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", key, change.value, at,
+          ) === 1;
+          return await tx.runCounted("UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?", change.value, at, key, change.expected) === 1;
         });
       },
       putIfAbsent: async (key, value, capacity, claim) => {

@@ -72,7 +72,7 @@ import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
-import { waitEndedKey } from "../browser-wait-ended.js";
+import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
@@ -562,16 +562,6 @@ export function servedAskOf(asked: unknown, run: { readonly agentId: string; rea
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
 const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
 
-/** The row the child writes and removes through generic Settings, with its string fields beside the claim's epoch.
- *  Browser takes go through the parent's binding writer. */
-const ownWrittenSettings = (bound: Bound): ReadonlyMap<string, readonly string[]> => new Map([
-  [waitEndedKey(bound.claim.runId), ["at", "why"]],
-]);
-
-/** The most one of those rows may take, as JSON bytes: a session's tag, a time and a timeline row's words fit many times
- *  over, and the server parses the row on every read of the run and every Screen poll. */
-const OWN_ROW_MAX_BYTES = 4096;
-
 /** The settings of the claim's own run and agent a run's process may read: its run's Archil disk, SDK record, kept
  *  computer, browser wait and browser take, and its agent's Archil disk. Every other row (another run's or agent's)
  *  is not its to read. */
@@ -587,35 +577,6 @@ const ownSettings = (bound: Bound): ReadonlySet<string> => new Set([
 /** Whether a run's process may read setting `key`. */
 export const settingReadable = (key: unknown, bound: Bound): boolean => typeof key === "string" && (SHARED_SETTINGS.has(key) || ownSettings(bound).has(key));
 const readableSetting: Check = (args, bound) => settingReadable(args[0], bound);
-/** Whether a run's process may remove setting `key`: only its own run's browser rows (ownWrittenSettings), and only one no
- *  later claim wrote (removeOwnRow, which reads the row). */
-const removableSetting: Check = (args, bound) => typeof args[0] === "string" && ownWrittenSettings(bound).has(args[0]);
-
-/** The remove of one of the claim's own browser rows (removableSetting): a row a later claim of the run wrote stays, as
- *  a write takes only the claim's own epoch (writableSetting), so a claim still closing never clears the take or the
- *  ended wait of the claim that holds the run now. The row goes only while it is the one read (Settings.removeIf), so a
- *  later claim's write that lands between the read and the remove stays too. A key with no row is left as it is. */
-async function removeOwnRow(settings: Pick<Store["settings"], "get" | "removeIf">, key: string, bound: Bound, log: (line: string) => void): Promise<void> {
-  const row = await settings.get(key);
-  if (row === undefined) return;
-  const epoch = typeof row === "object" && row !== null ? (row as { epoch?: unknown }).epoch : undefined;
-  if (typeof epoch === "number" && epoch > bound.claim.epoch) {
-    log(`run ${bound.claim.runId}: its process asked the store for settings.remove of ${key}, which a later claim (epoch ${epoch}) wrote and a run's process may not remove`);
-    throw new ClaimRefused("a run's process may not call the store's settings.remove of a row a later claim wrote");
-  }
-  await settings.removeIf(key, row);
-}
-/** Whether a run's process may write `value` to setting `key`: one of its own run's browser rows, with that row's fields
- *  alone, each a string, the claim's own epoch, and at most OWN_ROW_MAX_BYTES. A row with a later epoch would be kept by
- *  every clear of this claim (browser-hold.ts), so a later claim would read a take nobody holds. */
-const writableSetting: Check = ([key, value], bound) => {
-  const fields = typeof key === "string" ? ownWrittenSettings(bound).get(key) : undefined;
-  if (!fields || typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const row = value as Record<string, unknown>;
-  return Object.keys(row).length === fields.length + 1 && row.epoch === bound.claim.epoch && fields.every((field) => typeof row[field] === "string")
-    && Buffer.byteLength(JSON.stringify(row)) <= OWN_ROW_MAX_BYTES;
-};
-
 /** The store's methods a run's loop calls, each with what binds it to the claim. A method not here is refused, and the
  *  refusal is said on the runner's log. Reads of the claim's run, its launch, its commands and its agent's revisions;
  *  of what was spent beside it (its learning grades, its own audit's shadow run's row and launch, which its cap gates
@@ -638,8 +599,6 @@ const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["agents.revision", always],
   ["agents.revisions", ownAgent],
   ["settings.get", readableSetting],
-  ["settings.put", writableSetting],
-  ["settings.remove", removableSetting],
   // Its rows filtered to the readable ones (storeCall).
   ["settings.all", always],
   ["mcp.pin", ownRun],
@@ -664,13 +623,14 @@ const answerBound = (method: string, answer: unknown, bound: Bound): boolean => 
 
 /** The store target: a call of `method` (`a.b`) with `args`, bound to the claim. */
 export async function storeCall(store: object, method: string, args: unknown[], bound: Bound, log: (line: string) => void, cap?: PageCap): Promise<unknown> {
+  if ((method === "settings.put" || method === "settings.remove") && args[0] === waitEndedKey(bound.claim.runId))
+    throw new ClaimRefused("a run's process must use its browser wait binding to write its wait notice");
   const check = STORE_CALLS.get(method);
   if (!check || !check(args, bound)) {
     log(`run ${bound.claim.runId}: its process asked the store for ${method}, which a run's process may not`);
     throw new ClaimRefused(`a run's process may not call the store's ${method}${check ? " of another run or agent" : ""}`);
   }
   if (method === "readJournal") return journalRead(store as Store, args, cap);
-  if (method === "settings.remove") return removeOwnRow((store as Store).settings, args[0] as string, bound, log);
   // The claim's own flush: its journal's lazy commits proven held (Store.flush's claim).
   if (method === "flush") return void (await (store as Store).flush(bound.claim));
   const path = method.split(".");
@@ -1112,6 +1072,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let monidGate: HeldCallCheck | undefined;
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
+    browserWait: async () => waitEndedWriter(store.settings, claim),
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
       if (!projectGate || !placed || !source) throw new ClaimRefused("This claim has no matching placed source project.");

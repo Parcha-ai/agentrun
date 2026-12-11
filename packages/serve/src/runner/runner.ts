@@ -35,7 +35,7 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
 import { closedForGood, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
-import { clearWaitEnded } from "../browser-wait-ended.js";
+import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
@@ -1554,7 +1554,7 @@ export function startRunner(options: RunnerOptions): Runner {
     return { end: { state: "failed", error: { code: SESSION_CLOSED, message: closedForGood(count, RUN_SELF_CLOSE_RESUMES) } }, threw: true };
   };
 
-  const finish = async (held: Held, end: LoopEnd, threw: boolean) => {
+  const finish = async (held: Held, end: LoopEnd, threw: boolean, loopClaim: Claim) => {
     // Whether the runner asked the loop to stop before it ended (only stopLoop sets this).
     const stoppedBefore = held.stopping;
     held.ending = true;
@@ -1634,6 +1634,11 @@ export function startRunner(options: RunnerOptions): Runner {
       // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
       const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      if (end.state === "parked") {
+        // Renewal replaces held.claim. The binding registered its queue with the object passed to loop.start.
+        const wait = waitForBrowserWait(loopClaim, releaseBoundMs(cleanupMs, releaseMarginMs));
+        if (wait) await wait;
+      }
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       await release(claim, {
@@ -1885,7 +1890,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
       handing.add(claim.runId);
       try {
-        await finish(held, end, threw);
+        await finish(held, end, threw, claim);
         // An end the loop wrote with its cost or metrics unknown for want of an answer: read again after it, never waited
         // on. The ended row's epoch is the claim's one on (an ending patch moves it, store/sqlite/run-patch.ts): the repair
         // writes only while the row is still that end's.
