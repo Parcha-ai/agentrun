@@ -59,6 +59,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
 ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
+       agentrun-serve migrate [--plan] [--data DIR]
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
@@ -201,10 +202,19 @@ included, and the address to open the console at (--port as the server takes it)
 
 \`agentrun-serve store-schema\` prints, as one line of JSON, the store's schema version and runner floor (the oldest version
 a runner's build must know to run on it) beside the version this build knows, and what this build's server and runner do
-on it: for a deploy's check before it starts a build, which must not be older than the store. It reads and changes
+on it: for a deploy's check before it starts a build. On Postgres a build older than the store opens it while the
+store's runner floor is at most this build's version (a rollback across additive migrations). It reads and changes
 nothing (no lock, no migration). The store is the server's: AGENTRUN_STORE_URL's Postgres, else SQLite in --data. Exit 0
 once read, 1 when the store could not be read, 2 for bad arguments. --build reads no store and prints only the versions
 this build knows. A running server says the same in GET /v2/capabilities (store_schema).
+
+\`agentrun-serve migrate\` applies the Postgres store's pending migrations (AGENTRUN_STORE_URL, in AGENTRUN_STORE_SCHEMA) as
+a deploy step of its own, before the server of this build starts: in one transaction under the migration lock, each
+applied file's text checked against this build's and each pending file's check run first, then it validates the checks a
+migration added NOT VALID. A server started with AGENTRUN_MIGRATE=off applies none itself, and refuses a store behind its
+build, naming the pending files. --plan writes nothing (one READ ONLY transaction): it lists the pending files, runs each
+one's check and prints every refusal. Exit 0 once applied, or planned with no refusal; 1 on a refusal, or when the store
+could not be read or migrated; 2 for bad arguments, or the SQLite store, whose server upgrades it at its start.
 
 \`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
 or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
@@ -570,6 +580,12 @@ if (process.argv[2] === "eval-template") {
   if (process.argv[2] === "store-schema") {
     const { storeSchemaMain } = await import("./store/store-schema.js");
     process.exit(await storeSchemaMain(process.argv.slice(3), defaultData(), USAGE));
+  }
+
+  // The Postgres store's migrations as a step of their own (store/migrate-command.ts); --plan writes nothing.
+  if (process.argv[2] === "migrate") {
+    const { migrateMain } = await import("./store/migrate-command.js");
+    process.exit(await migrateMain(process.argv.slice(3), defaultData(), USAGE));
   }
 
   // Agents made before their backend named their workspace, put in one (workspace-backfill.ts); a dry run by default.

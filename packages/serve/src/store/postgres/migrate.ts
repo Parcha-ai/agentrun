@@ -1,7 +1,11 @@
-// The store's Postgres schema, owned by AgentRun: versioned SQL files (migrations/NNNN_name.sql), applied in order by the
-// server only, all pending ones in one transaction under an advisory lock (two servers starting at once apply each file
-// once), each recorded in <schema>.schema_migrations with its file's SHA-256. An applied file is never edited: a server
-// that finds one changed refuses to start, naming it. A runner applies nothing: it reads the version and the runner floor
+// The store's Postgres schema, owned by AgentRun: versioned SQL files (migrations/NNNN_name.sql), applied in order by
+// `agentrun-serve migrate` or by the server at its start (AGENTRUN_MIGRATE=auto, the default; off, the server applies
+// nothing and refuses a schema behind its build, naming the pending files and that command), all pending ones in one
+// transaction under an advisory lock (two processes at once apply each file once), each recorded in
+// <schema>.schema_migrations with its file's SHA-256. An applied file is never edited: a server or a runner that finds one
+// changed refuses to start, naming it (AppliedMigrationChanged). A server opens a schema ahead of its build (a later
+// release migrated it, and this one is its rollback): it says which versions it does not know, and runs while the runner
+// floor is at most its own version, as a runner does. A runner applies nothing: it reads the version and the runner floor
 // (runnerFloorOf), waits for a server on a schema behind its build (StoreAwaitsServer), and runs on one ahead of it while
 // the floor is at most the version its build knows; past the floor it is refused (RunnerBelowFloor).
 //
@@ -14,7 +18,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
-import { RunnerBelowFloor, SchemaVersionUnknown } from "../store.js";
+import { RunnerBelowFloor } from "../store.js";
 import { SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
 import { breakingStatements } from "./migration-lint.js";
 import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
@@ -62,7 +66,8 @@ export function marksBreaking(sql: string): boolean {
   return false;
 }
 
-const fileOf = ({ version, name }: Pick<Migration, "version" | "name">): string => `${String(version).padStart(4, "0")}_${name}.sql`;
+/** A migration's file name, NNNN_name.sql. */
+export const fileOf = ({ version, name }: Pick<Migration, "version" | "name">): string => `${String(version).padStart(4, "0")}_${name}.sql`;
 
 /** CI checks every shipped file. A server checks only files still pending after verifying the ledger. */
 export function unmarkedBreakingMigrations(migrations: readonly Migration[]) {
@@ -189,9 +194,108 @@ async function createSchema(client: pg.ClientBase, schema: string): Promise<void
   }
 }
 
-/** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). A
- *  schema at a version this build does not know is refused (SchemaVersionUnknown), and so is an applied file whose text
- *  changed since. Answers the version it leaves. */
+/** An applied migration whose recorded text is not this build's file of that version (edited, renumbered or renamed since
+ *  it was applied): every open refuses the schema, the server's and a runner's, and so does `agentrun-serve migrate`. */
+export class AppliedMigrationChanged extends Error {
+  readonly name = "AppliedMigrationChanged";
+}
+
+/** A row of `<schema>.schema_migrations`, as read. */
+export interface AppliedRow {
+  readonly version: string | number;
+  readonly name: string;
+  readonly sha256: string;
+}
+
+/** What `schema`'s ledger says beside this build's migrations: read only, never a lock or a write (ledgerOf). */
+export interface Ledger {
+  /** The schema exists. */
+  readonly exists: boolean;
+  /** Its schema_migrations table exists. */
+  readonly ledger: boolean;
+  /** The highest version applied; null when none is. */
+  readonly top: number | null;
+  /** This build's files not applied yet, in order: none when the schema is at this build's version or ahead of it. */
+  readonly pending: readonly Migration[];
+  /** The applied files this build does not know (a later release's), each NNNN_name.sql, in order. */
+  readonly unknown: readonly string[];
+}
+
+/** Refuses (AppliedMigrationChanged) the first of `applied` whose sha256 is not this build's file of that version. A
+ *  version this build does not have is no refusal: it is a later release's (Ledger.unknown). */
+export function refuseChanged(schema: string, applied: readonly AppliedRow[], migrations: readonly Migration[]): void {
+  for (const row of applied) {
+    const mine = migrations[Number(row.version) - 1];
+    // Both files named, the schema's and this build's, so a migration renamed or renumbered on one side is plain.
+    if (mine && mine.sha256 !== row.sha256) {
+      const file = (version: string | number, name: string, sha256: string) => `${String(version).padStart(4, "0")}_${name}.sql (sha256 ${sha256.slice(0, 12)})`;
+      throw new AppliedMigrationChanged(`${placeOf(schema)} applied ${file(row.version, row.name, row.sha256)} where this build has ${file(mine.version, mine.name, mine.sha256)}: an applied migration is never edited, renumbered or renamed, a change is a new file`);
+    }
+  }
+}
+
+/** `schema`'s ledger beside `migrations` (Ledger), its applied files checked against this build's (refuseChanged). Reads
+ *  only: the server's open with AGENTRUN_MIGRATE=off, a runner's open, `migrate --plan`, and migrate itself under its lock. */
+export async function ledgerOf(client: Pick<pg.ClientBase, "query">, schema: string, migrations: readonly Migration[]): Promise<Ledger> {
+  schemaName(schema);
+  const known = migrations.at(-1)!.version;
+  const { exists, ledger } = (await client.query<{ exists: boolean; ledger: boolean }>(
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1) AS exists, pg_catalog.to_regclass($1 || '.schema_migrations') IS NOT NULL AS ledger",
+    [schema],
+  )).rows[0]!;
+  const applied = ledger ? (await client.query<AppliedRow>(`SELECT version, name, sha256 FROM ${schema}.schema_migrations ORDER BY version`)).rows : [];
+  refuseChanged(schema, applied, migrations);
+  const top = applied.length === 0 ? null : Number(applied.at(-1)!.version);
+  return {
+    exists, ledger, top,
+    pending: top !== null && top >= known ? [] : migrations.slice(top ?? 0),
+    unknown: applied.filter((row) => Number(row.version) > known).map((row) => fileOf({ version: Number(row.version), name: row.name })),
+  };
+}
+
+/** Pending files in words: each named, or the first and the last and how many when there are more than PENDING_NAMED. */
+const PENDING_NAMED = 8;
+export function pendingWords(pending: readonly Migration[]): string {
+  if (pending.length <= PENDING_NAMED) return pending.map(fileOf).join(", ");
+  return `${pending.length} files, ${fileOf(pending[0]!)} to ${fileOf(pending.at(-1)!)}`;
+}
+
+/** A schema ahead of this build, in words: the versions this build does not know. */
+export function newerSchemaWords(schema: string, top: number, known: number, unknown: readonly string[]): string {
+  return `${placeOf(schema)} is at migration ${top}, ahead of this build's ${known}: a later release applied ${unknown.join(", ")}, which this build does not know`;
+}
+
+/** The setting that says whether the server applies pending migrations at its start: `auto` (the default) or `off`. */
+export const MIGRATE_ENV = "AGENTRUN_MIGRATE";
+
+/** Whether the server migrates the Postgres store at its start, from `env`'s AGENTRUN_MIGRATE: "auto" when unset or empty,
+ *  else exactly "auto" or "off". Any other value is refused in words (a TypeError), so a typo never starts a server that
+ *  migrates, or one that does not, against what was asked. */
+export function migrateMode(env: NodeJS.ProcessEnv = process.env): "auto" | "off" {
+  const given = env[MIGRATE_ENV]?.trim();
+  if (!given) return "auto";
+  if (given === "auto" || given === "off") return given;
+  throw new TypeError(`${MIGRATE_ENV} is auto (the server applies pending migrations at its start, the default) or off (it applies none: run agentrun-serve migrate first), not ${JSON.stringify(given)}`);
+}
+
+/** A server with AGENTRUN_MIGRATE=off on a schema behind its build, or with none yet: it applies nothing and writes
+ *  nothing. The words name the pending files and the command that applies them. */
+export class StoreAwaitsMigration extends Error {
+  readonly name = "StoreAwaitsMigration";
+  readonly found: number | null;
+  readonly known: number;
+  readonly pending: readonly string[];
+  constructor(schema: string, found: number | null, known: number, pending: readonly Migration[]) {
+    super(`${placeOf(schema)} is ${found === null ? "not set up yet" : `at migration ${found}`}, and this build knows ${known}. ${MIGRATE_ENV}=off, so this server applies no migration: ${pending.length === 1 ? "pending" : "pending are"} ${pendingWords(pending)}. Apply them with this build's agentrun-serve migrate, given the server's AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA (agentrun-serve migrate --plan lists them and runs their checks first, writing nothing), then start the server again.`);
+    this.found = found;
+    this.known = known;
+    this.pending = pending.map(fileOf);
+  }
+}
+
+/** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). An
+ *  applied file whose text changed since is refused (AppliedMigrationChanged); a schema ahead of this build has nothing
+ *  pending, and nothing is written to it. Answers the version it leaves: this build's, or the schema's when it is ahead. */
 export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits()): Promise<number> {
   schemaName(schema);
   let warned = false;
@@ -217,24 +321,10 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
   return migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('migrate'))", [schema]);
     step = "migration ledger";
-    const { exists, ledger } = (await client.query<{ exists: boolean; ledger: boolean }>(
-      "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1) AS exists, pg_catalog.to_regclass($1 || '.schema_migrations') IS NOT NULL AS ledger",
-      [schema],
-    )).rows[0]!;
-    const applied = ledger ? (await client.query<{ version: string | number; name: string; sha256: string }>(
-      `SELECT version, name, sha256 FROM ${schema}.schema_migrations ORDER BY version`,
-    )).rows : [];
-    const top = applied.length === 0 ? null : Number(applied.at(-1)!.version);
-    if (top !== null && top > known) throw new SchemaVersionUnknown(placeOf(schema), top, known);
-    for (const row of applied) {
-      const mine = migrations[Number(row.version) - 1];
-      // Both files named, the schema's and this build's, so a migration renamed or renumbered on one side is plain.
-      if (mine && mine.sha256 !== row.sha256) {
-        const file = (version: string | number, name: string, sha256: string) => `${String(version).padStart(4, "0")}_${name}.sql (sha256 ${sha256.slice(0, 12)})`;
-        throw new Error(`${placeOf(schema)} applied ${file(row.version, row.name, row.sha256)} where this build has ${file(mine.version, mine.name, mine.sha256)}: an applied migration is never edited, renumbered or renamed, a change is a new file`);
-      }
-    }
-    const pending = migrations.slice(top ?? 0);
+    const { exists, ledger, top, pending } = await ledgerOf(client, schema, migrations);
+    // Ahead of this build (a later release migrated it; this is its rollback): nothing to apply, and nothing written. The
+    // caller says so, once it knows whether it runs on it.
+    if (top !== null && top > known) return top;
     const unmarked = unmarkedBreakingMigrations(pending);
     if (unmarked.length > 0) {
       const files = unmarked.map(({ file, breaking }) => `${file} (${[...new Set(breaking.map(({ why }) => why))].join(", ")})`).join(", ");

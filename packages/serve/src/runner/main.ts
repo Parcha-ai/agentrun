@@ -37,7 +37,7 @@ import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, secret, withSecrets } from "../secrets.js";
-import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
+import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
@@ -172,6 +172,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
     return { store, kind: target.kind, schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version };
   } catch (error) {
     if (error instanceof StoreAwaitsServer) throw new RunnerRefused(`The store in ${where} is behind this runner: start the server first, which upgrades the store in place, then the runner.`, { cause: error });
+    if (error instanceof AppliedMigrationChanged) throw new RunnerRefused(error.message, { cause: error });
     if (error instanceof RunnerBelowFloor) throw new RunnerRefused(`The store in ${where} is at schema version ${error.found}, and a runner on it must know version ${error.floor} or later; this runner (agentrun ${serveVersion()}) knows ${error.known}: run a runner of the server's release.`, { cause: error });
     if (!(error instanceof SchemaVersionUnknown)) throw error;
     const { found, known } = error;
@@ -829,7 +830,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   } catch (error) {
     unlisten();
     console.error(`agentrun-serve runner: ${(error as Error)?.message ?? String(error)}`);
-    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer) ? 3 : 1;
+    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer || error.cause instanceof AppliedMigrationChanged) ? 3 : 1;
   }
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.

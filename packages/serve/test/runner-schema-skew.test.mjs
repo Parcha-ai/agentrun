@@ -229,14 +229,19 @@ test("store-schema reads the live schema and floor beside this build's version, 
   const env = { ...process.env, AGENTRUN_STORE_SCHEMA: schema };
   const read = () => readStoreSchema("/nonexistent-data-dir", env, PG_URL);
   const where = `the Postgres schema ${schema}`;
+  // With AGENTRUN_MIGRATE=off this build's server refuses a store behind it, or none: agentrun-serve migrate goes first.
+  const off = async () => (await readStoreSchema("/nonexistent-data-dir", { ...env, AGENTRUN_MIGRATE: "off" }, PG_URL)).server;
   assert.deepEqual(await read(), { store: "postgres", where, schema: null, runnerFloor: null, build: KNOWN, server: "sets up", runner: "refused" });
+  assert.equal(await off(), "refuses");
   assert.equal((await sql.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rowCount, 0, "no schema made");
   await migrate(sql, schema, Date.now(), migrationsIn().slice(0, -1));
   assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN - 1, runnerFloor: floorAt(KNOWN - 1), build: KNOWN, server: "migrates", runner: "waits" });
+  assert.equal(await off(), "refuses");
   await migrateTo(sql, schema, []);
   assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN, runnerFloor: floorAt(KNOWN), build: KNOWN, server: "opens", runner: "opens" });
+  assert.equal(await off(), "opens");
   await migrateTo(sql, schema, [later(false)]);
-  assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN + 1, runnerFloor: floorAt(KNOWN), build: KNOWN, server: "refuses", runner: "opens" }, "a rollback across a migration: this build's server refuses, its runner still opens");
+  assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN + 1, runnerFloor: floorAt(KNOWN), build: KNOWN, server: "opens", runner: "opens" }, "a rollback across an additive migration: this build's server and runner open it");
   await migrateTo(sql, schema, [later(false), later(true, KNOWN + 2)]);
   assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN + 2, runnerFloor: KNOWN + 2, build: KNOWN, server: "refuses", runner: "refused" });
   const ledger = (await sql.query(`SELECT * FROM ${schema}.schema_migrations ORDER BY version`)).rows;

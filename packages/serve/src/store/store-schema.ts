@@ -9,15 +9,17 @@
 //   schema       the store's version now (null: none set up yet)
 //   runnerFloor  the oldest version a runner's build must know to run on it (null: none set up yet)
 //   build        the version this build knows
-//   server       what this build's server does at its start: "sets up", "opens", "migrates", or "refuses" (the store is
-//                ahead of this build: a rollback across a migration, which the skew guard refuses)
+//   server       what this build's server does at its start: "sets up", "opens", "migrates", or "refuses". On Postgres it
+//                opens a store ahead of this build (a rollback across additive migrations) while the runner floor is at
+//                most this build's version, and refuses one past it; with AGENTRUN_MIGRATE=off it refuses a store behind
+//                this build, or none, which `agentrun-serve migrate` brings to it. On SQLite it refuses a store ahead of it.
 //   runner       what this build's runner does: "opens", "waits" (for the server to migrate), or "refused" (none set up,
 //                or the floor is above this build)
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
-import { migrationsIn, runnerFloorOf, runnerOn, type SchemaState } from "./postgres/migrate.js";
+import { migrateMode, migrationsIn, runnerFloorOf, runnerOn, type SchemaState } from "./postgres/migrate.js";
 import { STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
 import { storePlace, storeTarget, type StoreTarget } from "./open.js";
 import { SCHEMA_VERSION } from "./schema.js";
@@ -38,12 +40,18 @@ export interface StoreSchemaReport {
 /** What a build that knows `build` does with a store at `state`, on `kind`. `earlier`: the data directory holds an earlier
  *  version's files (SQLite only), which this build's server refuses to start beside (StoreFromEarlierVersion). `awaits`:
  *  on SQLite at this build's version, a column this build's runner needs that the file lacks (SQLITE_RUNNER_NEEDS), which
- *  its server adds at its start: the runner waits for it, as openSqliteStore makes it. */
-export function storeSchemaReport(target: StoreTarget, state: SchemaState, build: number, earlier = false, awaits = false): StoreSchemaReport {
+ *  its server adds at its start: the runner waits for it, as openSqliteStore makes it. `migrating`: the server's
+ *  AGENTRUN_MIGRATE (migrateMode), which off makes refuse a Postgres store behind it, or none. */
+export function storeSchemaReport(target: StoreTarget, state: SchemaState, build: number, earlier = false, awaits = false, migrating: "auto" | "off" = "auto"): StoreSchemaReport {
   const { version } = state;
+  const postgres = target.kind === "postgres";
+  const off = postgres && migrating === "off";
   const server: StoreSchemaReport["server"] = earlier
     ? "refuses"
-    : version === null ? "sets up" : version === build ? "opens" : version > build ? "refuses" : target.kind === "postgres" || SQLITE_UPGRADES.has(version) ? "migrates" : "refuses";
+    : version === null ? (off ? "refuses" : "sets up")
+    : version === build ? "opens"
+    : version > build ? (postgres && (state.runnerFloor ?? version) <= build ? "opens" : "refuses")
+    : off ? "refuses" : postgres || SQLITE_UPGRADES.has(version) ? "migrates" : "refuses";
   // A SQLite runner opens only its own version: its floor is the version (sqlite/store.ts schemaState).
   // On SQLite a runner waits only for a version its server upgrades in place (SQLITE_UPGRADES), and refuses any other
   // earlier one.
@@ -105,7 +113,7 @@ export async function readStoreSchema(dataDir: string, env: NodeJS.ProcessEnv = 
     const { awaits, ...state } = await sqliteState(dataDir);
     return storeSchemaReport(target, state, SCHEMA_VERSION, earlierVersionIn(dataDir, 5_000).length > 0, awaits);
   }
-  return storeSchemaReport(target, await postgresState(target.url, target.schema), migrationsIn().at(-1)!.version);
+  return storeSchemaReport(target, await postgresState(target.url, target.schema), migrationsIn().at(-1)!.version, false, false, migrateMode(env));
 }
 
 /** The versions this build knows, read from its own files, with no store: `postgres`, its newest migration; `sqlite`,
