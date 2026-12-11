@@ -56,7 +56,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
-import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchStart, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
+import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchKey, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
 
 /** The meters a run's lines are on: the contract's `tokens` and `browser_time`, and this server's `tools` and
@@ -348,12 +348,25 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // a range the read leaves out (a round's end-of-run turn) and whose booking is in `entries` is still that booking's.
   const chargeAt = new Map<string, AttemptTag>();
   const chargeOf = new Map<string, EntryLike>();
+  const stretchAt = new Map<string, AttemptTag>();
   for (const e of all) {
-    const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown };
-    if (e.kind !== BROWSER_CHARGED || typeof d.tag !== "string") continue;
-    const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
-    chargeAt.set(ref, tags.atEntry(e.id));
-    chargeOf.set(ref, e);
+    const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown; ref?: unknown; tool?: unknown };
+    if (typeof d.tag !== "string") continue;
+    if (e.kind === BROWSER_CHARGED) {
+      const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
+      chargeAt.set(ref, tags.atEntry(e.id));
+      chargeOf.set(ref, e);
+    } else if (
+      e.kind === RUNNER_RECORDS.request && conv(e) === paidConv && d.tool === COMPUTE_TOOL && typeof d.ref === "string"
+    ) {
+      // bookOwed may finish a stretch the lost claim booked in part. Its resources share the attempt of the
+      // first journal request for that exact computer and time window.
+      const stretch = computeStretchKey(d.ref, d.tag);
+      if (stretch === undefined) continue;
+      const first = stretchAt.get(stretch) ?? tags.atEntry(e.id);
+      stretchAt.set(stretch, first);
+      chargeAt.set(d.ref, first);
+    }
   }
   // A model request its attempt sent and never finished: no answer booked (a crash cut it off), or booked as cut (a stop
   // cut it, at its hold). The claim that takes the turn over sends it again, so when a later claim redid that turn it is
@@ -366,12 +379,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const atOf = new Map<string, AttemptTag>();
   for (const e of entries) {
     if (!(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || atOf.has(turnOf(e))) continue;
-    const { ref, tool } = (e.data ?? {}) as { ref?: unknown; tool?: unknown };
-    // A lost claim's compute can be booked by the next claim (bookOwed). The stretch's start matches the
-    // interval's time window even if the computer was deleted before the booking landed.
-    const from = typeof ref === "string" && conv(e) === paidConv && tool === COMPUTE_TOOL ? computeStretchStart(ref) : undefined;
-    const chargedAt = typeof ref === "string" ? chargeAt.get(ref) : undefined;
-    atOf.set(turnOf(e), from !== undefined ? tags.atTime(from) : chargedAt ?? (unfinished(e) ? tags.redoneAt(e.id) : tags.atEntry(e.id)));
+    const ref = (e.data as { ref?: unknown } | undefined)?.ref;
+    atOf.set(turnOf(e), (typeof ref === "string" ? chargeAt.get(ref) : undefined) ?? (unfinished(e) ? tags.redoneAt(e.id) : tags.atEntry(e.id)));
   }
   const at = (e: EntryLike) => atOf.get(turnOf(e)) ?? tags.atEntry(e.id);
   // Each booked request's group, by its turn: a model request's or a decision's, the model its runner.request was sent on;

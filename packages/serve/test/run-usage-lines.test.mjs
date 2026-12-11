@@ -574,7 +574,7 @@ test("a computer kept across a park is billed by the claims that held it: each c
   assert.equal(micro(total.usd), micro(0.01));
 });
 
-test("a Daytona disk booking retried by the next claim keeps the measured disk on the attempt that used it", () => {
+for (const settled of [true, false]) test(`a Daytona disk booking the next claim ${settled ? "settles" : "leaves open"} keeps the measured disk on its original attempt`, () => {
   // A 10 GB disk lived for 2,628 s (0.01 GB-month). Its first 1,971 s were held. The first claim booked vCPU and
   // memory before it lost the run. Only disk still needed its booking retried by the second claim, after deletion.
   const from = ENDED - 2_628_000;
@@ -582,9 +582,10 @@ test("a Daytona disk booking retried by the next claim keeps the measured disk o
   const attempts = [claimRow(1, 1, 1, 1, from), claimRow(3, 1, 2, 100, ENDED)];
   const rows = [interval("sbx-1", { provider: "daytona", cpus: 2, memoryMb: 4096, diskGb: 10, startedAt: from, endedAt: ENDED, bookedMs: to - from })];
   const computeStep = (turn, tag, usd) => paid(turn, "compute", "daytona", usd, { tool: "compute", tag, owed: true, ref: `compute:daytona:sbx-1:${tag}@${from}-${to}` });
+  const disk = computeStep(3, "disk", 0.0006);
   const entries = [
     ...ids(1, [...keys(), ...computeStep(1, "vcpu", 0.03942), ...computeStep(2, "memory", 0.015768)]),
-    ...ids(100, computeStep(3, "disk", 0.0006)),
+    ...ids(100, settled ? disk : disk.slice(0, 1)),
   ];
 
   const { lines, total } = usageLinesOf(entries, undefined, new Map(), { rows, at: ENDED }, attempts);
@@ -592,9 +593,25 @@ test("a Daytona disk booking retried by the next claim keeps the measured disk o
   assert.deepEqual(lines.filter((one) => one.meter === "compute_time").map((one) => [one.resource, one.attempt, one.quantity, one.unheld_quantity, one.usd]), [
     ["vcpu", 1, 5256, 1314, 0.03942],
     ["memory", 1, 10512, 2628, 0.015768],
-    ["disk", 1, 0.01, 0.0025, 0.0006],
+    ["disk", 1, 0.01, 0.0025, settled ? 0.0006 : null],
   ]);
-  assert.deepEqual(total, { usd: 0.055788 });
+  assert.deepEqual(total, settled ? { usd: 0.055788 } : { usd: null, so_far_usd: 0.055188, unpriced: 1 });
+  if (!settled) assert.equal(lines.find((one) => one.resource === "disk").unpriced, 1);
+});
+
+test("a fresh compute booking stays with the claim that made it when the runner clock is behind the store", () => {
+  const from = ENDED - 60_000;
+  const attempts = [claimRow(1, 1, 1, 1, from - 1000), claimRow(3, 1, 2, 100, from + 30)];
+  const rows = [interval("sbx-1", { provider: "daytona", cpus: 1, startedAt: from, endedAt: ENDED, bookedMs: 60_000 })];
+  const entries = [
+    ...ids(1, keys()),
+    ...ids(100, paid(1, "compute", "daytona", 0.001, { tool: "compute", tag: "vcpu", ref: `compute:daytona:sbx-1:vcpu@${from}-${ENDED}` })),
+  ];
+
+  const { lines } = usageLinesOf(entries, undefined, new Map(), { rows, at: ENDED }, attempts);
+
+  const priced = lines.filter((one) => one.meter === "compute_time" && one.usd !== null);
+  assert.deepEqual(priced.map((one) => [one.attempt, one.quantity, one.usd]), [[2, 59.97, 0.001]]);
 });
 
 test("a run that took its first attempt row after its earlier work (an older run's follow-up): what came before is no attempt's, billable, even when that follow-up is cut (#3351 review)", async () => {

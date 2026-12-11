@@ -138,13 +138,14 @@ export const COMPUTE_STRETCH_S = 300;
 /** The tag of a booking of one resource: its resource, and a GPU's type. */
 export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): string => (one.resource === "gpu" ? `gpu:${one.gpuType ?? ""}` : one.resource);
 
-/** The start of a booked compute stretch (bookStretch's ref), which stays the same when another claim books it. */
-export function computeStretchStart(ref: string): number | undefined {
-  const stamp = /^compute:.+@(\d+)-(\d+)$/.exec(ref);
-  if (!stamp) return undefined;
-  const from = Number(stamp[1]);
-  const to = Number(stamp[2]);
-  return Number.isSafeInteger(from) && Number.isSafeInteger(to) && to > from ? from : undefined;
+/** The computer and time window in bookStretch's ref, shared by the bookings of every resource in that stretch. */
+export function computeStretchKey(ref: string, tag: string): string | undefined {
+  const window = /@(\d+)-(\d+)$/.exec(ref);
+  if (!window || !ref.startsWith("compute:")) return undefined;
+  const suffix = `:${tag}`;
+  const computer = ref.slice(0, window.index);
+  if (!computer.endsWith(suffix)) return undefined;
+  return computer.slice(0, -suffix.length) + window[0];
 }
 
 /** One stretch of a computer's time, `ms` from `from` on the runner's clock, booked on `paid`: one owed step per priced
