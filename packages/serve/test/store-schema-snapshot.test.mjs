@@ -23,19 +23,19 @@ function labeledPaths(entries) {
   return entries.map(({ label, path }) => [label, path]).sort();
 }
 
-test("known differences contain only the outstanding collation and check fixes", () => {
+test("known differences contain only the outstanding learning checks", () => {
   assert.deepEqual(labeledPaths(KNOWN_DIFFERENCES), [
-    ["D1", "minted_tokens.columns.refused.collation"],
-    ["D2", "runners.columns.refused.collation"],
     ["D6", "learning_items.checks"],
     ["D7", "learning_items.checks"],
     ["D8", "learning_saves.checks"],
   ]);
 });
 
-test("intended differences identify the three runner widths, journal index and firing tie key", () => {
+test("intended differences identify refusal collations, runner widths, journal index and firing tie key", () => {
   assert.deepEqual(labeledPaths(INTENDED_DIFFERENCES), [
+    ["D1", "minted_tokens.columns.refused.collation"],
     ["D10", "trigger_firings.columns.ord"],
+    ["D2", "runners.columns.refused.collation"],
     ["D3", "runners.columns.port.type"],
     ["D4", "runners.columns.slots.type"],
     ["D5", "runners.columns.knows.type"],
@@ -43,7 +43,7 @@ test("intended differences identify the three runner widths, journal index and f
   ]);
   for (const entry of INTENDED_DIFFERENCES) {
     assert.ok(entry.reason.trim(), entry.path);
-    if (entry.path.startsWith("runners.")) {
+    if (entry.path.startsWith("runners.") && entry.path.endsWith(".type")) {
       assert.ok(entry.domain.trim(), entry.path);
       assert.ok(entry.enforcement.trim(), entry.path);
     }
@@ -52,6 +52,16 @@ test("intended differences identify the three runner widths, journal index and f
 
 // Check the projection even in a SQLite-only run. The two fresh-catalog
 // tests above separately compare each engine with its side of this contract.
+for (const table of ["minted_tokens", "runners"]) {
+  test(`${table}.refused uses binary collation on SQLite and default collation on PostgreSQL`, async () => {
+    const sqlite = await loadSnapshot();
+    const postgres = expectedPostgres(sqlite);
+    const column = { type: "text", nullable: true, default: null };
+    assert.deepEqual(sqlite[table].columns.refused, { ...column, collation: "binary" });
+    assert.deepEqual(postgres[table].columns.refused, { ...column, collation: "default" });
+  });
+}
+
 for (const field of ["port", "slots", "knows"]) {
   test(`the runner ${field} column is nullable int64 on SQLite and nullable int32 on PostgreSQL`, async () => {
     const sqlite = await loadSnapshot();
