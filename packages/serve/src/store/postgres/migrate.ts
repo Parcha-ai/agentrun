@@ -9,12 +9,15 @@
 // that an earlier build's runner cannot run beside (it drops or renames something, changes a column's type, makes a
 // column NOT NULL, adds one NOT NULL without a default) says so on a line of its leading comment, RUNNERS_BREAKING, and
 // the server records it (schema_migrations.runners_breaking): the floor rises to its version. migration-lint.ts finds such
-// statements, and a test fails a migration past LAST_UNMARKED that has one and no header.
+// statements, and both startup and CI refuse an unmarked breaking migration past LAST_UNMARKED.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
+import { setTimeout as sleep } from "node:timers/promises";
 import { RunnerBelowFloor, SchemaVersionUnknown } from "../store.js";
-import { SCHEMA_NAME } from "./connection.js";
+import { SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
+import { breakingStatements } from "./migration-lint.js";
+import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
 
 /** `schema` as SQL takes it here, unquoted: refused (TypeError) unless it is a store schema name (SCHEMA_NAME), before any
@@ -57,6 +60,20 @@ export function marksBreaking(sql: string): boolean {
     if (text === RUNNERS_BREAKING) return true;
   }
   return false;
+}
+
+const fileOf = ({ version, name }: Pick<Migration, "version" | "name">): string => `${String(version).padStart(4, "0")}_${name}.sql`;
+
+/** CI checks every shipped file. A server checks only files still pending after verifying the ledger. */
+export function unmarkedBreakingMigrations(migrations: readonly Migration[]) {
+  return migrations
+    .filter((m) => m.version > LAST_UNMARKED && !(m.breaking ?? marksBreaking(m.sql)))
+    .map((m) => ({ file: fileOf(m), breaking: breakingStatements(m.sql) }))
+    .filter((m) => m.breaking.length > 0);
+}
+
+class MigrationLintError extends Error {
+  readonly name = "MigrationLintError";
 }
 
 const FILE = /^(\d{4})_([a-z0-9_]+)\.sql$/;
@@ -175,23 +192,38 @@ async function createSchema(client: pg.ClientBase, schema: string): Promise<void
 /** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). A
  *  schema at a version this build does not know is refused (SchemaVersionUnknown), and so is an applied file whose text
  *  changed since. Answers the version it leaves. */
-export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void): Promise<number> {
+export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits()): Promise<number> {
   schemaName(schema);
+  let warned = false;
+  const warnOnce = warn ? (words: string): void => {
+    if (warned) return;
+    warned = true;
+    warn(words);
+  } : undefined;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await migrateOnce(client, schema, at, migrations, warnOnce, limits);
+    } catch (error) {
+      if (!(error instanceof MigrationLimitError && error.transient)) throw error;
+      if (attempt >= limits.attempts) throw exhausted(error, limits);
+      await sleep(limits.backoff);
+    }
+  }
+}
+
+async function migrateOnce(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[], warn: ((message: string) => void) | undefined, limits: MigrationLimits): Promise<number> {
   const known = migrations.at(-1)!.version;
-  await client.query("BEGIN");
-  try {
+  let step = "migration lock";
+  return migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('migrate'))", [schema]);
-    // Made only when absent: Postgres checks CREATE on the database before IF NOT EXISTS, so a role that owns a schema an
-    // administrator made ahead of time, with no CREATE on the database, could not start on it otherwise.
-    const exists = (await client.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rowCount !== 0;
-    if (!exists) await createSchema(client, schema);
-    await client.query(`SET LOCAL search_path TO ${schema}`);
-    await client.query("CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL)");
-    // Whether each applied migration raised the runner floor (runnerFloorOf). Added only where missing: an ALTER that finds
-    // the column would still lock the ledger every runner reads its floor from, until this transaction ends.
-    const marked = (await client.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'schema_migrations' AND column_name = 'runners_breaking'", [schema])).rowCount !== 0;
-    if (!marked) await client.query("ALTER TABLE schema_migrations ADD COLUMN runners_breaking BOOLEAN NOT NULL DEFAULT false");
-    const applied = (await client.query("SELECT version, name, sha256 FROM schema_migrations ORDER BY version")).rows as { version: string | number; name: string; sha256: string }[];
+    step = "migration ledger";
+    const { exists, ledger } = (await client.query<{ exists: boolean; ledger: boolean }>(
+      "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1) AS exists, pg_catalog.to_regclass($1 || '.schema_migrations') IS NOT NULL AS ledger",
+      [schema],
+    )).rows[0]!;
+    const applied = ledger ? (await client.query<{ version: string | number; name: string; sha256: string }>(
+      `SELECT version, name, sha256 FROM ${schema}.schema_migrations ORDER BY version`,
+    )).rows : [];
     const top = applied.length === 0 ? null : Number(applied.at(-1)!.version);
     if (top !== null && top > known) throw new SchemaVersionUnknown(placeOf(schema), top, known);
     for (const row of applied) {
@@ -203,10 +235,22 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
       }
     }
     const pending = migrations.slice(top ?? 0);
+    const unmarked = unmarkedBreakingMigrations(pending);
+    if (unmarked.length > 0) {
+      const files = unmarked.map(({ file, breaking }) => `${file} (${[...new Set(breaking.map(({ why }) => why))].join(", ")})`).join(", ");
+      throw new MigrationLintError(`${placeOf(schema)} refuses pending migrations ${files}: make the changes additive or mark them with ${RUNNERS_BREAKING}. No migration was applied.`);
+    }
+    // Postgres checks database CREATE privilege even with IF NOT EXISTS. A schema made ahead of time needs no CREATE.
+    if (!exists) await createSchema(client, schema);
+    await client.query(`SET LOCAL search_path TO ${schema}`);
+    if (!ledger) await client.query("CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL)");
+    // Only take the ledger's ALTER lock if the column is missing. Runners read their floor from this ledger.
+    const marked = ledger && (await client.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'schema_migrations' AND column_name = 'runners_breaking'", [schema])).rowCount !== 0;
+    if (!marked) await client.query("ALTER TABLE schema_migrations ADD COLUMN runners_breaking BOOLEAN NOT NULL DEFAULT false");
     if (warn && top !== null && pending.length > 0) {
       const breaking = pending.filter((migration) => migration.version <= LAST_UNMARKED || (migration.breaking ?? marksBreaking(migration.sql)));
       if (breaking.length > 0) {
-        const files = breaking.map(({ version, name }) => `${String(version).padStart(4, "0")}_${name}.sql`).join(", ");
+        const files = breaking.map(fileOf).join(", ");
         try {
           warn(`${placeOf(schema)} is at migration ${top} and is applying runner-breaking migrations ${files}: a runner from an earlier release can't use the store after this. To go back, restore a backup taken before this upgrade.`);
         } catch {
@@ -216,18 +260,16 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
     }
     for (const migration of pending) {
       if (migration.check !== undefined) {
+        step = fileOf(migration).replace(/\.sql$/, ".check.sql");
         const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
         if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${String(migration.version).padStart(4, "0")}_${migration.name}.sql, so nothing was applied: ${refusals.join("; ")}`);
       }
+      step = fileOf(migration);
       await client.query(migration.sql);
       await client.query("INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)", [migration.version, migration.name, migration.sha256, at, migration.breaking ?? marksBreaking(migration.sql)]);
     }
-    await client.query("COMMIT");
     return known;
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined);
-    throw error;
-  }
+  });
 }
 
 /** The constraints a migration adds NOT VALID for the server to validate once its transaction has committed
@@ -252,22 +294,26 @@ const INSUFFICIENT_PRIVILEGE = "42501";
  *  ACCESS EXCLUSIVE over the scan. A constraint NOT VALID still binds every write, so one left so is no fault of the open:
  *  its lock not granted within lock_timeout (55P03), its role not the table's owner (42501), or any other refusal, is one
  *  warning naming it, and the open goes on; the next open tries again. Answers those warnings' words. */
-export async function validateChecks(client: pg.ClientBase, schema: string, checks: readonly { readonly table: string; readonly name: string }[] = VALIDATED_AT_OPEN): Promise<string[]> {
+export async function validateChecks(client: pg.ClientBase, schema: string, checks: readonly { readonly table: string; readonly name: string }[] = VALIDATED_AT_OPEN, limits = migrationLimits()): Promise<string[]> {
   schemaName(schema);
   if (checks.length === 0) return [];
   const named = new Set(checks.map(({ table, name }) => `${table}.${name}`));
-  const pending = ((await client.query(
-    "SELECT t.relname AS table, c.conname AS name FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = $1 AND NOT c.convalidated AND c.conname = ANY($2::text[]) ORDER BY t.relname, c.conname",
-    [schema, checks.map(({ name }) => name)],
-  )).rows as { table: string; name: string }[]).filter(({ table, name }) => named.has(`${table}.${name}`));
+  const pending = await migrationTransaction(client, limits, "validation", () => `${placeOf(schema)}: finding checks to validate`, async () => {
+    const { rows } = await client.query<{ table: string; name: string }>(
+      "SELECT t.relname AS table, c.conname AS name FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = $1 AND NOT c.convalidated AND c.conname = ANY($2::text[]) ORDER BY t.relname, c.conname",
+      [schema, checks.map(({ name }) => name)],
+    );
+    return rows.filter(({ table, name }) => named.has(`${table}.${name}`));
+  });
   const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
   const left: string[] = [];
   for (const { table, name } of pending) {
     const statement = `ALTER TABLE ${schema}.${quoted(table)} VALIDATE CONSTRAINT ${quoted(name)}`;
     try {
-      await client.query(statement);
+      await migrationTransaction(client, limits, "validation", () => `${table}.${name}`, () => client.query(statement));
     } catch (error) {
-      const code = (error as { code?: unknown }).code;
+      if (error instanceof SetupTransactionUncertain) throw error;
+      const code = sqlstate(error instanceof MigrationLimitError ? error.cause : error);
       const why = code === LOCK_NOT_AVAILABLE
         ? `its lock was not granted within lock_timeout (${(error as Error).message})`
         : code === INSUFFICIENT_PRIVILEGE

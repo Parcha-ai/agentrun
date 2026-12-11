@@ -6,6 +6,7 @@ import { SchemaVersionUnknown, StoreAwaitsServer, type Store, type StoreOwned, t
 import { backfillNativeCommandOwners } from '../native-command-owner.js';
 import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
+import { migrationLimits } from "./migration-limits.js";
 import { PgConnection, SCHEMA_NAME } from "./connection.js";
 import { migrate, migrationsIn, placeOf, refuseBelowFloor, runnerFloorOf, validateChecks, versionOf } from "./migrate.js";
 
@@ -23,6 +24,8 @@ export const CLOCK_WARN_MS = 2_000;
 export { postgresWhere } from "./connection.js";
 
 export interface PostgresStoreOptions {
+  /** Server migration settings. Defaults to the process environment. */
+  readonly env?: NodeJS.ProcessEnv;
   /** postgres:// or postgresql:// URL. Never printed: it may carry a password. */
   readonly url: string;
   /** The store's own schema (a lower-case name), "agentrun" by default. */
@@ -69,6 +72,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   const schema = options.schema ?? DEFAULT_SCHEMA;
   if (!SCHEMA_NAME.test(schema)) throw new TypeError(`the store's schema is a lower-case name of letters, digits and underscores, not ${JSON.stringify(schema)}`);
   const role = options.role ?? "server";
+  const limits = role === "server" ? migrationLimits(options.env) : undefined;
   const now = options.testClock ?? options.now ?? Date.now;
   const migrations = migrationsIn();
   const known = migrations.at(-1)!.version;
@@ -96,14 +100,14 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   // The server's pass over the ledger, from its open (run-patch.ts ledgerPasses): set by the open's, a server's alone.
   let rerecord: (() => Promise<boolean>) | undefined;
   try {
-    if (role === "server") {
+    if (limits) {
       // A check a migration added NOT VALID (so its transaction read no rows) is validated once that transaction has
       // committed, where its scan holds no lock a claim or release waits on: on the same connection that migrated, the
       // server's own (its role the schema's owner, which VALIDATE needs), never a runner's. One it could not validate is a
       // warning, never a refused open.
       const { found, left } = await connection.withClient(async (client) => {
-        const found = await migrate(client, schema, now(), migrations, options.warn);
-        return { found, left: found === known ? await validateChecks(client, schema) : [] };
+        const found = await migrate(client, schema, now(), migrations, options.warn, limits);
+        return { found, left: found === known ? await validateChecks(client, schema, undefined, limits) : [] };
       });
       if (found !== known) throw new SchemaVersionUnknown(placeOf(schema), found, known);
       for (const words of left) options.warn?.(words);

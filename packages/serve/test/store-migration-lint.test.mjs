@@ -8,16 +8,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
 import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
+import { unmarkedBreakingMigrations } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 
 const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
 test("every shipped migration past LAST_UNMARKED that an earlier runner cannot run beside says so in its header", () => {
-  const unmarked = migrationsIn()
-    .filter((m) => m.version > LAST_UNMARKED && !m.breaking)
-    .map((m) => ({ file: name(m), breaking: breakingStatements(m.sql) }))
-    .filter((m) => m.breaking.length > 0);
+  const unmarked = unmarkedBreakingMigrations(migrationsIn());
   assert.deepEqual(
     unmarked,
     [],
