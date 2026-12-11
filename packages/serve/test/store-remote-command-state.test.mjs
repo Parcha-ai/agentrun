@@ -384,6 +384,13 @@ for (const overlongLease of [false, true]) {
     } else {
       await f.sql.exec("CREATE TRIGGER command_updated AFTER UPDATE ON settings BEGIN INSERT INTO command_updates VALUES (NEW.key); END");
     }
+    const get = f.store.settings.get;
+    let reads = 0;
+    t.mock.method(f.store.settings, "get", (key) => {
+      // Main also reads the command in finally. A third read would restart the wait after the deadline.
+      if (key === PREFIX + id) assert.ok(++reads <= 2, "the requester kept polling after its deadline");
+      return get(key);
+    });
     request.admitted.release();
     await Promise.race([request.read.reached, request.ended]);
     f.clock.now = deadline;
