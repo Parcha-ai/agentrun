@@ -13,6 +13,7 @@ MAX_INSTRUCTION_BYTES = 120_000
 MAX_SKILL_BYTES = 48_000
 MAX_TOTAL_SKILL_BYTES = 256_000
 MAX_SKILLS = 20
+MAX_READ_CAP = 512_000
 
 INSTRUCTION_CANDIDATES = {
     "claude": ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md"),
@@ -46,15 +47,24 @@ SKILL_DIRS = {
 }
 
 
-def _read_text_safe(path, root, max_bytes):
+def _read_text_safe(path, root, max_bytes, *, secrets=None):
     if max_bytes <= 0:
         return None
     try:
         with safe_open_file(path, root) as (handle, info):
-            if info.st_size > max_bytes * 2:
+            read_limit = min(max_bytes * 2, MAX_READ_CAP) if secrets is not None else min(max_bytes, MAX_READ_CAP)
+            if info.st_size > read_limit:
                 return None
-            raw = handle.read(max_bytes)
-        return raw.decode("utf-8", errors="replace")
+            raw = handle.read(read_limit + 1)
+            if len(raw) > read_limit:
+                return None
+        text = raw.decode("utf-8", errors="replace")
+        if secrets is not None:
+            text = clean(text, secrets)
+            encoded = text.encode("utf-8")
+            if len(encoded) > max_bytes:
+                text = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        return text
     except (OSError, ValueError):
         return None
 
@@ -717,9 +727,9 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
     if project_dir:
         for rel in INSTRUCTION_CANDIDATES.get(canonical, ("AGENTS.md",)):
             fp = project_dir / rel
-            txt = _read_text_safe(fp, project_dir, MAX_INSTRUCTION_BYTES - total_inst_bytes)
+            txt = _read_text_safe(fp, project_dir, MAX_INSTRUCTION_BYTES - total_inst_bytes, secrets=secrets)
             if txt and txt.strip():
-                scrubbed = clean(txt.strip(), secrets)
+                scrubbed = txt.strip()
                 clean_rel = clean(rel, secrets)
                 instruction_files.append(clean_rel)
                 instruction_parts.append(f"# {clean_rel}\n\n{scrubbed}")
@@ -737,9 +747,9 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
                 clean_rel = clean(rel, secrets)
                 if clean_rel in instruction_files:
                     continue
-                txt = _read_text_safe(fp, project_dir, min(32768, MAX_INSTRUCTION_BYTES - total_inst_bytes))
+                txt = _read_text_safe(fp, project_dir, min(32768, MAX_INSTRUCTION_BYTES - total_inst_bytes), secrets=secrets)
                 if txt and txt.strip():
-                    scrubbed = clean(txt.strip(), secrets)
+                    scrubbed = txt.strip()
                     instruction_files.append(clean_rel)
                     instruction_parts.append(f"# {clean_rel}\n\n{scrubbed}")
                     total_inst_bytes += len(scrubbed.encode("utf-8"))
@@ -762,10 +772,10 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
                 if entry.is_symlink() or not entry.is_dir():
                     continue
                 skill_md = entry / "SKILL.md"
-                txt = _read_text_safe(skill_md, project_dir, min(MAX_SKILL_BYTES, MAX_TOTAL_SKILL_BYTES - total_skill_bytes))
+                txt = _read_text_safe(skill_md, project_dir, min(MAX_SKILL_BYTES, MAX_TOTAL_SKILL_BYTES - total_skill_bytes), secrets=secrets)
                 if not txt or not txt.strip():
                     continue
-                scrubbed = clean(txt, secrets)
+                scrubbed = txt
                 sname, sdesc = _parse_skill_frontmatter(scrubbed, entry.name, secrets=secrets)
                 if sname in seen_skills:
                     continue
