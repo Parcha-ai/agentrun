@@ -1266,8 +1266,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const modelRefused = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
-  // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it.
-  const shown = redactedOutputWhole(input, deps.serverSecrets());
+  // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it. Only that
+  // title reads it: an agent's is its first message, cut below, and a whole read of a long input takes a second.
+  const shown = given === undefined && revision.kind === "workflow" ? redactedOutputWhole(input, deps.serverSecrets()) : undefined;
   // A starter's title (a trigger's "<Source> <name>") is shown words too: cut as the input is, then as every title is below.
   const title = given !== undefined ? String(redactedOutput(given, deps.serverSecrets())) : revision.kind === "workflow" ? deps.workflowTitle(entry.agent.name || entry.agent.id, isObject(shown) ? shown : {}) : typeof input.content === "string" ? input.content : (Object.values(input).find((v): v is string => typeof v === "string") ?? JSON.stringify(input));
   // Its tools' providers, resolved before the run exists (tool-plane.ts) and kept in its launch body, so a claim reads them
