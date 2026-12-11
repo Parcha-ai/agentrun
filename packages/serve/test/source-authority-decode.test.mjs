@@ -84,3 +84,15 @@ test("the authority state uses observations the caller already read", () => {
     [invalid, valid(local), "invalid"], [absent, invalid, "invalid"],
   ]) assert.equal(authority.sourceAuthorityState(registry, consent).kind, expected);
 });
+
+test("a consent scan checks the full agent suffix and retains the bad row", async t => {
+  const { store: { settings } } = await storeOn(t);
+  const valid = authority.sourceLocalKey(agent), wrong = authority.sourceLocalKey(`${agent}.sibling`);
+  await settings.put(valid, local);
+  await settings.put(wrong, local);
+  const rows = new Map((await authority.readLocalRows(settings)).map(({ key, value }) => [key, value]));
+  assert.equal(rows.get(valid).status, "valid");
+  assert.equal(rows.get(wrong).status, "invalid");
+  assert.deepEqual(rows.get(wrong).raw, local);
+  assert.deepEqual(await settings.get(wrong), local);
+});

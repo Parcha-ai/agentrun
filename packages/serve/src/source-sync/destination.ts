@@ -44,7 +44,8 @@ const needsSignIn = (source: SourceSnapshotTool, row: McpServerRow): boolean => 
 export async function sourceToolConnections(store: Store, agentId: string, snapshot: SourceSnapshot) {
   const rows = await store.mcp.servers();
   return Promise.all(snapshot.configuration.tools.map(async source => {
-    const binding = await readToolBinding(store.settings, agentId, source.name);
+    const stored = await readToolBinding(store.settings, agentId, source.name);
+    const binding = stored.status === "valid" ? stored.row : undefined;
     const selected = binding && rows.find(row => row.name === binding.server);
     const ready = !!(binding && selected && binding.requirement === toolDigest(source) && canonical(toolStamp(selected)) === canonical(binding.stamp));
     return { name: source.name, ready, ...(ready ? { selected: binding!.server } : {}),
@@ -152,8 +153,11 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       return { sourceModel: source, model, harness };
     },
     tool: async source => {
-      const binding = await readToolBinding(store.settings, agentId, source.name);
-      const row = binding && await store.mcp.server(binding.server);
+      const stored = await readToolBinding(store.settings, agentId, source.name);
+      const binding = stored.status === "valid" ? stored.row : undefined;
+      // Preserve the destination lookup for a row that still names a server. Only a valid binding can authorize it.
+      const server = binding?.server ?? (stored.status === "invalid" && isObject(stored.raw) && typeof stored.raw.server === "string" ? stored.raw.server : undefined);
+      const row = server === undefined ? undefined : await store.mcp.server(server);
       if (!binding || binding.requirement !== toolDigest(source) || !row || canonical(toolStamp(row)) !== canonical(binding.stamp)) return refused("tool_connection", `Connect ${JSON.stringify(source.name)} on AgentRun and choose the account this agent should use.`, `configuration.tools.${source.name}`);
       if (needsSignIn(source, row)) return refused("tool_authentication", `Sign in to the destination connection for ${JSON.stringify(source.name)}.`);
       let names: string[];

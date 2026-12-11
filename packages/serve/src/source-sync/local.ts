@@ -20,7 +20,7 @@ import { runnerSecrets } from "../runner/redact.js";
 import { canonical, cliLearningOf, isObject } from "../store/agent-body.js";
 import type { SettingsGuard, Store } from "../store/store.js";
 import { SourceSync, type SourceAuthority, type SourceIdentity } from "./registry.js";
-import { insertLocal, localGuard, readLocal, readLocalRows, readSource, replaceLocal, type LocalRecord } from "./store.js";
+import { insertLocal, localGuard, readLocal, readLocalRows, readSource, replaceLocal, sourceAuthorityState, type LocalRecord, type StoredAuthority } from "./store.js";
 import { sourceSyncOf } from "./types.js";
 import { SourcePreparationError } from "./prepare.js";
 
@@ -82,12 +82,15 @@ export class LocalSources {
     if (servesOthers !== undefined) throw denied(`${LOCAL_SOURCE_SERVES_OTHERS} ${servesOthers.byEnv ? "This server's environment says it serves others" : "This server can't show that it serves no one else"}: ${servesOthers.why}.`);
   }
 
-  private async capture(agentId: string, row?: LocalRecord, freshConsent = false) {
+  private async capture(agentId: string, local: StoredAuthority<LocalRecord>, freshConsent = false) {
     await this.mayCapture();
     const entry = await getAgent(this.store, agentId);
     if (!entry?.revision || entry.agent.archivedAt || entry.agent.purgedAt || entry.agent.externalRef) throw denied();
-    const moved = sourceSyncOf(entry.revision.body), source = await readSource(this.store.settings, agentId);
-    if (source?.connection) throw denied("This agent already syncs through its source connector.");
+    const moved = sourceSyncOf(entry.revision.body), stored = await readSource(this.store.settings, agentId);
+    const state = sourceAuthorityState(stored, local);
+    if (state.kind === "invalid") throw denied();
+    if (state.kind === "connector") throw denied("This agent already syncs through its source connector.");
+    const source = stored.status === "valid" ? stored.row : undefined, row = local.status === "valid" ? local.row : undefined;
     if (moved && (!row || source?.id !== moved.id || source.capture_revision !== row.capture_revision)) throw denied();
     const revision = moved ? await this.store.agents.revision(row!.capture_revision) : entry.revision;
     if (!revision || revision.agentId !== agentId) throw denied();
@@ -108,29 +111,32 @@ export class LocalSources {
    * this proves export scope, not permission to undo the owner's pause or move execution back to the source. */
   async grant(agentId: string, consent: unknown): Promise<SourceAuthority> {
     if (!consentOf(consent)) throw denied("This connection did not grant configuration and project sync from its source.");
-    const previous = await readLocal(this.store.settings, agentId);
-    const capture = await this.capture(agentId, previous, true), env = { ...(this.options.env?.() ?? nativeEnvironment()) };
+    const stored = await readLocal(this.store.settings, agentId);
+    const capture = await this.capture(agentId, stored, true), env = { ...(this.options.env?.() ?? nativeEnvironment()) };
     // Check the scope before discovery can inspect source config, then repeat over its independently found target.
     if ((await sourceLocalConsent(identity(capture.target), env)).scope !== consent.scope) throw denied();
     const target = await (this.options.selected ?? selectedNative)(identity(capture.target), env);
     if (nativeIdentity(target) !== nativeIdentity(capture.target) || (await sourceLocalConsent(identity(target), env)).scope !== consent.scope) throw denied();
     const candidate: LocalRecord = { version: 1, agent_id: agentId, active: true, generation: randomBytes(24).toString("base64url"), scope: consent.scope,
       source: identity(target), capture_revision: capture.revision, ...(capture.cli ? { cli: capture.cli } : {}) };
-    if (previous && canonical(previous.source) !== canonical(candidate.source)) throw denied();
-    if (previous?.active && previous.scope === candidate.scope && canonical(previous.cli ?? null) === canonical(candidate.cli ?? null)) return this.authorize(agentId);
-    if (previous) {
-      if (!await replaceLocal(this.store.settings, agentId, previous, candidate, capture.guards)) throw changed();
+    if (stored.status === "invalid") throw denied();
+    if (stored.status === "valid") {
+      const previous = stored.row;
+      if (canonical(previous.source) !== canonical(candidate.source)) throw denied();
+      if (previous.active && previous.scope === candidate.scope && canonical(previous.cli ?? null) === canonical(candidate.cli ?? null)) return this.authorize(agentId);
+      if (!await replaceLocal(this.store.settings, agentId, stored.raw, candidate, capture.guards)) throw changed();
     } else {
       const saved = await insertLocal(this.store.settings, agentId, candidate);
-      if (saved.generation !== candidate.generation) throw changed();
+      if (saved.status !== "valid" || saved.row.generation !== candidate.generation) throw changed();
     }
     return this.authorize(agentId);
   }
 
   private async checked(agentId: string) {
-    const row = await readLocal(this.store.settings, agentId);
-    if (!row?.active || row.version !== 1 || row.agent_id !== agentId) throw denied();
-    const capture = await this.capture(agentId, row), env = { ...(this.options.env?.() ?? nativeEnvironment()) };
+    const stored = await readLocal(this.store.settings, agentId);
+    if (stored.status !== "valid" || !stored.row.active) throw denied();
+    const row = stored.row;
+    const capture = await this.capture(agentId, stored), env = { ...(this.options.env?.() ?? nativeEnvironment()) };
     if (nativeIdentity(capture.target) !== nativeIdentity(row.source)) throw denied();
     const location = await folders(row.source, env);
     if (location.consent.scope !== row.scope) throw denied();
@@ -146,9 +152,11 @@ export class LocalSources {
    * It does not edit a managed revision, kill a run or delete any captured snapshot. */
   async revoke(agentId: string): Promise<void> {
     for (let n = 0; n < 8; n++) {
-      const row = await readLocal(this.store.settings, agentId);
+      const stored = await readLocal(this.store.settings, agentId);
+      if (stored.status === "absent") return;
+      const row = stored.status === "valid" ? stored.row : isObject(stored.raw) ? stored.raw : undefined;
       if (!row?.active) return;
-      if (await replaceLocal(this.store.settings, agentId, row, { ...row, active: false, generation: randomBytes(24).toString("base64url") })) return;
+      if (await replaceLocal(this.store.settings, agentId, stored.raw, { ...row, active: false, generation: randomBytes(24).toString("base64url") })) return;
     }
     throw changed();
   }
@@ -160,12 +168,14 @@ export class LocalSources {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32) throw new TypeError("local source batch limit must be between 1 and 32");
     let cursor = "";
     return { tick: async (signal?: AbortSignal) => {
-      const rows = (await readLocalRows(this.store.settings)).filter(item => item.value.active).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      const rows = (await readLocalRows(this.store.settings)).filter(({ value }) => value.status === "valid" ? value.row.active
+        : value.status === "invalid" && isObject(value.raw) && value.raw.active === true).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
       const ordered = [...rows.filter(row => row.key > cursor), ...rows.filter(row => row.key <= cursor)].slice(0, limit);
       const result = { published: 0, unchanged: 0, refused: 0, failed: 0 };
       for (const item of ordered) {
         signal?.throwIfAborted(); cursor = item.key;
-        const agentId = item.value.agent_id, record = await sync.get(agentId);
+        if (item.value.status !== "valid") { result.refused++; continue; }
+        const agentId = item.value.row.agent_id, record = await sync.get(agentId);
         if (!record?.enabled || record.connection) { result.refused++; continue; }
         let checked: Awaited<ReturnType<LocalSources["checked"]>>;
         try { checked = await this.checked(agentId); } catch (error) { if (error instanceof ApiError && error.status < 500) { result.refused++; continue; } throw error; }

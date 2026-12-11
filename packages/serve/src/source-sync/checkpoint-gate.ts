@@ -25,7 +25,7 @@ export async function unresolvedProjects(store: Store, agentId: string, read: Re
     const receipt: ProjectReceipt = row.entryId === null ? { run_id: row.runId, entry_id: null, attempt_epoch: row.attemptEpoch! } : { run_id: row.runId, entry_id: row.entryId };
     const issue: ProjectIssue = { ...receipt, status: row.status, ...(row.reason ? { reason: row.reason } : {}) };
     const acknowledgement = await readCheckpointAck(store.settings, agentId, row.runId);
-    if (acknowledgement?.status === "pending" || canonical(acknowledgement ?? null) !== canonical(issue)) unresolved.push(issue);
+    if (acknowledgement.status !== "valid" || canonical(acknowledgement.raw) !== canonical(issue)) unresolved.push(issue);
   }
   return unresolved.sort((a, b) => a.run_id.localeCompare(b.run_id));
 }

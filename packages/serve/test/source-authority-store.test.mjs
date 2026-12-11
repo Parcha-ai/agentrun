@@ -37,7 +37,7 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
   const { SourceSync } = await import("../dist/source-sync/registry.js");
   const { LocalSources, sourceLocalConsent } = await import("../dist/source-sync/local.js");
   const { nativeMachineId } = await import("../dist/native/discovery.js");
-  const { bindSourceTool, destinationPreparation } = await import("../dist/source-sync/destination.js");
+  const { bindSourceTool, destinationPreparation, sourceToolConnections } = await import("../dist/source-sync/destination.js");
   const { acknowledgeProjects, unresolvedProjects } = await import("../dist/source-sync/checkpoint-gate.js");
   const { store, dir, file } = await storeOn(t);
   const sql = await raw(file, { readOnly: true });
@@ -77,7 +77,49 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
   await sameRow(localKey, localRow);
   assert.deepEqual(grant.guards, [{ key: localKey, fields: { active: true, generation: first.generation, scope: consent.scope } }, cliGuard]);
 
-  const rival = { ...first, generation: "concurrent" };
+  await t.test("a non-boolean active field cannot authorize local consent", async () => {
+    const malformed = { ...first, active: "yes" };
+    await settings.put(localKey, malformed);
+    try {
+      const outcome = await local.authorize(id).then(
+        allowed => ({ kind: "authorized", guards: allowed.guards.length }),
+        error => ({ kind: "refused", code: error.code, message: error.message }),
+      );
+      if (process.env.SOURCE_AUTHORITY_TRACE === "1") console.log("malformed local consent", JSON.stringify(outcome));
+      assert.deepEqual(outcome, { kind: "refused", code: "forbidden", message: "Enable sync from this agent's original source machine and user profile." });
+      await sameRow(localKey, malformed);
+    } finally { await settings.put(localKey, first); }
+  });
+
+  await t.test("local revoke compares the raw corrupt consent and leaves it off", async leg => {
+    const malformed = { ...first, version: 0, active: "yes", opaque: "keep the raw witness" };
+    await settings.put(localKey, malformed);
+    try {
+      const get = leg.mock.method(settings, "get").mock;
+      await local.revoke(id);
+      assert.deepEqual(get.calls.map(call => call.arguments), [[localKey]]);
+      const revoked = await settings.get(localKey);
+      assert.notEqual(revoked.generation, malformed.generation);
+      const next = { ...malformed, active: false, generation: revoked.generation };
+      assert.deepEqual(calls(), [[localKey, malformed, next]]);
+      await sameRow(localKey, next);
+      await assert.rejects(local.authorize(id), { code: "forbidden" });
+      await sameRow(localKey, next);
+      dumpAuthority("revoke invalid consent", { before: { ...malformed, generation: "before", scope: "<scope>", source: { ...source, project: "<project>" } },
+        after: { ...revoked, generation: "after", scope: "<scope>", source: { ...source, project: "<project>" } }, arity: calls()[0].length });
+      await local.revoke(id);
+      assert.equal(writes.callCount(), 1, "an already revoked consent gets no second write");
+      await leg.test("revoked corrupt consent cannot reauthorise", async () => {
+        await assert.rejects(local.grant(id, consent), { code: "forbidden" });
+        await sameRow(localKey, next);
+      });
+    } finally {
+      writes.resetCalls();
+      await settings.put(localKey, first);
+    }
+  });
+
+  const rival = { ...first, generation: "concurrent", extra: "opaque witness" };
   beforeReplace = () => settings.put(localKey, rival);
   await local.revoke(id);
   const revoked = await settings.get(localKey);
@@ -100,6 +142,14 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
   const deps = destinationPreparation(store, id, {});
   await bindSourceTool(store, id, tool, mcp.name);
   await sameRow(bindingKey, binding);
+  const toolSnapshot = { configuration: { tools: [tool] } };
+  for (const wrong of [{ ...binding, requirement: sha("another tool") }, { ...binding, stamp: { ...binding.stamp, credential: 17 } }]) {
+    await settings.put(bindingKey, wrong);
+    assert.equal((await sourceToolConnections(store, id, toolSnapshot))[0].ready, false);
+    assert.equal((await deps.tool(tool)).blockers?.[0]?.code, "tool_connection");
+    await sameRow(bindingKey, wrong);
+  }
+  await settings.put(bindingKey, binding);
 
   const snapshot = { source, complete: true, blockers: [], digest: "a".repeat(64) };
   let beforeMove;
@@ -349,6 +399,23 @@ test("moved capture and both connector reads keep their order, results and guard
     refused.push({ code: "forbidden", message, readOrder });
   }
   dumpAuthority("capture and connector", { binding, row, refresh, refreshCalls, authorizationCalls, allowed, refused });
+
+  await t.test("an unsupported registry version cannot keep a moved connector association", async () => {
+    const malformed = { ...row, version: 0 };
+    await store.settings.put(key, malformed);
+    calls.length = 0;
+    const outcome = async (promise) => promise.then(() => ({ kind: "authorized" }),
+      error => ({ kind: "refused", code: error.code, message: error.message }));
+    const captured = (await cliCaptureOf(store, entry)) !== undefined;
+    const refreshed = await outcome(broker.importTarget(connector, { target_id: targetId, target }));
+    const authorized = await outcome(broker.syncAuthority(connector, targetId));
+    if (process.env.SOURCE_AUTHORITY_TRACE === "1") console.log("malformed moved source", JSON.stringify({ captured, refreshed, authorized, calls }));
+    assert.equal(captured, false);
+    assert.deepEqual(refreshed, { kind: "refused", code: "forbidden", message: "The managed agent no longer has this source association." });
+    assert.deepEqual(authorized, { kind: "refused", code: "forbidden", message: "This connector no longer owns the agent’s source association." });
+    assert.ok(calls.every(([method]) => method === "get"));
+    assert.deepEqual(await store.settings.get(key), malformed);
+  });
 });
 
 test("retained capture leaves mismatched and absent registry rows untouched", async t => {

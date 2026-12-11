@@ -65,7 +65,7 @@ async function registryFixture(t) {
     return { ...snapshot, digest: sourceSnapshotDigest(snapshot) };
   };
   const publish = (sequence, snapshot) => sync.publish(agentId, { generation: grant.generation, sequence, snapshot });
-  return { store, sync, agentId, key, grant, calls, publish, snapshotOf };
+  return { store, sync, broker, connector, targetId, agentId, key, grant, calls, publish, snapshotOf };
 }
 
 const wrongOwner = { code: "forbidden", message: "This source does not own the agent's sync connection." };
@@ -153,7 +153,7 @@ test("a publish retry refuses a different embedded agent found after its first C
 });
 
 for (const [name, version] of [["unsupported", 0], ["missing", undefined], ["string", "1"]]) {
-  test(`source publish refuses a ${name} stored grant version`, async t => {
+  test(`source publish refuses the ${name} stored grant version`, async t => {
     const { store, key, calls, publish, snapshotOf } = await registryFixture(t);
     const { version: _version, ...ordinary } = await publish(0, snapshotOf("First publication."));
     const malformed = version === undefined ? ordinary : { ...ordinary, version };
@@ -168,6 +168,42 @@ for (const [name, version] of [["unsupported", 0], ["missing", undefined], ["str
     assert.equal((await store.settings.get(key)).sequence, 0);
   });
 }
+
+test("owner disable compares the raw corrupt grant and leaves it off", async t => {
+  const { store, sync, broker, connector, targetId, agentId, key, grant, calls, snapshotOf } = await registryFixture(t);
+  const check = await broker.syncAuthority(connector.id, targetId);
+  const independentlyAuthorized = new SourceSync(store, { ...sync.options, authorize: async () => check.authority });
+  const malformed = { ...grant, version: 0, opaque: "keep the raw witness" };
+  await store.settings.put(key, malformed);
+  const operations = [];
+  const get = store.settings.get.bind(store.settings);
+  t.mock.method(store.settings, "get", (...args) => { operations.push(["get", args.length]); return get(...args); });
+  const replace = t.mock.method(store.settings, "replaceIf").mock;
+  const disabled = await sync.setEnabled(agentId, false);
+  const next = { ...malformed, enabled: false, generation: disabled.generation, sequence: -1 };
+  assert.notEqual(disabled.generation, malformed.generation);
+  assert.deepEqual(disabled, next);
+  assert.deepEqual(replace.calls.map(call => call.arguments), [[key, malformed, next, undefined, undefined]]);
+  assert.deepEqual(operations, [["get", 1]]);
+  assert.equal(JSON.stringify(await get(key)), JSON.stringify(next));
+  trace("clean", { probe: "disable-invalid", operations, arity: replace.calls[0].arguments.length,
+    before: captureRow(malformed, grant), after: captureRow(next, { ...grant, generation: disabled.generation }) });
+  assert.deepEqual(await sync.setEnabled(agentId, false), next);
+  assert.equal(replace.callCount(), 1, "an already disabled grant gets no second write");
+
+  await t.test("an owner-disabled corrupt grant cannot authorise source operations", async () => {
+    calls.length = 0;
+    for (const operation of [
+      () => sync.publish(agentId, { generation: disabled.generation, sequence: 0, snapshot: snapshotOf("No export.") }),
+      () => sync.move(agentId), () => broker.syncAuthority(connector.id, targetId),
+      () => independentlyAuthorized.setEnabled(agentId, true),
+      () => independentlyAuthorized.grant(agentId),
+    ]) await assert.rejects(operation(), { code: "forbidden" });
+    assert.deepEqual(calls.filter(([operation]) => operation === "persist"), []);
+    assert.equal(replace.callCount(), 1);
+    assert.equal(JSON.stringify(await get(key)), JSON.stringify(next));
+  });
+});
 
 const agentId = "checkpoint-agent";
 const prior = "prior";
