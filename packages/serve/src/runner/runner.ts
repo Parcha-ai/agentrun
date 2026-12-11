@@ -35,7 +35,7 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
 import { closedForGood, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
-import { clearWaitEnded } from "../browser-wait-ended.js";
+import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
@@ -1634,6 +1634,10 @@ export function startRunner(options: RunnerOptions): Runner {
       // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
       const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      if (end.state === "parked") {
+        const wait = waitForBrowserWait(claim, releaseBoundMs(cleanupMs, releaseMarginMs));
+        if (wait) await wait;
+      }
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       await release(claim, {

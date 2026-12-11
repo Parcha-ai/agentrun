@@ -69,31 +69,33 @@ async function bindBrowser(t, store, dir, runId, { beforePut, beforeRemove } = {
   const trace = [];
   const markDone = Promise.withResolvers();
   const settings = {
-    async put(name, value) {
-      assert.equal(name, key);
-      trace.push("mark entered");
-      try {
-        await beforePut?.();
-        await store.settings.put(name, value);
-        trace.push("mark stored");
-      } catch (error) {
-        trace.push("mark rejected");
-        throw error;
-      } finally {
-        markDone.resolve();
-      }
+    get: store.settings.get,
+    async browserWaitText(id) {
+      assert.equal(id, runId);
+      trace.push("wait read");
+      return store.settings.browserWaitText(id);
     },
-    async get(name) {
-      if (name === key) trace.push("clear read");
-      return store.settings.get(name);
-    },
-    async remove(name) {
-      if (name === key) {
-        trace.push("clear entered");
-        await beforeRemove?.();
+    async moveBrowserWait(id, event) {
+      assert.equal(id, runId);
+      if (event.kind === "mark") {
+        trace.push("mark entered");
+        try {
+          await beforePut?.();
+          const wrote = await store.settings.moveBrowserWait(id, event);
+          trace.push("mark stored");
+          return wrote;
+        } catch (error) {
+          trace.push("mark rejected");
+          throw error;
+        } finally {
+          markDone.resolve();
+        }
       }
-      await store.settings.remove(name);
-      if (name === key) trace.push("clear removed");
+      trace.push("clear entered");
+      await beforeRemove?.();
+      const cleared = await store.settings.moveBrowserWait(id, event);
+      trace.push("clear removed");
+      return cleared;
     },
   };
 
@@ -150,14 +152,14 @@ test("a delayed wait mark cannot reappear after the launch that clears it", { ti
     // The launch has only the record callback's resolved promise before its clear. Check entry rather than
     // guessing how long the database needs. Main can finish the clear while the write is still gated.
     await setImmediate();
-    if (browser.trace.includes("clear read")) await launching;
+    if (browser.trace.includes("clear entered")) await launching;
   } finally {
     write.release();
   }
   await Promise.all([browser.marked, launching]);
   assert.equal(await browser.stored(), undefined, "the launched session cannot leave the old wait on Screen");
   assert.deepEqual(browser.trace, [
-    "mark entered", "mark stored", "clear read", "clear entered", "clear removed", "viewer published",
+    "wait read", "mark entered", "mark stored", "clear entered", "clear removed", "viewer published",
   ]);
 });
 
@@ -193,7 +195,7 @@ test("the wait callback enqueues before the next microtask", { timeout: 15_000 }
   try {
     await write.entered;
     await setImmediate();
-    assert.deepEqual(browser.trace, ["mark entered", "next microtask"], "enqueue occurs on the wait callback's own stack");
+    assert.deepEqual(browser.trace, ["wait read", "next microtask", "mark entered"], "enqueue occurs on the wait callback's own stack");
   } finally {
     write.release();
     await browser.marked;
@@ -217,14 +219,14 @@ test("a rejected wait mark leaves the following launch clear usable", { timeout:
   const launching = browser.launch();
   try {
     await setImmediate();
-    if (browser.trace.includes("clear read")) await launching;
+    if (browser.trace.includes("clear entered")) await launching;
   } finally {
     write.release();
   }
   await Promise.all([browser.marked, launching]);
   assert.equal(await browser.stored(), undefined, "a rejected mark cannot wedge the queued clear");
   assert.deepEqual(browser.trace, [
-    "mark entered", "mark rejected", "clear read", "clear entered", "clear removed", "viewer published",
+    "wait read", "mark entered", "mark rejected", "clear entered", "clear removed", "clear entered", "clear removed", "viewer published",
   ]);
 });
 
@@ -241,7 +243,7 @@ test("a gated wait in one browser binding does not delay another binding's launc
     await second.launch();
     assert.equal(await first.stored(), undefined);
     assert.equal(await second.stored(), undefined);
-    assert.deepEqual(second.trace, ["clear read", "clear entered", "clear removed", "viewer published"]);
+    assert.deepEqual(second.trace, ["wait read", "clear entered", "clear removed", "viewer published"]);
   } finally {
     write.release();
     await first.marked;
@@ -274,7 +276,7 @@ test("launch clears a legacy wait but leaves the current claim's replacement", {
   assert.deepEqual(await browser.stored(), later, "the existing clear guard still protects a later epoch");
   assert.deepEqual(await browser.read(), LATER);
   assert.deepEqual(browser.trace, [
-    "clear read", "clear entered", "clear removed", "viewer published",
-    "clear read", "viewer published",
+    "wait read", "clear entered", "clear removed", "viewer published",
+    "wait read", "viewer published",
   ]);
 });

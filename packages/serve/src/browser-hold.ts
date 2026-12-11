@@ -8,7 +8,6 @@
 // still in force. The runner removes it at the run's end.
 
 import { randomUUID } from "node:crypto";
-import type { WaitEndedSettings } from "./browser-wait-ended.js";
 import type { Claim, Settings } from "./store/store.js";
 
 /** A take of the run's browser in force: the session's tag and when it went live (ISO). */
@@ -35,7 +34,7 @@ export async function clearBrowserHeld(settings: HoldSettings, runId: string, ep
 }
 
 /** Whether the owner holds the run's browser now: one settings read; a value of another shape is no take. */
-export async function browserHeld(settings: Pick<WaitEndedSettings, "get">, runId: string): Promise<boolean> {
+export async function browserHeld(settings: Pick<Settings, "get">, runId: string): Promise<boolean> {
   const value = await settings.get(keyOf(runId));
   if (!value || typeof value !== "object") return false;
   const { session, at } = value as { session?: unknown; at?: unknown };

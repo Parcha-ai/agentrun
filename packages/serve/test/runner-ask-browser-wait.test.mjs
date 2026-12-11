@@ -236,8 +236,11 @@ test("a second question in the same claim is told too: run.needs_input once for 
 
 // Watch the real runner and gate the real Store call before it enters a transaction.
 for (const child of [false, true]) {
-  for (const stalled of [false, true]) {
-    const what = stalled ? "a hung browser wait mark warns and gives the park back" : "a park keeps its claim until its browser wait mark commits";
+  for (const outcome of ["commits", "times out", "throws"]) {
+    const stalled = outcome === "times out";
+    const failed = outcome === "throws";
+    const what = outcome === "commits" ? "a park keeps its claim until its browser wait mark commits"
+      : `a browser wait mark that ${outcome} warns and gives the park back`;
     test(`${what} (${child ? "child" : "in-process"})`, { timeout: 25_000 }, async (t) => {
       if (PG_URL) {
         const schema = await freshSchema();
@@ -274,6 +277,10 @@ for (const child of [false, true]) {
           const gate = async (write) => {
             began.resolve();
             await continueWrite.promise;
+            if (failed) {
+              marked.resolve(false);
+              throw new Error("test Settings write failed");
+            }
             const result = await write();
             if (result !== false) order.push("marked");
             marked.resolve(result !== false);
@@ -297,14 +304,14 @@ for (const child of [false, true]) {
         if (!stalled) continueWrite.resolve();
         await released(w, "parked");
         const notices = warning.mock.calls.flatMap(({ arguments: args }) => args.map(String)).filter((line) => line.includes(w.runId) && /browser wait/i.test(line));
-        assert.deepEqual(order, stalled ? ["give-back"] : ["marked", "give-back"], "mark and give-back order");
-        assert.equal(notices.length, stalled ? 1 : 0, "warn once for a wait mark that did not drain");
-        assert.equal((await w.computer()).ended?.why, stalled ? undefined : "The browser was released after 1 min waiting for you");
+        assert.deepEqual(order, stalled || failed ? ["give-back"] : ["marked", "give-back"], "mark and give-back order");
+        assert.equal(notices.length, stalled || failed ? 1 : 0, "warn once for a wait mark that did not drain");
+        assert.equal((await w.computer()).ended?.why, stalled || failed ? undefined : "The browser was released after 1 min waiting for you");
         assert.ok((await w.records()).entries.some((entry) => entry.data?.summary === "The browser was released after 1 min waiting for you"));
       } finally {
         continueWrite.resolve();
       }
-      assert.equal(await marked.promise, !stalled, "the released claim cannot write the late mark");
+      assert.equal(await marked.promise, !stalled && !failed, "a failed or late mark is never published");
     });
   }
 }
