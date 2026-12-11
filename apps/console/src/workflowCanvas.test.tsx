@@ -69,6 +69,20 @@ const edit = async (label: string) => {
   await select(label);
   await act(async () => { document.body.querySelector(`[data-node-label="${label}"]`)!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true })); });
 };
+/** Closes the open dialog with its Close button. The dialog traps the keyboard, so a person reaches the canvas's undo
+ *  only after this: gives back what then has the focus, for the keys to go to. */
+const closeDialog = async () => {
+  await press(named("Close"), "the dialog's Close");
+  expect(document.body.querySelector("[role=dialog]"), "the dialog is gone").toBeNull();
+  return document.activeElement!;
+};
+/** Closes the dialog and goes back to the canvas, as a person does before using its undo keys: gives back the canvas. */
+const backToCanvas = async () => {
+  await closeDialog();
+  await act(async () => canvas().focus());
+  expect(document.activeElement).toBe(canvas());
+  return canvas();
+};
 /** Opens the selected node's properties from its menu, as the keyboard does. */
 const editSelected = async () => {
   const name = document.body.querySelector("[data-node-path][aria-pressed=true]")?.getAttribute("data-node-label");
@@ -456,9 +470,12 @@ describe("the canvas: the selected node's form", () => {
     expect(JSON.parse(text()).root.steps[1].state.text).toBe("{summary}");
     expect(selectedPath()).toBe("/root/steps/0");
     expect(onSelectNode).toHaveBeenLastCalledWith("/root/steps/0");
-    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    // Closed, the dialog gives the focus back to the node it opened from, on the canvas, where the undo keys work.
+    const back = await closeDialog();
+    expect(back).toBe(document.body.querySelector("[data-node-path='/root/steps/0']"));
+    await keyOn(back, { key: "z", ctrlKey: true });
     expect(text()).toBe(json(keyed));
-    await keyOn(canvas(), { key: "z", ctrlKey: true, shiftKey: true });
+    await keyOn(back, { key: "z", ctrlKey: true, shiftKey: true });
     expect(text()).toBe(texts[0]);
   });
   it("makes each of its edits one step of the canvas's undo, and keeps the keyboard on its field", async () => {
@@ -474,9 +491,11 @@ describe("the canvas: the selected node's form", () => {
     await leave(field("instructions"));
     expect(texts).toHaveLength(2);
     expect(JSON.parse(text()).root.steps[0]).toMatchObject({ label: "summary", instructions: "Write it well." });
-    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    const back = await closeDialog();
+    expect(canvas().contains(back), "the focus is back on the canvas").toBe(true);
+    await keyOn(back, { key: "z", ctrlKey: true });
     expect(text()).toBe(texts[0]);
-    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    await keyOn(back, { key: "z", ctrlKey: true });
     expect(text()).toBe(json(keyed));
   });
   it("starts again on another node that comes to its path, with none of the last node's drafts", async () => {
@@ -527,7 +546,7 @@ describe("the canvas: the workflow's input", () => {
       properties: { documents: { type: "array", items: { type: "string" }, description: "What the step is asked to do." } },
       examples: [{ documents: [] }] });
     expect(texts).toEqual([json(renamed), json(listed)]);
-    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    await keyOn(await backToCanvas(), { key: "z", ctrlKey: true });
     expect(text()).toBe(json(renamed));
     await press(named("Undo"));
     expect(text()).toBe(json(starter()));
@@ -691,7 +710,7 @@ describe("the canvas: the workflow's output", () => {
     const pathed = { ...mapped, output: { schemaId: "Answer", path: "verdicts" } };
     const listed = { ...mapped, schemas: { ...mapped.schemas, Output: { type: "array" } }, output: { schemaId: "Output", path: "verdicts" } };
     expect(texts).toEqual([json(pathed), json(listed)]);
-    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    await keyOn(await backToCanvas(), { key: "z", ctrlKey: true });
     expect(text()).toBe(json(pathed));
     await press(named("Redo"));
     expect(text()).toBe(json(listed));
@@ -732,7 +751,7 @@ describe("the canvas: the workflow's output", () => {
     expect(texts).toEqual([json({ ...coded, output: { schemaId: "Answer", path: "summary" } })]);
     expect([valueOf(picker(out(), "output path")!), typed()?.value]).toEqual(["$other", "summary"]);
     expect(note()).toBe("Not a name the panel sees set. A code node's returned record may set it. If none does, the run ends with no answer, and fails unless the output schema takes anything.");
-    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    await keyOn(await backToCanvas(), { key: "z", ctrlKey: true });
     expect(text()).toBe(json(coded));
   });
   it("keeps a path and a schema off the lists, edits the path under Other, and drops it for the whole state", async () => {
