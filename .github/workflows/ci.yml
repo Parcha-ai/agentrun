@@ -126,6 +126,18 @@ jobs:
           key: build-output-${{ runner.os }}-${{ runner.arch }}-node-24.22.3-${{ steps.inputs.outputs.hash }}
           fail-on-cache-miss: true
       - run: mv "$RUNNER_TEMP/build" "$RUNNER_TEMP/restored" && cat "$RUNNER_TEMP/restored/build.json" | head -5
+      - name: Another tree with the same inputs (a docs edit, committed)
+        env:
+          RESTORED_INPUTS: ${{ steps.inputs.outputs.hash }}
+        run: |
+          set -eu
+          before=$(git rev-parse 'HEAD^{tree}')
+          echo '<!-- a docs edit: not an input of the build -->' >> docs/guide.md
+          git -c user.name=ci -c user.email=ci@example.invalid commit -qam 'docs edit'
+          after=$(git rev-parse 'HEAD^{tree}')
+          now=$(node scripts/ci-build-output.mjs inputs)
+          echo "tree $before -> $after; inputs $RESTORED_INPUTS -> $now"
+          test "$before" != "$after" && test "$now" = "$RESTORED_INPUTS"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
