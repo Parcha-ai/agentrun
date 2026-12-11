@@ -198,6 +198,8 @@ const RETRY_ATTEMPTS = 3;
 const DELETE_ATTEMPTS = 4;
 /** How long a command's log stream may trail its exit code before the host stops reading it. */
 const LOG_GRACE_MS = 5_000;
+/** How many lines of a log stream's queue are read before they may be let go (#events). */
+const COMPACT_AT = 1_024;
 /** The first pause before an exit code the session's listing did not show yet is read again; each next one doubles. */
 const EXIT_POLL_MS = 20;
 const MAX_PAGES = 1000;
@@ -830,10 +832,17 @@ class DaytonaHost implements MachineHost {
 	async *#events(command: Command): AsyncGenerator<FramedEvent> {
 		let exited = false;
 		try {
-			for (;;) {
-				const next = command.output.shift();
-				if (next !== undefined) yield next;
-				else if (command.ended) break;
+			// Read by index: a shift() of a long backlog moves every line after it, time quadratic in its length, on the
+			// runner's event loop. The lines read are let go once they are half the queue, or all of it: a reader always a
+			// little behind keeps no more than it has still to read, and each line is moved at most once more on average.
+			for (let at = 0; ; ) {
+				if (at < command.output.length) {
+					yield command.output[at++]!;
+					if (at >= COMPACT_AT && at * 2 >= command.output.length) {
+						command.output.splice(0, at);
+						at = 0;
+					}
+				} else if (((command.output.length = at = 0), command.ended)) break;
 				else await new Promise<void>((done) => (command.wake = done));
 			}
 			if (command.failure) throw command.failure;
