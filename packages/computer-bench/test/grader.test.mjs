@@ -182,30 +182,156 @@ test("null and oracle runs are never graded", async () => {
 	assert.equal(judge.seen.length, 0);
 });
 
-test("messagesJudge: one Messages call with the prompt as system and the images inline; it asks again once, then says unknown", async () => {
+const judgeInput = {
+	task: { id: "t", title: "T", instruction: "do", sufficient: true },
+	checks: [],
+	stage1: "fail",
+	steps: [],
+	totalSteps: 0,
+	images: [{ sha256: "a", bytes: Buffer.from("89504e470d0a1a0a", "hex"), media: "image/png", label: "the end state" }],
+	agent: { outcome: "done", wall_s: 1 },
+};
+
+const messagesReply = (text, stop_reason = "end_turn") => Response.json({ content: [{ type: "text", text }], stop_reason });
+const validReply = (v = "pass") => messagesReply(JSON.stringify(verdict(v)));
+const unparseableAnswers = [
+	["completed prose", () => messagesReply("I think it passed.")],
+	["max_tokens", () => messagesReply('{"verdict":', "max_tokens")],
+	["refusal", () => messagesReply("I cannot grade this task.", "refusal")],
+	["empty content", () => Response.json({ content: [] })],
+	["undecodable body", () => new Response("not JSON")],
+];
+
+function messagesFixture(reply, auth, again = () => validReply()) {
 	const calls = [];
-	const answers = ["I think it passed.", JSON.stringify(verdict("pass"))];
-	const fetch = async (url, init) => {
-		calls.push({ url, init, body: JSON.parse(init.body) });
-		return new Response(JSON.stringify({ content: [{ type: "text", text: answers.shift() ?? "still no JSON" }] }), { status: 200 });
-	};
-	const judge = messagesJudge({ model: "claude-opus-5-5", endpoint: "https://example.invalid/v1/messages", apiKey: "k", auth: "x-api-key", fetch });
-	assert.match(judge.id, /^messages:claude-opus-5-5:prompt-[0-9a-f]{12}$/);
-	const png = Buffer.from("89504e470d0a1a0a", "hex");
-	const input = { task: { id: "t", title: "T", instruction: "do", sufficient: true }, checks: [], stage1: "fail", steps: [], totalSteps: 0, images: [{ sha256: "a", bytes: png, media: "image/png", label: "the end state" }], agent: { outcome: "done", wall_s: 1 } };
-	assert.deepEqual(await judge.grade(input), verdict("pass"));
+	const judge = messagesJudge({
+		model: "fixture-model",
+		endpoint: "https://example.invalid/v1/messages",
+		apiKey: "fixture",
+		auth,
+		async fetch(url, init) {
+			const { signal, ...request } = init;
+			calls.push({ url, request, signal });
+			signal?.throwIfAborted();
+			return calls.length === 1 ? reply() : again();
+		},
+	});
+	return { judge, calls };
+}
+
+/** Keep each request body as sent and omit only signal identity, which is asserted at the fetch boundary. */
+function capture(t, calls, outcome) {
+	if (!process.env.AGENTRUN_TEST_CAPTURE_GRADER) return;
+	const requests = calls.map(({ url, request, signal }) => ({ url, request, aborted: signal?.aborted ?? null }));
+	t.diagnostic(JSON.stringify({ case: t.name, requests, outcome }));
+}
+
+for (const auth of ["x-api-key", "bearer"]) {
+	test(`Messages judge sends the prompt and images inline with ${auth} authentication`, async (t) => {
+		const { judge, calls } = messagesFixture(() => validReply(), auth);
+		assert.match(judge.id, /^messages:fixture-model:prompt-[0-9a-f]{12}$/);
+		const { signal } = new AbortController();
+		const result = await judge.grade(judgeInput, signal);
+		assert.deepEqual(result, verdict("pass"));
+		assert.equal(calls.length, 1);
+		const [{ url, request, signal: sentSignal }] = calls;
+		assert.equal(sentSignal, signal);
+		assert.equal(url, "https://example.invalid/v1/messages");
+		assert.equal(request.method, "POST");
+		assert.equal(request.redirect, "error");
+		assert.deepEqual(request.headers, {
+			"content-type": "application/json",
+			"anthropic-version": "2023-06-01",
+			...(auth === "bearer" ? { authorization: "Bearer fixture" } : { "x-api-key": "fixture" }),
+		});
+		const body = JSON.parse(request.body);
+		assert.equal(body.model, "fixture-model");
+		assert.equal(body.max_tokens, 1500);
+		assert.equal(body.system, readFileSync(GRADER_PROMPT_PATH, "utf8"));
+		assert.equal(body.messages.length, 1);
+		assert.equal(body.messages[0].role, "user");
+		assert.deepEqual(body.messages[0].content, [
+			{ type: "text", text: graderText(judgeInput) },
+			{ type: "text", text: "Screenshot: the end state" },
+			{ type: "image", source: { type: "base64", media_type: "image/png", data: judgeInput.images[0].bytes.toString("base64") } },
+		]);
+		capture(t, calls, result);
+	});
+}
+
+test("the Messages judge passes through a provider's valid unknown verdict", async (t) => {
+	const { judge, calls } = messagesFixture(() => validReply("unknown"));
+	const result = await judge.grade(judgeInput);
+	assert.equal(calls.length, 1);
+	assert.deepEqual(result, verdict("unknown"));
+	capture(t, calls, result);
+});
+
+for (const [name, reply] of unparseableAnswers) {
+	test(`the Messages judge handles a 2xx answer with ${name}`, async (t) => {
+		const { judge, calls } = messagesFixture(reply);
+		const result = await judge.grade(judgeInput);
+		capture(t, calls, result);
+		assert.equal(calls.length, 2, "the grader sends a corrective Messages POST");
+		assert.deepEqual(result, verdict("pass"));
+		const corrected = JSON.parse(calls[1].request.body).messages;
+		assert.equal(corrected[1].role, "assistant");
+		assert.deepEqual(corrected[2], { role: "user", content: "Answer with the one JSON object the instructions ask for, and nothing else." });
+	});
+}
+
+test("the Messages judge returns unknown when correction still yields no verdict", async (t) => {
+	const malformed = () => messagesReply("No grade.");
+	const { judge, calls } = messagesFixture(malformed, undefined, malformed);
+	const result = await judge.grade(judgeInput);
 	assert.equal(calls.length, 2);
-	const first = calls[0];
-	assert.equal(first.init.headers["x-api-key"], "k");
-	assert.equal(first.init.headers.authorization, undefined);
-	assert.equal(first.body.model, "claude-opus-5-5");
-	assert.equal(first.body.system, readFileSync(GRADER_PROMPT_PATH, "utf8"));
-	const content = first.body.messages[0].content;
-	assert.equal(content[0].type, "text");
-	assert.deepEqual(content.at(-1).source, { type: "base64", media_type: "image/png", data: png.toString("base64") });
-	assert.equal(calls[1].body.messages.length, 3, "the re-ask carries the first answer and the request for the JSON");
-	const unknown = await judge.grade(input);
-	assert.equal(unknown.verdict, "unknown");
-	const failing = messagesJudge({ model: "m", endpoint: "https://example.invalid", apiKey: "k", fetch: async () => new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 529 }) });
-	await assert.rejects(failing.grade(input), /529: overloaded/);
+	assert.deepEqual(result, {
+		verdict: "unknown", locus: "none", decisive_step: null, checks_agree: false,
+		rationale: "The grader's answer was not the JSON asked for, twice.", confidence: "low",
+	});
+	capture(t, calls, result);
+});
+
+for (const [name, reply, signal, error] of [
+	["non-2xx", () => Response.json({ error: { message: "overloaded" } }, { status: 529 }), undefined, /the grader's endpoint answered 529: overloaded/],
+	["transport rejection", () => { throw new Error("connection lost"); }, undefined, /connection lost/],
+	["cancellation", () => assert.fail("an aborted request cannot answer"), AbortSignal.abort(new Error("judge stopped")), /judge stopped/],
+]) {
+	test(`the Messages judge preserves ${name} without resending`, async (t) => {
+		const { judge, calls } = messagesFixture(reply);
+		let observed;
+		await assert.rejects(judge.grade(judgeInput, signal), (caught) => {
+			observed = caught.message;
+			return error.test(observed);
+		});
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].signal, signal);
+		capture(t, calls, { error: observed });
+	});
+}
+
+test("a completed malformed answer is recorded once for a judged passing check", async (t) => {
+	const s = store();
+	const worlds = [];
+	const { judge, calls } = messagesFixture(() => messagesReply("I think it passed."));
+	const [result] = await runBench({
+		tasks: fakeTasks("fake.settings.volume-judged"),
+		arms: [arm("fake-right")],
+		seeds: [1],
+		backend: fakeBackend({ agents: FAKE_AGENTS, worlds }),
+		store: s,
+		judge,
+	});
+	const grades = recordOf(s, result.run).filter((entry) => entry.kind === ENTRY.grade).map((entry) => entry.data);
+	const queuePath = join(s.dir, "human-queue.jsonl");
+	const queue = existsSync(queuePath) ? jsonl(queuePath).map(({ run, record, ...item }) => item) : [];
+	const projected = { stage1: result.stage1, outcome: result.outcome, by: result.by, grade: result.grade, queue: result.queue };
+	capture(t, calls, { projected, grades, queue, episodes: worlds.length });
+	assert.equal(worlds.length, 1, "the grader's verdict does not retry the bench episode");
+	assert.equal(result.stage1, "pass");
+	assert.equal(result.by, "grader");
+	assert.equal(grades.length, 1);
+	assert.equal(result.outcome, "pass");
+	assert.equal(result.grade.verdict, "pass");
+	assert.deepEqual(queue, []);
 });
