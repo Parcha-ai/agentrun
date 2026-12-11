@@ -30,7 +30,7 @@ import { HOST_PHASE } from '../timeline/index.js';
 import { KINDS } from './journal-kinds.js';
 import { servedCheckOf } from '../learning-judge.js';
 import { servedLearning } from './learning-served.js';
-import { agentOfRun, tracedAgent, written } from '../otel/genai.js';
+import { agentOfRun, tracedOwner, written } from '../otel/genai.js';
 import type { RunTrace } from '../otel/tracer.js';
 import type { ModelUsage } from '@parcha/agentrun-kernel';
 import { claimTrace, endingTrace } from './loop-trace.js';
@@ -103,12 +103,12 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
    const source=await host.store.runs.get(claim.runId);if(!source)throw new Error('Native run no longer exists.');
    const agentId=source.agentId;
    // The run's trace, opened once the job holds its project and its keys are held (a claim that finds the project busy
-   // parks and comes back: it has none), or at the end it writes: its harness as analytics files it (its runtime), and
-   // the model its target asks its CLI for.
+   // parks and comes back: it has none), or at the end it writes: its agent and its launch's caller, its harness as
+   // analytics files it (its runtime), and the model its target asks its CLI for.
    const openTrace=async()=>{
     if(traceOpened)return;traceOpened=true;
     trace=await claimTrace(host,claimedAt);
-    trace?.known({runId:claim.runId,agent:tracedAgent(await agentOfRun(host.store.agents,agentId),deps.redact),harness:written(launch.native?.runtime??'native',deps.redact),...(launch.native?.model?{model:written(launch.native.model,deps.redact)}:{})});
+    trace?.known({runId:claim.runId,...tracedOwner({agent:await agentOfRun(host.store.agents,agentId),caller:launch.caller},deps.redact),harness:written(launch.native?.runtime??'native',deps.redact),...(launch.native?.model?{model:written(launch.native.model,deps.redact)}:{})});
    };
    const revision=(await host.store.agents.revision(source.revisionId))?.body as {instructions?:string;outputSchema?:unknown;maxToolCalls?:number}|undefined;
    const outputSchema=revision?.outputSchema;

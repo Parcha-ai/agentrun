@@ -33,7 +33,7 @@ import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, endRepairMs, readAgain } from "./loop.js";
 import { type CodeNodeEndCode, codeNodeEnd } from "./code-nodes-off.js";
-import { type SpecTrace, tracedAgent } from "../otel/genai.js";
+import { type SpecTrace, tracedOwner } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
 import { claimTrace, endingTrace, type LoopTracing } from "./loop-trace.js";
 import { moveWorkflowTask, type TaskAction, type TaskAttempt, type TaskFailureStage, workflowTaskState } from "./workflow-task-state.js";
@@ -107,7 +107,7 @@ export interface WorkflowRunSpec {
    *  machine's temporary folder). Never throws out. Absent: nothing kept. */
   readonly ended?: () => Promise<void>;
   /** What the run's GenAI trace names (otel/genai.ts SpecTrace): its default tier's route, each tier's route by the name
-   *  its requests carry, and the agent it is a run of. Absent, its spans name none of them. */
+   *  its requests carry, the agent it is a run of, and its caller. Absent, its spans name none of them. */
   readonly trace?: SpecTrace;
 }
 
@@ -476,8 +476,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     specReady();
     // The run's trace, from its claim's start, once its spec says what the run is of and the routes its requests take.
     trace = await claimTrace(options, claimedAt);
-    const { agent, ...route } = spec.trace ?? {};
-    trace?.known({ runId: claim.runId, ...(agent ? { agent: tracedAgent(agent, deps.redact) } : {}), harness: WORKFLOW_HARNESS, ...route });
+    const { agent, caller, ...route } = spec.trace ?? {};
+    trace?.known({ runId: claim.runId, ...tracedOwner({ agent, caller }, deps.redact), harness: WORKFLOW_HARNESS, ...route });
     const revision = { id: spec.revisionId, kind: "workflow" as const, body: { workflow: spec.workflow, tools: [...spec.tools] } };
 
     // The claim's first delivery hands over any raises that woke a parked run: take them before the workflow runs, so the

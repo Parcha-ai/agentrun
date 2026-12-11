@@ -2227,9 +2227,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           at = stepNow();
           const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
           content = tracing?.content === true;
-          // Its agent is the one this runner reads from the store, never one the process posts; a read that fails is the
-          // agent's id alone (agentOfRun).
-          traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId)) : undefined;
+          // Its agent is the one this runner reads from the store, and its caller its launch's as this runner read it, never
+          // one the process posts; an agent read that fails is the agent's id alone (agentOfRun).
+          traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId), launch.caller) : undefined;
           mark("runner.tracing", at);
           let extra: Record<string, string> = {};
           let argv = [...(options.argv ?? childArgv())];

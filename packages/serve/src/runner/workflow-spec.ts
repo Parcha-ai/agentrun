@@ -366,13 +366,15 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const models = createModels();
     const hooks = deferredHooks();
     // What the run's trace names: its default tier's route, each tier's route by the name its proxy gives its requests
-    // (ModelRequest.route), and the agent it is a run of. Its requests' chat spans are named by these (requestModel).
+    // (ModelRequest.route), the agent it is a run of, and its launch's caller. Its requests' chat spans are named by these
+    // (requestModel).
     const traceOf = (provider: WorkflowProvider): RouteTrace => provider.trace ?? routeTrace({ ...(provider.named ? { named: provider.named } : {}), origin: provider.origin, model: provider.modelId });
     const runDefault = providers.get("default");
     const specTrace: SpecTrace = {
       ...(runDefault ? traceOf(runDefault) : {}),
       routes: new Map([...providers].map(([tier, provider]) => [providerId(tier), traceOf(provider)])),
       agent: await agentOfRun(deps.store.agents, read.agentId),
+      ...(read.launch?.caller ? { caller: read.launch.caller } : {}),
     };
     // The call nodes' effects in flight: a model request inside one is not where a pause lands (pauseAtEffects).
     const flight: EffectsInFlight = { count: 0 };
