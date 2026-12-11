@@ -9,6 +9,7 @@ export type Usage = {
   output_tokens: number;
   cache_read_tokens?: number;
   cache_write_tokens?: number;
+  cost_usd?: number;
 };
 const cacheFields = ["cache_read_tokens", "cache_write_tokens"] as const;
 type CacheField = typeof cacheFields[number];
@@ -37,6 +38,7 @@ function correctedUsage(previous: Usage, current: Usage): Usage {
     const count = current[field];
     if (count !== undefined) result[field] = Math.max(previous[field] ?? 0, count);
   }
+  if (current.cost_usd !== undefined) result.cost_usd = Math.max(previous.cost_usd ?? 0, current.cost_usd);
   if ((result.cache_read_tokens ?? 0) + (result.cache_write_tokens ?? 0) > result.input_tokens
     || !Number.isSafeInteger(result.input_tokens + result.output_tokens)) refuse(422, "connector_invalid");
   return result;

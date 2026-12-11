@@ -70,11 +70,13 @@ def tick(state, queue, stopping=None):
                 queue.usage_harnesses.discard('claude')
                 for extra_h in EXTRA_HARNESSES:
                     queue.usage_harnesses.discard(extra_h)
+            queue.usage_cost_enabled = usage.get('cost_usd') is True or capabilities.get('usage_cost') is True or capabilities.get('session_details') is True
             queue.session_labels_enabled = capabilities.get('session_labels') is True
             queue.session_details_enabled = capabilities.get('session_details') is True
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
             queue.usage_harnesses = set()
+            queue.usage_cost_enabled = False
             queue.session_labels_enabled = False
             queue.session_details_enabled = False
             queue.learning_associations_enabled = False
@@ -162,7 +164,8 @@ def tick(state, queue, stopping=None):
                         detail_sessions.append((detail_source['source_id'], record))
                 options = {}
                 if candidate.id in selected_usage:
-                    options.update(collect_usage=True, since=min(since[item['source_id']] for item in matching))
+                    options.update(collect_usage=True, collect_cost=getattr(queue, 'usage_cost_enabled', False),
+                                   since=min(since[item['source_id']] for item in matching))
                     if getattr(queue, 'measurement_ids', False):
                         options['usage_workspace'] = usage_scope
                 if getattr(queue, 'session_labels_enabled', False):
@@ -346,6 +349,7 @@ def run(state, once=False, interval=30, ready_fd=None):
                           max_bytes=state.data.get("queue_byte_limit", 1_000_000), refresh_seconds=state.data.get("refresh_seconds", 60),
                           binding=destination(state))
         queue.usage_harnesses = set()
+        queue.usage_cost_enabled = False
         queue.session_labels_enabled = False
         queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = 0

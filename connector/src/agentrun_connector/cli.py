@@ -251,10 +251,14 @@ def _connect(args, state):
                 raise ValueError("invalid_project")
             selections.append({"source_id": project_id, "harness": project.harness, "mode": "project",
                                "external_session_id": None, "include_future_sessions": True})
-        for raw_harness in set(args.subscribe_harness):
+        seen_harnesses = set()
+        for raw_harness in args.subscribe_harness:
             harness = normalize_harness(raw_harness)
             if harness not in ALL_HARNESSES:
                 raise ValueError("unsupported_harness")
+            if harness in seen_harnesses:
+                continue
+            seen_harnesses.add(harness)
             source_id = state.data.setdefault("subscriptions", {}).setdefault(harness, str(uuid4()))
             selections.append({"source_id": source_id, "harness": harness, "mode": "harness",
                                "external_session_id": None, "include_future_sessions": True})
@@ -267,7 +271,7 @@ def _connect(args, state):
         if used_picker:
             print(f"Destination: {api_origin}\nWorkspace: {workspace}")
             print(f"Connect {len(selected)} existing sessions; future subscriptions: "
-                  f"{len(set(args.subscribe_project))} projects, {len(set(args.subscribe_harness))} harnesses.")
+                  f"{len(set(args.subscribe_project))} projects, {len(seen_harnesses)} harnesses.")
         else:
             print(json.dumps({"destination": api_origin, "workspace_id": workspace, "selections": selections}))
         print("Share selected session identity, harness, activity and timestamps. Compatible destinations also receive reported model names and token counts." +
@@ -279,11 +283,11 @@ def _connect(args, state):
             return {"status": "cancelled"}
     stop(state)
     pending = state.data.get("pending_registration", {})
-    if mode == "polling" and capabilities is None:
+    if mode == "polling":
         try:
             capabilities = request(api_origin, token, "GET", "/connectors/capabilities?usage_ids=true")
         except (APIError, OSError):
-            capabilities = None
+            pass
     advertised = capabilities.get("supported_harnesses") if isinstance(capabilities, dict) else None
     if isinstance(advertised, list) and advertised:
         registered_harnesses = [h for h in ALL_HARNESSES if h in advertised]

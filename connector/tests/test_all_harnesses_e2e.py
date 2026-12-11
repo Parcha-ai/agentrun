@@ -7,12 +7,14 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from agentrun_connector.adapters import discover
-from agentrun_connector.harnesses import ALL_HARNESSES
+from agentrun_connector.harnesses import ALL_HARNESSES, HARNESS_NAMES, discover_extra_rows
 from agentrun_connector.queue import Queue
 from agentrun_connector.session_details import read_page
+from agentrun_connector.session_labels import native_labels
 from agentrun_connector.state import State
 
 AT = "2026-12-10T10:00:00Z"
@@ -250,7 +252,7 @@ class AllHarnessesE2ETest(TestCase):
 
         for h in ALL_HARNESSES:
             cand = by_harness[h]
-            queue.observe(f"src-{h}", cand, collect_usage=True, since=since, usage_workspace=workspace_scope)
+            queue.observe(f"src-{h}", cand, collect_usage=True, collect_cost=True, since=since, usage_workspace=workspace_scope)
             entries, cursor = read_page(cand, {}, ("sk-secretvalue1234567890",))
             types = [e["type"] for _, e in entries]
             self.assertIn("user", types, f"{h} missing user entry")
@@ -281,7 +283,167 @@ class AllHarnessesE2ETest(TestCase):
 
         # Re-observing unchanged files emits ZERO duplicate usage measurements
         for h in ALL_HARNESSES:
-            queue.observe(f"src-{h}", by_harness[h], collect_usage=True, since=since, usage_workspace=workspace_scope)
+            queue.observe(f"src-{h}", by_harness[h], collect_usage=True, collect_cost=True, since=since, usage_workspace=workspace_scope)
         replay_usage = [e for e in queue.batch() if e.get("usage")]
         self.assertEqual(replay_usage, [])
+
+    def test_cost_usd_omitted_when_receiver_does_not_advertise_cost_support(self):
+        state_dir = self.root / "state-no-cost"
+        state = State(state_dir)
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            found = discover(state)
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+        since = time.time() - 3600
+        for cand in found:
+            queue.observe(f"src-{cand.harness}", cand, collect_usage=True, collect_cost=False, since=since, usage_workspace="b" * 64)
+        events = []
+        while True:
+            batch = queue.batch()
+            if not batch:
+                break
+            events.extend(batch)
+            queue.acknowledge({e["event_id"] for e in batch})
+        usage_events = [e for e in events if e.get("usage")]
+        self.assertTrue(usage_events)
+        self.assertTrue(all("cost_usd" not in e["usage"] for e in usage_events))
+
+    def test_harnesses_reject_symlinks_encode_sqlite_uri_and_tolerate_malformed_records(self):
+        # 1. Symlink directory escape under pi/sessions must not be read.
+        outside = self.root / "outside-secret"
+        outside.mkdir()
+        (outside / "20261210_escape.jsonl").write_text(
+            json.dumps({"type": "session", "id": "escaped-sess", "cwd": str(self.project)}) + "\n"
+        )
+        (self.root / "pi" / "sessions" / "escape-link").symlink_to(outside)
+        pi_rows = discover_extra_rows("pi", time.time() - 3600)
+        self.assertFalse(any(r["id"] == "escaped-sess" for r in pi_rows))
+
+        # 2. SQLite path containing '?' and '#' must open safely via percent-encoded URI.
+        weird_dir = self.root / "opencode-weird?x#y"
+        weird_dir.mkdir()
+        weird_db = weird_dir / "opencode?a#b.db"
+        conn = sqlite3.connect(weird_db)
+        conn.executescript("""
+          CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+          CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+          CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, data TEXT, time_created INTEGER);
+        """)
+        conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?)", ("oc-weird", str(self.project), "Weird", NOW_MS, 0, NOW_MS))
+        # Include NULL and non-dict JSON data to verify malformed rows do not crash extraction.
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?)", ("m-null", "oc-weird", None, NOW_MS))
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?)", ("m-list", "oc-weird", "[]", NOW_MS))
+        conn.execute("INSERT INTO session_part VALUES (?,?,?,?,?)", ("p-null", "oc-weird", "m-null", None, NOW_MS))
+        conn.commit()
+        conn.close()
+        with mock.patch.dict(os.environ, {"OPENCODE_DATA_DIR": str(weird_dir)}):
+            rows = discover_extra_rows("opencode", time.time() - 3600)
+            self.assertTrue(any(r["id"] == "oc-weird" for r in rows))
+            state = State(self.root / "state-weird")
+            with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+                cands = [c for c in discover(state) if c.harness == "opencode" and c.native_id == "oc-weird"]
+            self.assertEqual(len(cands), 1)
+            entries, _ = read_page(cands[0], {}, ())
+            self.assertEqual(entries, [])
+
+        # 3. Cursor blob with unparseable timestamp must fall back cleanly instead of crashing.
+        cursor_db = self.root / "cursor" / "chats" / "abcd1234" / "cursor-sess-1" / "store.db"
+        conn = sqlite3.connect(cursor_db)
+        bad_msg = json.dumps({"role": "user", "timestamp": "not-a-valid-date", "content": "Still readable"}).encode()
+        bad_id = hashlib.sha256(bad_msg).hexdigest()
+        conn.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (bad_id, bad_msg))
+        root_bytes = _cursor_root_blob([bad_id])
+        root_id = hashlib.sha256(root_bytes).hexdigest()
+        conn.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (root_id, root_bytes))
+        conn.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps({"latestRootBlobId": root_id, "createdAt": NOW_MS}),))
+        conn.commit()
+        conn.close()
+        state = State(self.root / "state-cursor-bad-ts")
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            cursor_cand = next(c for c in discover(state) if c.harness == "cursor")
+        entries, _ = read_page(cursor_cand, {}, ())
+        self.assertTrue(any(e["text"] == "Still readable" for _, e in entries))
+
+        # 4. native_labels maps all 8 harnesses to their proper display names.
+        for harness, label_prefix in HARNESS_NAMES.items():
+            display_name, _ = native_labels({}, harness, "0123456789abcdef", str(self.project))
+            self.assertTrue(display_name.startswith(label_prefix), f"{harness}: got {display_name}")
+
+    def test_extra_harness_details_do_not_loop_past_4096_entries(self):
+        big_entries = [(AT, f"id-{i}", 0, {"type": "user", "text": f"line {i}"}) for i in range(4120)]
+        cand = SimpleNamespace(id="ext-big", harness="pi", native_id="pi-big", project_path=str(self.project), usage_path="/tmp/fake.jsonl")
+        emitted = []
+        cursor = {}
+        with mock.patch("agentrun_connector.session_details.extract_extra_entries", return_value=big_entries):
+            for _ in range(300):
+                page, next_cursor = read_page(cand, cursor, ())
+                if not page:
+                    break
+                emitted.extend(e["entry_id"] for _, e in page)
+                cursor = next_cursor
+            # One extra read after EOF emits nothing (never loops back to index 0).
+            tail, _ = read_page(cand, cursor, ())
+        self.assertEqual(tail, [])
+        self.assertEqual(len(emitted), 4120)
+        self.assertEqual(len(set(emitted)), 4120)
+
+    def test_cli_deduplicates_harness_aliases_and_refreshes_authenticated_capabilities(self):
+        from agentrun_connector import cli
+
+        calls = []
+
+        def fake_request(origin, token, method, path, body=None):
+            calls.append((method, path, token, body))
+            if path.startswith("/connectors/capabilities"):
+                if token:
+                    return {"session_details": True, "supported_harnesses": ["claude", "codex", "pi"]}
+                return {"session_details": True}
+            if path == "/identity":
+                return {"workspace_ids": ["ws-1"]}
+            if path == "/connectors":
+                return {
+                    "connector": {"id": "conn-1", "ingestion_mode": "polling", "selections_revision": 1},
+                    "credential": "tok-conn",
+                    "credential_expires_at": "2026-12-31T00:00:00Z",
+                }
+            raise AssertionError(f"Unexpected request {method} {path}")
+
+        args = SimpleNamespace(
+            origin="https://agentrun.example",
+            workspace_id="ws-1",
+            select=[],
+            subscribe_project=[],
+            subscribe_harness=["claude", "claude-code"],
+            name="laptop",
+            yes=True,
+            no_start=True,
+            telemetry=False,
+            share_session_details=True,
+            queue_limit=1000,
+            queue_byte_limit=1_000_000,
+            refresh_seconds=30,
+            interval=30.0,
+            state_dir=str(self.root / "state-cli-dedup"),
+            credential_env=None,
+            credential_file=None,
+            device_auth=False,
+        )
+        state = State(self.root / "state-cli-dedup")
+        with (
+            mock.patch.object(cli, "enrollment_credential", return_value="tok-user"),
+            mock.patch.object(cli, "request", side_effect=fake_request),
+            mock.patch.object(cli, "stop"),
+        ):
+            result = cli.connect(args, state)
+
+        self.assertEqual(result["status"], "connected")
+        cap_calls = [c for c in calls if c[1].startswith("/connectors/capabilities")]
+        self.assertEqual(len(cap_calls), 2)
+        self.assertIsNone(cap_calls[0][2])
+        self.assertEqual(cap_calls[1][2], "tok-user")
+        reg_body = next(c[3] for c in calls if c[1] == "/connectors")
+        self.assertEqual(len(reg_body["selections"]), 1)
+        self.assertEqual(reg_body["selections"][0]["harness"], "claude")
+        adapter_harnesses = [a["harness"] for a in reg_body["adapters"]]
+        self.assertIn("pi", adapter_harnesses)
 
