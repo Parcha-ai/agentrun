@@ -217,18 +217,21 @@ function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch, onE
     const tried = tryEdit(doc, action.run);
     return { action, refused: "refused" in tried ? tried.refused.message : null };
   }), [doc, node]);
-  const item = (key: string, words: string, onClick: () => void, refused: string | null = null, tone?: "destructive") => (
-    <Button key={key} type="button" role="menuitem" variant="ghost" size="xs" disabled={!!refused} title={refused ?? undefined}
-      className={cn("w-full justify-start", tone === "destructive" && "text-destructive-text")} onClick={onClick}>{words}</Button>
+  // An item's label, and under it in plain case what it means; the label alone names it (data-label).
+  const item = (key: string, words: string, onClick: () => void, refused: string | null = null, tone?: "destructive", hint?: string) => (
+    <Button key={key} type="button" role="menuitem" variant="ghost" size="xs" disabled={!!refused} title={refused ?? undefined} data-label={words}
+      className={cn("w-full justify-start", hint && "h-auto flex-col items-start gap-0.5 py-1.5 text-left", tone === "destructive" && "text-destructive-text")} onClick={onClick}>
+      {words}{hint && <span className="whitespace-normal font-sans text-small normal-case tracking-normal text-muted-foreground">{hint}</span>}
+    </Button>
   );
   return (
-    <div role="menu" aria-label={`Menu of ${nameOf(node, node.path)}`} data-canvas-panel="" className={cn(panelClass, "absolute")} style={style}
+    <div role="menu" aria-label={`Menu of ${nameOf(node, node.path)}`} data-canvas-panel="" className={cn(panelClass, "absolute w-72")} style={style}
       onKeyDown={(e) => panelKeys(e, onClose)} ref={(el) => { if (el && !el.contains(document.activeElement)) el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); }}>
-      {onEditProperties && <>{item("edit-properties", "Edit properties", onEditProperties)}<div role="separator" className="my-1 border-t" /></>}
+      {onEditProperties && <>{item("edit-properties", "Edit properties", onEditProperties, null, undefined, "Its label, instructions and settings.")}<div role="separator" className="my-1 border-t" /></>}
       {GROUPS.map((group, i) => {
         const items = actions.filter((a) => a.action.group === group).map(({ action, refused }) =>
-          item(action.id, action.label, () => onRun(action), refused, group === "delete" ? "destructive" : undefined));
-        if (group === "move") items.push(item("move-to", "Move to…", onMoveTo));
+          item(action.id, action.label, () => onRun(action), refused, group === "delete" ? "destructive" : undefined, action.hint));
+        if (group === "move") items.push(item("move-to", "Move to…", onMoveTo, null, undefined, "Then pick a place on the graph, or drag the step there."));
         if (group === "branch" && onAddBranch) items.unshift(item("add-branch", "Add branch", onAddBranch));
         if (!items.length) return null;
         return <Fragment key={group}>{i > 0 && <div role="separator" className="my-1 border-t" />}{items}</Fragment>;
