@@ -1,8 +1,8 @@
 import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { parsePointerWarning } from "@dsl/pointer-warning";
-import { CircleAlert, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { CircleAlert, Code2, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
@@ -55,7 +55,8 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
   return { mode: "pending" as const, retry };
 }
 
-/** A workflow's JSON beside its graph. The graph is drawn again as you type (the last text that parsed stays drawn while
+/** A workflow's graph, with its JSON beside it when the graph's header shows the code (`defaultShowCode` opens with
+ *  it). The graph is drawn again as you type (the last text that parsed stays drawn while
  *  the JSON is broken), marked NEW and EDITED against the saved revision, with its removed nodes listed; the problems the
  *  console can see are listed under the text by line, and the server's own refusal of a save beside them. Clicking a node
  *  selects its JSON (on the canvas, the text scrolls to it and the focus stays on the canvas); the node the cursor is in
@@ -75,7 +76,7 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
  *  and the errors found on the node are on their fields. The workflow's input and output are a dialog of their own,
  *  opened from the graph's header. `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
  *  sets is then a step of the undo of its own, apart from the typing. */
-export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions }: {
+export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions, defaultShowCode = false }: {
   text: string;
   onText: (text: string) => void;
   /** The current revision's workflow: the diff is against it. None for a new agent. */
@@ -98,11 +99,17 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   nodeForm?: boolean;
   /** What the form offers beyond the document: the host's GET /v2/capabilities answer, as it is (NodeForm's `options`). */
   nodeFormOptions?: NodeFormOptions;
+  /** Whether the workflow's JSON opens beside the graph. The graph's header shows and hides it ("Code"); it is shown
+   *  while the text does not parse, as the canvas edits nothing then. */
+  defaultShowCode?: boolean;
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
   const [cursor, setCursor] = useState(0);
   const parsed = useMemo(() => parseWithSpans(text), [text]);
+  const [codeShown, setCodeShown] = useState(defaultShowCode);
+  const codeId = useId();
+  const showCode = codeShown || !parsed.ok;
   const good = useRef<{ value: Json; spans: Map<string, { start: number; end: number }> } | null>(null);
   if (parsed.ok) good.current = { value: parsed.value, spans: parsed.spans };
   const doc = good.current?.value;
@@ -241,8 +248,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   return (
     // Each column may be narrower than its content: the headers' words do not wrap, and a bare fr track (or a column's
     // automatic least width) would grow to them and push the page past the view. They are cut short instead.
-    <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]">
-      <div className="flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r">
+    <div className={cn("grid min-h-0 grid-cols-1 border", showCode && "xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]")}>
+      {/* The JSON: hidden until the graph's header asks for it, and kept mounted, so the text keeps its cursor and the
+          selection it shows. */}
+      <div id={codeId} data-code="" className={cn("flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r", !showCode && "hidden")}>
         {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
             cut short with the whole in their title, and the counts keep their place on a phone's width. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
@@ -313,6 +322,13 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             <span className="truncate" title={movingWords}>{movingWords}</span>
             <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
+          {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list. */}
+          {!showCode && !readOnly && (errors
+            ? <Button type="button" variant="ghost" size="xs" className="shrink-0 text-destructive-text" onClick={() => setCodeShown(true)} title="Show the problems in the code">
+              <CircleAlert aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}{warnings > 0 && `, ${warnings} ${warnings === 1 ? "warning" : "warnings"}`}</Button>
+            : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}{warnings > 0 && <span className="text-warning-text">{` · ${warnings} ${warnings === 1 ? "warning" : "warnings"}`}</span>}</span>)}
+          <Button type="button" variant={showCode ? "outline" : "ghost"} size="xs" className="shrink-0" aria-pressed={showCode} aria-controls={codeId}
+            disabled={!parsed.ok} title={parsed.ok ? undefined : "The code stays open while its JSON does not parse"} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />Code</Button>
           {!readOnly && <span className="flex shrink-0 gap-1">
             {nodeForm && <Button type="button" variant="ghost" size="xs" aria-haspopup="dialog" disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}>Input and output</Button>}
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>

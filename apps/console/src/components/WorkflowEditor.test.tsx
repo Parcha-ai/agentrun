@@ -20,6 +20,26 @@ const mount = async (props: Parameters<typeof WorkflowEditor>[0]) => {
 };
 
 describe("WorkflowEditor", () => {
+  it("opens on the graph alone: Code shows the JSON beside it, the header's problems open it, and broken JSON keeps it open", async () => {
+    vi.useFakeTimers();
+    const code = () => box.querySelector<HTMLElement>("[data-code]")!;
+    const button = (words: RegExp) => [...box.querySelectorAll<HTMLButtonElement>("button")].find((b) => words.test(b.textContent ?? ""))!;
+    const validate = vi.fn(async (): Promise<WorkflowCheck> => ({ ok: false, issues: [{ path: "/root/steps/0", code: "NODE_FIELD_INVALID", message: "Step a is wrong." }], warnings: [] }));
+    await mount({ text: JSON.stringify(wf(["a"]), null, 2), onText: () => {}, validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(code().className).toMatch(/\bhidden\b/);
+    expect((box.firstElementChild as HTMLElement).className).not.toMatch(/xl:grid-cols-/);
+    // The check's result stays in view: its problems open the code, where they are listed.
+    await act(async () => { button(/^1 problem$/).click(); });
+    expect(code().className).not.toMatch(/\bhidden\b/);
+    expect(button(/^Code$/).getAttribute("aria-pressed")).toBe("true");
+    await act(async () => { button(/^Code$/).click(); });
+    expect(code().className).toMatch(/\bhidden\b/);
+    // JSON that does not parse can only be fixed in the code: it opens, and Code cannot hide it.
+    await act(async () => { root!.render(createElement(WorkflowEditor, { text: "{", onText: () => {}, validate })); });
+    expect(code().className).not.toMatch(/\bhidden\b/);
+    expect(button(/^Code$/).disabled).toBe(true);
+  });
   it("counts reordered steps as a change, not as the same revision", async () => {
     await mount({ text: JSON.stringify(wf(["b", "a", "c"]), null, 2), onText: () => {}, base: wf(["a", "b", "c"]), baseLabel: "rev 1" });
     expect(box.textContent).not.toContain("Same as rev 1");
@@ -42,7 +62,7 @@ describe("WorkflowEditor", () => {
     expect(checked.parentElement!.className).not.toMatch(/flex-wrap/);
   });
   it("lets the graph's column be narrower than its header's words, so the words give way and nothing runs off the page", async () => {
-    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one" });
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one", defaultShowCode: true });
     const grid = box.firstElementChild as HTMLElement;
     // A bare fr track is at least as wide as its content's min-content; the header's words do not wrap, so they would set it.
     expect(grid.className).toMatch(/xl:grid-cols-\[minmax\(420px,5fr\)_minmax\(0,7fr\)\]/);
@@ -89,7 +109,7 @@ describe("WorkflowEditor", () => {
     expect(validate).not.toHaveBeenCalled();
     expect(box.textContent).toContain("Read-only");
     expect(box.textContent).toMatch(/1 new · 1 connection changed against rev 3, the current one/);
-    expect(box.querySelector("svg")?.textContent).toMatch(/old[\s\S]*NEW/);
+    expect(box.querySelector("[aria-label=\"The workflow's graph\"]")?.textContent).toMatch(/old[\s\S]*NEW/);
     const area = box.querySelector("textarea")!;
     expect(area.readOnly).toBe(true);
     await act(async () => { area.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })); });
