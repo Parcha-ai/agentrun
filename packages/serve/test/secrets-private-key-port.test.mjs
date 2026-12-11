@@ -16,7 +16,7 @@ import { test } from "node:test";
 import { cutSecrets, secretShapes } from "../dist/redact/secrets.js";
 import { merged } from "../dist/redact/match.js";
 
-// ---- The oracle: #3617's final rule, copied from its source at 1150c41eaf (packages/serve/src/redact/secrets.ts),
+// ---- The oracle: #3617's final rule, copied from its source at 1150c41eaf (packages/serve/src/learn/secrets.ts),
 // the String.raw escapes byte for byte. Only the TypeScript return type of privateKeyLines is dropped (this is a .mjs).
 
 /** A private key block, whole: its BEGIN line through its body to its END line, the key itself, not its header alone (a
