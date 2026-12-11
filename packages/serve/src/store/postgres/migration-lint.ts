@@ -73,41 +73,55 @@ const BREAKING: readonly { readonly why: string; readonly test: (statement: stri
   { why: "makes a column NOT NULL that an earlier runner may leave empty", test: (s) => /\bSET\s+NOT\s+NULL\b/.test(s) },
   // A primary key makes each of its columns NOT NULL, and is unique besides.
   { why: "adds a primary key, which makes its columns NOT NULL", test: (s) => /^ALTER\s+TABLE\b/.test(s) && /\bADD\s+(?:CONSTRAINT\s+(?:"[^"]+"|\w+)\s+)?PRIMARY\s+KEY\b/.test(s) },
-  {
-    why: "adds a NOT NULL column with no default, which an earlier runner's inserts leave out",
-    // A column's own PRIMARY KEY makes it NOT NULL as well.
-    test: (s) => /^ALTER\s+TABLE\b/.test(s) && addedColumns(s).map(outerWords).map((column) => column.replace(/\bSET\s+DEFAULT\b/g, "")).some((column) => (/\bNOT\s+NULL\b/.test(column) || /\bPRIMARY\s+KEY\b/.test(column)) && !/\bDEFAULT\b/.test(column) && !/\bGENERATED\b/.test(column)),
-  },
 ];
 
-/** `clause` with everything inside its parentheses removed, at any depth: a CHECK's `x IS NOT NULL`, however nested, is
- *  no NOT NULL of the column's own. */
-function outerWords(clause: string): string {
-  let out = "";
-  let depth = 0;
-  for (const c of clause) {
-    if (c === "(") depth += 1;
-    else if (c === ")") depth = Math.max(0, depth - 1);
-    else if (depth === 0) out += c;
-  }
-  return out;
+export const identifier = (word: string) => word?.startsWith('"') ? word.slice(1, -1).replaceAll('""', '"') : word;
+
+// Skip schema qualification and ONLY. Keep the next token for ALTER's first action.
+export function relation(words: string[], start: number) {
+  let i = start;
+  if (words[i] === "only") i++;
+  const paren = words[i] === "(";
+  if (paren) i++;
+  const qualified = words[i + 1] === ".";
+  while (words[i + 1] === ".") i += 2;
+  const table = identifier(words[i++]);
+  if (paren) i++;
+  if (words[i] === "*") i++;
+  return { table, qualified, next: i };
 }
 
-/** Each ADD COLUMN clause of an ALTER TABLE statement, up to the next top-level comma. */
-function addedColumns(statement: string): string[] {
-  const clauses: string[] = [];
+// Split actions or column declarations only at their own depth. Hide expression contents (including
+// casts, collations, CHECK predicates and default values) from the column and constraint checks.
+export function clauses(words: string[], start: number): string[][] {
+  const result: string[][] = [[]];
   let depth = 0;
-  let start = 0;
-  for (let i = 0; i <= statement.length; i++) {
-    const c = statement[i];
-    if (c === "(") depth += 1;
-    else if (c === ")") depth -= 1;
-    else if ((c === "," && depth === 0) || i === statement.length) {
-      clauses.push(statement.slice(start, i));
-      start = i + 1;
-    }
+  for (const word of words.slice(start)) {
+    if (word === ")" && !depth) break;
+    if (word === ")" || word === "]") depth--;
+    else if (!depth && word === ",") result.push([]);
+    else if (!depth) result.at(-1)!.push(word);
+    if (word === "(" || word === "[") depth++;
   }
-  return clauses.filter((clause) => /\bADD\s+COLUMN\b/.test(clause) || /^\s*ADD\s+(?!CONSTRAINT\b|PRIMARY\b|UNIQUE\b|CHECK\b|FOREIGN\b|EXCLUDE\b)/.test(clause.replace(/^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?\S+\s*/, "")));
+  return result;
+}
+
+export function alterTable(words: string[]) {
+  const { table, next, qualified } = relation(words, words[2] === "if" ? 4 : 2);
+  return { table, qualified, actions: clauses(words, next) };
+}
+
+// Check each action independently. A DEFAULT in another action or inside a CHECK does not
+// supply a value for the new column. A column's own PRIMARY KEY implies NOT NULL.
+function requiredColumn(words: string[]): boolean {
+  if (words[0] !== "alter" || words[1] !== "table") return false;
+  return alterTable(words).actions.some((action) => {
+    if (action[0] !== "add" || ["constraint", "primary", "unique", "check", "foreign", "exclude"].includes(action[1])) return false;
+    const required = action.some((w, i) => (w === "not" && action[i + 1] === "null") || (w === "primary" && action[i + 1] === "key"));
+    const supplied = action.some((w, i) => (w === "default" && action[i - 1] !== "set") ||
+      (w === "generated" && ["always", "by"].includes(action[i + 1])));
+    return required && !supplied;
+  });
 }
 
 /** The statements of `sql` an earlier build's runner cannot run beside (BREAKING), in their order. */
@@ -118,5 +132,9 @@ export function breakingStatements(sql: string): BreakingStatement[] {
 export function breakingIn({ words }: Statement): BreakingStatement[] {
   const statement = words.join(" ");
   const upper = words.map((word) => word.startsWith('"') ? '"identifier"' : word.toUpperCase()).join(" ");
-  return BREAKING.filter((kind) => kind.test(upper)).map(({ why }) => ({ why, statement }));
+  const found = BREAKING.filter((kind) => kind.test(upper)).map(({ why }) => ({ why, statement }));
+  if (requiredColumn(words.map((w) => w.toLowerCase()))) {
+    found.push({ why: "adds a NOT NULL column with no default, which an earlier runner's inserts leave out", statement });
+  }
+  return found;
 }

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { breakingIn, statements, type Statement } from "./migration-lint.js";
+import { alterTable, breakingIn, clauses, identifier, relation, statements, type Statement } from "./migration-lint.js";
 
 const remedy = {
   RUNNER_BREAKING: "Make the change additive or mark it with -- runners: breaking.",
@@ -82,37 +82,6 @@ function bounded(words: string[], table: string, keys: string[]): boolean {
     /^[a-z_]\w* = (?:''|\d+|null|true|false)$/.test(sql.slice(start.length, -end.length));
 }
 
-const identifier = (word: string) => word?.startsWith('"') ? word.slice(1, -1).replaceAll('""', '"') : word;
-
-// Skip schema qualification and ONLY. Keep the next token for ALTER's first action.
-function relation(words: string[], start: number) {
-  let i = start;
-  if (words[i] === "only") i++;
-  const paren = words[i] === "(";
-  if (paren) i++;
-  const qualified = words[i + 1] === ".";
-  while (words[i + 1] === ".") i += 2;
-  const table = identifier(words[i++]);
-  if (paren) i++;
-  if (words[i] === "*") i++;
-  return { table, qualified, next: i };
-}
-
-// Split actions or column declarations only at their own depth. Hide expression contents (including
-// casts, collations, CHECK predicates and default values) from the column and constraint checks.
-function clauses(words: string[], start: number): string[][] {
-  const result: string[][] = [[]];
-  let depth = 0;
-  for (const word of words.slice(start)) {
-    if (word === ")" && !depth) break;
-    if (word === ")" || word === "]") depth--;
-    else if (!depth && word === ",") result.push([]);
-    else if (!depth) result.at(-1)!.push(word);
-    if (word === "(" || word === "[") depth++;
-  }
-  return result;
-}
-
 function textWithoutC(clause: string[], type: number): boolean {
   if (identifier(clause[type]) === "pg_catalog" && clause[type + 1] === ".") type += 2;
   if (identifier(clause[type]) !== "text" || ["[", "array"].includes(clause[type + 1])) return false;
@@ -141,9 +110,9 @@ function policy(statement: Statement, marked: boolean, checks: readonly Check[])
   const words = statement.words.map((w) => w.startsWith('"') ? w : w.toLowerCase());
   const rules = new Set<Rule>();
   if (words[0] === "alter" && words[1] === "table") {
-    const { table, next, qualified } = relation(words, words[2] === "if" ? 4 : 2);
+    const { table, actions, qualified } = alterTable(words);
     // validateChecks resolves a registered table in the configured store schema only.
-    for (const action of clauses(words, next)) alter(action, table, marked, qualified ? [] : checks, rules);
+    for (const action of actions) alter(action, table, marked, qualified ? [] : checks, rules);
   }
   if (words[0] === "create") {
     const index = words[1] === "unique" ? 2 : 1;
