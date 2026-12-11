@@ -9,6 +9,7 @@ import re
 
 from .native_usage import native_file, native_root
 from .codex_usage import MAX_READ_BYTES
+from .harnesses import EXTRA_HARNESSES, extract_extra_entries
 
 MAX_ENTRIES = 24
 MAX_TEXT = 16384
@@ -136,10 +137,52 @@ def anchor(file, cursor):
     return sha256(file.read(min(offset, 128))).hexdigest()
 
 
+def _read_extra_page(candidate, previous, secrets):
+    """Incrementally emit redacted, bounded session entries for pi, opencode, goose, cursor, antigravity, copilot."""
+    extracted = extract_extra_entries(candidate)
+    if not extracted:
+        return [], previous
+    sent_ids = set(previous.get('sent_ids', []))
+    max_position = int(previous.get('max_position', -1))
+    batch = []
+    size = 0
+    new_sent = list(previous.get('sent_ids', []))
+    for idx, (stamp, ident, bidx, raw_detail) in enumerate(extracted):
+        detail = dict(raw_detail)
+        text, truncated = clipped(clean(detail.get('text', ''), secrets))
+        detail['text'] = text
+        if 'tool_name' in detail:
+            detail['tool_name'] = clean(detail['tool_name'], secrets)[:256]
+        if truncated:
+            detail['truncated'] = True
+        eid = digest([candidate.id, ident, bidx, detail])
+        if eid in sent_ids:
+            continue
+        position = max_position + 1
+        if position > (1 << 53) - 1:
+            break
+        detail.update(entry_id=eid, position=position)
+        item_size = len(json.dumps(detail)) + 1200
+        if len(batch) >= MAX_ENTRIES or (batch and size + item_size > MAX_PAGE_WIRE):
+            break
+        size += item_size
+        batch.append((stamp, detail))
+        sent_ids.add(eid)
+        new_sent.append(eid)
+        max_position = position
+    if not batch:
+        return [], previous
+    # Keep bounded sent-id memory while preserving full dedup across normal sessions.
+    state = {'mode': 'extra', 'sent_ids': new_sent[-4096:], 'max_position': max_position}
+    return batch, state
+
+
 def read_page(candidate, previous, secrets):
     """A cursor carries file identity, offset and next block. It never contains conversation content."""
     if not candidate.usage_path or not candidate.native_id or not candidate.project_path:
         return [], previous
+    if candidate.harness in EXTRA_HARNESSES:
+        return _read_extra_page(candidate, previous, secrets)
     path = Path(candidate.usage_path)
     if candidate.harness == 'claude' and (path.stem != candidate.native_id or path.suffix != '.jsonl'):
         return [], previous
