@@ -643,7 +643,8 @@ const browserTool: ToolEntry = {
     // them in this process (host.planeBrowsers.vendorEnv), and its sign-in's pointer.
     const heldHere = (): string[] => [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])];
     // The browser's take as the server reads it: written in order, and none from an earlier process of the run kept.
-    const holdWriter = host.store && host.claim ? browserHoldWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
+    const holdWriter = !atRunner && host.store && host.claim ? browserHoldWriter(host.store.settings, host.claim) : undefined;
+    const childHold = atRunner?.browserHold().catch(() => undefined);
     const waitWriter = host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
     const hands = person.personHands({
       gates,
@@ -658,7 +659,10 @@ const browserTool: ToolEntry = {
         void waitWriter?.mark({ at: new Date(at).toISOString(), why }).catch(() => undefined);
       },
       // Who drives the browser, for the run read's computer state (browser-hold.ts): one settings row while a take is live.
-      held: (tag, on, at) => void holdWriter?.held(tag, on, at),
+      held: (tag, on, at, take) => {
+        if (childHold) void childHold.then((writer) => writer?.held(writer.binding, tag, on, at, take)).catch(() => undefined);
+        else void holdWriter?.held(holdWriter.binding, tag, on, at, take);
+      },
       note: async (kind, data) => {
         // A hand-over's waiting entry, on the runner: the row says the run waits on the person in its browser from that
         // commit (the server tells run.needs_input by it), and no more from its answer's, whoever writes it.

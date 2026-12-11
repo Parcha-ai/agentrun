@@ -108,7 +108,7 @@ export function personHands(options: {
   waitEnded?(at: number, why: string): void;
   /** A take of session `tag` went live (`on`, at `at` ms) or ended, however it ended: for the run read's
    *  `computer.state` (browser-hold.ts). Never throws out. */
-  held?(tag: string, on: boolean, at: number): void;
+  held?(tag: string, on: boolean, at: number, take: number): void;
   holdMs?: number;
   pollMs?: number;
   /** For tests: the timer functions the person's time is held again by. */
@@ -142,6 +142,7 @@ export function personHands(options: {
   let poll: NodeJS.Timeout | undefined;
   /** The run's process let go (close): every hold that comes back after it is dropped, and nothing new is held. */
   let closed = false;
+  let takes = 0;
   const CLOSED = { refused: "the run's process is letting go of the browser" };
   const note = (kind: string, data: Record<string, string | number>): Promise<void> => options.note(kind, data).catch(() => undefined);
   /** Each ask as the journal has it (its waiting entry), once read or made here: an ask never changes. */
@@ -431,14 +432,14 @@ export function personHands(options: {
       const refused = await acquire(tag, TAKE_USER, "taking over the browser", false);
       if (refused) return refused;
       let ended = false;
-      let live = false;
+      let take: number | undefined;
       return {
         // The row is the hold's going live (a take while the agent's call runs goes live once it returns).
         started: () => {
-          if (ended || live) return;
-          live = true;
+          if (ended || take !== undefined) return;
+          take = ++takes;
           const at = now();
-          options.held?.(tag, true, at);
+          options.held?.(tag, true, at, take);
           void note(HOST_PHASE, { summary: TAKEN, at });
         },
         // No hold started after all: what was held for it goes, and no row was written for it.
@@ -454,8 +455,8 @@ export function personHands(options: {
           release(tag, TAKE_USER);
           // Ended before it went live (the agent's call still running): the person never had the browser, and no row says
           // they took it, so none says how it came back. An answered ask writes its own row.
-          if (!live) return Promise.resolve();
-          options.held?.(tag, false, now());
+          if (take === undefined) return Promise.resolve();
+          options.held?.(tag, false, now(), take);
           // Handed back by the person (the viewer's Hand back): their word that they are done, so the agent's open ask on
           // this session is answered done, as the hand-back route would answer it (first answer wins). Never on any other
           // end (cap, idle, away, released, answered): the person did not say they were done. The answer's own row

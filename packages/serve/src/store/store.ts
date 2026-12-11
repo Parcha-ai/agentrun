@@ -1808,6 +1808,10 @@ export interface Settings {
   /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
    *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
   moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
+  /** Exact stored JSON of a run's browser take. The text can predate the current writer. */
+  browserHoldText(runId: string): Promise<string | undefined>;
+  /** Compares the exact text (or absence) of a run's browser take before writing. Publishing needs a live claim. */
+  moveBrowserHold(runId: string, change: BrowserHoldChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -1829,6 +1833,10 @@ export interface Settings {
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
 }
+
+export type BrowserHoldChange =
+  | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string };
 
 /** A sealed key as a row (store schema `sealed_keys`): its name and the bytes the server sealed (store/seal.ts, AAD
  *  sealed_keys|<name>|sealed), which the store never opens. */

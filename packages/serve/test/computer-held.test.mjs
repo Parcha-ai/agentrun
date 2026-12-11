@@ -24,7 +24,7 @@ import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { heldField, heldRoute, runComputerRead } = await import("../dist/computer-held-routes.js");
-const { clearBrowserHeld, markBrowserHeld } = await import("../dist/browser-hold.js");
+const { browserHoldKey, clearBrowserHeld } = await import("../dist/browser-hold.js");
 const { HOLD_MAX_MINUTES, HOLD_MINUTES, heldIn, holdIssues, holdOf } = await import("../dist/computer-held.js");
 const { CALL_KIND, PROTOCOL_METHODS } = await import("../dist/computer-channel.js");
 const { keptChord } = await import("../dist/timeline/computer.js");
@@ -843,13 +843,13 @@ test("the run read's computer field reads the run's journal at most once, and ne
   assert.deepEqual(await reads("desk"), ["ready", 1], "a desktop reads who drives");
   assert.deepEqual(await reads("held-desk"), ["ready", 1], "who drives and the hold, from one read");
   assert.deepEqual(await reads("web"), ["ready", 0], "a browser no one took");
-  await markBrowserHeld(store.settings, "web", { session: "ar-web-1", at: new Date().toISOString() }, 1);
+  await store.settings.put(browserHoldKey("web"), { session: "ar-web-1", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual(await reads("web"), ["taken_over", 0], "the owner drives the browser: Running now's You drive");
   await clearBrowserHeld(store.settings, "web", 1, "ar-web-other");
   assert.deepEqual(await reads("web"), ["taken_over", 0], "another session's end leaves this take");
   await clearBrowserHeld(store.settings, "web", 1, "ar-web-1");
   assert.deepEqual(await reads("web"), ["ready", 0], "handed back");
-  await markBrowserHeld(store.settings, "web", { session: "ar-web-2", at: new Date().toISOString() }, 1);
+  await store.settings.put(browserHoldKey("web"), { session: "ar-web-2", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual((await runComputerRead(store, "web", { status: "completed" }, { context: ctx })).computer?.state, "ended", "an ended run's browser is no one's, whatever row is left");
 });
 

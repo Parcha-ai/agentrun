@@ -73,7 +73,7 @@ import { scratchHold } from "../store/scratch-hold.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { waitEndedKey } from "../browser-wait-ended.js";
-import { browserHoldKey } from "../browser-hold.js";
+import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
@@ -562,12 +562,10 @@ export function servedAskOf(asked: unknown, run: { readonly agentId: string; rea
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
 const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
 
-/** The rows of the claim's own run that its process writes, and removes, itself, each with its string fields (beside the
- *  claim's epoch): its browser's wait that ended (browser-wait-ended.ts) and its browser's take (browser-hold.ts), each
- *  the run's process's report of its own browser to the server's reads. No other row is its to write. */
+/** The row the child writes and removes through generic Settings, with its string fields beside the claim's epoch.
+ *  Browser takes go through the parent's binding writer. */
 const ownWrittenSettings = (bound: Bound): ReadonlyMap<string, readonly string[]> => new Map([
   [waitEndedKey(bound.claim.runId), ["at", "why"]],
-  [browserHoldKey(bound.claim.runId), ["session", "at"]],
 ]);
 
 /** The most one of those rows may take, as JSON bytes: a session's tag, a time and a timeline row's words fit many times
@@ -581,7 +579,8 @@ const ownSettings = (bound: Bound): ReadonlySet<string> => new Set([
   `archil.run.${bound.claim.runId}`,
   `sdk-run:${bound.claim.runId}`,
   keptKeyOf(bound.claim.runId),
-  ...ownWrittenSettings(bound).keys(),
+  waitEndedKey(bound.claim.runId),
+  browserHoldKey(bound.claim.runId),
   `archil.agent.${bound.agentId}`,
 ]);
 
@@ -1112,6 +1111,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** The run's tool settings over its monid calls, as the runner holds them (held-mcp-gate.ts). */
   let monidGate: HeldCallCheck | undefined;
   const held: Held = {
+    browserHold: async () => browserHoldWriter(store.settings, claim),
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
       if (!projectGate || !placed || !source) throw new ClaimRefused("This claim has no matching placed source project.");

@@ -2816,6 +2816,30 @@ class SqliteStore implements Store {
         await tx.run(PUT_SETTING, key, encoded, owner, now());
         return true;
       }),
+      browserHoldText: async (runId) =>
+        (await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", browserHoldKey(runId)))?.value,
+      moveBrowserHold: async (runId, change) => {
+        const key = browserHoldKey(runId);
+        if (change.kind === "clear") {
+          const [result] = await db.write([{ sql: "DELETE FROM settings WHERE key = ? AND value = ?", params: [key, change.expected] }]);
+          return result!.changes === 1;
+        }
+        if (change.claim.runId !== runId) return false;
+        // Take the run lock before writing its setting, in the same order as purge.
+        return db.transaction(async (tx) => {
+          const at = await underClaim(tx, change.claim, now).catch((error: unknown) => {
+            if (error instanceof Fenced) return undefined;
+            throw error;
+          });
+          if (at === undefined) return false;
+          if (change.expected === undefined) return await tx.runCounted(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", key, change.value, at,
+          ) === 1;
+          return await tx.runCounted(
+            "UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?", change.value, at, key, change.expected,
+          ) === 1;
+        });
+      },
       putIfAbsent: async (key, value, capacity, claim) => {
         const encoded=json(value);
         if (capacity !== undefined) {
