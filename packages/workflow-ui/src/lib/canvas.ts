@@ -95,17 +95,17 @@ export function selectionAfter(result: EditResult, selected: string | null, adds
   return null;
 }
 
-/** One action of a node's menu: a pure edit of the document. `label` says what it does in plain words, and `hint`, when
- *  there is one, what that means for the run. `adds`: the selection goes to the node it adds. */
+/** One action of a node's menu: a pure edit of the document. `hint`, when there is one, says in plain words what the
+ *  action means for the run; the menu shows it beside the item on hover or focus. `adds`: the selection goes to the
+ *  node it adds. */
 export type NodeAction = { id: string; label: string; hint?: string; group: "edit" | "move" | "wrap" | "unwrap" | "branch" | "delete"; run: (doc: WorkflowDocument) => EditResult; adds?: boolean };
 
-// Wrapping in a chain is left out: a chain alone changes nothing a person sees, and an insert beside a node alone in its
-// slot makes that chain already.
-const WRAPS: WrapKind[] = ["map", "loop", "route", "parallel"];
-const WRAP_WORDS: Record<Exclude<WrapKind, "chain" | "parallel">, { label: string; hint: string }> = {
-  map: { label: "Run once per item in a list", hint: "Repeats this step for each item, such as each uploaded document." },
-  loop: { label: "Repeat until a condition is met", hint: "Runs it again until a check passes, up to a set number of times." },
-  route: { label: "Make it one branch of a choice", hint: "A question or a value picks which branch runs." },
+const WRAPS: WrapKind[] = ["chain", "map", "loop", "route", "parallel"];
+const WRAP_HINTS: Record<Exclude<WrapKind, "parallel">, string> = {
+  chain: "Puts it in a group of steps that run one after another.",
+  map: "Runs it once for each item in a list, such as each uploaded document.",
+  loop: "Runs it again until a check passes, up to a set number of times.",
+  route: "Makes it one branch of a choice: a question or a value picks which branch runs.",
 };
 
 /** The actions the menu of `node` lists. Each is listed where the node's place and kind give it a meaning; whether the
@@ -124,27 +124,25 @@ export function nodeActions(doc: WorkflowDocument, node: GraphNode): NodeAction[
   const steps = at?.slot === "steps" ? nodeAt(doc, at.parentPath)?.steps : undefined;
   const next = at && Array.isArray(steps) && at.index + 1 < steps.length ? `${at.parentPath}/steps/${at.index + 1}` : null;
   for (const w of WRAPS) {
-    if (w === "parallel") {
-      const hint = "Both run side by side, each from the same starting point.";
-      if (next) out.push({ id: "wrap-parallel-next", label: "Run at the same time as the next step", hint, group: "wrap", run: (d) => wrap(d, [path, next], "parallel") });
-      else out.push({ id: "wrap-parallel", label: "Run at the same time as another step", hint, group: "wrap", run: (d) => wrap(d, [path], w) });
-    } else out.push({ id: `wrap-${w}`, ...WRAP_WORDS[w as keyof typeof WRAP_WORDS], group: "wrap", run: (d) => wrap(d, [path], w) });
+    if (w === "parallel" && next) out.push({ id: "wrap-parallel-next", label: "Wrap in parallel with the next step", hint: "Runs it and the next step side by side, each from the same starting point.", group: "wrap", run: (d) => wrap(d, [path, next], "parallel") });
+    else if (w === "parallel") out.push({ id: "wrap-parallel", label: "Wrap in parallel", hint: "Runs it side by side with other steps; a parallel takes two or more.", group: "wrap", run: (d) => wrap(d, [path], w) });
+    else out.push({ id: `wrap-${w}`, label: `Wrap in ${w}`, hint: WRAP_HINTS[w], group: "wrap", run: (d) => wrap(d, [path], w) });
   }
   const self = nodeAt(doc, path);
   if (kind === "route") {
-    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `unwrap-${name}`, label: `Remove the choice, keeping ${name}`, hint: "Only this branch's steps stay.", group: "unwrap", run: (d) => unwrap(d, path, name) });
+    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `unwrap-${name}`, label: `Unwrap, keeping ${name}`, hint: `Removes the choice; only the ${name} branch's steps stay, in its place.`, group: "unwrap", run: (d) => unwrap(d, path, name) });
   } else if (["chain", "map", "loop", "parallel"].includes(kind)) {
-    out.push({ id: "unwrap", label: `Remove the ${kind}, keeping its steps`, hint: "Its steps run once, in its place.", group: "unwrap", run: (d) => unwrap(d, path) });
+    out.push({ id: "unwrap", label: "Unwrap", hint: `Removes the ${kind} and keeps its steps, which then run once in its place.`, group: "unwrap", run: (d) => unwrap(d, path) });
   }
   if (kind === "route") {
-    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `drop-${name}`, label: `Remove branch ${name}`, group: "branch", run: (d) => removeBranch(d, path, name) });
+    for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `drop-${name}`, label: `Remove branch ${name}`, hint: "Deletes this branch and its steps.", group: "branch", run: (d) => removeBranch(d, path, name) });
   } else if (kind === "parallel" && Array.isArray(self?.branches)) {
     self.branches.forEach((b: unknown, i: number) => {
       const label = objectOf(b).label;
-      out.push({ id: `drop-${i}`, label: `Remove branch ${i + 1}${typeof label === "string" ? ` (${label})` : ""}`, group: "branch", run: (d) => removeBranch(d, path, i) });
+      out.push({ id: `drop-${i}`, label: `Remove branch ${i + 1}${typeof label === "string" ? ` (${label})` : ""}`, hint: "Deletes this branch and its steps.", group: "branch", run: (d) => removeBranch(d, path, i) });
     });
   }
-  out.push({ id: "delete", label: "Delete", group: "delete", run: (d) => remove(d, path) });
+  out.push({ id: "delete", label: "Delete", hint: "Removes it, and every step inside it.", group: "delete", run: (d) => remove(d, path) });
   return out;
 }
 

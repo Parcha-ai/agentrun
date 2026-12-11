@@ -43,8 +43,12 @@ async function mount(initial: string, props: Props = {}) {
 }
 
 const named = (name: string) => document.body.querySelector<HTMLElement>(`[aria-label="${name}"]`);
-// A menu item's label is its data-label: the hint under it is part of its text.
-const buttonWith = (words: string) => [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => (b.dataset.label ?? b.textContent?.trim()) === words) ?? null;
+const buttonWith = (words: string) => [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === words) ?? null;
+/** The popover hint the menu shows beside `item` while the pointer is over it. */
+const hintOf = async (item: HTMLElement) => {
+  await act(async () => { item.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+  return document.body.querySelector("[data-menu-hint]")?.textContent ?? null;
+};
 const press = async (el: HTMLElement | null, what = "") => {
   expect(el, what).toBeTruthy();
   await act(async () => { el!.click(); });
@@ -294,20 +298,21 @@ describe("the canvas: the node menu", () => {
     expect(texts).toEqual([json(duplicate(doc, "/root/steps/0").doc)]);
     expect(selectedPath()).toBe("/root/steps/1");
   });
-  it("says what each action does in plain words, with a hint under it, and offers no chain of one node", async () => {
+  it("keeps each action's short name, and says what it means in a popover beside the item it hovers", async () => {
     await mount(json(chain("a", "b")));
     await select("a");
     await press(named("Actions for a"));
-    const items = [...document.body.querySelectorAll<HTMLButtonElement>("[role=menu] [role=menuitem]")];
-    expect(items.map((b) => b.dataset.label)).toEqual(["Edit properties", "Duplicate", "Move down", "Move to…", "Run once per item in a list",
-      "Repeat until a condition is met", "Make it one branch of a choice", "Run at the same time as the next step", "Delete"]);
-    const map = items.find((b) => b.dataset.label === "Run once per item in a list")!;
-    expect(map.textContent).toContain("Repeats this step for each item");
+    const map = buttonWith("Wrap in map")!;
+    expect(map.textContent).toBe("Wrap in map");
+    expect(await hintOf(map)).toMatch(/once for each item in a list/);
+    expect(map.getAttribute("aria-describedby")).toBe(document.body.querySelector("[data-menu-hint]")!.id);
+    await act(async () => { document.body.querySelector("[role=menu]")!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })); });
+    expect(document.body.querySelector("[data-menu-hint]")).toBeNull();
   });
   it("wraps a node in a container, the selection staying on the node", async () => {
     const doc = chain("a", "b");
     const { texts } = await mount(json(doc));
-    await menu("a", "Run once per item in a list");
+    await menu("a", "Wrap in map");
     expect(texts).toEqual([json(wrap(doc, ["/root/steps/0"], "map").doc)]);
     expect(selectedPath()).toBe("/root/steps/0/body");
   });
@@ -317,16 +322,16 @@ describe("the canvas: the node menu", () => {
     // The last step has no next one to share a parallel with.
     await select("l");
     await press(named("Actions for l"));
-    const parallel = buttonWith("Run at the same time as another step")!;
+    const parallel = buttonWith("Wrap in parallel")!;
     expect(parallel.disabled).toBe(true);
-    expect(parallel.title).toMatch(/a parallel needs at least two nodes/);
-    await press(buttonWith("Remove the loop, keeping its steps"));
+    expect(await hintOf(parallel)).toMatch(/Not here: .*a parallel needs at least two nodes/);
+    await press(buttonWith("Unwrap"));
     expect(texts).toEqual([json(unwrap(doc, "/root/steps/1").doc)]);
   });
   it("wraps a step and the next one in a parallel", async () => {
     const doc = chain("a", "b", "c");
     const { texts } = await mount(json(doc));
-    await menu("a", "Run at the same time as the next step");
+    await menu("a", "Wrap in parallel with the next step");
     expect(texts).toEqual([json(wrap(doc, ["/root/steps/0", "/root/steps/1"], "parallel").doc)]);
     expect(selectedPath()).toBe("/root/steps/0/branches/0");
   });
@@ -352,7 +357,7 @@ describe("the canvas: the node menu", () => {
     await press(named("Actions for r"));
     const z = buttonWith("Remove branch z")!;
     expect(z.disabled).toBe(true);
-    expect(z.title).toMatch(/otherwise names branch "z"/);
+    expect(await hintOf(z)).toMatch(/Not here: .*otherwise names branch "z"/);
   });
 });
 

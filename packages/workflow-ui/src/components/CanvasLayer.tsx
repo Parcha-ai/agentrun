@@ -1,6 +1,6 @@
 import { insert, move, type WorkflowDocument } from "@dsl/edit";
 import { ArrowDownToLine, CircleAlert, MoreHorizontal, Plus, TriangleAlert } from "lucide-react";
-import { type CSSProperties, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { branchAdder, type InsertPoint, insertPoints, movesTo, nodeActions, nodeAt, type NodeAction, tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
@@ -203,6 +203,11 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onO
 
 /** A node's menu: its actions in groups, each run first so that one the DSL refuses is held back with its refusal as
  *  its title; "Move to…" turns the insert points into the places the node can go. */
+/** Whether focus on `el` came from the keyboard, so the menu's own focus on its first item, after a click, shows no hint. */
+function focusVisible(el: EventTarget) {
+  try { return (el as HTMLElement).matches(":focus-visible"); } catch { return true; }
+}
+
 function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch, onEditProperties }: {
   doc: WorkflowDocument;
   node: GraphNode;
@@ -217,17 +222,26 @@ function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch, onE
     const tried = tryEdit(doc, action.run);
     return { action, refused: "refused" in tried ? tried.refused.message : null };
   }), [doc, node]);
-  // An item's label, and under it in plain case what it means; the label alone names it (data-label).
+  // The hovered or focused item's hint, in a popover beside the menu at the item's height: on the right, or on the left
+  // when the right has no room. A refused item says why there too, since it cannot take focus.
+  const [tip, setTip] = useState<{ key: string; hint: string; refused: string; top: number; left: boolean } | null>(null);
+  const tipId = useId();
+  const showTip = (target: EventTarget) => {
+    const el = (target as HTMLElement).closest?.<HTMLElement>("[data-hint]");
+    const menu = el?.closest<HTMLElement>("[role=menu]");
+    if (!el || !menu) return setTip(null);
+    setTip({ key: el.dataset.key!, hint: el.dataset.hint!, refused: el.dataset.refused ?? "", top: el.offsetTop, left: menu.getBoundingClientRect().right + 256 > window.innerWidth });
+  };
   const item = (key: string, words: string, onClick: () => void, refused: string | null = null, tone?: "destructive", hint?: string) => (
-    <Button key={key} type="button" role="menuitem" variant="ghost" size="xs" disabled={!!refused} title={refused ?? undefined} data-label={words}
-      className={cn("w-full justify-start", hint && "h-auto flex-col items-start gap-0.5 py-1.5 text-left", tone === "destructive" && "text-destructive-text")} onClick={onClick}>
-      {words}{hint && <span className="whitespace-normal font-sans text-small normal-case tracking-normal text-muted-foreground">{hint}</span>}
-    </Button>
+    <Button key={key} type="button" role="menuitem" variant="ghost" size="xs" disabled={!!refused} data-key={key}
+      data-hint={hint || refused ? (hint ?? "") : undefined} data-refused={refused ?? undefined} aria-describedby={tip?.key === key ? tipId : undefined}
+      className={cn("w-full justify-start", tone === "destructive" && "text-destructive-text")} onClick={onClick}>{words}</Button>
   );
   return (
     <div role="menu" aria-label={`Menu of ${nameOf(node, node.path)}`} data-canvas-panel="" className={cn(panelClass, "absolute w-72")} style={style}
+      onMouseOver={(e) => showTip(e.target)} onFocus={(e) => { if (focusVisible(e.target)) showTip(e.target); }} onMouseLeave={() => setTip(null)}
       onKeyDown={(e) => panelKeys(e, onClose)} ref={(el) => { if (el && !el.contains(document.activeElement)) el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); }}>
-      {onEditProperties && <>{item("edit-properties", "Edit properties", onEditProperties, null, undefined, "Its label, instructions and settings.")}<div role="separator" className="my-1 border-t" /></>}
+      {onEditProperties && <>{item("edit-properties", "Edit properties", onEditProperties, null, undefined, "Opens its label, instructions and settings in a dialog.")}<div role="separator" className="my-1 border-t" /></>}
       {GROUPS.map((group, i) => {
         const items = actions.filter((a) => a.action.group === group).map(({ action, refused }) =>
           item(action.id, action.label, () => onRun(action), refused, group === "delete" ? "destructive" : undefined, action.hint));
@@ -236,6 +250,13 @@ function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch, onE
         if (!items.length) return null;
         return <Fragment key={group}>{i > 0 && <div role="separator" className="my-1 border-t" />}{items}</Fragment>;
       })}
+      {tip && (
+        <div role="tooltip" id={tipId} data-menu-hint=""
+          className={cn(panelClass, "pointer-events-none absolute w-60 px-3 py-2 font-sans text-small normal-case tracking-normal text-foreground", tip.left ? "right-full mr-1" : "left-full ml-1")}
+          style={{ top: tip.top }}>
+          {tip.hint}{tip.refused && <span className="mt-1 block text-muted-foreground">Not here: {tip.refused}</span>}
+        </div>
+      )}
     </div>
   );
 }
