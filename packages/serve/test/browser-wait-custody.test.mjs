@@ -202,3 +202,37 @@ test("an uncertain mark keeps its receipt and an older binding cannot clear iden
   await replacement.clear();
   assert.equal(await w.text(key), undefined);
 });
+
+test("terminal Screen cleanup only deletes the row it observed", { timeout: 20_000 }, async (t) => {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.after(resume.resolve);
+  const w = await screenWorld(t, {
+    openStore: async (options) => {
+      const store = await openStore(options);
+      const move = store.settings.moveBrowserWait;
+      store.settings.moveBrowserWait = async (id, event) => {
+        if (event.kind === "screen") {
+          entered.resolve();
+          await resume.promise;
+        }
+        return move(id, event);
+      };
+      return store;
+    },
+  });
+  const { id, claim, key } = await w.start();
+  await w.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await w.store.release(claim, {});
+  await w.seed(key);
+  const reading = w.computer(id);
+  const replacement = oldText.replace("Waiting ended", "A replacement");
+  try {
+    await Promise.race([entered.promise, reading.then((reply) => assert.fail(`Screen returned ${reply.status} before the compare`))]);
+    await w.db.run("UPDATE settings SET value = ? WHERE key = ?", replacement, key);
+  } finally {
+    resume.resolve();
+  }
+  assert.equal((await reading).json.ended, undefined);
+  assert.equal(await w.text(key), replacement);
+});
