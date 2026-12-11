@@ -111,55 +111,6 @@ jobs:
           # A re-run of this job replaces its output instead of failing on the name.
           overwrite: true
 
-  prove-build-cache:
-    # TEMPORARY, removed before merge: the build job's cached output is the output a fresh build of the same inputs writes.
-    name: prove build cache
-    needs: [build]
-    runs-on: *own-runner
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.3'
-      - id: inputs
-        run: echo "hash=$(node scripts/ci-build-output.mjs inputs)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/build
-          key: build-output-${{ runner.os }}-${{ runner.arch }}-node-24.22.3-${{ steps.inputs.outputs.hash }}
-          fail-on-cache-miss: true
-      - run: mv "$RUNNER_TEMP/build" "$RUNNER_TEMP/restored" && cat "$RUNNER_TEMP/restored/build.json" | head -5
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.3'
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            apps/console/pnpm-lock.yaml
-      - run: npm install --global npm@11.21.0 --ignore-scripts
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm run build
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: packages/computer/daemon/go.mod
-          cache: false
-      - run: pnpm --filter @parcha/agentrun-computer run build:daemon
-        env:
-          GOFLAGS: -buildvcs=false
-      - run: node scripts/ci-build-output.mjs pack "$RUNNER_TEMP/fresh"
-      - name: Fresh and restored, file by file
-        run: |
-          set -eu
-          for side in fresh restored; do
-            mkdir -p "$RUNNER_TEMP/x-$side"
-            tar -xf "$RUNNER_TEMP/$side/build.tar" -C "$RUNNER_TEMP/x-$side"
-            (cd "$RUNNER_TEMP/x-$side" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/$side.sums"
-            echo "$side: tree $(jq -r .tree "$RUNNER_TEMP/$side/build.json") inputs $(jq -r .inputs "$RUNNER_TEMP/$side/build.json") files $(wc -l < "$RUNNER_TEMP/$side.sums") list $(sha256sum < "$RUNNER_TEMP/$side.sums" | cut -c1-64)"
-          done
-          diff "$RUNNER_TEMP/fresh.sums" "$RUNNER_TEMP/restored.sums" && echo "IDENTICAL: every file of the fresh build has the restored output's bytes"
-
   plan:
     # Whether the change is release-only (scripts/release-only.mjs): a release's version moves and changelog folds and
     # nothing else, as a release's version-sync pull request is. Such a change moves no code, so the jobs that test code
