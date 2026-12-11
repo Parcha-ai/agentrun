@@ -11,7 +11,7 @@ import type { ComposioBinding } from "./store/seal.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { bareToken, capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
 import { MCP_SERVER_NAME } from "./tool-names.js";
 import { isObject, unknownFields } from "./validate.js";

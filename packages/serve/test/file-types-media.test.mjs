@@ -20,3 +20,10 @@ test("the types it served before are unchanged, and an unknown one is still a do
   assert.equal(typeOf("a.flac"), undefined);
   assert.equal(typeOf("a.svg"), undefined);
 });
+
+test("a .glb 3D model is served with its type, as a download", () => {
+  assert.equal(typeOf("media/fal-x-1.glb"), "model/gltf-binary");
+  assert.equal(typeOf("media/MESH.GLB"), "model/gltf-binary");
+  assert.equal(INLINE_TYPES.has("model/gltf-binary"), false);
+  assert.equal(INLINE_TYPES.has("image/png"), true);
+});

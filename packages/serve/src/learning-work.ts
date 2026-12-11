@@ -75,6 +75,11 @@ export function atRunEnd(log: (line: string) => void): AtRunEnd {
 /** The settings row that names the learning work run `runId` started. */
 export const learningWorkKey = (runId: string): string => `learning_work:${runId}`;
 
+/** Remove the parent's record of its learning work. Each child keeps its own run row. */
+export function forgetLearningWork(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
+  return settings.remove(learningWorkKey(runId));
+}
+
 /** One piece of learning work a run started beside its turn: a run it created (`run`), or one that dropped before it was
  *  created (`run` null, `dropped` why). `keyed`: the child spends on the run's own model key. `at`: when it was started or
  *  dropped (ms). */

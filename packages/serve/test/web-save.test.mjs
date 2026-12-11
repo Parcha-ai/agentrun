@@ -1052,3 +1052,14 @@ test("web_save sends AgentRun's User-Agent on every hop, a redirect's too", asyn
   assert.equal(saved.ok, true, JSON.stringify(saved));
   assert.deepEqual(sent, [["https://fal.example/r/1", AGENTRUN_UA], ["https://v3.cdn.example/files/a.png", AGENTRUN_UA]]);
 });
+
+test("binary glTF saves by its signature as model/gltf-binary at a .glb path, and is refused on a type it doesn't carry", async () => {
+  const { typeFor } = await import("../dist/web-save.js");
+  const glb = Uint8Array.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0, 0, 0, 0x10, 0, 0, 0, 1, 2, 3, 4]);
+  assert.deepEqual(typeFor(glb, "model/gltf-binary", "media/mesh.glb"), { type: "model/gltf-binary" });
+  assert.deepEqual(typeFor(glb, "application/octet-stream", "media/mesh.glb"), { type: "model/gltf-binary" });
+  assert.match(typeFor(glb, "", "media/mesh.bin").refused, /save it as media\/mesh\.glb/);
+  assert.match(typeFor(glb, "model/gltf-binary", "media/mesh.png").refused, /extension \.png is image\/png/);
+  assert.match(typeFor(new TextEncoder().encode("<html></html>"), "model/gltf-binary", "media/mesh.glb").refused, /bytes are not model\/gltf-binary/);
+  assert.match(typeFor(glb, "image/png", "media/mesh.glb").refused, /host says image\/png/);
+});
