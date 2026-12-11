@@ -36,30 +36,30 @@ const ENDPOINTS = Object.keys(UNIT_PRICE);
 const priced = [
   // v4: $0.0075 / $0.015 / $0.025 per megapixel (TURBO / BALANCED / QUALITY). A preset (square_hd, its default) renders
   // at pixels neither its page nor its OpenAPI states: held at 4 megapixels an image (2048 x 2048).
-  ["ideogram/v4", { prompt: "a fox" }, 0.06],
-  ["ideogram/v4", { prompt: "a fox", rendering_speed: "TURBO", image_size: "landscape_16_9" }, 0.03],
+  ["ideogram/v4", { expansion_model: "None", prompt: "a fox" }, 0.06],
+  ["ideogram/v4", { expansion_model: "None", prompt: "a fox", rendering_speed: "TURBO", image_size: "landscape_16_9" }, 0.03],
   // The page's example: a 2048 x 2048 image is 4 megapixels, $0.10 at QUALITY; two of them $0.20.
-  ["ideogram/v4", { prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 }, num_images: 2 }, 0.2],
+  ["ideogram/v4", { expansion_model: "None", prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 }, num_images: 2 }, 0.2],
   // A megapixel begun is billed whole: 1536x896 is 1.3 of them, so 2.
-  ["ideogram/v4", { prompt: "a fox", image_size: { width: 1536, height: 896 }, acceleration: "high" }, 0.03],
-  ["ideogram/v4", { prompt: "a fox", num_images: 4, image_size: "portrait_4_3" }, 0.24],
+  ["ideogram/v4", { expansion_model: "None", prompt: "a fox", image_size: { width: 1536, height: 896 }, acceleration: "high" }, 0.03],
+  ["ideogram/v4", { expansion_model: "None", prompt: "a fox", num_images: 4, image_size: "portrait_4_3" }, 0.24],
   // fast: $0.00525 / $0.0105 / $0.0175 per megapixel; the page's example, 2048 x 2048 at QUALITY, $0.07.
-  ["ideogram/v4/fast", { prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 } }, 0.07],
-  ["ideogram/v4/fast", { prompt: "a fox" }, 0.042],
+  ["ideogram/v4/fast", { expansion_model: "None", prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 } }, 0.07],
+  ["ideogram/v4/fast", { expansion_model: "None", prompt: "a fox" }, 0.042],
   // instant: one rate, $0.0075 per megapixel; the page's example, 2048 x 2048, $0.03.
-  ["ideogram/v4/instant", { prompt: "a fox", image_size: { width: 2048, height: 2048 } }, 0.03],
-  ["ideogram/v4/instant", { prompt: "a fox", num_images: 3 }, 0.09],
+  ["ideogram/v4/instant", { expansion_model: "None", prompt: "a fox", image_size: { width: 2048, height: 2048 } }, 0.03],
+  ["ideogram/v4/instant", { expansion_model: "None", prompt: "a fox", num_images: 3 }, 0.09],
   // lora: $0.01125 / $0.0225 / $0.0375 per megapixel; the page's examples at 2048 x 2048: $0.045, $0.09, $0.15.
-  ["ideogram/v4/lora", { prompt: "a fox", rendering_speed: "TURBO", image_size: { width: 2048, height: 2048 }, loras: [{ path: "https://x.example/l.safetensors" }] }, 0.045],
-  ["ideogram/v4/lora", { prompt: "a fox", image_size: { width: 2048, height: 2048 } }, 0.09],
-  ["ideogram/v4/lora", { prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 } }, 0.15],
+  ["ideogram/v4/lora", { expansion_model: "None", prompt: "a fox", rendering_speed: "TURBO", image_size: { width: 2048, height: 2048 }, loras: [{ path: "https://x.example/l.safetensors" }] }, 0.045],
+  ["ideogram/v4/lora", { expansion_model: "None", prompt: "a fox", image_size: { width: 2048, height: 2048 } }, 0.09],
+  ["ideogram/v4/lora", { expansion_model: "None", prompt: "a fox", rendering_speed: "QUALITY", image_size: { width: 2048, height: 2048 } }, 0.15],
   // image-to-image: v4's rates; its LoRA, the LoRA's. A preset is held at 4 megapixels an image; a width and height exactly.
-  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: "square_hd", rendering_speed: "QUALITY" }, 0.1],
-  ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "square_hd", num_images: 2 }, 0.18],
-  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: { width: 1024, height: 1024 } }, 0.015],
+  ["ideogram/v4/image-to-image", { expansion_model: "None", prompt: "a fox", image_url: IMG, image_size: "square_hd", rendering_speed: "QUALITY" }, 0.1],
+  ["ideogram/v4/image-to-image/lora", { expansion_model: "None", prompt: "a fox", image_url: IMG, image_size: "square_hd", num_images: 2 }, 0.18],
+  ["ideogram/v4/image-to-image", { expansion_model: "None", prompt: "a fox", image_url: IMG, image_size: { width: 1024, height: 1024 } }, 0.015],
   // "auto" (its default) matches the input image, up to 8192 px a side: held at 8192 x 8192, 64 megapixels.
-  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG }, 0.96],
-  ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "auto", rendering_speed: "QUALITY", num_images: 4 }, 9.6],
+  ["ideogram/v4/image-to-image", { expansion_model: "None", prompt: "a fox", image_url: IMG }, 0.96],
+  ["ideogram/v4/image-to-image/lora", { expansion_model: "None", prompt: "a fox", image_url: IMG, image_size: "auto", rendering_speed: "QUALITY", num_images: 4 }, 9.6],
   // v4.5: $0.03 / $0.06 / $0.10 an image at low / medium (its default) / high; the size does not change it.
   ["ideogram/v4.5", { prompt: "a fox" }, 0.06],
   ["ideogram/v4.5", { prompt: "a fox", quality: "low", image_size: { width: 2048, height: 2048 } }, 0.03],
@@ -108,7 +108,7 @@ const done = (images, usage) => text({ request_id: "00000000-0000-4000-8000-0000
 
 test("a job at a size it names is booked at its hold: the price of that size", async () => {
   const { falMeter } = await load();
-  const input = { prompt: "a fox", image_size: { width: 2048, height: 2048 }, rendering_speed: "QUALITY" };
+  const input = { expansion_model: "None", prompt: "a fox", image_size: { width: 2048, height: 2048 }, rendering_speed: "QUALITY" };
   const metered = await falMeter().quote("run_model", { endpoint_id: "ideogram/v4", input }, pricing(0.01, "units"), signal);
   assert.equal(metered.holdUsd, 0.1);
   assert.equal(metered.chargeOf(done([{ url: IMG, width: 1024, height: 1024 }])), 0.1, "the size it named, not a smaller one its output states");
@@ -118,13 +118,13 @@ test("a job at a size it names is booked at its hold: the price of that size", a
 test("a v4 job at a preset is held at 4 megapixels an image and booked at the megapixels its output states, up to its hold", async () => {
   const { falMeter } = await load();
   for (const [endpoint, input, unitPrice, hold, at2048, at1024] of [
-    ["ideogram/v4", { prompt: "a fox", image_size: "square_hd" }, 0.01, 0.06, 0.06, 0.015],
-    ["ideogram/v4", { prompt: "a fox" }, 0.01, 0.06, 0.06, 0.015],
-    ["ideogram/v4/fast", { prompt: "a fox", image_size: "landscape_4_3", rendering_speed: "QUALITY" }, 0.007, 0.07, 0.07, 0.0175],
-    ["ideogram/v4/instant", { prompt: "a fox" }, 0.005, 0.03, 0.03, 0.0075],
-    ["ideogram/v4/lora", { prompt: "a fox", image_size: "portrait_16_9" }, 0.015, 0.09, 0.09, 0.0225],
-    ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG, image_size: "square" }, 0.01, 0.06, 0.06, 0.015],
-    ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG, image_size: "square_hd" }, 0.015, 0.09, 0.09, 0.0225],
+    ["ideogram/v4", { expansion_model: "None", prompt: "a fox", image_size: "square_hd" }, 0.01, 0.06, 0.06, 0.015],
+    ["ideogram/v4", { expansion_model: "None", prompt: "a fox" }, 0.01, 0.06, 0.06, 0.015],
+    ["ideogram/v4/fast", { expansion_model: "None", prompt: "a fox", image_size: "landscape_4_3", rendering_speed: "QUALITY" }, 0.007, 0.07, 0.07, 0.0175],
+    ["ideogram/v4/instant", { expansion_model: "None", prompt: "a fox" }, 0.005, 0.03, 0.03, 0.0075],
+    ["ideogram/v4/lora", { expansion_model: "None", prompt: "a fox", image_size: "portrait_16_9" }, 0.015, 0.09, 0.09, 0.0225],
+    ["ideogram/v4/image-to-image", { expansion_model: "None", prompt: "a fox", image_url: IMG, image_size: "square" }, 0.01, 0.06, 0.06, 0.015],
+    ["ideogram/v4/image-to-image/lora", { expansion_model: "None", prompt: "a fox", image_url: IMG, image_size: "square_hd" }, 0.015, 0.09, 0.09, 0.0225],
   ]) {
     const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice, "units"), signal);
     assert.equal(metered.holdUsd, hold, endpoint);
@@ -138,7 +138,7 @@ test("a v4 job at a preset is held at 4 megapixels an image and booked at the me
 
 test("an image-to-image job at auto is held at 8192 x 8192 and booked at the megapixels its output states, up to its hold", async () => {
   const { falMeter } = await load();
-  const input = { prompt: "a fox", image_url: IMG, num_images: 2 };
+  const input = { expansion_model: "None", prompt: "a fox", image_url: IMG, num_images: 2 };
   const metered = await falMeter().quote("run_model", { endpoint_id: "ideogram/v4/image-to-image", input }, pricing(0.01, "units"), signal);
   assert.equal(metered.holdUsd, 1.92);
   // 1024x1024 is one megapixel and 1536x896 two (begun megapixels are whole): 3 at $0.015.
@@ -154,11 +154,11 @@ test("an image-to-image job at auto is held at 8192 x 8192 and booked at the meg
 
 test("a raised get_pricing rate raises every hold and booking; a lower one never lowers them under the model page", async () => {
   const { falQuote, falMeter } = await load();
-  const input = { prompt: "a fox", image_size: { width: 2048, height: 2048 } };
+  const input = { expansion_model: "None", prompt: "a fox", image_size: { width: 2048, height: 2048 } };
   assert.equal((await falQuote("ideogram/v4", input, { unit: "units", unitPrice: 0.02 })).usd, 0.12);
   assert.equal((await falQuote("ideogram/v4", input, { unit: "units", unitPrice: 0.005 })).usd, 0.06);
   assert.equal((await falQuote("ideogram/v4.6", { prompt: "a fox", image_size: "square_hd" }, { unit: "units", unitPrice: 0.002 })).usd, 0.12);
-  const metered = await falMeter().quote("run_model", { endpoint_id: "ideogram/v4/image-to-image", input: { prompt: "a fox", image_url: IMG } }, pricing(0.02, "units"), signal);
+  const metered = await falMeter().quote("run_model", { endpoint_id: "ideogram/v4/image-to-image", input: { expansion_model: "None", prompt: "a fox", image_url: IMG } }, pricing(0.02, "units"), signal);
   assert.equal(metered.holdUsd, 1.92);
   assert.equal(metered.chargeOf(done([{ url: IMG, width: 1024, height: 1024 }])), 0.03);
 });
@@ -206,8 +206,56 @@ test("each is priced at the most its input lets it cost and listed so; the rest 
     assert.deepEqual(entry.units, ["units"], endpoint);
     assert.equal(entry.base, UNIT_PRICE[endpoint], endpoint);
   }
-  for (const endpoint of ["ideogram/v4/tiling", "ideogram/v4/tiling/lora", "ideogram/v4/trainer", "ideogram/v4.5/new", "ideogram/v4.6/remix"]) {
+  // Tiling and its LoRA are priced too (fal-unit-images.test.mjs); the trainer and any endpoint fal adds are not.
+  for (const endpoint of ["ideogram/v4/trainer", "ideogram/v4.5/new", "ideogram/v4.6/remix"]) {
     assert.equal(falRateDecided(endpoint), false, endpoint);
     assert.equal(falPricedBy(endpoint), undefined, endpoint);
   }
+});
+
+// Ideogram v4's expansion_model (its OpenAPI, read 2026-12-10): "'None' disables prompt expansion and skips its fee;
+// 'Medium' is fast; 'Large' uses Ideogram's Magic Prompt", "Medium" by default. No page states that fee, so a job
+// that expands its prompt (left out, "Medium" or "Large") is refused, estimate or not, and one with "None" is held at
+// its per-megapixel rate alone.
+const EXPANDING = [
+  ["ideogram/v4", { prompt: "a fox" }, 0.01, "units"],
+  ["ideogram/v4/fast", { prompt: "a fox" }, 0.007, "units"],
+  ["ideogram/v4/instant", { prompt: "a fox" }, 0.005, "units"],
+  ["ideogram/v4/lora", { prompt: "a fox" }, 0.015, "units"],
+  ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG }, 0.01, "units"],
+  ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG }, 0.015, "units"],
+  // Tiling and its LoRA, priced in fal's "images" (fal-unit-images.test.mjs), take the same expansion_model.
+  ["ideogram/v4/tiling", { prompt: "a fox" }, 0.04, "images"],
+  ["ideogram/v4/tiling/lora", { prompt: "a fox" }, 0.045, "images"],
+];
+test("an Ideogram v4 job that expands its prompt is refused, estimate or not, and names the fix", async () => {
+  const { falQuote } = await load();
+  for (const [endpoint, input, unitPrice, unit] of EXPANDING) {
+    for (const expansion of [undefined, "Medium", "Large", null, "none"]) {
+      const job = expansion === undefined ? input : { ...input, expansion_model: expansion };
+      for (const estimate of [false, true]) {
+        const quote = await falQuote(endpoint, job, { unit, unitPrice }, { estimate });
+        assert.ok("unpriceable" in quote, `${endpoint} ${expansion} ${estimate}: ${JSON.stringify(quote)}`);
+        assert.match(quote.unpriceable, /prompt-expansion fee whose amount fal does not state/, endpoint);
+        assert.match(quote.unpriceable, /pass expansion_model "None"/, endpoint);
+        assert.match(quote.unpriceable, expansion === undefined || expansion === null ? /leaves out expansion_model/ : /names expansion_model/, endpoint);
+      }
+    }
+    const none = await falQuote(endpoint, { ...input, expansion_model: "None" }, { unit, unitPrice }, { estimate: true });
+    assert.ok("usd" in none, `${endpoint}: ${JSON.stringify(none)}`);
+  }
+});
+
+test("a job's own settings are refused before its expansion_model", async () => {
+  const { falQuote } = await load();
+  const quote = await falQuote("ideogram/v4", { prompt: "a fox", rendering_speed: "ULTRA", expansion_model: "Large" }, { unit: "units", unitPrice: 0.01 });
+  assert.match(quote.unpriceable, /rendering_speed "ULTRA"/);
+});
+
+test("the meter sends no Ideogram v4 job that expands its prompt", async () => {
+  const { falMeter } = await load();
+  const metered = await falMeter().quote("run_model", { endpoint_id: "ideogram/v4", input: { prompt: "a fox" } }, pricing(0.01, "units"), signal);
+  assert.match(metered.unpriceable, /expansion_model/);
+  const none = await falMeter().quote("run_model", { endpoint_id: "ideogram/v4", input: { prompt: "a fox", expansion_model: "None" } }, pricing(0.01, "units"), signal);
+  assert.equal(none.holdUsd, 0.06);
 });

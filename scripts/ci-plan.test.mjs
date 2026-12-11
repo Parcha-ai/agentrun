@@ -177,7 +177,7 @@ test("this repository's shards cover every test file of every suite once, and ci
   // share of the store's suite on Postgres, and on an import scanner that its source does not rebuild byte for byte.
   assert.deepEqual(workflow.jobs.lean.needs, ['test-lean']);
   const verify = workflow.jobs.verify;
-  assert.deepEqual(verify.needs, ['plan', 'test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
+  assert.deepEqual(verify.needs, ['plan', 'changes', 'test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
   const gate = verify.steps.find((step) => step.env);
   for (const job of verify.needs) {
     const name = Object.entries(gate.env).find(([, value]) => value === `\${{ needs.${job}.result }}`)?.[0];
@@ -193,7 +193,7 @@ test("this repository's shards cover every test file of every suite once, and ci
   assert.ok(Object.values(shards).some((s) => s.pool === 'any' && s.suites.some((x) => x.name === '@parcha/agentrun-serve')), 'serve is in the any pool');
 });
 
-test("on a pull request this repository's any pool runs the tests its changes reach, and lean every test; the merge queue and main every test", () => {
+test("on a pull request this repository's any pool runs the tests its changes reach, and lean every test; the merge queue every test", () => {
   const { config } = readConfig(root);
   assert.equal(config.pools.any.affected, true);
   assert.ok(!config.pools.lean.affected, "lean's shards run every test: the lean job's sweep needs a capture from each of its suites");
@@ -205,16 +205,16 @@ test("on a pull request this repository's any pool runs the tests its changes re
   assert.equal(shard.env.CI_SHARD_UNTIMED_RUNNER, "${{ runner.environment == 'github-hosted' && '1' || '' }}");
   // HEAD^1 is in the checkout only with a depth of 2 or more (0 is the whole history).
   const depth = steps.find((step) => /^actions\/checkout@/.test(step.uses ?? '')).with['fetch-depth'];
-  assert.match(depth, /\(github\.event_name == 'pull_request' && startsWith\(matrix\.shard, 'any-'\)\) \|\| \(github\.event_name != 'push' && matrix\.shard == 'packages'\)\) && '2'/, depth);
-  // The packages shard's audit blocks only a change to the dependencies against that base; main and the rest report.
+  assert.match(depth, /\(github\.event_name == 'pull_request' && startsWith\(matrix\.shard, 'any-'\)\) \|\| matrix\.shard == 'packages'\) && '2'/, depth);
+  // The packages shard's audit blocks only a change to the dependencies against that base; the rest report.
   const mode = steps.find((step) => step.id === 'audit-mode');
   assert.equal(mode.if, "matrix.shard == 'packages'");
-  assert.match(mode.run, /mode=report\n.*"\$GITHUB_EVENT_NAME" != push \] && git diff --name-only HEAD\^1 HEAD \| grep -qE '\(\^\|\/\)package\\\.json\$\|\^pnpm-lock\\\.yaml\$\|\^pnpm-workspace\\\.yaml\$'; then mode=block; fi/);
+  assert.match(mode.run, /mode=report\n\s*if git diff --name-only HEAD\^1 HEAD \| grep -qE '\(\^\|\/\)package\\\.json\$\|\^pnpm-lock\\\.yaml\$\|\^pnpm-workspace\\\.yaml\$'; then mode=block; fi/);
   const verify = steps.find((step) => /^node scripts\/verify-packages\.mjs/.test(step.run ?? ''));
   assert.equal(verify.env.AGENTRUN_AUDIT, '${{ steps.audit-mode.outputs.mode }}');
 });
 
-test("the build, the test shards and the required Postgres, console and import-wasm jobs run on Blacksmith in the merge queue and on a pull request from this repository's own branch; a fork's pull request and main stay on GitHub's runners", () => {
+test("the build, the test shards and the required Postgres, console and import-wasm jobs run on Blacksmith in the merge queue and on a pull request from this repository's own branch; a fork's pull request stays on GitHub's runners", () => {
   const workflow = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
   const runner = workflow.jobs.build['runs-on'];
   // The expression names the pull request's head repository: a fork's is not this one, so it takes the last arm.

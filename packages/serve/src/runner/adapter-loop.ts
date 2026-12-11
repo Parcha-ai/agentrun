@@ -33,6 +33,7 @@ import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { inputSaid } from "../otel/content.js";
 import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
@@ -1649,22 +1650,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await theHarness.commit((tx) => tx.appendEntry(theRoot.id, { kind: MESSAGE_ORIGIN, data: { origin: CAP_RAISED_ORIGIN, text, requestId } as unknown as JsonValue }), context);
   };
 
-  /** The run's raise state, read from its root: the newest budget entry with no raise entry after it is the pause it
-   *  waits at (its pending cap is the cap a raise is checked against); the newest raise entry is its last raise. */
+  /** The outstanding budget supplies the cap this claim's raise is checked against. */
   async function raiseStateOf(): Promise<RaiseState> {
-    let budget: { id: string; data: BudgetData } | undefined;
-    let last: { data: RaiseData; pause?: string } | undefined;
-    for (const entry of await entriesOf(gate!.journal, root!.id, context)) {
-      if (entry.kind === KINDS.budget) budget = { id: String(entry.id), data: entry.data as unknown as BudgetData };
-      if (entry.kind === KINDS.raise) {
-        const data = entry.data as unknown as RaiseData & { pause?: string };
-        last = { data, ...(data.pause ? { pause: data.pause } : {}) };
-        if (budget && data.pause === budget.id) budget = undefined;
-      }
-    }
+    const { budget, lastRaise } = foldCapRaiseState(await entriesOf(gate!.journal, root!.id, context));
     raising.budget = budget?.data;
-    const capUsd = budget ? budget.data.pending.cap_usd : (last?.data.capUsd ?? specNow?.cap?.capUsd);
-    return { capUsd, ...(budget ? { pause: budget.id } : {}), ...(last ? { lastRaise: { to: last.data.capUsd, pause: last.pause } } : {}) };
+    const capUsd = budget ? budget.data.pending.cap_usd : (lastRaise?.to ?? specNow?.cap?.capUsd);
+    return { capUsd, ...(budget ? { pause: budget.id } : {}), ...(lastRaise ? { lastRaise: { to: lastRaise.to, pause: lastRaise.pause } } : {}) };
   }
 
   /** A raise row: checked by the cap's rule against the state the raises before it left. Refused in the rule's words;
@@ -4345,8 +4336,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = record ? cliSteerAnswered(session!, steered) : turnOfRequest(harness, root, steered);
               continue;
             }
-            // A turn that ended of the model's own accord with no answer (saidNothing: no text and no call) is none to end
-            // on. The model is asked once to go on, in the same session (sendContinue): the turn is over, so every call it
+            // A turn that ended of the model's own accord with no answer (saidNothing: no text after its last call) is none to
+            // end on. The model is asked once to go on, in the same session (sendContinue): the turn is over, so every call it
             // made has its result in the history the continue is read with. Only on such a natural stop: not once the run
             // is at its cap (the cap's end, which ends the run as before), and not in a run a person or a trigger has
             // written in since its input (someoneWrote: a turn of theirs may show nothing by design); a stop, a cancel, a lost

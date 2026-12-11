@@ -38,14 +38,14 @@ const tokenPriced = [
   [NB21, { prompt: "", resolution: "2K" }, perImage({ image: 1680, input: 4000 })],
   [NB21, { prompt: "", resolution: "4K", thinking_level: "high" }, perImage({ image: 3780, input: 4000 })],
   [NB21, { prompt: "", thinking_level: "minimal", num_images: 3 }, Math.round(perImage({ image: 1120, input: 4000 }) * 3 * 1e6) / 1e6],
-  [NB21, { prompt: "x".repeat(1000), system_prompt: "y".repeat(200) }, perImage({ image: 1120, input: 4600 })],
+  [NB21, { prompt: "x".repeat(1000), system_prompt: "y".repeat(200) }, perImage({ image: 1120, input: 5200 })],
   // Its edit: each output image is its own generation, its every input image counted again for each one.
   [`${NB21}/edit`, { prompt: "", image_urls: [A, B] }, edit(1, { image: 1120, input: 4000 }, 2)],
   [`${NB21}/edit`, { prompt: "", image_urls: [A, B], num_images: 4, resolution: "4K" }, edit(4, { image: 3780, input: 4000 }, 2)],
   [`${NB21}/edit`, { prompt: "", image_urls: [A], video_url: null, pdf_url: null }, edit(1, { image: 1120, input: 4000 }, 1)],
   // svg-layering: one request whose SVG no input bounds, held at the model's whole output limit at the image rate,
   // whatever its thinking level, and its input.
-  [SVG, { prompt: "a poster" }, svg(4004, 0)],
+  [SVG, { prompt: "a poster" }, svg(4008, 0)],
   [SVG, { prompt: "", thinking_level: "high", resolution: "8K", image_urls: [A, B] }, svg(4000, 2)],
 ];
 

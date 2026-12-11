@@ -10533,6 +10533,7 @@ class _GetRunTraceResponseSpansItemRequired(TypedDict):
 
 class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
     tier: str
+    billable_units: float | None
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):

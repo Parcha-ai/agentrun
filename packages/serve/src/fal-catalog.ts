@@ -21,7 +21,7 @@ import { ApiError, invalid } from "./errors.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { FAL_KEY_ENV, falRouteOf, falStartWords } from "./fal-gateway.js";
 import { FAL_PRICES_ENV, falModelIdIssue, falOperatorPrices } from "./fal-gateway-models.js";
-import { falPricedBy } from "./fal-price.js";
+import { falHidden, falPricedBy } from "./fal-price.js";
 
 /** fal's public model catalog. */
 export const FAL_CATALOG = "https://api.fal.ai/v1/models";
@@ -228,7 +228,8 @@ export async function falModelOptions(params: URLSearchParams, env: NodeJS.Proce
     const needle = query.q?.toLowerCase();
     // The operator's models a first page lists beside fal's (none on a later page or under a category: they name none).
     const operator = (shown: ReadonlySet<string>): FalPricedModel[] => (query.cursor || query.category ? [] : [...prices]
-      .filter(([id]) => !shown.has(id) && (!needle || id.toLowerCase().includes(needle)))
+      // A session endpoint (fal-price.ts HIDDEN) is listed by no one, the operator's price or not: it makes no job.
+      .filter(([id]) => !shown.has(id) && !falHidden(id) && (!needle || id.toLowerCase().includes(needle)))
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([id, price_usd]) => ({ id, price_usd })));
     let page: FalCatalogPage;

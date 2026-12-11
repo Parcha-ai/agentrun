@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
+import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
@@ -633,4 +633,16 @@ test('packuments a registry in trouble does not serve (429, 5xx, a body it can\'
     fetchImpl: async (url, init) => { const pkg = pkgFor(url); return pkg.directory === 'serve' && polls < 3 ? (init.headers.accept === PACKUMENT_ACCEPT.full ? new Response(null, { status: 404 }) : packument(pkg, false)) : packument(pkg, true); },
   });
   assert.deepEqual(delays, [5000, 5000, 5000], 'a 404 and a packument without the version are npm processing');
+});
+
+test("the workflow views install in a registry consumer of their own, with the DSL and the lockfile's React, never beside chord's exact React peer", () => {
+  const pkg = (directory, name) => ({ directory, name, version: '0.1.0-beta.9', integrity: `sha512-${directory}` });
+  const packages = [pkg('dsl', '@parcha/agentrun-dsl'), pkg('serve', '@parcha/agentrun-serve'), pkg('workflow-ui', '@parcha/agentrun-workflow-ui')];
+  const lock = { 'node_modules/react': { version: '18.3.1' }, 'node_modules/react-dom': { version: '18.3.1' } };
+  const { together, views } = registryConsumers(packages, lock);
+  assert.deepEqual(together.map(each => each.directory), ['dsl', 'serve']);
+  assert.deepEqual(views, [{ name: '@parcha/agentrun-workflow-ui', installed: [packages[2], packages[0]],
+    requested: ['@parcha/agentrun-workflow-ui@0.1.0-beta.9', '@parcha/agentrun-dsl@0.1.0-beta.9', 'react@18.3.1', 'react-dom@18.3.1'] }]);
+  assert.deepEqual(registryConsumers(packages.slice(0, 2), lock).views, [], 'no views in the plan, no consumer for them');
+  assert.throws(() => registryConsumers(packages, {}), /installs no react and react-dom/);
 });

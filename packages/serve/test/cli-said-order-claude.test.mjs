@@ -23,12 +23,18 @@ async function claudeServe(t, fake) {
   return serve(t, { faux: undefined });
 }
 
+/** The server's one message to a model whose turn ended with no answer. */
+const CONTINUE = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+
 /** The root's record as the said-nothing rule reads it: model messages (with their text), call starts, turn bounds. */
 const recordOf = (entries) =>
   entries
     .filter((e) => e.conversationId === entries[0]?.conversationId)
     .map((e) => (e.kind === "agentrun.message" ? `message:${e.data?.role}:${JSON.stringify(String(e.data?.text ?? "").trim())}` : e.kind === "agentrun.call.start" ? `call:${e.data?.tool}` : e.kind === "agentrun.turn.start" ? "turn" : e.kind === "agentrun.turn.end" ? "end" : undefined))
     .filter(Boolean);
+
+/** A record's first turn, up to its end, without the model messages that say nothing (the rule reads past them). */
+const firstTurn = (record) => record.slice(0, record.indexOf("end") + 1).filter((entry) => entry !== 'message:model:""');
 
 test("a claude-agent turn of text, a host tool's call, then text keeps that order on the run's record", { timeout: 180_000, skip }, async (t) => {
   let step = 0;
@@ -79,4 +85,30 @@ test("a claude-agent turn of text, the CLI's own WebSearch, then text has the se
   assert.ok(call, `the search is on the Timeline: ${JSON.stringify(rows.map((row) => [row.kind, row.tool_name]))}`);
   const result = rows.find((row) => row.kind === "tool_result" && row.tool_use_id === call.tool_use_id);
   assert.match(JSON.stringify(result ?? null), /example\.com\/paris/, "with its end, and what the search found");
+});
+
+test("a claude-agent turn of text, the CLI's own WebSearch, then nothing is asked once to go on, and fails with no answer when it says nothing again", { timeout: 180_000, skip }, async (t) => {
+  let step = 0;
+  const fake = await fakeAnthropic({
+    reply: (request) => {
+      if (request.tools.includes("web_search")) return { search: { query: "capital of France", results: [{ title: "Paris", url: "https://example.com/paris" }], text: "Paris is the capital." } };
+      if (step === 0 && request.tools.includes("WebSearch")) {
+        step = 1;
+        return { text: "Let me search.", tool: { name: "WebSearch", input: { query: "capital of France" } } };
+      }
+      // After the search, and in the turn the server asks to go on: nothing.
+      return { text: "" };
+    },
+  });
+  t.after(() => fake.close());
+  const { api, data } = await claudeServe(t, fake);
+  assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "native" } })).status, 200);
+  assert.equal((await api("POST", "/agents", agent("searcher", { harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["web_search"] }))).status, 201);
+  const started = await api("POST", "/agents/searcher/runs", { input: { content: "Search, then answer." } });
+  const { rows } = await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
+  const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  const record = recordOf(journalOf(data, started.body.run_id));
+  assert.deepEqual(firstTurn(record), ['message:person:"Search, then answer."', "turn", 'message:model:"Let me search."', "call:web_search", "end"], `the line, then the search, then the turn's end: ${JSON.stringify(record)}`);
+  assert.deepEqual([run.status, run.error?.code, run.error?.details], ["failed", "run_failed", { reason: "no_answer" }], JSON.stringify(run.error ?? run.result));
+  assert.equal(rows.filter((row) => row.text === CONTINUE).length, 1, "asked once to go on");
 });

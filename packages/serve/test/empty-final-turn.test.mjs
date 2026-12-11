@@ -1,4 +1,4 @@
-// A turn that ends of the model's own accord with no answer (no text and no call) is not the run's answer: the run asks
+// A turn that ends of the model's own accord with no answer (no text after its last call) is not the run's answer: the run asks
 // the model once more, in the same session, to go on (the server's message, its requests admitted and booked under the
 // run's one cap like any turn's), and a second turn with no answer fails the run with no answer (`run_failed`,
 // `details.reason` `no_answer`), never completed. The output contract's retry is never sent for an empty answer: what it
@@ -135,6 +135,18 @@ test("pi at its cap's wrap-up: a turn with no answer is the cap's end, never ask
   assert.equal(continuesOf(rows).length, 0, "the cap's wrap-up is never asked to go on");
   assert.ok(run.cost.usd <= 2, `under its cap: $${run.cost.usd}`);
 });
+
+for (const harness of ["claude-agent", "codex", "opencode"]) {
+  test(`${harness}: a turn that says a line, calls, then says nothing after its call is asked once to go on; when it says nothing again the run fails with no answer`, { timeout: 120_000 }, async (t) => {
+    const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
+    assert.equal((await api("POST", "/agents", agent("before", { harness, instructions: "The first turn says a line, writes, then answers nothing.", tools: ["write"] }))).status, 201);
+    const { run, rows } = await ranOn(api, "before", "hi");
+    assert.deepEqual([run.status, run.error?.code, run.error?.details], ["failed", "run_failed", { reason: "no_answer" }], JSON.stringify(run.error ?? run.result));
+    assert.equal(continuesOf(rows).length, 1, "asked once, never a second time");
+    const line = rows.findIndex((row) => row.text === "Let me write it.");
+    assert.ok(line >= 0 && line < rows.findIndex((row) => row.kind === "tool_use"), "the line before its call");
+  });
+}
 
 for (const harness of ["claude-agent", "codex"]) {
   test(`${harness}: a first turn that ends after its call with nothing to show is asked once to go on, its requests booked like any turn's; a second fails the run with no answer`, { timeout: 120_000 }, async (t) => {
