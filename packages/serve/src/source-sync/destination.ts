@@ -5,42 +5,16 @@ import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
 import { chooseModel } from "../model.js";
 import { formOf, pickerCandidates } from "../model-form.js";
 import type { SourceSnapshot, SourceSnapshotTool } from "../native/source-snapshot-types.js";
-import { missingMcpTools, selectedMcpTool, sourceMcpSelection } from "../native/source-mcp-selection.js";
-import { resourceToolOperation } from "../mcp-resources.js";
 import { BOX_IDS, type BoxOffer } from "../place-offers.js";
 import { NEW_AGENT_TOOLS, type Place } from "../place.js";
 import { isHostTool } from "../tool-list.js";
 import { wireOf } from "../wires.js";
 import { canonical, isObject } from "../store/agent-body.js";
-import type { McpServerRow, Store } from "../store/store.js";
+import type { Store } from "../store/store.js";
 import type { SourcePreparationDeps } from "./prepare.js";
-import { readToolBinding, toolBindingGuard, toolDigest, toolStamp, writeToolBinding } from "./store.js";
+import { needsSignIn, readToolBinding, selectedTools, toolBindingGuard, toolDigest, toolStamp, transitionToolBinding } from "./store.js";
 
 const refused = (code: string, message: string, path?: string) => ({ blockers: [{ code, message, ...(path ? { path } : {}) }] });
-function selectedTools(source: SourceSnapshotTool, row: McpServerRow): string[] {
-  if (!sourceMcpSelection(source.selection) || !Array.isArray(source.resources)
-    || source.resources.some(op => !["list", "templates", "read"].includes(op)))
-    throw new ApiError("input_invalid", "Sync this source's complete MCP tool and resource selection before choosing its destination.");
-  if (!Array.isArray(row.tools)) throw new ApiError("input_invalid", "Refresh the destination MCP catalog first.");
-  const selected: string[] = [], ordinary: string[] = [];
-  for (const tool of row.tools) {
-    if (!isObject(tool) || typeof tool.name !== "string" || !isObject(tool.input_schema)) throw new ApiError("input_invalid", "The destination MCP catalog is incomplete.");
-    const resource = resourceToolOperation(tool);
-    if (tool.resource !== undefined && !resource) throw new ApiError("input_invalid", "The destination resource capability is invalid; refresh its catalog.");
-    if (resource) {
-      if (source.resources.includes(resource)) selected.push(`mcp:${row.name}/${tool.name}`);
-    } else {
-      ordinary.push(tool.name);
-      if (selectedMcpTool(source.selection, source.name, tool.name)) selected.push(`mcp:${row.name}/${tool.name}`);
-    }
-  }
-  if (missingMcpTools(source.selection, source.name, ordinary).length) throw new ApiError("input_invalid", "A required source tool is missing from the destination MCP catalog.");
-  // Empty is meaningful: an explicit zero-tool source may point at a tools-only server whose
-  // native resource listing is empty. Preserve zero grants; never replace them with all tools.
-  return selected;
-}
-const needsSignIn = (source: SourceSnapshotTool, row: McpServerRow): boolean => source.credentials.length > 0 && row.auth === "none"
-  || row.auth !== "none" && (!row.sealed || row.tokenLeftMs !== null && row.tokenLeftMs <= 0);
 export async function sourceToolConnections(store: Store, agentId: string, snapshot: SourceSnapshot) {
   const rows = await store.mcp.servers();
   return Promise.all(snapshot.configuration.tools.map(async source => {
@@ -57,11 +31,7 @@ export async function sourceToolConnections(store: Store, agentId: string, snaps
  * cross the source boundary. The binding expires when the source requirement or the saved account changes. */
 export async function bindSourceTool(store: Store, agentId: string, source: SourceSnapshotTool, server: string): Promise<void> {
   const row = await store.mcp.server(server);
-  if (!row) throw new ApiError("input_invalid", "Connect and verify the destination tool server first.");
-  if (needsSignIn(source, row)) throw new ApiError("auth_required", "Sign in to this destination tool server first.");
-  if (source.transport !== "http" || source.url !== row.url) throw new ApiError("input_invalid", "This source tool needs a verified destination equivalent before it can move.");
-  selectedTools(source, row);
-  await writeToolBinding(store.settings, agentId, source.name, { requirement: toolDigest(source), server, stamp: toolStamp(row) });
+  await transitionToolBinding(store.settings, agentId, source, server, row);
 }
 
 /** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive

@@ -1,6 +1,6 @@
 /** Explicit same-machine export consent. A loopback URL alone is not proof: it can forward to another host.
  * Only newly granted rows are scanned; native/capture enrollment without this consent retains its old behavior. */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
@@ -20,16 +20,14 @@ import { runnerSecrets } from "../runner/redact.js";
 import { canonical, cliLearningOf, isObject } from "../store/agent-body.js";
 import type { SettingsGuard, Store } from "../store/store.js";
 import { SourceSync, type SourceAuthority, type SourceIdentity } from "./registry.js";
-import { insertLocal, localGuard, readLocal, readLocalRows, readSource, replaceLocal, sourceAuthorityState, type LocalRecord, type StoredAuthority } from "./store.js";
+import { localGuard, localSourceChanged as changed, localSourceDenied as denied, readLocal, readLocalRows, readSource, sourceAuthorityState, transitionLocal, type LocalRecord, type StoredAuthority } from "./store.js";
 import { sourceSyncOf } from "./types.js";
 import { SourcePreparationError } from "./prepare.js";
 
 export type SourceLocalConsent = { readonly version: 1; readonly scope: string };
 export { sourceLocalKey } from "./store.js";
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
-const denied = (message = "Enable sync from this agent's original source machine and user profile."): ApiError => new ApiError("forbidden", message);
 const LOCAL_SOURCE_SERVES_OTHERS = "Local source sync runs only on an AgentRun server on the source machine, bound to loopback without a public URL.";
-const changed = (): ApiError => new ApiError("precondition_failed", "The local source connection changed. Enable sync again from its source.");
 const identity = (target: SourceIdentity): SourceIdentity => ({ runtime: target.runtime, machine_id: target.machine_id, project: target.project, selector: target.selector });
 const consentOf = (value: unknown): value is SourceLocalConsent => isObject(value) && Object.keys(value).every(key => ["version", "scope"].includes(key)) && value.version === 1 && typeof value.scope === "string" && /^[a-f0-9]{64}$/.test(value.scope);
 
@@ -117,18 +115,8 @@ export class LocalSources {
     if ((await sourceLocalConsent(identity(capture.target), env)).scope !== consent.scope) throw denied();
     const target = await (this.options.selected ?? selectedNative)(identity(capture.target), env);
     if (nativeIdentity(target) !== nativeIdentity(capture.target) || (await sourceLocalConsent(identity(target), env)).scope !== consent.scope) throw denied();
-    const candidate: LocalRecord = { version: 1, agent_id: agentId, active: true, generation: randomBytes(24).toString("base64url"), scope: consent.scope,
-      source: identity(target), capture_revision: capture.revision, ...(capture.cli ? { cli: capture.cli } : {}) };
-    if (stored.status === "invalid") throw denied();
-    if (stored.status === "valid") {
-      const previous = stored.row;
-      if (canonical(previous.source) !== canonical(candidate.source)) throw denied();
-      if (previous.active && previous.scope === candidate.scope && canonical(previous.cli ?? null) === canonical(candidate.cli ?? null)) return this.authorize(agentId);
-      if (!await replaceLocal(this.store.settings, agentId, stored.raw, candidate, capture.guards)) throw changed();
-    } else {
-      const saved = await insertLocal(this.store.settings, agentId, candidate);
-      if (saved.status !== "valid" || saved.row.generation !== candidate.generation) throw changed();
-    }
+    await transitionLocal(this.store.settings, agentId, { kind: "grant", stored,
+      consent: { scope: consent.scope, source: identity(target), capture_revision: capture.revision, cli: capture.cli }, guards: capture.guards });
     return this.authorize(agentId);
   }
 
@@ -153,10 +141,7 @@ export class LocalSources {
   async revoke(agentId: string): Promise<void> {
     for (let n = 0; n < 8; n++) {
       const stored = await readLocal(this.store.settings, agentId);
-      if (stored.status === "absent") return;
-      const row = stored.status === "valid" ? stored.row : isObject(stored.raw) ? stored.raw : undefined;
-      if (!row?.active) return;
-      if (await replaceLocal(this.store.settings, agentId, stored.raw, { ...row, active: false, generation: randomBytes(24).toString("base64url") })) return;
+      if (await transitionLocal(this.store.settings, agentId, { kind: "revoke", stored })) return;
     }
     throw changed();
   }
