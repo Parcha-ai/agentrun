@@ -183,3 +183,65 @@ test("stopping before start waits for nothing and stopping after failure leaves 
     await loop.stop(shutdown);
   }
 });
+
+const policies = ["first", "latest", "escalate"];
+const again = { kind: "command", commandId: 13 };
+const otherCancel = { ...cancel };
+
+// For each sequence the columns name the first winner, the latest winner and the first
+// distinct escalation. A repeat of the very same object can never escalate itself.
+const sequences = [
+  [[stop], stop, stop, undefined],
+  [[stop, stop], stop, stop, undefined],
+  [[stop, again], stop, again, undefined],
+  [[stop, again, cancel, shutdown], stop, shutdown, cancel],
+  [[stop, loss, cancel], stop, cancel, loss],
+  [[stop, shutdown, loss], stop, loss, shutdown],
+  [[cancel, cancel], cancel, cancel, undefined],
+  [[cancel, otherCancel], cancel, otherCancel, otherCancel],
+  [[loss, loss, stop], loss, stop, undefined],
+  [[shutdown, shutdown, cancel], shutdown, cancel, cancel],
+];
+
+for (const policy of policies) {
+  test(`loop stop applies ${policy} before, during and after the claim's work`, async () => {
+    const { LoopStop } = await import("../dist/runner/loop/loop-stop.js");
+    for (const phase of ["before", "during", "after"]) {
+      for (const [reasons, first, latest, escalation] of sequences) {
+        const cell = new LoopStop(policy);
+        const work = Promise.withResolvers();
+        const attach = () => cell.move({ type: "attach", settled: work.promise });
+        if (phase !== "before") attach();
+        if (phase === "after") {
+          work.resolve({ state: "ended" });
+          await work.promise;
+        }
+        const initial = cell.snapshot;
+        for (const reason of reasons) cell.move({ type: "stop", reason });
+        assert.equal(initial.reason, undefined);
+        if (phase === "before") {
+          assert.equal(cell.snapshot.settled, undefined);
+          attach();
+        }
+        assert.strictEqual(cell.snapshot.reason, policy === "latest" ? latest : first);
+        assert.strictEqual(cell.snapshot.escalation, policy === "escalate" ? escalation : undefined);
+        assert.strictEqual(cell.snapshot.settled, work.promise);
+        if (phase !== "after") work.resolve({ state: "ended" });
+      }
+    }
+  });
+}
+
+test("a second attachment cannot replace the first claim's promise or reason", async () => {
+  const { LoopStop } = await import("../dist/runner/loop/loop-stop.js");
+  const cell = new LoopStop("latest");
+  const settled = Promise.resolve({ state: "interrupted" });
+  cell.move({ type: "attach", settled });
+  cell.move({ type: "stop", reason: loss });
+  const saved = cell.snapshot;
+  assert.throws(() => cell.move({ type: "attach", settled: Promise.resolve({ state: "ended" }) }), /already attached/);
+  assert.strictEqual(cell.snapshot, saved);
+  assert.strictEqual(cell.snapshot.settled, settled);
+  assert.strictEqual(cell.snapshot.reason, loss);
+  assert.equal(new LoopStop("latest").snapshot.reason, undefined);
+});
