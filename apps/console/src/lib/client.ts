@@ -8,6 +8,7 @@ import type { AgentLearning, Corrections, LearningChange, LearningDiff, Learning
 import type { ComposioConnection, ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { applyPage } from "./timeline";
+import { isServerRestart, RESTART_BUDGET_MS, restartDelayMs } from "./restart-policy";
 import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, FalModelsPage, FalModelsQuery, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskFiles, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
 
 // The refusal type lives in its own module (clientError.ts), so a page that only reads a refusal (the share page, through
@@ -57,16 +58,12 @@ const runsQuery = (limit: number, cursor: string | null | undefined, { status, a
 export type { Capabilities, HarnessOfferView };
 export type Client = ReturnType<typeof createClient>;
 
-/** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
- *  back, which can take a minute or more. A read, or a write with an Idempotency-Key, is sent again for up to
- *  RESTART_BUDGET_MS from the first such answer, each wait restartWait's. follow() reads through the same call. */
-const RESTART_BUDGET_MS = 120_000;
 /** The wait before restart try `tries + 1`: a backoff from 500 ms capped at 5 s, never under the server's own wait (its
  *  Retry-After, in seconds or as a date, or its error's retry_after_ms). */
 function restartWait(tries: number, res: Response, retryAfterMs: number | undefined): number {
   const header = res.headers.get("retry-after")?.trim() ?? "";
   const named = /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - Date.now() : 0;
-  return Math.max(Number.isFinite(named) ? named : 0, typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? retryAfterMs : 0, Math.min(5_000, 500 * 2 ** (tries - 1)));
+  return Math.max(Number.isFinite(named) ? named : 0, typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? retryAfterMs : 0, restartDelayMs(tries));
 }
 /** Resolves after `ms`, or rejects with the signal's reason once it aborts. */
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -109,9 +106,9 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       });
       if (res.ok) break;
       e = ((await res.json().catch(() => null)) as { error?: typeof e } | null)?.error;
-      if (!restartable || res.status !== 503 || e?.details?.reason !== "server_unavailable") break;
+      if (!restartable || !isServerRestart(res.status, e)) break;
       since ??= Date.now();
-      const wait = restartWait(++restarts, res, e.retry_after_ms);
+      const wait = restartWait(++restarts, res, e?.retry_after_ms);
       if (Date.now() + wait - since > RESTART_BUDGET_MS) break;
       await sleep(wait, signal);
       // A wait in a suspended tab ends late: past the budget, this 503 is the answer.
