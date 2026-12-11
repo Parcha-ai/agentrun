@@ -250,6 +250,16 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["minimax/h3-max/recast", "per second of its output (5 s at least) and per 1,000 tokens of its input video, and \"each recast shot counts as at least 2.5 s\": its video_url (5 to 30 s) may hold any number of shots, so the seconds billed have no bound"],
   ["minimax/h3-max/reframe-video", "per second of video generated, and a source over a short length is \"processed in overlapping windows, and generated overlap seconds are also billable\": its page states neither the windows nor their overlap, so a source of up to 300 s has no bound"],
   ["google/gemini-omni-flash/v1.2/reference-to-video", "per second of its output at its resolution's rate, for its input tokens at $1.50 per million, and for the \"text and thought output tokens\" it makes, at a rate its model page does not state, so no hold is known to cover them"],
+  ...["openai/gpt-image-2", "openai/gpt-image-2/edit"].map((endpoint) => [endpoint, "by its token usage, and its reasoning, billed as text output at $10 per 1M tokens, has no limit: its model page (read 2026-12-10) says it thinks \"for variable amounts of time depending on the complexity of the prompt\", and neither that page, its OpenAPI nor OpenAI's model page states a most"] as const),
+  ...["flare", "sunburst"].flatMap((tier) => ["text-to-image", "edit"].map((path) => [`openai/gpt-image-2.6/${tier}/${path}`, "by its token usage, \"reported text output, including reasoning\" among it at $10 per 1M tokens (its model page, read 2026-12-10), and no reasoning_effort caps that reasoning: neither the page, its OpenAPI nor OpenAI's model page states a most"] as const)),
+  // Image models fal states in "units" whose output follows an input image's size, which is not read here (their model
+  // pages and OpenAPI, read 2026-12-10).
+  ...["adjust/image", "denoise/image", "restore/image", "sharpen/image", "upscale/image/creative", "upscale/image/generative", "upscale/image/precision"].map(
+    (path) => [`topaz/${path}`, "$0.08 per started 2 to 24 megapixels of its output (by model), and its output is its input image's size (an upscaler's times upscale_factor, up to 4), which no input names and its OpenAPI does not cap; its output states no size to book it at"] as const,
+  ),
+  ["topaz/upscale/image/transparent", "$0.08 per started 24 megapixels of its output, 4x its input image a side, up to 8000 pixels: held at that most (32000 x 32000, $3.44) every job would book $3.44, as its output states no size, a 1024 x 1024 image's $0.08 among them"],
+  ...["edit", "flash/edit"].map((path) => [`microsoft/mai-image-2.7/${path}`, "by its token usage, its input images' among it ($8 per 1M image input tokens; Flash $2.50), and up to 5 input images of a size no input names and its OpenAPI does not cap, so their tokens have no bound"] as const),
+  ...["text-to-image", "edit", "highspeed/text-to-image", "highspeed/edit"].map((path) => [`minimax/h3-image/${path}`, "by MiniMax's token usage (input text, input image and output image tokens; its model page, read 2026-12-10), and neither that page nor MiniMax's pricing page states the image tokens an image of a size takes, and its prompt expansion (on by default, its tokens billed as input text) writes text no input caps"] as const),
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
   // OpenRouter's video routers (fal's model pages and OpenAPI, read 2026-12-10; "units" at $1): the job names the model
   // it routes to, "Charged based on actual token usage" of that model, plus any web searches it makes.
@@ -459,14 +469,18 @@ const TOKEN_UNIT = "units";
  *  `thinking`, the thinking levels it takes (null: its default); `outputLimit`, the most output tokens one model
  *  request makes (its images, text and thinking: Google's model page for it), which bounds the text and thinking a
  *  request can bill, none of which its input states; `inputTokens`, the input held for one image beyond its prompt,
- *  whose own tokens are held at one per 2 characters. */
+ *  whose own tokens are held at one per 2 characters. `inputLimit`: the most input tokens one model request takes
+ *  (Google's model page), which caps the input a request is held at, and holds a request that sends images at all of
+ *  it, whatever their size (in place of INPUT_IMAGE_TOKENS an image). A null thinking level is the model's thinking
+ *  left off. */
 type TokenBilled = {
   rates: { input: number; output: number; image: number };
   imageTokens: Readonly<Record<string, number>>;
-  thinking: readonly string[];
+  thinking: readonly (string | null)[];
   outputLimit: number;
-  defaults: { resolution: string; thinking: string };
+  defaults: { resolution: string; thinking: string | null };
   inputTokens: number;
+  inputLimit?: number;
 };
 /** A count read from a job's input, with where it was read, or why it can't be. */
 type Counted = { n: number; from: string } | { why: string };
@@ -479,8 +493,9 @@ type Counted = { n: number; from: string } | { why: string };
  *  limit, less its images) and its input text are held once for the job (else each output is a round of its own, as
  *  num_images is with limit_generations, and holds all three); `inputsPerOutput`, an endpoint that sends its input
  *  images again with each output's round, so they are held once per output (else once for the job);
- *  `allAtImageRate`, an endpoint whose output no input bounds (an SVG of any length), its whole output limit held at
- *  the output image rate, the highest of its output rates, in place of its resolution's image tokens. */
+ *  `allAtImageRate`, an endpoint whose output no input bounds (an SVG of any length, the cutouts of objects it finds
+ *  itself), its whole output limit held at the output image rate, the highest of its output rates, in place of its
+ *  resolution's image tokens: always, or for the jobs it says. */
 type TokenEndpoint = {
   table: TokenBilled;
   outputs: (input: Record<string, unknown>) => Counted;
@@ -491,8 +506,10 @@ type TokenEndpoint = {
   fixedThinking?: boolean;
   oneRequest?: boolean;
   inputsPerOutput?: boolean;
-  allAtImageRate?: boolean;
+  allAtImageRate?: boolean | ((input: Record<string, unknown>) => boolean);
 };
+/** Whether a job of `endpoint` is held at the model's whole output limit at the image rate (allAtImageRate). */
+const allAt = (endpoint: TokenEndpoint, input: Record<string, unknown>): boolean => (typeof endpoint.allAtImageRate === "function" ? endpoint.allAtImageRate(input) : endpoint.allAtImageRate === true);
 const perMillion = (usd: number): number => usd / 1e6;
 /** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
  *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
@@ -521,6 +538,21 @@ const NANO_BANANA_3: TokenBilled = {
  *  above 1 each image is its own generation, its prompt and, on the edit, every input image counted once per output
  *  image. Held at that and booked at the cost fal reports, up to the hold (unitsAfter, chargeOfJob). */
 const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 }, outputLimit: 32768 };
+/** Nano Banana Lite (google/nano-banana-lite and its edit; Google's Gemini 3.1 Flash Lite Image), fal's model pages read
+ *  2026-12-10: "Text tokens (per 1M): $0.3125 input, $1.875 output. Image tokens (per 1M): $0.3125 input, $37.50
+ *  output. Output images are generated at a fixed 1K (1024x1024px)" (each Google's rate × 1.25), in "units" of $1.
+ *  Google's model and pricing pages (read 2026-12-10): a 1K output image is 1,120 tokens, the output token limit 4,096
+ *  and the input limit 65,536, thinking off by default (its OpenAPI: thinking_level left out) or minimal or high. Its
+ *  output reports no cost, so a job is booked at its hold. */
+const NANO_BANANA_LITE: TokenBilled = {
+  rates: { input: perMillion(0.3125), output: perMillion(1.875), image: perMillion(37.5) },
+  imageTokens: { "1K": 1120 },
+  thinking: [null, "minimal", "high"],
+  outputLimit: 4096,
+  defaults: { resolution: "1K", thinking: null },
+  inputTokens: 4000,
+  inputLimit: 65536,
+};
 /** An input image, held at the most tokens Google's Gemini 3 models take for one (its media resolution page, read
  *  2026-12-10: 1,120 by default and at high, 2,240 at ultra_high); fal does not say which it sends. */
 const INPUT_IMAGE_TOKENS = 2240;
@@ -557,14 +589,16 @@ function unboundedMedia(input: Record<string, unknown>, fields: readonly string[
 /** The models fal bills by token usage, and the endpoints of them quoted here (tokenQuote), each with how its job is
  *  counted. Nano Banana 3's endpoints bill at the model's rates (each one's model page, read 2026-12-10), with the
  *  defaults their fal OpenAPI states (read 2026-12-10): edit, num_images images from its prompt and images; upsample, one
- *  image per input image at 2K by default, with no thinking setting; segment, one cutout per object it names (one it
- *  finds unnamed can't be counted), at 2K; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
+ *  image per input image at 2K by default, with no thinking setting; segment, one cutout per object it names, at 2K, or,
+ *  naming none (its prompt or marked_image_url says what to cut out), the cutouts it finds, which no input counts, all
+ *  in its one request: held at the model's whole output limit at the output image rate; layer-decomposition, its layers (3 to 6, else num_layers, 4 by default) at 2K
  *  and high thinking; dense-perception, one map at 2K and high thinking; svg-layering (its model page and OpenAPI, read
  *  2026-12-10, its output reporting usage.cost, "the cost of the request"), one layered SVG in one request, at 1K and
  *  medium thinking by default: an SVG of any length, so its output is held at the model's whole output limit at the
  *  output image rate, the highest output rate, and its input on top. video-to-image reads a video of any
  *  length: not bounded by its input, it stays refused as the family's (TIERED_FAMILIES). Nano Banana 2.1 and its edit
- *  are quoted at NANO_BANANA_21. */
+ *  are quoted at NANO_BANANA_21; Nano Banana Lite and its edit at NANO_BANANA_LITE, its edit's input images, of any
+ *  number, held at the rest of the model's input limit. */
 const NB3 = "google/nano-banana-3";
 /** The images a job asks for (num_images, 1 by default). */
 const imagesAsked = (input: Record<string, unknown>): Counted => {
@@ -600,12 +634,14 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     oneRequest: true,
     outputs: (input) => {
       const objects = input.objects;
-      if (!Array.isArray(objects) || !objects.length || !objects.every((one) => typeof one === "string" && one !== "")) return { why: "names no objects, and the cutouts it makes of the objects it finds can't be counted before it runs: it is priced only with objects named" };
+      if (!named(objects)) return { n: 1, from: "the cutouts of the objects it finds (it names no objects)" };
+      if (!Array.isArray(objects) || !objects.every((one) => typeof one === "string" && one !== "")) return { why: `names objects ${jsonOf(objects).slice(0, 200)}, not a list of descriptions` };
       return { n: objects.length, from: plural(objects.length, "cutout") };
     },
     inputImages: imagesIn([], ["image_url", "marked_image_url"]),
     texts: ["prompt", "objects"],
     defaults: { resolution: "2K" },
+    allAtImageRate: (input) => !named(input.objects),
   }],
   [`${NB3}/layer-decomposition`, {
     table: NANO_BANANA_3,
@@ -647,6 +683,14 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     texts: ["prompt", "system_prompt"],
     inputsPerOutput: true,
   }],
+  ["google/nano-banana-lite", { table: NANO_BANANA_LITE, outputs: imagesAsked, inputImages: () => NONE, texts: ["prompt", "system_prompt"] }],
+  ["google/nano-banana-lite/edit", {
+    table: NANO_BANANA_LITE,
+    outputs: imagesAsked,
+    inputImages: imagesIn(["image_urls"], []),
+    texts: ["prompt", "system_prompt"],
+    inputsPerOutput: true,
+  }],
 ]);
 /** The characters of `fields` in `input`: each a string, or a list of strings. */
 const charactersOf = (input: Record<string, unknown>, fields: readonly string[]): number =>
@@ -675,9 +719,10 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   const thinking = settingOf({ thinking_level: level }, "thinking_level", table.thinking, defaults.thinking);
   if ("why" in thinking) return thinking;
   const characters = charactersOf(input, endpoint.texts);
-  const inputTokens = table.inputTokens + Math.ceil(characters / 2);
-  const imageTokens = endpoint.allAtImageRate ? table.outputLimit : table.imageTokens[resolution.value as string]!;
-  const held = endpoint.allAtImageRate ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
+  const inputTokens = Math.min(table.inputTokens + Math.ceil(characters / 2), table.inputLimit ?? Infinity);
+  const whole = allAt(endpoint, input);
+  const imageTokens = whole ? table.outputLimit : table.imageTokens[resolution.value as string]!;
+  const held = whole ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
   const textTokens = textHeld(imageTokens, table.outputLimit);
   // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
   const usd = Math.ceil(Math.round((imageTokens * table.rates.image + textTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
@@ -714,8 +759,8 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
 /** The families fal bills by their settings: an endpoint is in one when it is the family's id or under it. Ideogram v4
  *  (by rendering_speed and megapixels), v4.5 (by quality) and v4.6 (by quality and size), which get_pricing states in
  *  "units": their text-to-image, fast, instant, LoRA and image-to-image endpoints and the edits are priced from their
- *  pages' rates (BOUNDED, read 2026-12-10); v4's tiling, tiling LoRA and trainer, and any endpoint fal adds to them, stay
- *  refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
+ *  pages' rates (BOUNDED, read 2026-12-10), with v4's tiling and tiling LoRA; v4's trainer, and any endpoint fal adds to
+ *  them, stay refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
  *  of that family stays refused. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
@@ -803,7 +848,7 @@ export function falTable(): { endpoints: FalTableEntry[]; families: string[]; co
   for (const endpoint of SPOKEN_TEXT.keys()) add(endpoint, "SPOKEN_TEXT", ["1000 characters"]);
   for (const [endpoint, { table }] of TOKEN_BILLED) {
     add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
-    const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
+    const million = (rate: number) => Math.round(rate * 1e12) / 1e6;
     entries.get(endpoint)!.tokenRates = { input: million(table.rates.input), output: million(table.rates.output), image: million(table.rates.image) };
   }
   return {
@@ -1104,8 +1149,10 @@ function outputSizes(output: unknown): (readonly [number, number])[] | undefined
  *  megapixels an image (2048 x 2048) and booked at the megapixels its output's images state, up to that hold (at the
  *  hold when they state none). `auto`: image-to-image, whose image_size "auto" (its default) matches the input image,
  *  "capped at ~25MP, up to 8192px per side" (its OpenAPI). That cap is approximate, so such a job is held at 8192 x
- *  8192 (64 megapixels) an image and booked the same way. A job that expands its prompt is refused
- *  (IDEOGRAM_EXPANSION), after its own settings are checked. */
+ *  8192 (64 megapixels) an image and booked the same way. `unit`: the unit fal's pricing API states it in; one it states
+ *  per image (tiling, at `base` an image, which its page's per-megapixel rates do not match) holds and books each image
+ *  at the dearer of the two, so neither is undercut. A job that expands its prompt is refused (IDEOGRAM_EXPANSION),
+ *  after its own settings are checked. */
 const IDEOGRAM_V4_SIDE = 14142;
 const IDEOGRAM_V4_AUTO_SIDE = 8192;
 const IDEOGRAM_V4_PRESET = 4;
@@ -1119,7 +1166,10 @@ const IDEOGRAM_EXPANSION: FieldRule = {
   or_absent: true,
   why: `expansion_model "Medium" (its default) or "Large" adds a prompt-expansion fee whose amount fal does not state (its OpenAPI, read 2026-12-10: "'None' disables prompt expansion and skips its fee"): pass expansion_model "None" and the job is priced exactly at its per-megapixel rate`,
 };
-function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false): Bound {
+function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALANCED" | "QUALITY", number>> | number, auto = false, unit = "units"): Bound {
+  // An image's USD at `rate` a megapixel: never under fal's price an image, where it states one.
+  const least = unit === "images" ? base : 0;
+  const floor = least ? `, at least $${base} an image (fal's price an image)` : "";
   const held = (input: Record<string, unknown>): Held => {
     let rate: number;
     let speed = "";
@@ -1135,21 +1185,22 @@ function ideogramV4(base: number, perMegapixel: Readonly<Record<"TURBO" | "BALAN
     const size = input.image_size ?? (auto ? "auto" : "square_hd");
     const left = input.image_size === undefined ? ", its default" : "";
     // A size it leaves to the model or to a preset: held at its most, booked at what its output states.
-    const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + megapixels(width, height) * rate, 0);
+    const image = (mp: number) => Math.max(rate * mp, least);
+    const book = (output: unknown) => outputSizes(output)?.reduce((sum, [width, height]) => sum + image(megapixels(width, height)), 0);
     if (auto && size === "auto") {
       const most = megapixels(IDEOGRAM_V4_AUTO_SIDE, IDEOGRAM_V4_AUTO_SIDE);
-      return heldIn(rate * most * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side), ${count.from}`, book);
+      return heldIn(image(most) * count.n, base, `$${rate} a megapixel${speed}, at most ${most} megapixels an image (image_size "auto"${left}: the input image's size, up to ${IDEOGRAM_V4_AUTO_SIDE} pixels a side)${floor}, ${count.from}`, book);
     }
     if (typeof size === "string" && Object.hasOwn(SIZES, size)) {
-      return heldIn(rate * IDEOGRAM_V4_PRESET * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state), ${count.from}`, book);
+      return heldIn(image(IDEOGRAM_V4_PRESET) * count.n, base, `$${rate} a megapixel${speed}, at most ${IDEOGRAM_V4_PRESET} megapixels an image (image_size ${size}${left}: a preset whose pixels fal does not state)${floor}, ${count.from}`, book);
     }
     const sized = sizeOf(size, IDEOGRAM_V4_SIDE);
     if ("why" in sized) return sized;
     const each = megapixels(sized.pixels[0], sized.pixels[1]);
-    return heldIn(rate * each * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left}), ${count.from}`);
+    return heldIn(image(each) * count.n, base, `$${rate} a megapixel${speed}, ${plural(each, "megapixel")} an image (${sized.words}${left})${floor}, ${count.from}`);
   };
   return {
-    unit: "units",
+    unit,
     base,
     of: (input) => {
       const job = held(input);
@@ -1261,6 +1312,140 @@ const RECAST_PRO = sourceSeconds(0.05, { "480p": 0.12, "720p": 0.24, "1080p": 0.
  *  OpenAPI); get_pricing states it in units of $0.14. Held and booked at 60 input and 15 output seconds: 75 seconds at
  *  half the per-second rate. */
 const HAPPY_HORSE_EDIT = sourceSeconds(0.14, { "720p": 0.14, "1080p": 0.28 }, "1080p", 75, "up to 60 s of input and 15 s of output");
+/** The tokens a prompt can be at most: its UTF-8 bytes (every token is one byte or more) and 100 more, for whatever
+ *  framing the provider adds. Why not, when `field` is not a string. */
+const PROMPT_FRAMING = 100;
+function promptTokens(input: Record<string, unknown>, field: string): Counted {
+  const given = input[field];
+  if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given)?.slice(0, 100)}, not a string` };
+  const n = new TextEncoder().encode(given).length + PROMPT_FRAMING;
+  return { n, from: `its ${field}'s ${n - PROMPT_FRAMING} bytes and ${PROMPT_FRAMING} more` };
+}
+/** A request whose total the provider rounds "up to the closest hundredth of a cent": held $0.0001 over its tokens. */
+const ROUNDING_USD = 0.0001;
+
+/** GPT Image 2.5 Flare and Sunburst, text to image and edit (fal's model pages and OpenAPI, read 2026-12-10), in "units"
+ *  of $1: billed by token usage, "Image tokens (per 1M): $8.00 input ... $30.00 output", text input $5.00, "rounded up to
+ *  the closest hundredth of a cent ($0.0001)". The page's table states one image's output cost at six sizes and each
+ *  quality (high by default; "With quality: auto the model picks the quality, so the cost can reach the max column"),
+ *  and "Your total cost per request is the table price plus" its prompt text, "each extra image when num_images is above
+ *  1", partial images when streaming (no endpoint here streams), and on the edit "each reference image ... at $8.00 per
+ *  1M tokens ... added once per reference": "about $0.008" at 1024x1024 or smaller, "about $0.012" at 3840x2160. A size
+ *  is generated at its width and height rounded down to multiples of 16 ("1920x1080 ... is generated as 1920x1072"); one
+ *  the table names is held at its row. Any other, and "auto" (the model picks, or on the edit, its default, follows its
+ *  input images), is held at 2880x2880, the largest square its sizes allow (at most 3840 a side and 8,294,400 pixels),
+ *  whose row GPT Image 2.6's page states: square sizes take the most tokens, and 2.5's image tokens are 2.6's at high
+ *  and above and fewer at low and medium. Each reference image (and its mask) is held at 2,000 image input tokens
+ *  ($0.016), over the page's dearest, and the prompt at promptTokens. Its output reports no usage: booked at its hold. */
+const GPT_IMAGE_QUALITY = ["low", "medium", "high", "xhigh", "max"];
+const GPT_IMAGE_25: Readonly<Record<string, readonly number[]>> = {
+  "1024x768": [0.00402, 0.00903, 0.03612, 0.0642, 0.14445],
+  "1024x1024": [0.00588, 0.01317, 0.05268, 0.09366, 0.21072],
+  "1024x1536": [0.00474, 0.01029, 0.04116, 0.07377, 0.16464],
+  "1920x1072": [0.00441, 0.00951, 0.03945, 0.07014, 0.1578],
+  "2560x1440": [0.00615, 0.01434, 0.05529, 0.09828, 0.2211],
+  "3840x2160": [0.01113, 0.02595, 0.10008, 0.1779, 0.40026],
+};
+const GPT_IMAGE_LARGEST = [0.08304, 0.14682, 0.1779, 0.31626, 0.71157];
+const GPT_IMAGE_SIDE = 3840;
+const GPT_IMAGE_REFERENCE_USD = 0.016;
+function gptImage25(edit: boolean): Bound {
+  return byDollars(TOKEN_UNIT, 1, (input) => {
+    const quality = settingOf(input, "quality", ["auto", ...GPT_IMAGE_QUALITY], "high");
+    if ("why" in quality) return { why: `has a rate ${quality.why}` };
+    const column = GPT_IMAGE_QUALITY.indexOf(quality.value === "auto" ? "max" : (quality.value as string));
+    const count = imagesUpTo(input, 10);
+    if ("why" in count) return count;
+    const prompt = promptTokens(input, "prompt");
+    if ("why" in prompt) return prompt;
+    const size = input.image_size ?? (edit ? "auto" : "landscape_4_3");
+    const left = input.image_size === undefined ? ", its default" : "";
+    let row: readonly number[] | undefined;
+    let at: string;
+    if (size === "auto") at = `image_size "auto"${left} (${edit ? "its input images'" : "the model's pick"})`;
+    else {
+      const sized = sizeOf(size, GPT_IMAGE_SIDE);
+      if ("why" in sized) return sized;
+      const [width, height] = sized.pixels.map((side) => Math.floor(side / 16) * 16);
+      row = GPT_IMAGE_25[`${width}x${height}`];
+      at = `${sized.words}${left}${row ? `, generated at ${width}x${height}` : ", a size its table does not name"}`;
+    }
+    let references = 0;
+    if (edit) {
+      const urls = urlsOf(input, "image_urls");
+      if (!Array.isArray(urls) || urls.length > 16) return { why: "names image_urls that are not a list of at most 16 URLs" };
+      references = urls.length + (named(input.mask_url) ? 1 : 0);
+    }
+    const image = (row ?? GPT_IMAGE_LARGEST)[column]!;
+    const usd = image * count.n + references * GPT_IMAGE_REFERENCE_USD + prompt.n * 5e-6 + ROUNDING_USD;
+    const refs = references ? `, ${plural(references, "reference image")} at $${GPT_IMAGE_REFERENCE_USD}` : "";
+    return { usd, words: `$${image} an image at ${quality.words} (its column ${GPT_IMAGE_QUALITY[column]}), ${at}${row ? "" : ", held at 2880x2880"}, ${count.from}${refs}, up to ${prompt.n} prompt tokens (${prompt.from}) at $5 per 1M, and $${ROUNDING_USD} for its rounding` };
+  });
+}
+
+/** MAI Image 2.7 and its Flash, text to image (fal's model pages and OpenAPI, read 2026-12-10), in "units" of $1:
+ *  billed by token usage, "$5 per million text input tokens and $34 per million image output tokens" (Flash: $1.75 and
+ *  $10), "A 1024 x 1024 output uses 1,024 image tokens", "rounded up to the nearest $0.0001". One image a job, at most
+ *  4,194,304 pixels (2048 x 2048; its OpenAPI): held at 4,096 image tokens whatever its size, its prompt at
+ *  promptTokens, and $0.0001 for its rounding. Its output reports no usage: booked at its hold. `rates`: USD per 1M
+ *  tokens. */
+const MAI_IMAGE_TOKENS = 4096;
+const maiImage = (rates: { text: number; image: number }): Bound =>
+  byDollars(TOKEN_UNIT, 1, (input) => {
+    const resolution = settingOf(input, "resolution", ["1K", "2K"], "1K");
+    if ("why" in resolution) return { why: `has a size ${resolution.why}` };
+    const prompt = promptTokens(input, "prompt");
+    if ("why" in prompt) return prompt;
+    const usd = (MAI_IMAGE_TOKENS * rates.image + prompt.n * rates.text) / 1e6 + ROUNDING_USD;
+    return { usd, words: `${MAI_IMAGE_TOKENS} image tokens at most (2048 x 2048, its largest) at $${rates.image} per 1M, up to ${prompt.n} prompt tokens (${prompt.from}) at $${rates.text} per 1M, and $${ROUNDING_USD} for its rounding` };
+  });
+
+/** Moondream 3 segment (fal-ai/moondream3-preview/segment; its fal model page, read 2026-12-10): "$0.40 per million input
+ *  tokens, and $3.50 per million output tokens", in "units" of $1. Its model card (read 2026-12-10) states a usable
+ *  context of 32K tokens, its input and output together: held at 32,768 tokens at the output rate. Its output reports the
+ *  tokens it used (usage_info), booked at fal's rates up to its hold. */
+const MOONDREAM3_CONTEXT = 32768;
+const MOONDREAM3_SEGMENT: Bound = {
+  unit: TOKEN_UNIT,
+  base: 1,
+  of: () => {
+    const book = (output: unknown) => {
+      const usage = isObject(output) && isObject(output.usage_info) ? output.usage_info : undefined;
+      const [input, made] = [usage?.input_tokens, usage?.output_tokens];
+      return Number.isInteger(input) && Number.isInteger(made) && (input as number) >= 0 && (made as number) >= 0 ? ((input as number) * 0.4 + (made as number) * 3.5) / 1e6 : undefined;
+    };
+    return heldIn((MOONDREAM3_CONTEXT * 3.5) / 1e6, 1, `${MOONDREAM3_CONTEXT} tokens at most (its 32K context, input and output) at $3.50 per 1M, the dearer rate`, book);
+  },
+};
+/** The width and height a completed job's one output image states (its `image`), or none. */
+function outputImageSize(output: unknown): readonly [number, number] | undefined {
+  const image = isObject(output) && isObject(output.image) ? output.image : undefined;
+  return image && positive(image.width) && positive(image.height) ? [image.width as number, image.height as number] : undefined;
+}
+/** An upscaler billed by the size of the one image it makes, which follows its input image's (not read here): held at
+ *  the dearest its output can cost (`most`, `words` saying why) and booked at the size its output states (`at`, the USD
+ *  of a width and height), up to that hold. In "units" of `base`. */
+const byOutputSize = (base: number, most: number, words: string, at: (width: number, height: number) => number): Bound => ({
+  unit: TOKEN_UNIT,
+  base,
+  of: () => heldIn(most, base, words, (output) => {
+    const size = outputImageSize(output);
+    return size ? at(size[0], size[1]) : undefined;
+  }),
+});
+/** Bria upscale exact (bria/upscale/image/exact; its fal model page and OpenAPI, read 2026-12-10, in "units" of $0.08):
+ *  "$0.08 for output images up to 24 MP, $0.16 for outputs above 24 MP and up to 48 MP, and $0.24 for outputs above 48
+ *  MP and up to 72 MP"; its OpenAPI: "A result past 70 megapixels is lowered to fit". Held at $0.24; booked at its
+ *  output's tier, in megapixels of 1,000,000 pixels (the more of them). */
+const BRIA_UPSCALE_EXACT = byOutputSize(0.08, 0.24, "an output of at most 70 megapixels, in the $0.24 tier (48 to 72 MP)", (width, height) => {
+  const mp = (width * height) / 1e6;
+  return mp <= 24 ? 0.08 : mp <= 48 ? 0.16 : 0.24;
+});
+/** Kandinsky image super-resolution v2 (kandinsky/image-sr/v2; its fal model page and OpenAPI, read 2026-12-10, in
+ *  "units" of $0.001): "$0.001 per output megapixel (1024×1024 pixels), rounded up to the next whole megapixel"; "The
+ *  output's longest side is at most 8192 pixels". Held at 8192 x 8192, 64 megapixels; booked at its output's. */
+const KANDINSKY_IMAGE_SR = byOutputSize(0.001, megapixels(8192, 8192) * 0.001, "an output of at most 8192 x 8192, 64 megapixels at $0.001 each", (width, height) => megapixels(width, height) * 0.001);
+
 /** A bound whose most a job costs is in USD (`usd`), held as that many units of fal's `unit` at `base` USD each, rounded
  *  up (heldIn): the rate tables' and the bounds fal's pricing API states in units of a price. */
 function byDollars(unit: string, base: number, usd: (input: Record<string, unknown>) => Dollars): Bound {
@@ -1273,8 +1458,8 @@ function byDollars(unit: string, base: number, usd: (input: Record<string, unkno
     },
   };
 }
-/** A bound's most USD, in words, or why it has none. `book`: for a job held at the most a length or size it leaves to
- *  the model can be, the USD its completed output's own length or sizes cost (Held's book). */
+/** A bound's most USD, in words, or why it has none. `book`: the USD its completed output costs at the same rates, read
+ *  from what the output states (the length or sizes it left to the model, the images it returns; Held's book). */
 type Dollars = { usd: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
 /** The items of each of `lists` (a list of URLs or of objects, each one billed) and each of `singles` a job names. */
 const itemsIn = (lists: readonly string[], singles: readonly string[] = []) => (input: Record<string, unknown>): Counted => {
@@ -1319,7 +1504,8 @@ function areaKey(setting: RateSetting, value: unknown): { key: string; words: st
  *  at the length its output states, up to that hold: tableHeld); `extras`, what it adds for each
  *  input it bills (`per_output`: for each output too; `skip_first`: the first is free); `fixed_usd`, what it adds once;
  *  `refuse_when`, the inputs that leave its price to what the job makes, each refused (`null`: given as null). `base` is fal's price of one
- *  `unit`, as its pricing API states it. */
+ *  `unit`, as its pricing API states it. `booked_by`: a model billed per output its output lists (its page: "per returned
+ *  output image"), held at the count it asks for at most and booked at the images its output returns, at the rate held. */
 export type RateTable = {
   id: string;
   unit: string;
@@ -1333,6 +1519,7 @@ export type RateTable = {
   extras: readonly { what: string; lists: readonly string[]; singles: readonly string[]; usd: number; per_output: boolean; skip_first: boolean }[];
   fixed_usd: number;
   refuse_when: readonly FieldRule[];
+  booked_by?: "images";
   quote: string;
 };
 const jsonOf = (value: unknown): string => JSON.stringify(value);
@@ -1433,12 +1620,19 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     words.push(`$${extra.usd} for each of ${n} ${extra.what}${extra.per_output ? ` × ${count}` : ""}`);
   }
   const usd = rate * times + extraUsd + table.fixed_usd;
+  // Booked at what its output states, up to the hold: the length a model picked (seconds.auto), or the images it
+  // returns (booked_by), each at the rate it was held at; extras billed per output are not booked so, and keep it at
+  // its hold.
   const lengthOf = picked;
-  const book = lengthOf && ((output: unknown) => {
+  const perOutput = table.extras.some((extra) => extra.per_output);
+  const book = lengthOf ? (output: unknown) => {
     const seconds = lengthOf(output);
     return seconds === undefined ? undefined : rate * seconds + extraUsd + table.fixed_usd;
-  });
-  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}`, ...(book ? { book } : {}) };
+  } : table.booked_by === "images" && table.per === "output" && !perOutput ? (output: unknown) => {
+    const images = isObject(output) && Array.isArray(output.images) ? output.images.length : undefined;
+    return images ? rate * images + extraUsd + table.fixed_usd : undefined;
+  } : undefined;
+  return { usd, words: `$${rate} a${table.per === "output" ? "n output" : ` ${table.per}`}${times !== 1 ? ` × ${times}` : ""} for ${words.join(", ")}${table.fixed_usd ? `, $${table.fixed_usd} a job` : ""}${book && !lengthOf ? ", booked at the images its output returns" : ""}`, ...(book ? { book } : {}) };
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
@@ -2047,8 +2241,9 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's
-  // rates. A v4 job is priced only with its prompt expansion off (IDEOGRAM_EXPANSION). v4's tiling, tiling LoRA and
-  // trainer stay refused as the family's (TIERED_FAMILIES).
+  // rates; v4's tiling and tiling LoRA in fal's "images" (its pricing API) at their pages' per-megapixel rates. A v4 job
+  // is priced only with its prompt expansion off (IDEOGRAM_EXPANSION). v4's trainer stays refused as the family's
+  // (TIERED_FAMILIES).
   ["ideogram/v4", ideogramV4(0.01, IDEOGRAM_V4)],
   ["ideogram/v4/fast", ideogramV4(0.007, { TURBO: 0.00525, BALANCED: 0.0105, QUALITY: 0.0175 })],
   ["ideogram/v4/instant", ideogramV4(0.005, 0.0075)],
@@ -2059,6 +2254,8 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["ideogram/v4.5/edit", byQuality({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 })],
   ["ideogram/v4.6", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.1 }, { low: 0.06, medium: 0.12, high: 0.2 }, false)],
   ["ideogram/v4.6/edit", ideogramV46({ very_low: 0.008, low: 0.03, medium: 0.06, high: 0.22 }, { low: 0.06, medium: 0.2, high: 0.6 }, true)],
+  ["ideogram/v4/tiling", ideogramV4(0.04, { TURBO: 0.03, BALANCED: 0.06, QUALITY: 0.1 }, false, "images")],
+  ["ideogram/v4/tiling/lora", ideogramV4(0.045, { TURBO: 0.03375, BALANCED: 0.0675, QUALITY: 0.1125 }, false, "images")],
   ["fal-ai/vidu/image-to-video", viduVideo(4)],
   ["fal-ai/vidu/start-end-to-video", viduVideo(4)],
   ["fal-ai/vidu/reference-to-video", viduVideo(8)],
@@ -2097,6 +2294,12 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ["alibaba/happy-horse/video-edit", HAPPY_HORSE_EDIT],
   ...INPUT_IMAGE_SIZED,
   ...AUDIO_LENGTH,
+  ...["flare", "sunburst"].flatMap((tier) => [[`openai/gpt-image-2.5/${tier}/text-to-image`, gptImage25(false)], [`openai/gpt-image-2.5/${tier}/edit`, gptImage25(true)]] as const),
+  ["microsoft/mai-image-2.7/text-to-image", maiImage({ text: 5, image: 34 })],
+  ["microsoft/mai-image-2.7/flash/text-to-image", maiImage({ text: 1.75, image: 10 })],
+  ["fal-ai/moondream3-preview/segment", MOONDREAM3_SEGMENT],
+  ["bria/upscale/image/exact", BRIA_UPSCALE_EXACT],
+  ["kandinsky/image-sr/v2", KANDINSKY_IMAGE_SR],
 ]);
 
 /** The text of a job fal bills per 1000 characters (SPOKEN_TEXT): `fields`, its input's fields of text, each counted
@@ -2237,8 +2440,10 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     if ("why" in images) return refused(images.why);
     const quote = tokenQuote(tokens, input);
     if ("why" in quote) return refused(quote.why);
-    const { rates } = tokens.table;
-    const sent = images.n ? `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each` : "";
+    const { rates, inputLimit } = tokens.table;
+    // A model with an input limit holds the images a request sends at the rest of it, whatever their number or size.
+    const imageInput = !images.n ? 0 : inputLimit ? inputLimit - quote.tokens.input : images.n * INPUT_IMAGE_TOKENS;
+    const sent = !images.n ? "" : inputLimit ? `, and ${plural(images.n, "input image")} at up to ${imageInput} tokens (the rest of the model's ${inputLimit} input limit)` : `, and ${plural(images.n, "input image")} at up to ${INPUT_IMAGE_TOKENS} tokens each`;
     // Rounded up to the micro-dollar, so a quote is never a hair under the tokens it holds.
     const upMicro = (perMillionUsd: number) => Math.ceil(Math.round(perMillionUsd * 1e3) / 1e3) / 1e6;
     if (tokens.oneRequest) {
@@ -2246,12 +2451,12 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
       // tokens) and its input are held once, each output's image tokens apart.
       const { image, input: text } = quote.tokens;
       const thinking = textHeld(count.n * image, tokens.table.outputLimit);
-      const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + images.n * INPUT_IMAGE_TOKENS) * rates.input) * 1e6);
-      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${tokens.allAtImageRate ? "" : " each"}, up to ${thinking} text and thinking tokens and ${text} input tokens once${sent}` };
+      const usd = upMicro((count.n * image * rates.image + thinking * rates.output + (text + imageInput) * rates.input) * 1e6);
+      return { units: usd, from: `${count.from} in one request at ${quote.settings}: ${quote.held}${allAt(tokens, input) ? "" : " each"}, up to ${thinking} text and thinking tokens and ${text} input tokens once${sent}` };
     }
     // Each input image is sent once, so held once, at the input rate; or once per output, for an endpoint that sends
     // them again with each output's round (inputsPerOutput).
-    const imagesUsd = upMicro(images.n * INPUT_IMAGE_TOKENS * rates.input * 1e6);
+    const imagesUsd = upMicro(imageInput * rates.input * 1e6);
     const rounds = tokens.inputsPerOutput ? count.n : 1;
     return { units: micro(quote.usd * count.n + imagesUsd * rounds), from: `${count.from} at ${quote.words}${sent}${images.n && tokens.inputsPerOutput ? ", for each image" : ""}` };
   }

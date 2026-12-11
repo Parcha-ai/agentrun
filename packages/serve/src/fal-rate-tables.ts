@@ -627,6 +627,7 @@ export const RATE_TABLES: readonly RateTable[] = [
     "field": "image_size",
     "default": null,
     "values": [
+     null,
      "square_hd",
      "square",
      "portrait_4_3",
@@ -634,10 +635,21 @@ export const RATE_TABLES: readonly RateTable[] = [
      "landscape_4_3",
      "landscape_16_9"
     ],
-    "default_unknown": true
+    "default_unknown": true,
+    "area": {
+     "min": 262144,
+     "max": 4194304,
+     "tiers": [
+      {
+       "most": 4194304,
+       "key": "null"
+      }
+     ]
+    }
    }
   ],
   "rates": {
+   "null": 0.075,
    "\"square_hd\"": 0.04,
    "\"square\"": 0.04,
    "\"portrait_4_3\"": 0.04,
@@ -656,14 +668,7 @@ export const RATE_TABLES: readonly RateTable[] = [
   "per_length": null,
   "extras": [],
   "fixed_usd": 0,
-  "refuse_when": [
-   {
-    "field": "image_size",
-    "values": [],
-    "or_absent": true,
-    "why": "no image_size: output size follows the input image, so the 1K/2K tier is unknown"
-   }
-  ],
+  "refuse_when": [],
   "quote": "Your request will cost $0.04 per generated image at 1K resolution, and $0.075 per generated image at 2K resolution."
  },
  {
@@ -1715,6 +1720,7 @@ export const RATE_TABLES: readonly RateTable[] = [
     "field": "image_size",
     "default": "auto",
     "values": [
+     "auto",
      "auto_1K",
      "auto_1.5K",
      "auto_2K"
@@ -1723,6 +1729,7 @@ export const RATE_TABLES: readonly RateTable[] = [
    }
   ],
   "rates": {
+   "\"auto\"": 0.0405,
    "\"auto_1K\"": 0.03,
    "\"auto_1.5K\"": 0.03,
    "\"auto_2K\"": 0.0405
@@ -1738,16 +1745,8 @@ export const RATE_TABLES: readonly RateTable[] = [
   "per_length": null,
   "extras": [],
   "fixed_usd": 0.012,
-  "refuse_when": [
-   {
-    "field": "image_size",
-    "values": [
-     "auto"
-    ],
-    "or_absent": true,
-    "why": "\"auto\" (the default) takes the tier from the input image area (<= 2,610,000 px -> $0.03, above -> $0.0405)"
-   }
-  ],
+  "refuse_when": [],
+  "booked_by": "images",
   "quote": "Billing is calculated per returned output image, including the base image and every separated layer, plus $0.012 for the input image once per request. Each output costs $0.03 at 1K or 1.5K, or $0.0405 at 2K. With auto resolution, the base image determines the rate for all outputs: $0.03 each up to and including 2,610,000 pixels, or $0.0405 each above that area. For example, a request returning 3 images total (one base image and two layers) costs $0.102 at 1.5K or $0.1335 at 2K."
  },
  {

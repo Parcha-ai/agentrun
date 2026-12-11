@@ -206,7 +206,8 @@ test("each is priced at the most its input lets it cost and listed so; the rest 
     assert.deepEqual(entry.units, ["units"], endpoint);
     assert.equal(entry.base, UNIT_PRICE[endpoint], endpoint);
   }
-  for (const endpoint of ["ideogram/v4/tiling", "ideogram/v4/tiling/lora", "ideogram/v4/trainer", "ideogram/v4.5/new", "ideogram/v4.6/remix"]) {
+  // Tiling and its LoRA are priced too (fal-unit-images.test.mjs); the trainer and any endpoint fal adds are not.
+  for (const endpoint of ["ideogram/v4/trainer", "ideogram/v4.5/new", "ideogram/v4.6/remix"]) {
     assert.equal(falRateDecided(endpoint), false, endpoint);
     assert.equal(falPricedBy(endpoint), undefined, endpoint);
   }
@@ -223,6 +224,9 @@ const EXPANDING = [
   ["ideogram/v4/lora", { prompt: "a fox" }, 0.015, "units"],
   ["ideogram/v4/image-to-image", { prompt: "a fox", image_url: IMG }, 0.01, "units"],
   ["ideogram/v4/image-to-image/lora", { prompt: "a fox", image_url: IMG }, 0.015, "units"],
+  // Tiling and its LoRA, priced in fal's "images" (fal-unit-images.test.mjs), take the same expansion_model.
+  ["ideogram/v4/tiling", { prompt: "a fox" }, 0.04, "images"],
+  ["ideogram/v4/tiling/lora", { prompt: "a fox" }, 0.045, "images"],
 ];
 test("an Ideogram v4 job that expands its prompt is refused, estimate or not, and names the fix", async () => {
   const { falQuote } = await load();

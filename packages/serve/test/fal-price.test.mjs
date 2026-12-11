@@ -416,11 +416,11 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ...["/4k/image-to-video", "/4k/text-to-video", "/turbo/pro/image-to-video", "/turbo/pro/text-to-video", "/turbo/standard/image-to-video", "/turbo/standard/text-to-video"].map((variant) => `fal-ai/kling-video/v3${variant}`),
   ];
   for (const endpoint of tabled) assert.ok(decided.bounded.includes(endpoint) && falRateDecided(endpoint), `${endpoint} is priced from its rate table`);
-  // Ideogram v4, v4.5 and v4.6 are priced from their pages' rates (fal-ideogram.test.mjs), but v4's tiling, tiling LoRA
-  // and trainer.
-  const ideogram = [...["", "/fast", "/instant", "/lora", "/image-to-image", "/image-to-image/lora"].map((variant) => `ideogram/v4${variant}`), "ideogram/v4.5", "ideogram/v4.5/edit", "ideogram/v4.6", "ideogram/v4.6/edit"];
+  // Ideogram v4, v4.5 and v4.6 are priced from their pages' rates (fal-ideogram.test.mjs, fal-unit-images.test.mjs),
+  // but v4's trainer.
+  const ideogram = [...["", "/fast", "/instant", "/lora", "/image-to-image", "/image-to-image/lora", "/tiling", "/tiling/lora"].map((variant) => `ideogram/v4${variant}`), "ideogram/v4.5", "ideogram/v4.5/edit", "ideogram/v4.6", "ideogram/v4.6/edit"];
   for (const endpoint of ideogram) assert.ok(decided.bounded.includes(endpoint) && falRateDecided(endpoint), `${endpoint} is priced from its page's rates`);
-  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception", "/svg-layering"].map((variant) => `google/nano-banana-3${variant}`), "google/nano-banana-2.1", "google/nano-banana-2.1/edit"], "quoted by their token usage");
+  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception", "/svg-layering"].map((variant) => `google/nano-banana-3${variant}`), "google/nano-banana-2.1", "google/nano-banana-2.1/edit", "google/nano-banana-lite", "google/nano-banana-lite/edit"], "quoted by their token usage");
   for (const endpoint of [...bySettings, ...oneRate]) {
     assert.ok(families.some((family) => endpoint === family || endpoint.startsWith(`${family}/`)), `${endpoint} is in a family`);
   }
@@ -435,7 +435,8 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["fal-ai/ideogram/character/reframe", "fal-ai/ideogram/character"], ["fal-ai/ideogram/v3/upscale", "fal-ai/ideogram/v3"],
     ["fal-ai/nano-banana-pro/fast", "fal-ai/nano-banana-pro"], ["fal-ai/sync-lipsync/v2/turbo", "fal-ai/sync-lipsync/v2"], ["veed/fabric-1.0/hd", "veed/fabric-1.0"],
     ["fal-ai/gemini-3-pro-image-preview/fast", "fal-ai/gemini-3-pro-image-preview"], ["fal-ai/nano-banana-2/pro", "fal-ai/nano-banana-2"], ["fal-ai/gemini-3.1-flash-image-preview/fast", "fal-ai/gemini-3.1-flash-image-preview"],
-    // Ideogram v4's endpoints fal's catalog lists whose rate is not decided here.
+    // Ideogram v4's endpoints fal's catalog lists with no rate of their own here: the trainer, and tiling and its LoRA,
+    // which are held at their bounds (BOUNDED) and take no ratio.
     ...["/tiling", "/tiling/lora", "/trainer"].map((variant) => [`ideogram/v4${variant}`, "ideogram/v4"]),
     // Nano Banana 3's endpoint no input bounds (fal's catalog, 2026-12-09): a video's input of any length.
     ["google/nano-banana-3/video-to-image", "google/nano-banana-3"],
@@ -446,13 +447,14 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
       assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);
     }
   }
-  // Nano Banana 2.1 and its edit are quoted by their token usage, only in units (fal-google.test.mjs): a relabel to images
-  // can't hold one flat rate. Ideogram v4.5 and v4.6 are held at their pages' rates (BOUNDED, fal-ideogram.test.mjs).
-  for (const endpoint of ["google/nano-banana-2.1", "google/nano-banana-2.1/edit"]) {
+  // Nano Banana 2.1, Lite and their edits are quoted by their token usage, only in units (fal-google.test.mjs,
+  // fal-unit-images.test.mjs): a relabel to images can't hold one flat rate. Ideogram v4.5 and v4.6 are held at their
+  // pages' rates (BOUNDED, fal-ideogram.test.mjs).
+  for (const endpoint of ["google/nano-banana-2.1", "google/nano-banana-2.1/edit", "google/nano-banana-lite", "google/nano-banana-lite/edit"]) {
     assert.ok("unknown" in rateOf(endpoint, "images", { prompt: "x", resolution: "4K" }), endpoint);
   }
   // Outside every family: get_pricing's one rate.
-  for (const endpoint of ["fal-ai/veo3.10", "fal-ai/veo2", "fal-ai/kling-video/v3.5/pro/image-to-video", "fal-ai/sync-lipsync/v3", "fal-ai/sync-lipsync", "fal-ai/ideogram/v2", "fal-ai/nano-banana", "veed/fabric-1.5", "ideogram/v40", "google/nano-banana-2.10", "google/nano-banana-lite"]) {
+  for (const endpoint of ["fal-ai/veo3.10", "fal-ai/veo2", "fal-ai/kling-video/v3.5/pro/image-to-video", "fal-ai/sync-lipsync/v3", "fal-ai/sync-lipsync", "fal-ai/ideogram/v2", "fal-ai/nano-banana", "veed/fabric-1.5", "ideogram/v40", "google/nano-banana-2.10", "google/nano-banana-mini"]) {
     assert.deepEqual(rateOf(endpoint, "seconds", { prompt: "x", resolution: "4k" }), { ratio: 1, perUnitUsd: 0, words: [] }, endpoint);
   }
 });

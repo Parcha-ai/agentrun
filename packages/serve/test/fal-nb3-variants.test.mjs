@@ -1,7 +1,8 @@
 // Nano Banana 3's other endpoints (fal's catalog, 2026-12-09) bill by the same token usage as the model, at the same
 // rates (each one's model page, read 2026-12-10). Five are quoted from their input: edit, upsample, segment (with its
-// objects named), layer-decomposition and dense-perception; svg-layering (an SVG of any length) is held at the model's
-// output limit (fal-google.test.mjs). video-to-image (a video of any length) stays refused.
+// objects named; naming none, held at the model's output limit, fal-unit-images.test.mjs), layer-decomposition and
+// dense-perception; svg-layering (an SVG of any length) is held at the model's output limit (fal-google.test.mjs).
+// video-to-image (a video of any length) stays refused.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -89,9 +90,7 @@ test("a job whose billed usage its input can't bound is refused, never guessed",
     ["/upsample", { image_urls: [] }, /image_urls.*one output per input image/],
     ["/upsample", {}, /image_urls.*one output per input image/],
     ["/upsample", { image_urls: [A], resolution: "1K" }, /names no rate for resolution "1K"/],
-    ["/segment", { image_url: A }, /objects.*can't be counted before it runs/],
-    ["/segment", { image_url: A, objects: [] }, /objects.*can't be counted before it runs/],
-    ["/segment", { image_url: A, objects: ["cat", 1] }, /objects.*can't be counted before it runs/],
+    ["/segment", { image_url: A, objects: ["cat", 1] }, /objects \["cat",1\], not a list of descriptions/],
     ["/layer-decomposition", { image_url: A, num_layers: 7 }, /num_layers/],
     ["/layer-decomposition", { image_url: A, layers: ["bg", "fg"] }, /layers/],
     ["/dense-perception", { image_url: A, task: "metric_depth", thinking_level: "max" }, /names no rate for thinking_level "max"/],

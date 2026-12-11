@@ -244,17 +244,16 @@
     "https://example.com/in-1.png"
    ]
   },
-  "typical_usd": null,
+  "typical_usd": 0.075,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
    "image_urls": [
     "https://example.com/in-1.png"
    ],
-   "image_size": "square_hd",
    "num_images": 6
   },
-  "worst_usd": 0.24
+  "worst_usd": 0.45
  },
  {
   "id": "alibaba/qwen-image-3/text-to-image",
@@ -704,11 +703,10 @@
   "typical": {
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 1.227,
   "fal_list_usd": null,
   "worst": {
    "image_url": "https://example.com/in.png",
-   "image_size": "auto_2K",
    "max_images": 100
   },
   "worst_usd": 4.062
