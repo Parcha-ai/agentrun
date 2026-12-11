@@ -1973,7 +1973,7 @@ Route: `GET /tools/catalog`.
 - `--grant GRANT` (string, this CLI's own): only the entries of exactly this grant (monid:<provider>/<endpoint> lists that endpoint's input_schema)
 - `--connected true|false` (string, this CLI's own): only the Composio toolkits you have connected (true) or have not (false); reads every page, as --all does
 - `--limit N` (string, this CLI's own): entries per page, 1 to 100 (default 20)
-- `--cursor CURSOR` (string, this CLI's own): the page after the one whose next_cursor this is
+- `--cursor STRING` (string, this CLI's own): the page after the one whose next_cursor this is
 - `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
 
 ## triggers
