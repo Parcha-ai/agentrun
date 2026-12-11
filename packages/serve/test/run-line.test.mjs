@@ -29,3 +29,50 @@ test("a cancelled run says status=cancelled, a stopped one status=stopped", () =
   assert.equal(fields(runLine({ type: "ended", runId: "r1", agent: "a", status: "cancelled", costUsd: 0 })).status, "cancelled");
   assert.equal(fields(runLine({ type: "ended", runId: "r1", agent: "a", status: "stopped", costUsd: 0 })).status, "stopped");
 });
+
+test("hosted end logs carry a fixed reason, code and evidence of model phase", async () => {
+  const { errorOfRow } = await import("../dist/run-failure.js");
+  const { outcomeModelPhase } = await import("../dist/runner/outcome-fields.js");
+  const hosted = { analytics: "hosted", harness: "codex", model: "gpt-6.1-terra" };
+  const summary = "fixture workspace details remain private and never enter the log";
+  const line = runLine({
+    type: "ended", runId: "r1", agent: "a", status: "failed", cause: "internal", costUsd: null,
+    hosted, failureCode: errorOfRow(summary).code, modelPhase: outcomeModelPhase(hosted, false, true),
+  });
+  const { analytics, harness, model, failure_code, cause, model_phase } = fields(line);
+  assert.deepEqual({ analytics, harness, model, failure_code, cause, model_phase }, {
+    analytics: "hosted", harness: "codex", model: "gpt-6.1-terra",
+    failure_code: "run_failed", cause: "internal", model_phase: "no_model_request_seen",
+  });
+  assert.ok(!line.includes(summary));
+  assert.equal(outcomeModelPhase(hosted, false, false), "unknown");
+  assert.equal(outcomeModelPhase(hosted, undefined, true), "unknown");
+  assert.equal(outcomeModelPhase({ ...hosted, harness: "pi" }, false, true), "unknown");
+  assert.equal(outcomeModelPhase(hosted, true, false), "model_request_seen");
+});
+
+test("outcome labels admit hosted workspace runs and fixed configured dimensions only", async () => {
+  const { hostedOutcomeFields } = await import("../dist/runner/outcome-fields.js");
+  const run = { id: "r1", agentId: "a", importedFrom: null, purgedAt: null };
+  const createStore = ({ workspace = "user:private", externalRef = null, purgedAt = null } = {}) => ({
+    runs: { workspace: async () => workspace },
+    agents: { get: async () => ({ externalRef, purgedAt }) },
+  });
+  const revision = { kind: "agentic", body: { harness: "codex", model: "agent-model/gpt-6.1-terra" } };
+  assert.deepEqual(await hostedOutcomeFields(createStore(), run, revision), {
+    analytics: "hosted", harness: "codex", model: "gpt-6.1-terra",
+  });
+  assert.equal(await hostedOutcomeFields(createStore({ workspace: null }), run, revision), undefined);
+  assert.equal(await hostedOutcomeFields(createStore({ externalRef: "grep:user:one" }), run, revision), undefined);
+  assert.equal(await hostedOutcomeFields(createStore({ purgedAt: 123 }), run, revision), undefined);
+  assert.equal(await hostedOutcomeFields(createStore(), { ...run, importedFrom: {} }, revision), undefined);
+  assert.deepEqual(await hostedOutcomeFields(createStore(), run, {
+    kind: "agentic", body: { harness: "private-workspace-harness", model: "private/model-id" },
+  }), { analytics: "hosted", harness: "unknown", model: "unknown" });
+  assert.deepEqual(await hostedOutcomeFields(createStore(), run, {
+    kind: "agentic", body: { native: { runtime: "codex", model: "gpt-6.1-terra" } },
+  }), { analytics: "hosted", harness: "codex", model: "gpt-6.1-terra" });
+  assert.deepEqual(await hostedOutcomeFields(createStore(), run, { kind: "workflow", body: {} }), {
+    analytics: "hosted", harness: "workflow", model: "unknown",
+  });
+});

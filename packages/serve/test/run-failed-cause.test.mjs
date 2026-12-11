@@ -39,6 +39,29 @@ async function failed(server, lines, id, content, extra = {}) {
   return { line, error: view.error };
 }
 
+test("a scoped run logs start and terminal outcome labels without workspace or failure text", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { apiOnly: true, harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const workspace = "org:outcome-fixture";
+  const scoped = (method, path, body) => server.api(method, path, body, { "agentrun-workspace": workspace });
+  const created = await scoped("POST", "/agents", agent("outcome-fixture", {
+    harness: "codex", instructions: "Fail with: fixture error words",
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+
+  const queued = await scoped("POST", `/agents/${created.body.agent_id}/runs`, { input: { content: "hi" } });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  const id = queued.body.run_id;
+  await follow(scoped, id, ["failed"], { deadlineMs: 55_000 });
+  const end = await endedLine(lines, id);
+  const start = lines.find((line) => line.includes(" event=run_started ") && line.includes(` run=${id} `));
+  assert.ok(start);
+  assert.deepEqual([fields(start).analytics, fields(start).harness, fields(start).model], ["hosted", "codex", "unknown"]);
+  assert.deepEqual([end.analytics, end.harness, end.model, end.failure_code, end.cause],
+    ["hosted", "codex", "unknown", "run_failed", "harness_error"]);
+  assert.ok(!start.includes(workspace) && !end.whole.includes(workspace) && !end.whole.includes("fixture error words"));
+});
+
 test("a run whose model's provider refused it: run_ended says model_error, and its error says it beside the provider's words", { timeout: 90_000 }, async (t) => {
   const lines = [];
   const server = await serve(t, { log: (line) => lines.push(line) });
