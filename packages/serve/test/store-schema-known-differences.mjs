@@ -20,23 +20,67 @@ const DIALECT_DIFFERENCES = [
   { path: "learning_proposals.triggers", remove: ["learning_list_changed"], reason: "PostgreSQL combines INSERT and UPDATE in one deferred trigger. SQLite needs a trigger for each event." },
 ];
 
+// These shapes are intentional. The runner columns share the signed int32
+// storage range (-2147483648 through 2147483647) and NULL. The supported
+// domains below are narrower. Direct store writes have no separate int32 guard.
+export const INTENDED_DIFFERENCES = [
+  {
+    label: "D3",
+    path: "runners.columns.port.type",
+    sqlite: "int64",
+    postgres: "int32",
+    reason: "Valid TCP ports fit both.",
+    domain: "NULL or a bound relay port from 1 through 65535.",
+    enforcement: "The relay takes its port from the bound socket before publishing presence.",
+  },
+  {
+    label: "D4",
+    path: "runners.columns.slots.type",
+    sqlite: "int64",
+    postgres: "int32",
+    reason: "Document the shared supported domain.",
+    domain: "NULL or a positive slot count through 2147483647.",
+    enforcement: "--loops and AGENTRUN_MAX_RUNS accept positive safe integers above int32.",
+    edge: "known edge: no guard above the store; tracked separately",
+  },
+  {
+    label: "D5",
+    path: "runners.columns.knows.type",
+    sqlite: "int64",
+    postgres: "int32",
+    reason: "All current version values fit.",
+    domain: "NULL or a schema version from 0 through 2147483647.",
+    enforcement: "The build supplies the SQLite schema constant or latest four-digit PostgreSQL migration. Presence has no int32 check.",
+  },
+  {
+    label: "D9",
+    path: "pi_entries.indexes.pi_entries_by_commit",
+    sqlite: undefined,
+    postgres: { keys: ["run_id", "commit_seq"], unique: false, predicate: null },
+    reason: "Physical access path only.",
+  },
+  {
+    label: "D10",
+    path: "trigger_firings.columns.ord",
+    sqlite: undefined,
+    postgres: { ...integer, default: "generated always as identity" },
+    tieKey: { sqlite: "rowid", postgres: "ord" },
+    reason: "Preserve equal-time order through any later copy.",
+  },
+];
+
 // Each drift entry is removed when its fix lands.
 export const KNOWN_DIFFERENCES = [
   { label: "D1", path: "minted_tokens.columns.refused.collation", sqlite: "binary", postgres: "default", reason: "Migration 0019 omitted COLLATE C." },
   { label: "D2", path: "runners.columns.refused.collation", sqlite: "binary", postgres: "default", reason: "Migration 0020 omitted COLLATE C." },
-  { label: "D3", path: "runners.columns.port.type", sqlite: "int64", postgres: "int32", reason: "Migration 0019 gives the relay port a PostgreSQL INTEGER." },
-  { label: "D4", path: "runners.columns.slots.type", sqlite: "int64", postgres: "int32", reason: "Migration 0024 gives the runner slot count a PostgreSQL INTEGER." },
-  { label: "D5", path: "runners.columns.knows.type", sqlite: "int64", postgres: "int32", reason: "Migration 0034 gives the runner schema version a PostgreSQL INTEGER." },
   { label: "D6", path: "learning_items.checks", add: ["version >= 1"], reason: "Migration 0032 checks item versions. SQLite's learning-items DDL omits that check." },
   { label: "D7", path: "learning_items.checks", add: ["( writers is null or json_valid ( writers ) )"], reason: "Migration 0032 checks writers JSON. SQLite's learning-items DDL omits that check." },
   { label: "D8", path: "learning_saves.checks", add: ["version >= 1"], reason: "Migration 0032 checks save versions. SQLite's learning-saves DDL omits that check." },
-  { label: "D9", path: "pi_entries.indexes.pi_entries_by_commit", postgres: { keys: ["run_id", "commit_seq"], unique: false, predicate: null }, reason: "Migration 0001 creates this index on PostgreSQL. SQLite's journal DDL omits it." },
-  { label: "D10", path: "trigger_firings.columns.ord", postgres: { ...integer, default: "generated always as identity" }, reason: "PostgreSQL uses an identity column as the insertion-order tiebreaker. SQLite uses its rowid." },
 ];
 
 export function expectedPostgres(sqlite) {
   const expected = structuredClone(sqlite);
-  for (const difference of [...DIALECT_DIFFERENCES, ...KNOWN_DIFFERENCES]) {
+  for (const difference of [...DIALECT_DIFFERENCES, ...INTENDED_DIFFERENCES, ...KNOWN_DIFFERENCES]) {
     const parents = difference.path.split(".");
     const name = parents.pop();
     const target = parents.reduce((object, key) => object[key], expected);
