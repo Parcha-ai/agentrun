@@ -11,7 +11,6 @@ import { fileURLToPath } from "node:url";
 import { main as cli, NOUNS, words } from "./cli.mjs";
 import { OWN_VERSION } from "./own.mjs";
 import { chosenPublicUrl } from "./public-url.mjs";
-import { moveStartChild, startChildState } from "./start-child-state.mjs";
 import { tailnetHint, tailnetNameOf } from "./tailscale.mjs";
 
 import { SERVE_PACKAGE } from "./serve-package.mjs";
@@ -412,6 +411,42 @@ export function runServerCommand(launcher, argv, env) {
       done(code ?? codes[signal] ?? 1);
     });
   });
+}
+
+/** @typedef {{ kind: "spawn_failed", error: Error } | { kind: "exited", code: number | null, signal: string | null }} ChildEnd */
+/** @typedef {{ kind: "waiting" } | { kind: "listening", address: string } | { kind: "ready" } | { kind: "announced" }} Announcement */
+/** @typedef {{
+ *   result: { kind: "pending" } | ChildEnd,
+ *   announcement: Announcement,
+ *   pipes: "reading" | "closed",
+ *   sent: readonly string[],
+ * }} StartChildState */
+/** @typedef {ChildEnd | Exclude<Announcement, { kind: "waiting" }> | { kind: "closed" } | { kind: "forward", signal: string }} ChildEvent */
+
+/** @returns {StartChildState} */
+export const startChildState = () => ({ result: { kind: "pending" }, announcement: { kind: "waiting" }, pipes: "reading", sent: [] });
+
+/** The process can exit while its pipes still carry an address or a diagnostic. Keep each observation independently.
+ * @param {StartChildState} state
+ * @param {ChildEvent} event
+ * @returns {StartChildState}
+ */
+export function moveStartChild(state, event) {
+  switch (event.kind) {
+    case "spawn_failed":
+    case "exited":
+      return state.result.kind === "pending" ? { ...state, result: event } : state;
+    case "closed":
+      return state.pipes === "reading" ? { ...state, pipes: "closed" } : state;
+    case "forward":
+      return { ...state, sent: [...state.sent, event.signal] };
+    case "listening":
+      return state.announcement.kind === "waiting" ? { ...state, announcement: event } : state;
+    case "ready":
+      return state.announcement.kind === "waiting" || state.announcement.kind === "listening" ? { ...state, announcement: event } : state;
+    case "announced":
+      return state.announcement.kind === "ready" ? { ...state, announcement: event } : state;
+  }
 }
 
 export async function main(argv, env = process.env) {

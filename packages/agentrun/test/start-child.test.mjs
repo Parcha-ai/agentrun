@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { moveStartChild, startChildState } from "../lib/start-child-state.mjs";
+import { moveStartChild, startChildState } from "../lib/start.mjs";
 
 const run = promisify(execFile);
 const bin = fileURLToPath(new URL("../bin/agentrun.mjs", import.meta.url));
