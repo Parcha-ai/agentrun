@@ -1,9 +1,10 @@
 // Whether anyone can answer the agent's browser hand-over (pi-browser's browser_request_handoff) on this server. An
 // API-only server (AGENTRUN_API_ONLY=1) serves neither the run's live view nor its hand-back (api-only.ts API_ONLY_ROUTES
 // holds neither getRunBrowser nor handBackRunBrowser), so an ask there would park the run on an answer no one can give.
-// The server says so in its store at its start, and the run's browser, on whatever runner claims it, reads it there when
-// it binds: a runner need not carry the server's switch. The ask is then refused at once, in words that tell the agent to
-// go on without a person, and the run never waits on it. A runner from before this reads nothing and still asks.
+// The server says so in its store at its start, and the run's browser, on whatever runner claims it (or in a run's own
+// process: run-child-host.ts SHARED_SETTINGS), reads it there when it binds: a runner need not carry the server's switch.
+// The ask is then refused at once (browser-person.ts personHands `noPerson`), in words that tell the agent to go on
+// without a person, and the run never waits on it. A runner from before this reads nothing and still asks.
 import { isObject } from "./validate.js";
 
 /** The settings key the fact is held under, as `{ api_only: true }`, while the server serves the API-only profile. */
@@ -29,10 +30,3 @@ export async function browserNoPerson(store: SettingsReader | undefined): Promis
   const held = await store.settings.get(BROWSER_NO_PERSON_KEY).catch(() => undefined);
   return isObject(held) && held.api_only === true;
 }
-
-/** pi-browser's HandoffPort on a server where no person can answer: every ask refused at once, in NO_PERSON_WORDS, and
- *  nothing written, so the run never waits on it. An outcome is asked only of an ask that was taken, which none is. */
-export const noPersonHandoff = {
-  request: async (): Promise<{ refused: string }> => ({ refused: NO_PERSON_WORDS }),
-  outcome: async (): Promise<"expired"> => "expired",
-};

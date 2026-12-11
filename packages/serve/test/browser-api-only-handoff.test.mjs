@@ -9,6 +9,10 @@ import { test } from "node:test";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
 
 const { BROWSER_NO_PERSON_KEY, NO_PERSON_WORDS, browserNoPerson, holdBrowserNoPerson } = await import("../dist/browser-no-person.js");
+const { personHands } = await import("../dist/browser-person.js");
+const { browserAsk, waitingAsk } = await import("../dist/browser-commands.js");
+const { settingReadable } = await import("../dist/runner/run-child-host.js");
+const { secretRedactor } = await import("../dist/runner/redact.js");
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 // A snapshot, then browser_request_handoff, then ask_person naming the hand-off's result (so the run waits on a question
@@ -21,8 +25,8 @@ async function browsing(t, options) {
   return serve(t, { fauxBrowser: FAUX_BROWSER, faux: BROWSE_HANDOFF, ...options });
 }
 
-test("API-only: the agent's ask for a person is refused at once, told to go on without one, and the run never waits on the browser", { timeout: 180_000 }, async (t) => {
-  const server = await browsing(t, { apiOnly: true });
+for (const [where, extra] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) test(`API-only, ${where}: the agent's ask for a person is refused at once, told to go on without one, and the run never waits on the browser`, { timeout: 180_000 }, async (t) => {
+  const server = await browsing(t, { apiOnly: true, ...extra });
   const started = await server.api("POST", "/runs", { external: { source: "backend", kind: "expert", id: "sign-in", version: 1 }, definition: { name: "Sign in", instructions: "Browse.", skills: [], tools: ["browser", "ask_person"], harness: "pi" }, input: { content: "Browse the example page." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
@@ -70,4 +74,65 @@ test("the fact's reader: no store, a store that cannot be read, or another value
   await holdBrowserNoPerson(store, false);
   assert.equal(held.has(BROWSER_NO_PERSON_KEY), false);
   assert.match(NO_PERSON_WORDS, /no person can answer a hand-over here/);
+});
+
+test("a run's own process may read the fact, as it reads the server's other shared settings", () => {
+  assert.equal(settingReadable(BROWSER_NO_PERSON_KEY, { claim: { runId: "run-1" }, agentId: "agent-1" }), true);
+});
+
+/** A run's journal of hand-over entries, read as the run's process reads it (tools.ts), and the person's side over it with a
+ *  cap that grants every hold, counting them; `noPerson`: the words a server with no person refuses an ask in. */
+function personOver(list, noPerson) {
+  const held = { taken: 0 };
+  const firstOf = (id) => list.find((data) => data.id === id && ["done", "cancelled", "expired"].includes(data.state));
+  const person = personHands({
+    redact: secretRedactor([]),
+    gates: () => ({ give: () => false }),
+    pollMs: 60_000,
+    ...(noPerson ? { noPerson } : {}),
+    personTime: async () => ((held.taken += 1), { drop: () => {} }),
+    asks: async () => list.flatMap((data) => waitingAsk(data) ?? []),
+    answered: async (id) => {
+      const first = firstOf(id);
+      return first && { outcome: first.state, at: first.at, ...(first.reason ? { reason: first.reason } : {}) };
+    },
+    note: async (kind, data) => void (kind === "agent.handover" && list.push(data)),
+  });
+  return { person, held };
+}
+const entries = (list) => list.map((data) => ({ kind: "agent.handover", data }));
+const ASK = (n) => ({ requestId: `00000000-0000-4000-8000-00000000000${n}`, sessionTag: "s1", instruction: `Sign in ${n}`, completionCondition: `signed in ${n}` });
+
+test("no person: a new ask is refused at once, nothing held or written", async () => {
+  const list = [];
+  const { person, held } = personOver(list, NO_PERSON_WORDS);
+  assert.deepEqual(await person.handoff.request(ASK(1)), { refused: NO_PERSON_WORDS });
+  assert.deepEqual([held.taken, list.length], [0, 0]);
+});
+
+test("no person: an ask an earlier process made, still unanswered, is answered expired in the journal with the words, so it no longer stands as the run's pending ask", async () => {
+  const list = [];
+  // The earlier process (a release before this, or a server that served a person then) asked.
+  const before = personOver(list);
+  const asked = await before.person.handoff.request(ASK(2));
+  assert.ok("interactionId" in asked, JSON.stringify(asked));
+  assert.ok(browserAsk(entries(list)), "the ask stands as the run's pending ask");
+  // This process, where no person can answer, takes the wait up: it ends at once, with the words, and nothing is held.
+  const { person, held } = personOver(list, NO_PERSON_WORDS);
+  assert.deepEqual(await person.handoff.outcome(asked.interactionId), { outcome: "expired", reason: NO_PERSON_WORDS });
+  assert.equal(browserAsk(entries(list)), undefined, "no ask stands: a question the agent asks next is the run's pending");
+  const answers = list.filter((data) => data.id === asked.interactionId && data.state !== "waiting");
+  assert.deepEqual(answers.map((data) => [data.state, data.reason]), [["expired", NO_PERSON_WORDS]], "answered once");
+  assert.equal(held.taken, 0, "nothing held for it");
+  // Asked again (a rerun of the call whose answer was never kept): refused, and still one answer.
+  assert.deepEqual(await person.handoff.request(ASK(2)), { refused: NO_PERSON_WORDS });
+  assert.equal(list.filter((data) => data.id === asked.interactionId && data.state !== "waiting").length, 1);
+});
+
+test("no person: an ask the journal holds unanswered when the same call is made again is answered too, and the call refused", async () => {
+  const list = [];
+  await personOver(list).person.handoff.request(ASK(3));
+  const { person } = personOver(list, NO_PERSON_WORDS);
+  assert.deepEqual(await person.handoff.request(ASK(3)), { refused: NO_PERSON_WORDS });
+  assert.equal(browserAsk(entries(list)), undefined);
 });

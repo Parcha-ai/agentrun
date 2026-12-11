@@ -63,7 +63,7 @@ import { browserHoldWriter } from "./browser-hold.js";
 import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
-import { browserNoPerson, noPersonHandoff } from "./browser-no-person.js";
+import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -648,7 +648,11 @@ const browserTool: ToolEntry = {
     const childHold = atRunner?.browserHold().catch(() => undefined);
     const waitWriter = atRunner ? await atRunner.browserWait().catch(() => undefined)
       : host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim) : undefined;
+    // On a server where no person can answer a hand-over (an API-only one: browser-no-person.ts), the agent's ask is refused
+    // at once, telling it to go on without one, and the run never waits on it.
+    const noPerson = await browserNoPerson(host.store);
     const hands = person.personHands({
+      ...(noPerson ? { noPerson: NO_PERSON_WORDS } : {}),
       gates,
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),
       carry: (tag, seconds) => spend.carry(tag, seconds),
@@ -785,10 +789,7 @@ const browserTool: ToolEntry = {
       record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
       log: runLog,
     });
-    // On a server where no person can answer a hand-over (an API-only one: browser-no-person.ts), the agent's ask is refused
-    // at once, telling it to go on without one, and the run never waits on it.
-    const handoff = (await browserNoPerson(host.store)) ? noPersonHandoff : hands.handoff;
-    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
+    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
