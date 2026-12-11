@@ -124,7 +124,7 @@ function stepOfField(field: string): Step | undefined {
 
 const STEPS: { id: Step; label: string; note: string; Icon: typeof FileText }[] = [
   { id: "context", label: "General", note: "Name, description and instructions", Icon: FileText },
-  { id: "workflow", label: "Workflow", note: "Its graph and its JSON", Icon: Workflow },
+  { id: "workflow", label: "Workflow", note: "Its steps, as a graph", Icon: Workflow },
   { id: "computer", label: "Computer", note: "Where it runs and what it drives", Icon: Monitor },
   { id: "tools", label: "Tools", note: "What this agent can do", Icon: Wrench },
   { id: "skills", label: "Skills", note: "Skill files saved with this revision", Icon: BookOpen },

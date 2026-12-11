@@ -230,6 +230,7 @@ function NodeMenu({ doc, node, style, onClose, onRun, onMoveTo, onAddBranch, onE
     const el = (target as HTMLElement).closest?.<HTMLElement>("[data-hint]");
     const menu = el?.closest<HTMLElement>("[role=menu]");
     if (!el || !menu) return setTip(null);
+    if (tip?.key === el.dataset.key) return; // the same item: no new render for each move over it
     setTip({ key: el.dataset.key!, hint: el.dataset.hint!, refused: el.dataset.refused ?? "", top: el.offsetTop, left: menu.getBoundingClientRect().right + 256 > window.innerWidth });
   };
   const item = (key: string, words: string, onClick: () => void, refused: string | null = null, tone?: "destructive", hint?: string) => (

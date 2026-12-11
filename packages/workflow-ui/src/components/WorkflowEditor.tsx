@@ -1,7 +1,7 @@
 import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { parsePointerWarning } from "@dsl/pointer-warning";
-import { CircleAlert, Code2, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
+import { ArrowLeftRight, CircleAlert, CircleCheck, Code2, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
@@ -244,6 +244,17 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
   const checkWords = server.mode === "pending" ? "checking..." : "checked by the server";
   const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
+  // The header names Input and output in words only where it has room for them beside the change's summary: its own
+  // width decides, not the window's, since the section's nav and the code beside it take part of the window.
+  const [roomy, setRoomy] = useState(true);
+  const header = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = header.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(([entry]) => setRoomy(entry.contentRect.width >= 720));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   return (
     // Each column may be narrower than its content: the headers' words do not wrap, and a bare fr track (or a column's
@@ -254,7 +265,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
       <div id={codeId} data-code="" className={cn("flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r", !showCode && "hidden")}>
         {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
             cut short with the whole in their title, and the counts keep their place on a phone's width. */}
-        <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+        <div className="flex h-12 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
           <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
           <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
           <span className="flex-1" />
@@ -264,11 +275,11 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
           {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
           <span className="inline-flex shrink-0 items-center gap-1.5">
-            {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
-              : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+            {errors ? <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}</span>
+              : <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"><CircleCheck className="size-3.5" aria-hidden />Valid</span>}
             {warnings > 0 && <>
               <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
-              <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
             </>}
           </span>
           </>}
@@ -309,31 +320,44 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
         </ul>}
       </div>
       <div className="flex min-h-0 min-w-0 flex-col">
-        {/* One row, so undo and redo stay on it: the words give way, cut short with the whole in their title. */}
-        <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
-          <span className="caps shrink-0 text-label font-semibold">Graph</span>
-          <span className="shrink-0 font-mono text-label text-muted-foreground">{nodesWord(drawnNodeCount(graph))}</span>
-          {diff && (summary
-            ? <span className="min-w-0 truncate font-mono text-label" title={`${summary} against ${against}`}>{summary} <span className="text-muted-foreground">against {against}</span></span>
-            : <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`Same as ${against}`}>Same as {against}</span>)}
+        {/* One row, so the actions stay on it: on the left what the graph is and how it changed, in quiet words that give
+            way first, cut short with the whole in their title; on the right the check's result, as a status and not a
+            button unless it has problems to show, then the actions in groups. The pane is named only beside the code. */}
+        <div ref={header} className="flex h-12 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          {showCode && <span className="caps shrink-0 text-label font-semibold">Graph</span>}
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={diff ? `${nodesWord(drawnNodeCount(graph))}, ${summary ? `${summary} since ${against}` : `same as ${against}`}` : undefined}>
+            {nodesWord(drawnNodeCount(graph))}
+            {diff && <>{" · "}{summary ? <><span className="text-foreground">{summary}</span> since {against}</> : <>same as {against}</>}</>}
+          </span>
           <span className="flex-1" />
-          {!parsed.ok && good.current && <span className="caps min-w-0 truncate text-label text-warning-text" title="Showing the last JSON that parsed">Showing the last JSON that parsed</span>}
+          {!parsed.ok && good.current && <span className="min-w-0 truncate font-mono text-label text-warning-text" title="Showing the last JSON that parsed">Showing the last JSON that parsed</span>}
           {editable && moving && <span role="status" className="flex min-w-0 items-center gap-2 font-mono text-label">
             <span className="truncate" title={movingWords}>{movingWords}</span>
-            <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
+            <Button type="button" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
-          {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list. */}
+          {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list, which the button opens. */}
           {!showCode && !readOnly && (errors
-            ? <Button type="button" variant="ghost" size="xs" className="shrink-0 text-destructive-text" onClick={() => setCodeShown(true)} title="Show the problems in the code">
-              <CircleAlert aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}{warnings > 0 && `, ${warnings} ${warnings === 1 ? "warning" : "warnings"}`}</Button>
-            : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}{warnings > 0 && <span className="text-warning-text">{` · ${warnings} ${warnings === 1 ? "warning" : "warnings"}`}</span>}</span>)}
-          <Button type="button" variant={showCode ? "outline" : "ghost"} size="xs" className="shrink-0" aria-pressed={showCode} aria-controls={codeId}
-            disabled={!parsed.ok} title={parsed.ok ? undefined : "The code stays open while its JSON does not parse"} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />Code</Button>
-          {!readOnly && <span className="flex shrink-0 gap-1">
-            {nodeForm && <Button type="button" variant="ghost" size="xs" aria-haspopup="dialog" disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}>Input and output</Button>}
-            <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
-            <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
-          </span>}
+            ? <Button type="button" variant="destructive" size="xs" className="shrink-0" onClick={() => setCodeShown(true)} title="Show the problems in the code">
+              <CircleAlert aria-hidden />{errors} {errors === 1 ? "problem" : "problems"}</Button>
+            : <span role="status" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"
+              title={server.mode === "server" ? "The server's validator takes this workflow" : "No problems the console can see; the server checks again on save"}>
+              <CircleCheck className="size-3.5" aria-hidden />Valid
+              {warnings > 0 && <span className="inline-flex items-center gap-1 text-warning-text"><span aria-hidden className="text-muted-foreground">·</span><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>}
+            </span>)}
+          {!showCode && !readOnly && <span aria-hidden className="h-5 w-px shrink-0 bg-border" />}
+          <span className="flex shrink-0 items-center gap-2">
+            <Button type="button" size="xs" className={cn(showCode && "border-border-strong bg-accent")} aria-pressed={showCode} aria-controls={codeId}
+              disabled={!parsed.ok} title={parsed.ok ? (showCode ? "Hide the JSON" : "Show the workflow's JSON") : "The code stays open while its JSON does not parse"} onClick={() => setCodeShown(!showCode)}><Code2 aria-hidden />Code</Button>
+            {!readOnly && nodeForm && <Button type="button" size="xs" aria-haspopup="dialog" aria-label="Input and output" title="What a run takes, and what it gives back"
+              disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}><ArrowLeftRight aria-hidden />{roomy && "Input and output"}</Button>}
+          </span>
+          {!readOnly && <>
+            <span aria-hidden className="h-5 w-px shrink-0 bg-border" />
+            <span role="group" aria-label="History" className="flex shrink-0">
+              <Button type="button" size="xs" className="w-7 px-0" aria-label="Undo" title="Undo (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
+              <Button type="button" size="xs" className="-ml-px w-7 px-0" aria-label="Redo" title="Redo (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
+            </span>
+          </>}
         </div>
         {refusal && <p role="alert" className="border-b px-4 py-2 font-mono text-label text-destructive-text">Not changed: {refusal}</p>}
         {editable && unrewritten?.text === text && <p role="status" data-unrewritten="" className="border-b px-4 py-2 font-mono text-label text-warning-text">
