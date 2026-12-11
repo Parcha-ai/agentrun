@@ -1,16 +1,16 @@
 /** Source ownership survives Move. Snapshot bytes commit first; these small rows publish their digests under the
  * connector's revocation guards. Managed revisions carry the cutover receipt, so a crash cannot restore native work. */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { getAgent, type AgentEntry } from "../agents-store.js";
 import { uuidv7 } from "../ids.js";
 import { ApiError } from "../errors.js";
 import type { SourceSnapshot, SourceSnapshotBlocker } from "../native/source-snapshot-types.js";
 import { canonical, isObject, type AgenticBody } from "../store/agent-body.js";
 import { ActiveRuns, RevisionMoved, type McpGuard, type NewRevision, type SettingsGuard, type Store } from "../store/store.js";
-import { insertSource, readSource, replaceSource, sourceGuard, SOURCE_FAILURES, type SourceFailureCode } from "./store.js";
+import { checkSourcePublish, readSource, sameSource as matches, sourceChanged as busy, sourceGuard, sourceOwnerMismatch, SOURCE_FAILURES, transitionSource, type SourceFailureCode } from "./store.js";
 import { sourceSyncOf } from "./types.js";
 
-export { sourceKey, SOURCE_FAILURES, type SourceFailureCode } from "./store.js";
+export { sourceKey, sourceOwnerMismatch, SOURCE_FAILURES, type SourceFailureCode } from "./store.js";
 export type SourceIdentity = SourceSnapshot["source"];
 export interface SourceRecord {
   readonly version: 1;
@@ -50,10 +50,6 @@ export interface SourceSyncOptions {
   verifyDestination?(entry: AgentEntry, snapshot: SourceSnapshot, prepared: SourcePreparation): Promise<void>;
 }
 const hash = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
-const generation = (): string => randomBytes(24).toString("base64url");
-const busy = (): ApiError => new ApiError("precondition_failed", "The source or agent changed while syncing. Read its current status and try again.");
-const matches = (a: SourceIdentity, b: SourceIdentity): boolean => canonical(a) === canonical(b);
-export const sourceOwnerMismatch = (): ApiError => new ApiError("forbidden", "This source does not own the agent's sync connection.");
 /** The coupled settings group: a source update never combines new tool policy with unrelated managed settings. */
 export function configurationDigest(body: unknown): string {
   if (!isObject(body)) throw new TypeError("a configuration is a revision body");
@@ -97,13 +93,8 @@ export class SourceSync {
   async grant(agentId: string): Promise<SourceRecord> {
     await this.entry(agentId);
     const authority = await this.authorized(agentId, "grant");
-    const candidate: SourceRecord = { version: 1, id: hash({ agentId, source: authority.source }), agent_id: agentId,
-      source: authority.source, ...(authority.connection ? { connection: authority.connection } : {}), capture_revision: authority.captureRevision, generation: generation(), enabled: true, sequence: -1 };
-    const saved = await insertSource(this.store.settings, agentId, candidate);
-    if (saved.status !== "valid" || !matches(saved.row.source, authority.source) || canonical(saved.row.connection ?? null) !== canonical(authority.connection ?? null)) throw new ApiError("forbidden", "This agent already has a different authorized source.");
-    // Merely inserting an unpublished grant cannot move execution. Every publish and cutover rechecks authority in
-    // its write transaction, including a revocation which raced this first registration.
-    return saved.row;
+    // Merely inserting an unpublished grant cannot move execution. Publish and cutover recheck the durable guards.
+    return transitionSource(this.store.settings, agentId, { kind: "grant", authority });
   }
 
   /** The signed-in owner's switch. The record is retained so disconnect can never turn a moved agent native again. */
@@ -111,22 +102,11 @@ export class SourceSync {
     await this.entry(agentId);
     for (let tries = 0; tries < 8; tries++) {
       const stored = await readSource(this.store.settings, agentId);
-      if (stored.status === "absent" || stored.status === "invalid" && !stored.raw) throw new ApiError("not_found", "Connect this agent's source before enabling sync.");
-      if (stored.status === "invalid") {
-        if (enabled) return this.refuseInvalid(agentId, "grant");
-        // Only disable can use the stored properties directly. It writes the same turn-off fields as a valid row.
-        const record: Record<string, unknown> = Object(stored.raw);
-        if (record.enabled === false) return record;
-        const next = { ...record, enabled: false as const, generation: generation(), sequence: -1 };
-        if (await replaceSource(this.store.settings, agentId, stored.raw, next)) return next;
-        continue;
-      }
-      const record = stored.row;
-      if (record.enabled === enabled) return record;
-      // Re-enabling needs a fresh source grant. Owner disable is always available, including while its source is offline.
-      const authority = enabled ? await this.authorized(agentId, "grant", record) : undefined;
-      const next = { ...record, enabled, generation: generation(), sequence: -1 };
-      if (await replaceSource(this.store.settings, agentId, stored.raw, next, authority?.guards)) return next;
+      if (stored.status === "invalid" && stored.raw && enabled) return this.refuseInvalid(agentId, "grant");
+      // Re-enabling needs a fresh source grant. Owner disable is available even while its source is offline.
+      const authority = enabled && stored.status === "valid" && !stored.row.enabled ? await this.authorized(agentId, "grant", stored.row) : undefined;
+      const next = await transitionSource(this.store.settings, agentId, { kind: "toggle", stored, enabled, guards: authority?.guards });
+      if (next) return next;
     }
     throw busy();
   }
@@ -137,25 +117,14 @@ export class SourceSync {
     if (initial.status === "absent" || initial.status === "invalid" && !initial.raw) throw new ApiError("forbidden", "This source has no configuration sync grant.");
     if (initial.status === "invalid") return this.refuseInvalid(agentId, "push");
     const authority = await this.authorized(agentId, "push", initial.row);
-    const check = (row: SourceRecord): void => {
-      if (!row.enabled || row.generation !== input.generation) throw new ApiError("forbidden", "Source sync is off or its grant changed.");
-      if (!matches(row.source, input.snapshot.source)) throw new ApiError("forbidden", "The snapshot belongs to a different source target.");
-      if (input.sequence < row.sequence) throw busy();
-      if (input.sequence === row.sequence && row.attempt?.digest !== input.snapshot.digest) throw busy();
-    };
-    check(initial.row);
+    checkSourcePublish(initial.row, input);
     if (input.sequence === initial.row.sequence) return initial.row;
     // The persistence boundary validates even an incomplete manifest; it never makes an incomplete version movable.
     await this.options.persist(agentId, input.snapshot);
     let stored = initial;
     for (let tries = 0; tries < 8; tries++) {
-      const record = stored.row;
-      check(record);
-      if (input.sequence === record.sequence) return record;
-      const next: SourceRecord = { ...record, sequence: input.sequence,
-        ...(input.snapshot.complete && !input.snapshot.blockers.length ? { snapshot: input.snapshot.digest } : {}),
-        attempt: { digest: input.snapshot.digest, blockers: input.snapshot.blockers } };
-      if (await replaceSource(this.store.settings, agentId, stored.raw, next, authority.guards)) return next;
+      const next = await transitionSource(this.store.settings, agentId, { kind: "publish", stored, input, guards: authority.guards });
+      if (next) return next;
       const current = await readSource(this.store.settings, agentId);
       if (current.status === "absent") throw busy();
       if (current.status === "invalid") throw new ApiError("forbidden", "The snapshot belongs to a different source target.");
@@ -173,11 +142,8 @@ export class SourceSync {
       if (stored.status === "absent" || !stored.row.enabled || stored.row.generation !== input.generation) throw new ApiError("forbidden", "Source sync is off or its grant changed.");
       const record = stored.row;
       const authority = await this.authorized(agentId, "push", record);
-      if (input.sequence < record.sequence || input.sequence === record.sequence && record.attempt?.code !== input.code) throw busy();
-      if (input.sequence === record.sequence) return record;
-      const next: SourceRecord = { ...record, sequence: input.sequence, attempt: { digest: hash(input), code: input.code,
-        blockers: [{ code: input.code, message: SOURCE_FAILURES[input.code] }] } };
-      if (await replaceSource(this.store.settings, agentId, stored.raw, next, authority.guards)) return next;
+      const next = await transitionSource(this.store.settings, agentId, { kind: "failed", stored, input, guards: authority.guards });
+      if (next) return next;
     }
     throw busy();
   }

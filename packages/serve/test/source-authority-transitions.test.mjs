@@ -303,6 +303,12 @@ test("registry transition table refuses an invalid grant except raw turn-off", a
   await assert.rejects(move({ kind: "grant", authority: { ...authority, source: { ...directSource, project: "/other" } } }), {
     code: "forbidden", message: "This agent already has a different authorized source.",
   });
+  const publish = { kind: "publish", stored: await authorityStore.readSource(settings, agent), guards: [guard],
+    input: { generation: on.generation, sequence: 0, snapshot: { source: directSource, complete: true, blockers: [], digest: "fixture" } } };
+  await settings.put(guard.key, { generation: "revoked" });
+  await assert.rejects(move(publish), StoreConstraint, "the connector changed before the publish CAS");
+  assert.deepEqual(await settings.get(registry), on);
+  await settings.put(guard.key, guard.fields);
   const bad = { ...on, enabled: "yes", opaque: "preserve witness" };
   await settings.put(registry, bad);
   const invalid = await authorityStore.readSource(settings, agent);
@@ -313,6 +319,7 @@ test("registry transition table refuses an invalid grant except raw turn-off", a
   ]) await assert.rejects(move({ ...event, stored: invalid }), ownerRefusal, event.kind);
   assert.deepEqual(await settings.get(registry), bad);
   const off = await move({ kind: "toggle", stored: invalid, enabled: false });
+  assert.ok(off, "disable must compare the complete stored row");
   assert.deepEqual(await settings.get(registry), { ...bad, enabled: false, generation: off.generation, sequence: -1 });
   const stored = await authorityStore.readSource(settings, agent);
   assert.equal(stored.status, "valid");
