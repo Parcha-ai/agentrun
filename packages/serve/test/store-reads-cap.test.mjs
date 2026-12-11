@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
 const { spendOverStore, spentOverStore } = await import("../dist/store-reads/cap.js");
@@ -121,19 +122,23 @@ test("an older crash-cut request followed by an unmarked refusal stays unknown l
   assert.equal(await spentOverStore(store, "run-legacy", context), null, "the purge tombstone keeps the unknown spend");
 });
 
-const oldRefusalForms = [
-  ["the old proxy body", '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"Not sent: fixture message"}}'],
-  ["the old spend opening", "spend_cap_reached: the next model request was not sent. This is the provider's message."],
+const oldSpendOpening = "spend_cap_reached: the next model request was not sent. This is the provider's message.";
+const pricedProviderErrors = [
+  { name: "old proxy body", errorMessage: '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"Not sent: fixture message"}}', liveUsd: 0.02 },
+  { name: "old spend opening and settled hold", errorMessage: oldSpendOpening, liveUsd: 0.02, booked: true },
+  { name: "old spend opening and unproven hold", errorMessage: oldSpendOpening, liveUsd: 0.05 },
 ];
-for (const [form, errorMessage] of oldRefusalForms) {
-  test(`a current priced provider error with ${form} keeps its Timeline failure and live and purged spend`, async (t) => {
+for (const { name, errorMessage, liveUsd, booked } of pricedProviderErrors) {
+  test(`a current priced provider error with ${name} keeps its Timeline failure and the evidenced spend`, async (t) => {
     const { store, file } = await storeOn(t);
     await agentWithRevision(store);
     const runId = "run-provider-error";
     await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
     const claim = await store.claim(runId, "runner-a", { leaseMs: 60_000 });
     const journal = store.journal(claim);
-    const terminal = answer(3, 0.02);
+    const booking = 2;
+    const turn = 1;
+    const terminal = answer(7, 0.02);
     Object.assign(terminal.model[0], {
       stopReason: "error",
       errorMessage,
@@ -141,11 +146,30 @@ for (const [form, errorMessage] of oldRefusalForms) {
     });
     await commitWrites(journal, [
       { type: "conversation", value: { id: ROOT } },
-      { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: { heldUsd: 0.05 } } },
+      ...(booked ? [
+        { type: "conversation", value: { id: booking } },
+        { type: "entry", value: { id: 3, conversationId: ROOT, kind: "agentrun.session.key", data: { key: "root", conversation: booking } } },
+        { type: "entry", value: { id: 4, conversationId: booking, kind: "runner.request", data: { turn, heldUsd: 0.05 } } },
+      ] : []),
+      { type: "entry", value: { id: 5, conversationId: ROOT, kind: REQUEST_STARTED, data: { heldUsd: 0.05 } } },
+      ...(booked ? [
+        { type: "entry", value: { id: 6, conversationId: booking, kind: "runner.turn", data: { turn, usd: 0.02, bookedUsd: 0.02 } } },
+      ] : []),
       { type: "entry", value: terminal },
     ], context);
 
     const { store: reader } = await storeOn(t, { file, role: "runner" });
+    if (booked) {
+      const entries = await runEntries(reader, runId, context);
+      const settlement = sessionSpendOf(entries.filter((entry) => entry.conversationId === booking));
+      assert.deepEqual({
+        hold: settlement.held.get(turn),
+        open: settlement.turns.filter((id) => !settlement.answered.has(id)),
+        charges: settlement.figures,
+        chargedUsd: settlement.chargedUsd,
+        spentUsd: settlement.spentUsd,
+      }, { hold: 0.05, open: [], charges: [{ turn, usd: 0.02 }], chargedUsd: 0.02, spentUsd: 0.02 });
+    }
     const timeline = await runTimeline(reader, runId, context, { settled: true });
     const usage = timeline.find((row) => row.kind === "usage")?.usage;
     const errors = timeline.filter((row) => row.kind === "error" && row.summary.startsWith("Model request failed")).length;
@@ -162,7 +186,7 @@ for (const [form, errorMessage] of oldRefusalForms) {
       pollMs: 1,
     }, runId);
     assert.deepEqual({ usage, errors, live, purged: await spentOverStore(reader, runId, context) }, {
-      usage: { usd: 0.02, requests: 1 }, errors: 1, live: 0.02, purged: 0.02,
+      usage: { usd: 0.02, requests: 1 }, errors: 1, live: liveUsd, purged: liveUsd,
     });
   });
 }
