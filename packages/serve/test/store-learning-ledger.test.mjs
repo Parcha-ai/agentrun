@@ -380,7 +380,7 @@ test("a store the ledger's first release left: its wrong rows are recorded again
   await after.close();
 });
 
-test("a store at 15 comes to this version by the ledger step and then the learning rows and split steps alone: no earlier step runs again (a stop at that step leaves 15; a purged run's tombstone keeps its disk), and with the epoch there the mark is set back, so a ledger marked whole has its wrong rows recorded again", sqliteOnly("SQLite's upgrade chain; Postgres has migrations"), async (t) => {
+test("a store at 15 takes the ledger, learning rows, split, journal keys and learning checks steps: no earlier step runs again (a stop at that step leaves 15; a purged run's tombstone keeps its disk), and with the epoch there the mark is set back, so a ledger marked whole has its wrong rows recorded again", sqliteOnly("SQLite's upgrade chain; Postgres has migrations"), async (t) => {
   const { Connection } = await import("../dist/store/sqlite/connection.js");
   const { store, file, clock, end } = await ledgerStore(t);
   await end("h1", 1);

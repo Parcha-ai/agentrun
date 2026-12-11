@@ -1,4 +1,4 @@
-import { LEARNING_TABLES } from "../schema.js";
+import { LEARNING_INDEXES, LEARNING_TABLES } from "../schema.js";
 import type { Connection, Tx } from "./connection.js";
 
 const checks = [
@@ -61,6 +61,9 @@ export async function upgradeLearningChecks(db: Connection): Promise<void> {
       await rebuild(tx, "learning_items");
       await rebuild(tx, "learning_saves");
       for (const { sql } of objects) await tx.run(sql);
+      // The server normally repairs missing indexes at open. Do that here
+      // too, so the merge key is unique from the instant 20 is published.
+      for (const sql of LEARNING_INDEXES) await tx.exec(sql);
       if (await tx.get("PRAGMA foreign_key_check")) {
         throw new Error("SQLite foreign key check failed while upgrading learning rows. Restore from backup or inspect PRAGMA foreign_key_check.");
       }

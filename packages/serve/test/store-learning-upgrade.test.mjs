@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test as nodeTest } from "node:test";
 import { Connection, openSqliteStore, StoreAwaitsServer } from "../dist/store/index.js";
@@ -184,6 +184,32 @@ for (const from of [18, 19]) {
   });
 }
 
+test("a store at 19 skips the journal upgrade and publishes 20 exactly once", async (t) => {
+  const file = previous(t);
+  edit(file, (db) => db.exec(`
+    CREATE TABLE version_changes (old_version INTEGER, new_version INTEGER);
+    CREATE TRIGGER version_changed AFTER UPDATE OF schema_version ON store_meta
+    BEGIN INSERT INTO version_changes VALUES (OLD.schema_version, NEW.schema_version); END;`));
+  await openAndClose(file);
+  await openAndClose(file);
+  const changes = inspect(file, (db) => all(db, "SELECT * FROM version_changes ORDER BY rowid"));
+  assert.deepEqual(changes.map((r) => [r.old_version, r.new_version]), [[19, 20]]);
+});
+
+test("the copy keeps sparse rowids, large integers and the exact bytes of writers", async (t) => {
+  const file = previous(t);
+  edit(file, (db) => {
+    db.exec("UPDATE learning_items SET rowid = 42, at = 9007199254740993 WHERE kind = 'workflow'");
+    db.exec("UPDATE learning_saves SET rowid = 91 WHERE id = 'other-id'");
+  });
+  await openAndClose(file);
+  inspect(file, (db) => {
+    const row = db.prepare("SELECT rowid, CAST(at AS TEXT) AS at, writers FROM learning_items WHERE kind = 'workflow'").get();
+    assert.deepEqual([row.rowid, row.at, row.writers], [42, "9007199254740993", '{ "workflow.json" : "other-run" }']);
+    assert.equal(db.prepare("SELECT rowid FROM learning_saves WHERE id = 'other-id'").get().rowid, 91);
+  });
+});
+
 test("recovery preserves history, merge identity, the next version and purge replay", async (t) => {
   const file = previous(t);
   const store = await open(file);
@@ -230,7 +256,18 @@ function watchUpgrade(t, file, { interrupt = false } = {}) {
             });
             trace.push("preflight");
           }
-          if (sql === "PRAGMA foreign_key_check") trace.push("foreign keys");
+          if (sql === "PRAGMA foreign_key_check") {
+            // Routine maintenance at server open also creates missing indexes.
+            // They must already be in place before this transaction commits.
+            const indexes = await tx.all(`SELECT name, "unique" AS is_unique FROM pragma_index_list('learning_items')
+              WHERE origin = 'c' UNION ALL SELECT name, "unique" FROM pragma_index_list('learning_saves')
+              WHERE origin = 'c' ORDER BY name`);
+            assert.deepEqual(indexes.map((r) => [r.name, r.is_unique]), [
+              ["learning_items_run", 0], ["learning_items_version", 0],
+              ["learning_saves_id", 1], ["learning_saves_merge", 1], ["learning_saves_run", 0],
+            ]);
+            trace.push("foreign keys");
+          }
           return get(sql, ...args);
         },
         async exec(sql) {
@@ -262,6 +299,17 @@ test("one write lock covers preflight, both copies, the foreign key check and th
   const trace = watchUpgrade(t, file);
   await openAndClose(file);
   assert.deepEqual(trace, ["preflight", "preflight", "preflight", "copy", "copy", "foreign keys", "version", "restored"]);
+});
+
+test("the rebuild installs the merge constraint even if the previous index was missing", async (t) => {
+  const file = previous(t);
+  edit(file, (db) => db.exec("DROP INDEX learning_saves_merge"));
+  const trace = watchUpgrade(t, file);
+  await openAndClose(file);
+  assert.deepEqual(trace.slice(-3), ["foreign keys", "version", "restored"]);
+  edit(file, (db) => {
+    assert.throws(() => db.prepare("UPDATE learning_saves SET merge_key = ? WHERE id = 'seed'").run(mergeKey), /UNIQUE constraint failed/);
+  });
 });
 
 test("a refusal runs all three checks and restores foreign keys without starting a copy", async (t) => {
@@ -328,7 +376,7 @@ for (const beta of [230, 363]) {
     const before = history(file);
     const catalog = inspect(file, (db) => all(db, schema));
     await openAndClose(file);
-    const backup = join(file, "..", "backups", `pre-${version}.db`);
+    const backup = join(dirname(file), "backups", `pre-${version}.db`);
     const restored = scratch(t);
     copyFileSync(backup, restored);
     assert.equal(hash(restored), hash(backup));

@@ -401,14 +401,18 @@ export const LEARNING_TABLES = {
   ) STRICT`,
 } as const;
 
-export const LEARNING_ROWS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS learning_saves ${LEARNING_TABLES.learning_saves}`,
+export const LEARNING_INDEXES: readonly string[] = [
   "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_id ON learning_saves (agent_id, id)",
   "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_merge ON learning_saves (agent_id, merge_key)",
   "CREATE INDEX IF NOT EXISTS learning_saves_run ON learning_saves (by_run)",
-  `CREATE TABLE IF NOT EXISTS learning_items ${LEARNING_TABLES.learning_items}`,
   "CREATE INDEX IF NOT EXISTS learning_items_version ON learning_items (agent_id, version)",
   "CREATE INDEX IF NOT EXISTS learning_items_run ON learning_items (by_run)",
+];
+
+export const LEARNING_ROWS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS learning_saves ${LEARNING_TABLES.learning_saves}`,
+  `CREATE TABLE IF NOT EXISTS learning_items ${LEARNING_TABLES.learning_items}`,
+  ...LEARNING_INDEXES,
   `CREATE TABLE IF NOT EXISTS learning_records (
     agent_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('promotion', 'grade', 'audit', 'lifecycle', 'note')),
