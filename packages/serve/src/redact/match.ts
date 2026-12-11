@@ -909,6 +909,26 @@ const MARKS = /\p{M}+/gu;
  *  SEPARATOR goes too, so no needle holds it (a join's view keeps it, never squeezing it). */
 export const squeeze = (text: string): string => text.replace(IGNORABLE, "").normalize("NFKD").replace(MARKS, "").normalize("NFKC").replace(GONE, "");
 
+/** The longest stretch a view's build squeezes once and reuses (UTF-16 units). */
+const SQUEEZE_KEPT_MAX = 16;
+
+/** squeeze for one view's build: each short stretch squeezed once and its result reused. A long text with non-ASCII
+ *  characters squeezes the same few stretches (an accented letter, a quote, an emoji) again and again, and squeeze
+ *  normalizes twice per call. squeeze is a function of its text alone, so the view is the same. The map is the build's own
+ *  and is gone with it: nothing read is kept past the call. */
+function squeezeOnce(): (text: string) => string {
+  const made = new Map<string, string>();
+  return (text) => {
+    if (text.length > SQUEEZE_KEPT_MAX) return squeeze(text);
+    let out = made.get(text);
+    if (out === undefined) {
+      out = squeeze(text);
+      made.set(text, out);
+    }
+    return out;
+  };
+}
+
 /** What a view decodes where its trigger character stands: given the text and that place, the end of what it decoded,
  *  each character it decodes to handed to `unit` with the text it came from; or -1 where nothing there decodes. `name`
  *  says which. */
@@ -1428,6 +1448,7 @@ function bothOf(first: Join, second: Join): Join {
  *  covered stretches: where every character comes from inside one cut. With `ends`, the place in `text` after what each
  *  character of the view comes from, in order (shownEnds). */
 function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates = false, screen?: Screen, ends?: number[], limit = Number.POSITIVE_INFINITY): View {
+  const squeezed = squeezeOnce();
   const out: string[] = [];
   const covered: Span[] = [];
   let length = 0;
@@ -1489,13 +1510,13 @@ function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates 
     if (!group) return;
     // The stretch squeezed twice: whole, and without its lead.
     scanned.chars += 2 * group.chars.length;
-    const made = squeeze(group.chars);
+    const made = squeezed(group.chars);
     const { lead } = group;
-    const rest = lead ? squeeze(group.chars.slice(lead.char.length)) : "";
+    const rest = lead ? squeezed(group.chars.slice(lead.char.length)) : "";
     // Where nothing composed onto the ASCII character, it comes from itself alone: a value cut in place right before
     // a non-ASCII character is still covered to its last character. A stretch that squeezes to nothing (characters that
     // render as nothing) adds nothing to the view, as whitespace adds nothing.
-    if (lead && made === squeeze(lead.char) + rest) {
+    if (lead && made === squeezed(lead.char) + rest) {
       held = lead;
       flushHeld();
       emit(rest, lead.to, group.to);
@@ -1695,6 +1716,7 @@ function sequenceAt(units: SequenceUnits, intro: number, from: number): { end: n
  *  is not the join's are nothing, and each stretch of non-ASCII characters is squeezed with the ASCII character before
  *  it, whitespace too. */
 function textOf(text: string, spec: ViewSpec, separates: boolean): string | undefined {
+  const squeezed = squeezeOnce();
   // The text read once; what the decoders read and what is squeezed are counted as they are read.
   scanned.chars += text.length;
   const { decoderAt } = spec;
@@ -1715,7 +1737,7 @@ function textOf(text: string, spec: ViewSpec, separates: boolean): string | unde
   const flushGroup = () => {
     scanned.chars += group.length;
     flushBytes();
-    pieces.push(squeeze(group));
+    pieces.push(squeezed(group));
     group = "";
   };
   const read = (code: number) => {
