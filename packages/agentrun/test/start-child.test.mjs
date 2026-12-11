@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { moveStartChild, startChildState } from "../lib/start-child-state.mjs";
 
 const run = promisify(execFile);
 const bin = fileURLToPath(new URL("../bin/agentrun.mjs", import.meta.url));
@@ -119,4 +120,39 @@ test("timeout escalates through the TERM grace, final exit wait, and drain bound
   assert.match(got.stderr, /still running after 60 s; stopped with SIGTERM, then SIGKILL 10 s later; then not ended yet/);
   assert.deepEqual(got.events, [["timeout", 60_000], ["fire", 60_000], ["kill", "SIGTERM"],
     ["timeout", 10_000], ["fire", 10_000], ["kill", "SIGKILL"], ["timeout", 5000], ["fire", 5000], ["timeout", 2000], ["fire", 2000]]);
+});
+
+test("child events keep process, announcement, and pipe state independent", () => {
+  const pending = startChildState();
+  const exit = { kind: "exited", code: 3, signal: null };
+  const spawnError = { kind: "spawn_failed", error: new Error("EACCES") };
+  const listening = { kind: "listening", address: "http://127.0.0.1:7399/" };
+  const isReady = { kind: "ready" };
+  const announced = { kind: "announced" };
+  const exited = { ...pending, result: exit };
+  const failed = { ...pending, result: spawnError };
+  const warming = { ...pending, announcement: listening };
+  const readyChild = { ...pending, announcement: isReady };
+  const closed = { kind: "closed" };
+  const cases = [
+    ["spawn failure", pending, spawnError, { result: spawnError }],
+    ["first exit", pending, exit, { result: exit }],
+    ["late exit after spawn failure", failed, exit, {}],
+    ["late spawn error after exit", exited, spawnError, {}],
+    ["second exit cannot replace code or signal", exited, { kind: "exited", code: null, signal: "SIGTERM" }, {}],
+    ["close after spawn failure", failed, closed, { pipes: "closed" }],
+    ["close after exit", exited, closed, { pipes: "closed" }],
+    ["pipe close is idempotent", { ...exited, pipes: "closed" }, closed, {}],
+    ["warming", pending, listening, { announcement: listening }],
+    ["late warming cannot replace readiness", readyChild, listening, {}],
+    ["Open after warming", warming, isReady, { announcement: isReady }],
+    ["buffered Open after exit", exited, isReady, { announcement: isReady }],
+    ["a held notice needs readiness", pending, announced, {}],
+    ["announce after readiness", readyChild, announced, { announcement: announced }],
+    ["record a forward in signal order", { ...exited, sent: ["SIGTERM"] }, { kind: "forward", signal: "SIGKILL" }, { sent: ["SIGTERM", "SIGKILL"] }],
+  ];
+  for (const [name, state, event, patch] of cases) {
+    const expected = { ...state, ...patch };
+    assert.deepEqual(moveStartChild(state, event), expected, name);
+  }
 });

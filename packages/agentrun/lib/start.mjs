@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { main as cli, NOUNS, words } from "./cli.mjs";
 import { OWN_VERSION } from "./own.mjs";
 import { chosenPublicUrl } from "./public-url.mjs";
+import { moveStartChild, startChildState } from "./start-child-state.mjs";
 import { tailnetHint, tailnetNameOf } from "./tailscale.mjs";
 
 import { SERVE_PACKAGE } from "./serve-package.mjs";
@@ -501,34 +502,39 @@ export async function main(argv, env = process.env) {
   // with the start; any error says nothing.
   const tailnetName = publicUrl === undefined && !env.RENDER_EXTERNAL_URL && onLoopback(rest) && !inCi(env) ? tailnetNameOf({ env }) : Promise.resolve(undefined);
   const child = spawn(launcher, serverArgs([...data, ...rest]), { stdio: ["ignore", "pipe", "pipe"], env: childEnv });
-  let started = false;
+  let state = startChildState();
+  /** @param {Parameters<typeof moveStartChild>[1]} event */
+  const move = (event) => { state = moveStartChild(state, event); };
+  const ready = () => state.announcement.kind === "ready" || state.announcement.kind === "announced";
   const errTail = [];
   const errLines = tailOf(errTail);
   forward(child.stderr, process.stderr, (chunk) => {
-    if (started) return;
+    if (ready()) return;
     toLog(chunk);
     errLines.add(chunk);
   });
-  child.stdout.on("data", (chunk) => { if (!started) toLog(chunk); });
+  child.stdout.on("data", (chunk) => { if (!ready()) toLog(chunk); });
   // A child that could not be started (the launcher missing, or not executable) says so here, and never exits.
-  let spawnError;
-  const failedToSpawn = new Promise((resolve) => child.on("error", (error) => {
-    if (child.pid === undefined) spawnError ??= error;
+  const childError = new Promise((resolve) => child.on("error", (error) => {
+    if (child.pid === undefined) move({ kind: "spawn_failed", error });
     resolve();
   }));
   // A stop this command passes on (Ctrl-C, a process manager's SIGTERM, npm gone) is a clean end, 0, even when the signal
   // itself ends the server; a server ended by a signal nobody here sent is not.
-  let stopping = false;
-  const sent = [];
   const stop = (signal) => {
-    stopping = true;
-    sent.push(signal);
+    move({ kind: "forward", signal });
     child.kill(signal);
   };
-  let ended;
-  const exit = new Promise((resolve) => child.on("exit", (code, signal) => resolve((ended = { code, signal }))));
-  const exited = exit.then(({ code }) => code ?? (stopping ? 0 : 1));
-  const closed = new Promise((resolve) => child.on("close", resolve));
+  const exit = new Promise((resolve) => child.on("exit", (code, signal) => {
+    move({ kind: "exited", code, signal });
+    resolve({ code, signal });
+  }));
+  const exited = exit.then(({ code }) => code ?? (state.sent.length > 0 ? 0 : 1));
+  const closed = new Promise((resolve) => child.on("close", () => {
+    if (state.pipes === "closed") return;
+    move({ kind: "closed" });
+    resolve();
+  }));
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => stop(signal));
   // A SIGHUP to this command alone (not the terminal's, which reaches the server too) asks the server to stop as a SIGTERM
   // does.
@@ -544,18 +550,17 @@ export async function main(argv, env = process.env) {
     child.on("exit", () => clearInterval(watch));
   }
   let timer;
-  let told = false;
   const held = [];
   const teller = tellerOf();
   // The bytes of the server's lines the start log kept after the start.
   let keptAfter = 0;
   const tell = (line) => {
     const said = SAID.test(line) ? line : teller(line);
-    if (said !== undefined) told ? console.error(said) : held.push(said);
+    if (said !== undefined) state.announcement.kind === "announced" ? console.error(said) : held.push(said);
     // Started, the start log keeps the server's line of a ChatGPT sign-in that did not finish: its reason whole, a code
     // the terminal says only as authorize_other included, which nothing else under this command keeps. (Before the start,
     // every line goes there already.) At most START_LOG_AFTER_MAX of them.
-    if (!started || !SIGN_IN_FAILED.test(line) || keptAfter > START_LOG_AFTER_MAX) return;
+    if (!ready() || !SIGN_IN_FAILED.test(line) || keptAfter > START_LOG_AFTER_MAX) return;
     keptAfter += Buffer.byteLength(line) + 1;
     toLog(keptAfter > START_LOG_AFTER_MAX ? START_LOG_FULL : `${line}\n`);
   };
@@ -567,9 +572,8 @@ export async function main(argv, env = process.env) {
   // A server that says Starting has bound its port and answers there, warming, while it loads: the bound is for a server
   // that never gets that far, so it ends here, and the person is told the address at once (stderr; stdout waits for the
   // "Open " line, which says it is ready).
-  let listening;
   const onStarting = (address) => {
-    listening = address;
+    move({ kind: "listening", address });
     clearTimeout(timer);
     console.error(`AgentRun is starting at ${address}: it listens there now, and opens once its store is ready.`);
   };
@@ -578,9 +582,9 @@ export async function main(argv, env = process.env) {
   if (url === undefined || url === TIMED_OUT) {
     // Its stdout ended (it exited, was never started, or closed it), or the bound passed with it still running. A server
     // still running is stopped: a SIGTERM, then a SIGKILL if it has not ended within STOP_GRACE_MS.
-    if (url === undefined) await within(Promise.race([exit, failedToSpawn]), 2_000);
+    if (url === undefined) await within(Promise.race([exit, childError]), 2_000);
     let stopped;
-    if (spawnError === undefined && ended === undefined) {
+    if (state.result.kind === "pending") {
       stopped = url === TIMED_OUT ? "timeout" : "closed";
       stop("SIGTERM");
       if ((await within(exit, STOP_GRACE_MS)) === undefined) {
@@ -589,10 +593,13 @@ export async function main(argv, env = process.env) {
       }
     }
     // Its stderr, to the end: what it wrote last comes before the failure, and is in its tail.
-    if (spawnError === undefined) await within(closed, 2_000);
+    if (state.result.kind !== "spawn_failed") await within(closed, 2_000);
     errLines.end();
+    const { result, announcement, sent } = state;
+    const spawnError = result.kind === "spawn_failed" ? result.error : undefined;
+    const ended = result.kind === "exited" ? result : undefined;
     const failure = failureText({
-      step: spawnError !== undefined ? `start the server (${launcher})` : listening !== undefined ? `wait for the server, listening at ${listening}, to be ready` : `wait for the server to print the address to open (at most ${seconds(bound)})`,
+      step: spawnError !== undefined ? `start the server (${launcher})` : announcement.kind === "listening" ? `wait for the server, listening at ${announcement.address}, to be ready` : `wait for the server to print the address to open (at most ${seconds(bound)})`,
       error: spawnError,
       code: ended?.code ?? null,
       signal: ended?.signal ?? null,
@@ -610,7 +617,7 @@ export async function main(argv, env = process.env) {
     console.error(failure);
     return ended?.code || 1;
   }
-  started = true;
+  move({ kind: "ready" });
   // Kept open for a sign-in's failure (tell) until the server's output has all been read: its exit can come before the
   // last lines in the pipe.
   void closed.then(closeLog);
@@ -620,7 +627,7 @@ export async function main(argv, env = process.env) {
   console.error(`Press Ctrl-C to stop it. Its data is in ${dataDir}.`);
   // And where the API's bearer token is: the server prints it on a line this terminal doesn't show.
   console.error(env.AGENTRUN_TOKEN ? "The API token is the AGENTRUN_TOKEN this command was started with." : `The API token is in ${join(dataDir, ".token")}.`);
-  told = true;
+  move({ kind: "announced" });
   for (const line of held.splice(0)) console.error(line);
   const name = await tailnetName;
   const port = new URL(url).port;
