@@ -176,11 +176,51 @@ function entryOf(at: string): import("node:fs").Stats | string {
   }
 }
 
+/** Whether the file system with device number `dev` is beyond the reach of a process that owns some of its entries, from
+ *  that process's own facts: `mountinfo` (its /proc/self/mountinfo) mounts it at least once and only read-only, so
+ *  neither an entry nor its folder can be changed, renamed or added to through any path it sees; and `status` (its
+ *  /proc/self/status) says it holds no capability (permitted, effective, ambient) and has no_new_privs, so it can't
+ *  remount one read-write, nor exec its way to a capability that could. A run walled in a namespace of its own (a tmpfs
+ *  root of its uid's, remounted read-only, every capability dropped) owns its / and the folders made on the way to
+ *  what is bound into it, and can change none of them. */
+export function heldReadOnly(dev: bigint, mountinfo: string, status: string): boolean {
+  const field = (name: string) => new RegExp(`^${name}:\\s*(\\S+)\\s*$`, "m").exec(status)?.[1];
+  const none = (name: string) => {
+    const hex = field(name);
+    return hex !== undefined && /^[0-9a-f]+$/i.test(hex) && BigInt(`0x${hex}`) === 0n;
+  };
+  if (!none("CapPrm") || !none("CapEff") || !none("CapAmb") || field("NoNewPrivs") !== "1") return false;
+  let mounts = 0;
+  for (const line of mountinfo.split("\n")) {
+    // mount ID, parent ID, major:minor, root, mount point, the mount's own options (ro or rw first), ...
+    const fields = line.split(" ");
+    const numbers = /^(\d+):(\d+)$/.exec(fields[2] ?? "");
+    if (!numbers || fields.length < 6) continue;
+    const major = BigInt(numbers[1]!);
+    const minor = BigInt(numbers[2]!);
+    // glibc's makedev, as stat(2) gives st_dev.
+    const id = ((major & 0xfffff000n) << 32n) | ((major & 0xfffn) << 8n) | ((minor & 0xffffff00n) << 12n) | (minor & 0xffn);
+    if (id !== dev) continue;
+    mounts += 1;
+    if (!fields[5]!.split(",").includes("ro")) return false;
+  }
+  return mounts > 0;
+}
+
+/** heldReadOnly for the entry at `at`, from this process's /proc: false when any of it can't be read. */
+function heldHere(at: string): boolean {
+  try {
+    return heldReadOnly(lstatSync(at, { bigint: true }).dev, readFileSync("/proc/self/mountinfo", "utf8"), readFileSync("/proc/self/status", "utf8"));
+  } catch {
+    return false;
+  }
+}
+
 /** The walk of `path` (walkWith) for the run user (`uid`). Each entry must be beyond its reach: not its own (an owner
- *  can make it writable or retarget a link), and in a folder it can't write (a folder it writes lets it rename the entry
- *  away and put another, or another link, there), unless the folder is sticky and the entry is not its own. The file at
- *  the end must not be writable by it either. Writable is access(2)'s answer, so `uid` is this process's. Root can
- *  change any file. */
+ *  can make it writable or retarget a link) unless on a file system it can't change at all (heldReadOnly), and in a
+ *  folder it can't write (a folder it writes lets it rename the entry away and put another, or another link, there),
+ *  unless the folder is sticky and the entry is not its own. The file at the end must not be writable by it either.
+ *  Writable is access(2)'s answer, so `uid` is this process's. Root can change any file. */
 export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1): { real: string; entries: string[] } | { why: string } {
   if (uid === 0) return { why: "the run user is root, which can change any file" };
   return walkWith(
@@ -189,7 +229,7 @@ export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1)
       const entry = entryOf(at);
       if (typeof entry === "string") return entry;
       const what = link ? `, a link on the way to ${path}` : "";
-      if (entry.uid === uid) return `${at} is the run user's (uid ${uid})${what}`;
+      if (entry.uid === uid && !heldHere(at)) return `${at} is the run user's (uid ${uid})${what}`;
       if (at === sep) return undefined;
       const folder = dirname(at);
       if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})${link ? `, and holds ${at}${what}` : ""}`;
