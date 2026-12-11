@@ -289,3 +289,12 @@ test("the Parallel route through OpenRouter retains the same refusal and retry a
   record(t, "parallel routed through openrouter", routed, routedResult);
   record(t, "openrouter direct control", direct, directResult);
 });
+
+test("the providers share one owner for retry evidence", () => {
+  for (const provider of Object.keys(providers)) {
+    const source = readFileSync(new URL(`../src/${provider}.ts`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\bBEFORE_SENDING\b|function retryAfterMs\(|headers.get\("retry-after"\)/,
+      `${provider} still defines the transport evidence`);
+    assert.match(source, /import \{ isConnectFailure, retryAfterMs \} from "\.\/retry-evidence\.js"/);
+  }
+});
