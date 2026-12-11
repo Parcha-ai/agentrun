@@ -110,9 +110,9 @@ export const FAL_ANSWER_LOST = "fal_answer_lost";
 const POLL_MS = [500, 1_000, 1_000, 2_000, 2_000, 3_000, 5_000];
 /** The most output files one job saves. */
 export const FAL_FILES_MAX = 16;
-/** The extensions an output is saved under: images, audio and video alone, whose bytes web_save checks against their type.
- *  Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for web_save to save where the agent says. */
-const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm"]);
+/** The extensions an output is saved under: images, audio, video and binary glTF 3D models alone, whose bytes web_save
+ *  checks against their type. Any other output (a JSON file) is answered unsaved with its URL. */
+const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm", "glb"]);
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 /** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
@@ -752,7 +752,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     try {
       const extension = extensionFor(file);
       if (!SAVED_EXTENSIONS.has(extension)) {
-        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio and video alone; web_save saves it where you say` });
+        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio, video and .glb 3D models alone` });
         continue;
       }
       const path = `${MEDIA_DIR}/${stem}-${n + 1}.${extension}`;
