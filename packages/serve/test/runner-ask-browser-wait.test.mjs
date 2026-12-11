@@ -41,6 +41,11 @@ const until = async (done, what, ms = 30_000) => {
  *  `env`: more of the run's switches (FAUX_BROWSER_PERSON_MS: the person's windows, the wait's bound among them).
  *  `hook`: the server's outbound webhook, set before the run starts. */
 async function asking(t, input, env = {}, hook = undefined, runner = {}) {
+  if (PG_URL) {
+    const schema = await freshSchema();
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+    atTestEnd(() => dropSchema(schema));
+  }
   const log = join(await scratch(t), "browser.jsonl");
   withEnv(t, { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log, ...env }, KEYS);
   const server = await serve(t, { accounts: true, openSetup: true, console: await builtConsole(t), fauxBrowser: FAUX_BROWSER, faux: BROWSE_ASK_BROWSE, webhookPrivateTargets: true, ...runner });
@@ -242,11 +247,6 @@ for (const child of [false, true]) {
     const what = outcome === "commits" ? "a park keeps its claim until its browser wait mark commits"
       : `a browser wait mark that ${outcome} warns and gives the park back`;
     test(`${what} (${child ? "child" : "in-process"})`, { timeout: 25_000 }, async (t) => {
-      if (PG_URL) {
-        const schema = await freshSchema();
-        withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
-        atTestEnd(() => dropSchema(schema));
-      }
       const began = Promise.withResolvers();
       const continueWrite = Promise.withResolvers();
       const marked = Promise.withResolvers();
