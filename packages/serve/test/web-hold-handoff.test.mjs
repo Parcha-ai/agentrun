@@ -8,7 +8,7 @@ import { FAUX_PARALLEL_ENV } from "../dist/decisions.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import {
-  activeHolds, forgetHolds, heldViewOf, holdsEnv, holdsFromEnv, noteHold, reportHoldsTo, WEB_HOLDS_ENV,
+  activeHolds, forgetHolds, heldViewOf, holdsEnv, holdsFromEnv, noteHold, reportHoldsTo, WEB_HOLDS_ENV, webHoldOptions,
 } from "../dist/web-holds.js";
 import { FAUX_FIRECRAWL_ENV, FAUX_WEB_ENV, fetchOptions, webOf } from "../dist/web-run.js";
 import { dailyLimit, firecrawlServer, refusal } from "./fixtures/fake-firecrawl.mjs";
@@ -59,8 +59,6 @@ const plane = (search, fetch = "direct") => ({
   [FAUX_WEB_ENV]: fixture("faux-web.mjs"),
 });
 
-const readSnapshot = (env) => [...holdsFromEnv(env), ...activeHolds()];
-
 test("the host hold module supplies both Web inputs", () => {
   const source = readFileSync(new URL("../src/web-run.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\b(?:holdsFromEnv|activeHolds|reportHold)\(|web_provider_held/,
@@ -78,7 +76,7 @@ test("spawn holds precede process holds, with a clock sample at each read", (t) 
   noteHold(processFetch, NOW);
   let reads = 0;
   const clock = t.mock.method(Date, "now", () => NOW + reads++);
-  const snapshot = readSnapshot(envWith([hold("key", "quota", null), envSearch]));
+  const { holds: snapshot } = webHoldOptions(envWith([hold("key", "quota", null), envSearch]), assert.fail);
   assert.deepEqual(snapshot, [
     hold("key", "quota", NOW + HOUR),
     envSearch,
