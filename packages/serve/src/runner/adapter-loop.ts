@@ -1585,6 +1585,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let continueSent = false;
   let admissionClosed: Error | undefined;
   const modelPasses = new WeakMap<Gate, ModelPass>();
+  /** An early end on a retry still accounts for the last port that opened. */
+  let bookingPass: ModelPass | undefined;
   const closeParkAdmission = (theGate: Gate): void => {
     modelPasses.get(theGate)!.parkClosed ??= new Error("the run parked before the request could be sent");
   };
@@ -3347,6 +3349,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The session's model port, counting what it admitted and has not booked yet (a stop's booking comes once the
         // session's proxy sees its upstream end, which can be after pi went idle).
         const port = booking.models;
+        bookingPass = modelPass;
         // The conversation each request of this claim was asked in, by its turn, where its client named one.
         const askedIn = new Map<number, string>();
         // Each admitted model request's chat span, by its turn, until its afterRequest ends it (a paid tool's step is none).
@@ -4108,7 +4111,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const cutBy = stopReason as StopReason | undefined;
             if (step === "park" && cutBy?.kind !== "command") {
               await releaseHost(harness);
-              await drainParkAdmissions(modelPasses.get(passGate)!);
+              await drainParkAdmissions(bookingPass);
               await keepAtPark(harness, "workflow");
               gate.seal(new Parked());
               return { state: "parked" };
@@ -5130,7 +5133,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function askEndOfRun(claim: Claim, over: () => Promise<string | undefined>, prompt: string, deadlineMs: number, again = false, round = 1, keep?: EndOfRunKept, step?: string): Promise<EndOfRunAnswer> {
     if (!session || !harness || !gate || !root) throw new Error("the run's session is not open");
     const on = harness;
-    const modelPass = modelPasses.get(gate)!;
+    const modelPass = bookingPass ?? modelPasses.get(gate)!;
     const conversation = root;
     const theSession = session;
     const requestId = reflectRequestId(claim.runId, again, round, step);
@@ -5340,7 +5343,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  the park cuts (its call held at the tool bridge) may still be streaming its answer: closed under it, its booking
    *  would be lost and the next claim would book the turn cut, at an unknown price. Past the bound, it is that cut. */
   async function parkClaim(on: Harness, theGate: Gate, cause: ParkCause): Promise<LoopEnd> {
-    const modelPass = modelPasses.get(theGate)!;
+    const modelPass = bookingPass ?? modelPasses.get(theGate)!;
     // A run that waits on no one (AdapterRunSpec.neverWaits) ends here instead: its park's entry (the ask, the budget, the
     // question) landed with it parked, and this end, in the same claim, withdraws what waits (writeEnd), books what it
     // spent, and lets nothing go parked.
@@ -5542,7 +5545,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  (the store refuses one still waiting: RunPatch.keepsEnd). */
   async function writeEnd(on: Harness, conversation: Conversation, theGate: Gate, base: EndData, take: readonly number[], also: readonly AlsoRow[] = [], failedWith?: string, keptAt?: number): Promise<LoopEnd> {
     admissionClosed ??= new Error("the run ended before the request could be sent");
-    const modelPass = modelPasses.get(theGate)!;
+    const modelPass = bookingPass ?? modelPasses.get(theGate)!;
     // A person's stop of a run that holds its computer ends its agent, not the hold (computer-held.ts): the end, and the
     // computer's release after it, wait for the owner's release or the hold's lapse, the owner's calls still answered.
     // A cancel, a lost claim or a shutdown meanwhile ends the wait; a cancel's end is then the run's, taking both rows.
