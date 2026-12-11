@@ -84,6 +84,29 @@ test('close owns one promise and waits for the last turn and warm release before
   assert.deepEqual(trace, ['closed', 'result', 'release', 'host']);
 });
 
+test('a late finish from the previous turn cannot replace the active result', async () => {
+  const session = controller();
+  let previous;
+  await session.start(async (finish) => {
+    previous = finish;
+    finish('idle');
+    return { status: 'completed' };
+  });
+  const gate = Promise.withResolvers();
+  const current = session.start(async (finish) => {
+    await gate.promise;
+    finish('idle');
+    return { status: 'failed', error: 'disconnected' };
+  });
+  previous('open_turn');
+  assert.strictEqual(session.running, current);
+  assert.equal(session.phase, 'turning');
+  assert.equal(session.state, 'idle');
+  gate.resolve();
+  assert.deepEqual(await session.turnEnd(), { status: 'failed', error: 'disconnected' });
+  assert.equal(session.phase, 'idle');
+});
+
 test('an interrupt after the drive took its restart checkpoint changes its halt epoch', async () => {
   const session = controller({ initial: 'open_turn' });
   const reopening = Promise.withResolvers();
