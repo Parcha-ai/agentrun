@@ -3153,6 +3153,16 @@ export async function falQuote(endpoint: string, input: unknown, price: { unit: 
   return "why" in quoted ? { unpriceable: quoted.why } : { usd: quoted.holdUsd, unit: quoted.unit, units: quoted.units, words: quoted.words };
 }
 
+/** The words an error answer's first text content holds (an MCP error's), clipped to 240 characters; none for an answer
+ *  that holds none. */
+function errorWordsOf(answer: Record<string, unknown>): string | undefined {
+  const content = Array.isArray(answer.content) ? answer.content : [];
+  const first = content.find((part): part is { type: string; text: string } => isObject(part) && part.type === "text" && typeof part.text === "string" && part.text.trim() !== "");
+  if (!first) return undefined;
+  const text = first.text.replace(/\s+/g, " ").trim();
+  return text.length > 240 ? `${text.slice(0, 239)}…` : text;
+}
+
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
  *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. A job fal bills by its input
  *  media's length is priced at the length each file plays (voiceSeconds: an MP3's frames or a PCM WAV's samples), never
@@ -3184,7 +3194,12 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     let answer = await ask("get_pricing", { endpoint_id: endpoint });
     if (!answer || answer.isError === true) answer = await ask("get_pricing", { endpoint_id: endpoint });
     if (!answer) return unread("did not answer");
-    if (answer.isError === true) return unread("answered an error");
+    // An error that says what it was (the gateway's status and words, fal-gateway.ts liveQuote) is named, so a refusal
+    // says why the price could not be read; one that says nothing is "an error".
+    if (answer.isError === true) {
+      const said = errorWordsOf(answer);
+      return unread(said ? `answered ${said}` : "answered an error");
+    }
     const price = priceIn(bodyOf(answer), endpoint);
     if (!price) return unread("lists no USD price for it");
     // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (refused under a cap, booked as unknown).
