@@ -470,7 +470,7 @@ const TOKEN_UNIT = "units";
  *  `thinking`, the thinking levels it takes (null: its default); `outputLimit`, the most output tokens one model
  *  request makes (its images, text and thinking: Google's model page for it), which bounds the text and thinking a
  *  request can bill, none of which its input states; `inputTokens`, the input held for one image beyond its prompt,
- *  whose own tokens are held at one per 2 characters. `inputLimit`: the most input tokens one model request takes
+ *  whose own tokens are held at their UTF-8 bytes (textBytes). `inputLimit`: the most input tokens one model request takes
  *  (Google's model page), which caps the input a request is held at, and holds a request that sends images at all of
  *  it, whatever their size (in place of INPUT_IMAGE_TOKENS an image). A null thinking level is the model's thinking
  *  left off. */
@@ -487,7 +487,7 @@ type TokenBilled = {
 type Counted = { n: number; from: string } | { why: string };
 /** One endpoint of a token-billed model (TOKEN_BILLED): `table`, the model's rates and tokens; `outputs`, how many images
  *  (or cutouts, layers, maps) the job makes, each held as one image; `inputImages`, how many images it sends, each held
- *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at one token per 2 characters; `resolutions`,
+ *  once at INPUT_IMAGE_TOKENS; `texts`, the input fields whose text is held at a token per UTF-8 byte (textBytes); `resolutions`,
  *  the resolutions it takes (all of the table's by default); `defaults`, its own defaults where they are not the
  *  model's; `fixedThinking`, an endpoint with no thinking setting, held at its default level whatever the job sends;
  *  `oneRequest`, an endpoint that makes all its outputs in one model request, so its text and thinking (up to the output
@@ -693,9 +693,11 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     inputsPerOutput: true,
   }],
 ]);
-/** The characters of `fields` in `input`: each a string, or a list of strings. */
-const charactersOf = (input: Record<string, unknown>, fields: readonly string[]): number =>
-  fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + text.length, 0);
+/** The UTF-8 bytes of the text in `fields` of `input` (each a string, or a list of strings): the most tokens that text
+ *  can be, as every token a byte-level tokenizer makes is one byte or more, whatever the script (a CJK character is
+ *  three bytes and may be a token of its own). */
+const textBytes = (input: Record<string, unknown>, fields: readonly string[]): number =>
+  fields.flatMap((field) => (Array.isArray(input[field]) ? (input[field] as unknown[]) : [input[field]])).filter((text): text is string => typeof text === "string").reduce((sum, text) => sum + new TextEncoder().encode(text).length, 0);
 
 /** The text and thinking tokens a request making `images` output image tokens is held at, under the model's output
  *  `limit`: the rest of the limit. Images past the limit would mean the limit does not count them, so the whole limit
@@ -719,8 +721,7 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   const level = endpoint.fixedThinking || input.thinking_level === null ? undefined : input.thinking_level;
   const thinking = settingOf({ thinking_level: level }, "thinking_level", table.thinking, defaults.thinking);
   if ("why" in thinking) return thinking;
-  const characters = charactersOf(input, endpoint.texts);
-  const inputTokens = Math.min(table.inputTokens + Math.ceil(characters / 2), table.inputLimit ?? Infinity);
+  const inputTokens = Math.min(table.inputTokens + textBytes(input, endpoint.texts), table.inputLimit ?? Infinity);
   const whole = allAt(endpoint, input);
   const imageTokens = whole ? table.outputLimit : table.imageTokens[resolution.value as string]!;
   const held = whole ? `up to ${imageTokens} output tokens (the model's output limit, at the image rate)` : `${imageTokens} image tokens`;
@@ -1319,7 +1320,7 @@ const PROMPT_FRAMING = 100;
 function promptTokens(input: Record<string, unknown>, field: string): Counted {
   const given = input[field];
   if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given)?.slice(0, 100)}, not a string` };
-  const n = new TextEncoder().encode(given).length + PROMPT_FRAMING;
+  const n = textBytes(input, [field]) + PROMPT_FRAMING;
   return { n, from: `its ${field}'s ${n - PROMPT_FRAMING} bytes and ${PROMPT_FRAMING} more` };
 }
 /** A request whose total the provider rounds "up to the closest hundredth of a cent": held $0.0001 over its tokens. */

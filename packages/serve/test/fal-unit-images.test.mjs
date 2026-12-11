@@ -42,8 +42,8 @@ const mai = (image, text, bytes) => 4096 * image * 1e-6 + (bytes + 100) * text *
 // Nano Banana Lite (Gemini 3.1 Flash Lite Image): $0.3125 input, $1.875 output text, $37.50 output image per 1M; a 1K
 // image is 1,120 tokens, the output limit 4,096 and the input limit 65,536 (Google's model page).
 const lite = ({ image, thinking, input }) => Math.ceil(Math.round((image * 37.5 + thinking * 1.875 + input * 0.3125) * 1e3) / 1e3) / 1e6;
-const LITE_ONE = lite({ image: 1120, thinking: 4096 - 1120, input: 4000 + 3 }); // prompt "a fox": 5 characters, 3 tokens
-const LITE_IMAGES = Math.ceil(Math.round((65536 - 4003) * 0.3125 * 1e3) / 1e3) / 1e6; // its input images fill the rest of the input limit
+const LITE_ONE = lite({ image: 1120, thinking: 4096 - 1120, input: 4000 + 5 }); // prompt "a fox": 5 bytes, at most 5 tokens
+const LITE_IMAGES = Math.ceil(Math.round((65536 - 4005) * 0.3125 * 1e3) / 1e3) / 1e6; // its input images fill the rest of the input limit
 
 // [endpoint, input, USD]: each worked out by hand from the model page.
 const priced = [
@@ -65,9 +65,9 @@ const priced = [
   ["google/nano-banana-lite/edit", { prompt: "a fox", image_urls: [A], num_images: 2 }, usd((LITE_ONE + LITE_IMAGES) * 2)],
   ["google/nano-banana-lite/edit", { prompt: "a fox" }, LITE_ONE],
   // Nano Banana 3 segment naming no objects: the cutouts it finds, in one request, held at its whole output limit
-  // (65,536 tokens) at the output image rate, $35.294 per 1M, and its input: the prompt's 15 characters (8 tokens) on
-  // 4,000, and its image at 2,240, at $1.764.
-  ["google/nano-banana-3/segment", { image_url: A, prompt: "cut out the cat" }, Math.ceil(Math.round((65536 * 35.294 + (4008 + 2240) * 1.764) * 1e3) / 1e3) / 1e6],
+  // (65,536 tokens) at the output image rate, $35.294 per 1M, and its input: the prompt's 15 bytes (at most 15 tokens)
+  // on 4,000, and its image at 2,240, at $1.764.
+  ["google/nano-banana-3/segment", { image_url: A, prompt: "cut out the cat" }, Math.ceil(Math.round((65536 * 35.294 + (4015 + 2240) * 1.764) * 1e3) / 1e3) / 1e6],
   // Moondream 3: $0.40 per 1M input tokens and $3.50 per 1M output, its input and output within its 32K context.
   ["fal-ai/moondream3-preview/segment", { image_url: A, object: "mango" }, 0.114688],
   // GPT Image 2.5 text to image: the page's table, its row for the size and quality (high by default, landscape_4_3:
@@ -258,4 +258,16 @@ test("the models no input bounds are refused by name, decided as unpriceable and
     assert.equal(falPricedBy(endpoint), undefined, endpoint);
     assert.deepEqual(falTable().endpoints.find((one) => one.endpoint === endpoint).named, ["NO_BOUND"], endpoint);
   }
+});
+
+test("a Nano Banana Lite prompt is held at a token per UTF-8 byte, up to the model's input limit: a CJK prompt is never under", async () => {
+  const { unitsBefore } = await load();
+  // 1,000 CJK characters are 3,000 bytes: held at 3,000 tokens, where one token per 2 characters held 500.
+  const cjk = unitsBefore("google/nano-banana-lite", "units", { prompt: "猫".repeat(1_000) });
+  assert.equal(cjk.units, lite({ image: 1120, thinking: 4096 - 1120, input: 4000 + 3_000 }));
+  // 30,000 of them are 90,000 bytes, past the 65,536 input tokens one request takes: held at that limit.
+  const huge = unitsBefore("google/nano-banana-lite", "units", { prompt: "猫".repeat(30_000) });
+  assert.equal(huge.units, lite({ image: 1120, thinking: 4096 - 1120, input: 65536 }));
+  const edit = unitsBefore("google/nano-banana-lite/edit", "units", { prompt: "猫".repeat(1_000) });
+  assert.equal(edit.units, cjk.units);
 });

@@ -29,23 +29,23 @@ const priced = [
   // edit: num_images outputs at 1K by default, each input image (and its mask) held once.
   ["/edit", { prompt: "", image_urls: [A, B] }, job(1, { image: 1120, input: 4000 }, 2)],
   ["/edit", { prompt: "", image_urls: [A], mask_url: B, resolution: "2K", num_images: 2 }, job(2, { image: 1680, input: 4000 }, 2)],
-  ["/edit", { prompt: "x".repeat(100), image_urls: [A], thinking_level: "high", video_url: null, pdf_url: null }, job(1, { image: 1120, input: 4050 }, 1)],
+  ["/edit", { prompt: "x".repeat(100), image_urls: [A], thinking_level: "high", video_url: null, pdf_url: null }, job(1, { image: 1120, input: 4100 }, 1)],
   // upsample, segment, layer-decomposition and dense-perception make every output in one request: text, thinking and
   // input are held once for the job. upsample: one output per input image, at 2K by default.
   ["/upsample", { image_urls: [A, B, C] }, once(3, { image: 1680, input: 4000 }, 3)],
   ["/upsample", { image_urls: [A], resolution: "8K", thinking_level: "minimal" }, once(1, { image: 11340, input: 4000 }, 1)],
   // segment: one cutout per object named, at 2K by default; the marked copy is an input image too.
-  ["/segment", { image_url: A, objects: ["cat", "dog"] }, once(2, { image: 1680, input: 4003 }, 1)],
-  ["/segment", { image_url: A, objects: ["cat"], marked_image_url: B, resolution: "4K", thinking_level: "high" }, once(1, { image: 3780, input: 4002 }, 2)],
+  ["/segment", { image_url: A, objects: ["cat", "dog"] }, once(2, { image: 1680, input: 4006 }, 1)],
+  ["/segment", { image_url: A, objects: ["cat"], marked_image_url: B, resolution: "4K", thinking_level: "high" }, once(1, { image: 3780, input: 4003 }, 2)],
   // Six 8K cutouts are 68,040 image tokens, past the limit: text and thinking held at the whole of it.
-  ["/segment", { image_url: A, objects: ["a", "b", "c", "d", "e", "f"], resolution: "8K" }, once(6, { image: 11340, input: 4003 }, 1)],
+  ["/segment", { image_url: A, objects: ["a", "b", "c", "d", "e", "f"], resolution: "8K" }, once(6, { image: 11340, input: 4006 }, 1)],
   // layer-decomposition: its layers, else num_layers (4 by default), at 2K by default.
   ["/layer-decomposition", { image_url: A }, once(4, { image: 1680, input: 4000 }, 1)],
   ["/layer-decomposition", { image_url: A, num_layers: 6, resolution: "1K", thinking_level: "medium" }, once(6, { image: 1120, input: 4000 }, 1)],
-  ["/layer-decomposition", { image_url: A, layers: ["bg", "person", "text"], num_layers: 6 }, once(3, { image: 1680, input: 4006 }, 1)],
+  ["/layer-decomposition", { image_url: A, layers: ["bg", "person", "text"], num_layers: 6 }, once(3, { image: 1680, input: 4012 }, 1)],
   // dense-perception: one map, at 2K by default.
   ["/dense-perception", { image_url: A, task: "metric_depth" }, once(1, { image: 1680, input: 4000 }, 1)],
-  ["/dense-perception", { image_url: A, task: "instance_segmentation", target: "car", resolution: "8K" }, once(1, { image: 11340, input: 4002 }, 1)],
+  ["/dense-perception", { image_url: A, task: "instance_segmentation", target: "car", resolution: "8K" }, once(1, { image: 11340, input: 4003 }, 1)],
 ];
 
 test("a capped job on each priced Nano Banana 3 endpoint is quoted from its input, at fal's token rates", async () => {
