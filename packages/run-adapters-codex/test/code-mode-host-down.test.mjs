@@ -43,7 +43,7 @@ const hooks = registerHooks({
 });
 const { codexAdapter } = await import('@parcha/agentrun-harness-codex').finally(() => hooks.deregister());
 const { HOST_SILENCE_MS, observeCodeMode } = await import(spyUrl);
-const { CODEX_LOG_FILTER, NESTED_SLOTS, hostSaid } = await import(harnessUrl);
+const { CODEX_LOG_FILTER, NESTED_SLOTS, hostSaid, stderrSince } = await import(harnessUrl);
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -778,4 +778,18 @@ test("hostSaid reads the host's stderr lines off Codex's log, its last distinct 
   assert.equal(hostSaid([line('refusing'), line('refusing'), err, line('refusing')].join('\n')), 'refusing');
   assert.equal(hostSaid([line('a'), line('b'), line('c'), line('d'), line('  ')].join('\n')), 'b | c | d', 'the last three distinct, none blank');
   assert.equal(hostSaid(line('x'.repeat(1000))).length, 240, 'capped');
+});
+
+// Pure: a turn reads only what app-server wrote to its stderr since the turn began, so an earlier turn's host words never
+// explain a later turn's failure. The stderr is a tail (machine.ts STDERR_TAIL): when it has moved past the turn's start,
+// all of it is the turn's.
+test("stderrSince keeps only what came after the turn's start, all of it once the tail moved past that", () => {
+  const line = (n, words) => `2026-12-11T14:13:${String(n).padStart(2, '0')}.000000Z DEBUG codex_core::code_mode_host: code-mode host stderr: ${words}\n`;
+  const before = line(1, 'an earlier turn\'s refusal');
+  assert.equal(stderrSince(before, before), '', 'nothing new');
+  assert.equal(hostSaid(stderrSince(before, before)), undefined, "the earlier turn's words are not this turn's");
+  assert.equal(stderrSince(before, before + line(2, 'this turn')), line(2, 'this turn'));
+  assert.equal(stderrSince('', line(3, 'x')), line(3, 'x'), 'nothing before: all of it');
+  const moved = line(4, 'y').repeat(3);
+  assert.equal(stderrSince(before, moved), moved, 'the tail moved past the start: all of it');
 });
