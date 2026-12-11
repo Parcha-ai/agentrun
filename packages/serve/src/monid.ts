@@ -269,7 +269,9 @@ export function monidClient(options: MonidOptions) {
       const text = await res.text();
       const json: unknown = (() => { try { return JSON.parse(text); } catch { return undefined; } })();
       const header = (name: string) => Number(res.headers?.get?.(name) ?? NaN);
-      const retryAfter = header("retry-after");
+      // Retry-After in seconds, or as an HTTP date: the seconds until it (none for one already passed).
+      const said = res.headers?.get?.("retry-after");
+      const retryAfter = typeof said !== "string" ? NaN : /^\s*\d+(?:\.\d+)?\s*$/.test(said) ? Number(said) : Math.ceil((Date.parse(said) - Date.now()) / 1000);
       // monid's count of the key's calls: none left until RateLimit-Reset (seconds).
       const spentFor = header("ratelimit-remaining") === 0 ? Math.max(1, header("ratelimit-reset") || 1) : undefined;
       return { status: res.status, body: isObject(json) ? json : { message: textWords(text, res.status) }, ...(retryAfter >= 0 ? { retryAfter } : {}), ...(spentFor !== undefined ? { spentFor } : {}) };

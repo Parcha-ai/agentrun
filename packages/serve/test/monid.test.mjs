@@ -770,6 +770,9 @@ test("a 429, monid's or a provider's, is marked with the wait it names: a Retry-
   const own = await run("/x", {}, answering(429, { message: "Rate limited." }, { "retry-after": "3" }));
   assert.equal(rateWaitOf(own), 3);
   assert.equal(chargeOf(own), undefined, "refused as sent: no charge");
+  // A Retry-After written as an HTTP date: the seconds until it.
+  const dated = rateWaitOf(await run("/x", {}, answering(429, provider("slow down"), { "retry-after": new Date(Date.now() + 7_200_000).toUTCString() })));
+  assert.ok(dated >= 7_195 && dated <= 7_200, String(dated));
   // A provider's other refusal, even one whose words name a time, is no rate limit.
   assert.equal(rateWaitOf(await run("/x", {}, answering(400, provider("retry in 60 seconds", 400)))), undefined);
   assert.equal(rateWaitOf(await run("/search", { shape: "string" })), undefined);

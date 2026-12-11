@@ -424,6 +424,23 @@ test("a run whose provider answers a 429 naming a 22 h wait, as prod's X search 
   assert.ok(errors.mock.calls.some((call) => call.arguments.join(" ").includes(`run ${RUN}: ${LIMITED}: a 429 named a wait of 80881 s`)));
 });
 
+test("under ask, an endpoint a 22 h 429 turned off is refused by the gate before anyone is asked: the person approves the first call alone, and the run ends", async (t) => {
+  const sent = callLog(t);
+  t.mock.method(console, "error", () => {});
+  const LIMITED = "monid:faux/limited";
+  const requests = [];
+  const script = [...["giraffe", "bison"].map((route) => ({ call: "monid__faux__limited", args: { body: { query: "agents", route } } })), { say: "done" }];
+  const one = await monidRun(t, { tools: [LIMITED], pin: { [LIMITED]: { description: "faux /limited.", input: { type: "object" }, usd: null } }, toolSettings: { [LIMITED]: { permission: "ask" } }, requests, script });
+  assert.equal(one.row.state, "parked", JSON.stringify(one.row));
+  assert.equal(one.asks.length, 1);
+  const row = await answered(one, "approve");
+  assert.equal(row.state, "ended", `no second ask parks it: ${JSON.stringify(row)}`);
+  const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+  assert.equal(records.entries.filter((entry) => entry.kind === "agentrun.ask").length, 1, "asked once, for the call that was sent");
+  assert.deepEqual(sent().map((call) => call.endpoint), ["/limited"]);
+  assert.match(JSON.stringify(requests.at(-1)), /monid:faux\/limited is unavailable for the rest of this run: [^"]*; nothing was sent\./);
+});
+
 test("a monid charge above its call's hold, the run still within its cap, is booked at what monid charged and logged, and the run goes on", async (t) => {
   const sent = callLog(t);
   // Pinned (and held) at $0.026, its maxCost; monid re-priced it after the read and charges $0.05, under the $1 cap.

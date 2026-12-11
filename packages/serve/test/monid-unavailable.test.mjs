@@ -36,7 +36,7 @@ function run(runId) {
     const id = `c${++n}`;
     return bookedIn({ call: id, paid }, () => tool.call(args, { callId: id, signal: new AbortController().signal }));
   };
-  return { call, admits };
+  return { call, admits, tools };
 }
 /** How many runs of `endpoint` monid has been sent so far. */
 const sent = (endpoint) => calls.filter((one) => one.path === "/v1/run" && one.body?.endpoint === endpoint).length;
@@ -65,6 +65,20 @@ test("a provider's 429 naming a wait past what a run waits turns the endpoint of
   // The run's other endpoints are not touched.
   const other = await call(ENRICH, { body: { name: "Ada" } });
   assert.equal(other.isError, undefined, other.text);
+});
+
+test("an endpoint off for a long wait is one the gate refuses before it asks anyone: the run's tools say why until the wait ends, and name when (unavailable_until)", async () => {
+  const { call, tools } = run("run-gate");
+  assert.equal(tools.refusalOf(LIMITED), undefined, "on before any limit");
+  const first = JSON.parse((await call(LIMITED, { body: {} })).text);
+  const until = Date.parse(first.unavailable_until);
+  assert.ok(Math.abs(until - (Date.now() + 80881_000)) < 5_000, first.unavailable_until);
+  assert.match(tools.refusalOf(LIMITED), /^monid:faux\/limited is unavailable for the rest of this run: .*; nothing was sent\.$/);
+  assert.equal(tools.refusalOf(ENRICH), undefined, "another endpoint stays on");
+  // A short wait sets nothing.
+  const short = run("run-gate-short");
+  await short.call(LIMITED, { body: { wait: 30 } });
+  assert.equal(short.tools.refusalOf(LIMITED), undefined);
 });
 
 test("a wait named as a Retry-After header turns the endpoint off too", async () => {
