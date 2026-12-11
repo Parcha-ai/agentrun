@@ -12,6 +12,7 @@ import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js"
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
 import { stateReadChecks } from "./workflow-state-reads.js";
+import { interruptionOf, moveEffectAttempt, type EffectAttempt, type EffectAttemptEvent, type InterruptedAttempt } from "./workflow-effect-attempt.js";
 import { missingOutputFields, predicatePathMiss } from "./workflow-probe-results.js";
 import { branchKnowledge, type BranchKnowledge } from "./workflow-branch-knowledge.js";
 import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing } from "./workflow-predicate-diagnostics.js";
@@ -1766,24 +1767,29 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         const own = startedAt + node.deadline_s * 1000 + held;
         return Math.max(attemptDeadlineMs + held, Math.min(own, pollBound ? startedAt + (budgetUntil!() - startedWall) : Infinity));
       };
-      let settled: EffectSettlement | undefined;
-      let unknownOutcome: EffectOutcomeUnknownError | undefined;
-      // A read cut before it settled: abandoned, never unknown (effectOf). Its interruption, for the late settlement's note.
-      let abandoned: "deadline" | "cancelled" | undefined;
+      let attemptState: EffectAttempt = { status: "pending" };
+      const moveAttempt = (event: EffectAttemptEvent) => {
+        const move = moveEffectAttempt(attemptState, event);
+        if (move.status !== "moved") return;
+        attemptState = move.state;
+        return move.state;
+      };
       let interruptionCheck: ReturnType<typeof setImmediate> | undefined;
-      type Interrupted = { status: "unknown"; error: EffectOutcomeUnknownError } | { status: "abandoned"; error: unknown };
-      let resolveInterruption!: (value: Interrupted) => void;
-      const interrupted = new Promise<Interrupted>(resolve => { resolveInterruption = resolve; });
+      let resolveInterruption!: (value: InterruptedAttempt) => void;
+      const interrupted = new Promise<InterruptedAttempt>(resolve => { resolveInterruption = resolve; });
       let resolveSettlement!: (value: EffectSettlement) => void;
       const settlement = new Promise<EffectSettlement>(resolve => { resolveSettlement = resolve; });
       const finish = (value: EffectSettlement) => {
-        settled = value;
+        const next = moveAttempt({ type: "settle", settlement: value });
+        if (!next) return;
         resolveSettlement(value);
-        if (unknownOutcome || abandoned) {
+        if (next.status === "late-settled") {
+          const { cut } = next;
           try {
             deps.onEvent?.({ type: "effect.late_settled", label: node.label, detail: {
               via: node.via, attempt, idempotency_key: idempotencyKey,
-              interruption: unknownOutcome?.interruption ?? abandoned, ...(abandoned ? { effect: "read", abandoned: true } : {}), ...value,
+              interruption: cut.status === "unknown" ? cut.error.interruption : cut.interruption,
+              ...(cut.status === "abandoned" ? { effect: "read", abandoned: true } : {}), ...value,
             } });
           } catch { /* The settlement promise still retains the complete adapter evidence. */ }
         }
@@ -1794,16 +1800,16 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         // Drain synchronous abort rejection and its promise reactions first. A settled
         // cooperative failure can honor retry policy; a still-pending adapter cannot.
         interruptionCheck = setImmediate(() => {
-          if (settled) return;
-          // A read changed nothing outside the run, so it is abandoned where it stands: the catch below reads its error as
-          // a cooperative adapter's (the run's stop reason, or this attempt's deadline as a timeout), never as unknown.
-          if (read) {
-            abandoned = interruption;
-            resolveInterruption({ status: "abandoned", error: deps.signal?.aborted ? deps.signal.reason ?? new Error("workflow aborted") : new Error(`call node "${node.label}" was abandoned at its deadline`) });
-            return;
-          }
-          unknownOutcome = new EffectOutcomeUnknownError(node.label, interruption, attempt, idempotencyKey, settlement, cause, executionPath(deps));
-          resolveInterruption({ status: "unknown", error: unknownOutcome });
+          const cut = moveAttempt({ type: "drain", interrupted: () => {
+            // A read changed nothing outside the run, so its deadline can be handled
+            // as a timeout. A write still in flight must be reconciled instead.
+            if (read) {
+              const error = deps.signal?.aborted ? deps.signal.reason ?? new Error("workflow aborted") : new Error(`call node "${node.label}" was abandoned at its deadline`);
+              return { status: "abandoned", interruption, error };
+            }
+            return { status: "unknown", error: new EffectOutcomeUnknownError(node.label, interruption, attempt, idempotencyKey, settlement, cause, executionPath(deps)) };
+          } });
+          if (cut?.status === "unknown" || cut?.status === "abandoned") resolveInterruption(cut);
         });
       };
       const onAbort = () => interrupt("cancelled", deps.signal?.reason);
@@ -1860,6 +1866,8 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         // Durable admission is uncertain after failure; only the host can reconcile it.
         const retryable = !deps.signal?.aborted && !deps.recovery && ((retryClass !== null && retryOn.has(retryClass)) || (code !== null && retryOn.has(code))) && attempt < attempts;
         const retryAfterMs = lastError instanceof EffectFailure ? lastError.retryAfterMs : undefined;
+        const cut = interruptionOf(attemptState);
+        const abandoned = cut?.status === "abandoned" ? cut.interruption : undefined;
         deps.onEvent?.({ type: "effect.failed", label: node.label, detail: { ...(lastError instanceof EffectFailure ? lastError.detail : undefined), via: node.via, attempt, code, ...(errorCode !== null ? { error_code: errorCode } : {}), retry_class: retryClass, retrying: retryable, ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}), ...(lastError instanceof EffectOutcomeUnknownError ? { outcome: "unknown", interruption: lastError.interruption, idempotency_key: idempotencyKey } : {}), ...(read ? { effect: "read" } : {}), ...(abandoned ? { outcome: "abandoned", interruption: abandoned, idempotency_key: idempotencyKey } : {}), message: String((lastError as Error)?.message || lastError).slice(0, 300) } });
         const until = budgetUntil?.();
         if (!retryable || (until !== undefined && Date.now() >= until)) break;
