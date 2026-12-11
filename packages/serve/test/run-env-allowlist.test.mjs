@@ -16,6 +16,7 @@ const { launchBody } = await import("../dist/run-launch.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { forRun, RUN_ENV_NAMES } = await import("../dist/runner/run-env.js");
 const { GATEWAY_SETTING } = await import("../dist/model-gateway.js");
+const { RUN_CHILD_ENDPOINTS } = await import("../dist/runner/run-child-endpoints.js");
 const helpers = await import("../dist/helper-env.js");
 const install = await import("../dist/harness-install.js");
 
@@ -152,6 +153,14 @@ const refusalOf = (name) => (error) => {
   return true;
 };
 
+test("every allowed endpoint setting has a child projection for its consumer grammar", () => {
+  // These are mode flags. Azure's resource name forms a host even though its name has no endpoint suffix.
+  const flags = new Set(["AGENTRUN_SHARE_HOST", "NODE_USE_ENV_PROXY"]);
+  const endpoints = [...RUN_ENV_NAMES].filter((name) =>
+    name === "AZURE_OPENAI_RESOURCE_NAME" || (!flags.has(name) && /_(?:url|proxy|host|hosts|origins|bind)$/i.test(name)));
+  assert.deepEqual(Object.keys(RUN_CHILD_ENDPOINTS).sort(), endpoints.sort());
+});
+
 test("the proxy login stays in the runner and the child receives the same endpoint without it", { timeout: 60_000 }, async (t) => {
   const wanted = {
     HTTP_PROXY: "http://proxy.invalid:8080/tunnel?mode=example#relay",
@@ -167,6 +176,9 @@ test("the proxy login stays in the runner and the child receives the same endpoi
     https_proxy: `https://:${URL_PASSWORD}@proxy.invalid`,
     NO_PROXY: "localhost, .example.invalid",
     OLLAMA_HOST: "[::1]:11434",
+    AGENTRUN_PUBLIC_URL: userinfo("https://serve.invalid/attach?route=example#dial"),
+    RENDER_EXTERNAL_URL: "HTTPS://Serve.Example.Invalid:443/",
+    FIRECRAWL_PROXY_BASE_URL: "http://127.0.0.1:4001/web",
   });
   const logs = [];
   for (let start = 0; start < 2; start++) {
@@ -174,10 +186,13 @@ test("the proxy login stays in the runner and the child receives the same endpoi
     for (const [name, value] of Object.entries(wanted)) assert.equal(env[name], value, name);
     assert.equal(env.NO_PROXY, base.NO_PROXY);
     assert.equal(env.OLLAMA_HOST, base.OLLAMA_HOST);
+    assert.equal(env.AGENTRUN_PUBLIC_URL, "https://serve.invalid/attach?route=example#dial");
+    assert.equal(env.RENDER_EXTERNAL_URL, base.RENDER_EXTERNAL_URL);
+    assert.equal(env.FIRECRAWL_PROXY_BASE_URL, base.FIRECRAWL_PROXY_BASE_URL);
   }
   assert.equal(base.HTTP_PROXY, userinfo(wanted.HTTP_PROXY));
   assert.deepEqual(logs.filter((line) => line.includes("removed URL credentials")).sort(),
-    Object.keys(wanted).map((name) => `removed URL credentials from child environment setting ${name}`).sort());
+    [...Object.keys(wanted), "AGENTRUN_PUBLIC_URL"].map((name) => `removed URL credentials from child environment setting ${name}`).sort());
 });
 
 test("an ambiguous proxy or credentialed strict endpoint refuses before spawn with value-free words", { timeout: 60_000 }, async (t) => {
