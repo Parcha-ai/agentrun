@@ -887,6 +887,18 @@ test("the not-metered counts are this server's own fields: TimelineUsage.not_met
   assert.equal(doc.components.schemas.UsageLine.properties.unpriced_runs?.type, "integer");
 });
 
+test("GET /usage's compute_time meter is this server's own addition, computemeter/1: in the served Meter enum after tools and learning, the schema marked with it as the newest addition that widened it, and listed in info; a compute_time line meets UsageLine with dollars alone", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const meter = doc.components.schemas.Meter;
+  assert.deepEqual(meter.enum, [...VENDORED.components.schemas.Meter.enum, "tools", "learning", "compute_time"]);
+  assert.equal(meter["x-agentrun-serve"], "computemeter/1");
+  for (const value of ["tools", "learning", "compute_time"]) assert.ok(doc.info["x-agentrun-serve"].fields.includes(`Meter.${value}`), `info lists Meter.${value}`);
+  const line = { group: "compute_time", meter: "compute_time", usd: 0.24, unpriced_runs: 0 };
+  assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/UsageLine" }, line), []);
+  assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/UsageLine" }, { ...line, meter: "compute" }), [], "a meter outside the enum is refused");
+});
+
 test("a run billed in credits is in the document as credits/1, for a host that bills that way: optional on Cost and the run's usage, beside a `credits` reason, and a dollar answer meets it as before", async (t) => {
   const { baseUrl } = await serve(t);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();

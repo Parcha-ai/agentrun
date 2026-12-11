@@ -11,6 +11,7 @@ import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { serve } from "./support.mjs";
 
 for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)) delete process.env[name];
 
@@ -140,4 +141,26 @@ test("a computer held with no agent, released by its owner, reads its priced com
   assert.ok(Math.abs(lines[0].usd - 2 * 0.01 * (interval.bookedMs / 1000)) < 1e-9, `2 vCPUs at $0.01 for the booked seconds: ${JSON.stringify(lines[0])}`);
   assert.ok(Math.abs(lines[1].usd - 4 * 0.001 * (interval.bookedMs / 1000)) < 1e-9, `4 GiB at $0.001 for the booked seconds: ${JSON.stringify(lines[1])}`);
   assert.deepEqual(usage.computer_intervals.map((one) => [one.provider, one.provider_id, one.cpus, one.memory_mb, one.ended_at !== null, one.booked_seconds > 0]), [["faux-desktop", interval.providerId, 2, 4096, true, true]]);
+
+  // GET /usage by meter, the server over the same data: the computer's time on a `compute_time` line of its own, at the
+  // run's compute_time lines' sum, and no other meter carrying it. Dollars alone: UsageLine's units have none for it.
+  await runner.close();
+  runner = undefined;
+  await store.close();
+  await server.close();
+  const served = await serve(t, { runner: false, data: dir });
+  try {
+    const from = new Date(Date.now() - 3_600_000).toISOString();
+    const meters = await served.api("GET", `/usage?group_by=meter&from=${encodeURIComponent(from)}`);
+    assert.equal(meters.status, 200, JSON.stringify(meters.body));
+    const byMeter = Object.fromEntries(meters.body.lines.map((line) => [line.meter, line]));
+    const compute = lines.reduce((sum, line) => sum + line.usd, 0);
+    assert.ok(byMeter.compute_time, `a compute_time line: ${JSON.stringify(meters.body.lines)}`);
+    assert.ok(Math.abs(byMeter.compute_time.usd - compute) < 1e-6, `compute_time is the run's compute_time lines' sum (${compute}): ${JSON.stringify(byMeter.compute_time)}`);
+    assert.deepEqual([byMeter.compute_time.group, byMeter.compute_time.unpriced_runs, "quantity" in byMeter.compute_time, "unit" in byMeter.compute_time], ["compute_time", 0, false, false]);
+    for (const other of ["tokens", "tools", "browser_time"]) assert.ok(Math.abs(byMeter[other]?.usd ?? 0) < 1e-6, `${other} carries none of it: ${JSON.stringify(meters.body.lines)}`);
+    assert.ok(Math.abs(meters.body.total_usd - row.costUsd) < 1e-6, "the total is the run's cost");
+  } finally {
+    await served.stop();
+  }
 });
