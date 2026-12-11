@@ -491,8 +491,14 @@ describe("Workflows, the editor", () => {
 
   it("hands the server's capabilities on to the node form: a selected node's tools are picked from those it may name", async () => {
     const capabilities = { tools: [{ name: "web_fetch", available: true, summary: "Fetch a page." }], workflows: { node_tools: ["read", "web_fetch"] } };
-    const toolsOf = () => page.host.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
-    const select = async () => { const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]'); expect(node, "the node check").toBeTruthy(); await act(async () => { node!.click(); }); await settle(); };
+    // The node's form opens in a dialog, drawn at the end of the body.
+    const toolsOf = () => document.body.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
+    const select = async () => {
+      const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]');
+      expect(node, "the node check").toBeTruthy();
+      await act(async () => { node!.click(); node!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+      await settle();
+    };
     let page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check", capabilities });
     await select();
     expect(toolsOf(), "the form's tools field").toBeTruthy();
@@ -506,14 +512,18 @@ describe("Workflows, the editor", () => {
     expect(toolsOf()!.hasAttribute("data-choice")).toBe(false);
   });
 
-  it("shows the selected node's form once, inside the editor, and no panel of its own beside it", async () => {
+  it("opens the node's form once, in the editor's dialog on a double-click, and no panel of its own beside it", async () => {
     const page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
     const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]');
     expect(node, "the node check").toBeTruthy();
     await act(async () => { node!.click(); });
     await settle();
-    expect(page.host.querySelectorAll('[aria-label="Node properties"]')).toHaveLength(1);
-    expect(page.host.querySelectorAll("[data-node-form]")).toHaveLength(1);
+    expect(document.body.querySelectorAll("[data-node-form]")).toHaveLength(0);
+    await act(async () => { node!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    await settle();
+    expect(document.body.querySelectorAll('[aria-label="Node properties"]')).toHaveLength(1);
+    expect(document.body.querySelectorAll("[data-node-form]")).toHaveLength(1);
+    expect(document.body.querySelector("[data-node-form]")!.closest("[role=dialog]")).toBeTruthy();
     expect(page.host.querySelector("[data-slot]")).toBeNull();
   });
 

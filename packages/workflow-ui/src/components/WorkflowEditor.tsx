@@ -10,6 +10,7 @@ import { WorkflowInputForm } from "./WorkflowInputForm";
 import { WorkflowOutputForm } from "./WorkflowOutputForm";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
+import { Dialog } from "../ui/dialog";
 import { Textarea } from "../ui/field";
 import type { ValidateWorkflow, WorkflowCheck } from "../client";
 import { docText, issueMarks, nodeAt, selectionAfter, tryEdit } from "../lib/canvas";
@@ -69,9 +70,10 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
  *  edits and the typing between them, giving back the exact text; the text keeps its own undo. Each issue is marked on
  *  its node. Nothing is edited on the canvas while the text does not parse.
  *
- *  Beside the canvas, the selected node's properties are a form (NodeForm): each change is the DSL's edit (a new label
- *  carries the keys that read it), one step of the canvas's undo, and the errors found on the node are on their fields.
- *  `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
+ *  A node's properties are a form (NodeForm) in a dialog, opened by a double-click on the node or "Edit properties" in
+ *  its menu: each change is the DSL's edit (a new label carries the keys that read it), one step of the canvas's undo,
+ *  and the errors found on the node are on their fields. The workflow's input and output are a dialog of their own,
+ *  opened from the graph's header. `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
  *  sets is then a step of the undo of its own, apart from the typing. */
 export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions }: {
   text: string;
@@ -92,7 +94,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   onSelectNode?: (path: string | null) => void;
   /** The node kinds the palette offers: the ones the host's server runs. All of the vocabulary's when not given. */
   kinds?: readonly string[];
-  /** Whether the editor draws the selected node's form beside the canvas. False when the host draws its own. */
+  /** Whether the editor opens a node's form, and the workflow's input and output, in a dialog. False when the host draws its own. */
   nodeForm?: boolean;
   /** What the form offers beyond the document: the host's GET /v2/capabilities answer, as it is (NodeForm's `options`). */
   nodeFormOptions?: NodeFormOptions;
@@ -127,9 +129,12 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const history = useHistory(text, onText, text === typed.current);
   const canvas = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState<string | null>(null);
-  // The workflow's input and output, asked for from the header while a node is selected: picking a node gives its form back.
+  // The dialogs: the workflow's input and output, asked for from the header, and the selected node's form, opened from
+  // the node. The node's dialog follows the selection through edits, and closes when no node is selected.
   const [io, setIo] = useState(false);
-  const pick = (path: string | null) => { setIo(false); setPicked(path); };
+  const [formOpen, setFormOpen] = useState(false);
+  const pick = (path: string | null) => setPicked(path);
+  const openForm = (path: string) => { setPicked(path); setFormOpen(true); };
   const [refusal, setRefusal] = useState<string | null>(null);
   // The code an edit left naming a key it renamed (a copy's, whose keys are new): no edit rewrites code. Shown while the
   // text is the one that edit wrote.
@@ -309,7 +314,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
           {!readOnly && <span className="flex shrink-0 gap-1">
-            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input and output</Button>}
+            {nodeForm && <Button type="button" variant="ghost" size="xs" aria-haspopup="dialog" disabled={!editable || !isWorkflowObject(parsed.value)} onClick={() => setIo(true)}>Input and output</Button>}
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
             <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
           </span>}
@@ -339,7 +344,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
               if (s) jump(s.start, s.end);
             }} overlay={readOnly ? undefined : (layout, scale) => editable && (
               <CanvasLayer layout={layout} scale={scale} doc={parsed.value as WorkflowDocument} nodes={graph.nodes} selected={selectedPath}
-                onSelect={pick} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
+                onSelect={pick} onOpen={nodeForm ? openForm : undefined} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
             )} />
           ) : <div className="p-6 text-center">
             <p className="font-mono text-body text-muted-foreground">No root node to draw yet.</p>
@@ -348,17 +353,22 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
               place={(node) => (d) => insert(d, "", "root", 0, node)} onPick={(run) => { setRootPalette(false); apply(run, { adds: true }); }} onClose={() => setRootPalette(false)} />}
           </div>}
         </div>
-        {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 2xl:max-h-none 2xl:w-96 2xl:shrink-0 2xl:border-l 2xl:border-t-0">
-          {!parsed.ok ? <p role="status" className="font-mono text-small text-muted-foreground">Fix the JSON to edit a node's properties.</p>
-            : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
-              : <div className="space-y-5">
-                {!selectedPath && <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
-                {isWorkflowObject(parsed.value) && <>
-                  <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />
-                  <WorkflowOutputForm doc={parsed.value} onDoc={workflowEdit} />
-                </>}
-              </div>}
-        </aside>}
+        {editable && nodeForm && (() => {
+          const node = selectedPath ? graph.nodes.find((n) => n.path === selectedPath) : undefined;
+          // The form's first line names the node's kind and path; the title is its label.
+          return <Dialog open={formOpen && !!selectedPath && !io} onClose={() => setFormOpen(false)} size="lg" title={node?.label ?? selectedPath ?? "Node"}>
+            {selectedPath && <div aria-label="Node properties">
+              <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
+            </div>}
+          </Dialog>;
+        })()}
+        {editable && nodeForm && isWorkflowObject(parsed.value) && <Dialog open={io} onClose={() => setIo(false)} size="lg" title="Input and output"
+          description="What a run of this workflow takes, and what it gives back.">
+          <div className="space-y-5">
+            <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />
+            <WorkflowOutputForm doc={parsed.value} onDoc={workflowEdit} />
+          </div>
+        </Dialog>}
         </div>
         <div className="border-t px-4 py-2"><GraphLegend /></div>
       </div>
