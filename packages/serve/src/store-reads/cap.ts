@@ -113,11 +113,12 @@ async function parallelDecisionsOn(store: Store, runId: string, raw: Awaited<Ret
 async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnType<typeof runEntries>>): Promise<KnownMeters> {
   if (!raw.length) {
     // A purged run's journal is gone: its figures are the ones its purge read from it (Runs.purge, PurgeKept). A purge
-    // kept before computer time was a meter of its own kept none apart: its computers' time is in its `others`, as it read.
+    // kept before computer time was a meter of its own kept none apart (the field absent, never null: null is an unknown
+    // charge, kept as it is): its computers' time is in its `others`, as it read.
     const kept = await purgeKept(store, runId);
     if (kept) {
       const meters = kept.meters as KnownMeters;
-      return { ...meters, compute: meters.compute ?? 0, known: { ...meters.known, compute: meters.known.compute ?? 0 } };
+      return { ...meters, compute: meters.compute === undefined ? 0 : meters.compute, known: { ...meters.known, compute: meters.known.compute ?? 0 } };
     }
     return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, compute: 0, others: 0, known: { tokens: 0, browser: 0, compute: 0, others: 0 } };
   }
