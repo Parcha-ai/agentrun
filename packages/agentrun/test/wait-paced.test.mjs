@@ -1,8 +1,8 @@
 // `runs wait` and `runs start --wait` against a server that limits how often one run is read (hosted /v2's lowest plan:
 // 12 reads of a run a minute per key). A read refused for now (a retryable 429 with retry_after_ms) is read again after
 // that wait, and the wait goes on to the run's end; one refused for good still ends it. And a wait reads a run at most
-// 10 times a minute, even from a server whose timeline answers at once with no rows (a queued run's, on hosted), so a
-// wait never meets the limit. The CLI runs on a clock 100 times the wall's (fast-clock-preload.mjs), as does this file,
+// 11 times a minute, spread through it, even from a server whose timeline answers at once with no rows (a queued run's,
+// on hosted), so a wait never meets the limit, and a wait with --timeout still sees an end before it and stops at it. The CLI runs on a clock 100 times the wall's (fast-clock-preload.mjs), as does this file,
 // so minutes of waiting take a second or two.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -87,7 +87,7 @@ test("runs start --wait rides out a read refused for now too; a read refused for
   assert.equal(refused.reads.length, 2, "not read again after a refusal for good");
 });
 
-test("a wait reads a run at most 10 times a minute by its clock, even when its timeline answers at once with nothing new, so it never meets a 12-a-minute limit", { timeout: 60_000 }, async (t) => {
+test("a wait reads a run at most 11 times a minute by its clock, even when its timeline answers at once with nothing new, so it never meets a 12-a-minute limit", { timeout: 60_000 }, async (t) => {
   t.after(fastClock(SPEED));
   const began = Date.now();
   // Queued for three minutes, answered at once each time, then ended; any read past 12 in a minute is refused.
@@ -100,7 +100,28 @@ test("a wait reads a run at most 10 times a minute by its clock, even when its t
   const done = await cli(["runs", "wait", "r1", "--base-url", server.base]);
   assert.equal(done.code, 0, done.err);
   assert.doesNotMatch(done.err, /reading again/, "never refused");
-  // 10 by the CLI's clock; the server's arrivals may bunch by a read (two processes on a clock 100 times the wall's).
-  assert.ok(busiestMinute(server.reads) < 12, `${busiestMinute(server.reads)} reads in one minute`);
+  // 11 by the CLI's clock; the server never refused one (above), its own count of the same minute.
+  assert.ok(busiestMinute(server.reads) <= 12, `${busiestMinute(server.reads)} reads in one minute`);
   assert.ok(server.reads.length >= 20, `${server.reads.length} reads in three minutes: the wait kept reading`);
+});
+
+test("with --timeout, a paced wait reads on to its deadline: it sees a run that ends before it, and one that never ends stops at it", { timeout: 60_000 }, async (t) => {
+  t.after(fastClock(SPEED));
+  // Queued, answered at once, for 20 s from the wait's first read; then ended. A wait of 50 s sees the end: its reads
+  // are not spent in its first seconds.
+  const ending = await scripted(t, (read) => (read.path === "/runs/r1" ? [200, COMPLETED] : read.at - ending.reads[0].at < 20_000 ? [200, QUEUED] : [200, ENDED]));
+  const done = await cli(["runs", "wait", "r1", "--timeout", "50", "--base-url", ending.base]);
+  assert.equal(done.code, 0, done.err);
+  assert.equal(JSON.parse(done.out).status, "completed");
+
+  // Queued for good: a wait of 65 s ends by its deadline (and the one brief read past it), not a long poll past it.
+  const never = await scripted(t, (read) => (read.path === "/runs/r1" ? [200, { ...COMPLETED, status: "queued", state: "working", result: null }] : [200, QUEUED]));
+  const late = await cli(["runs", "wait", "r1", "--timeout", "65", "--base-url", never.base]);
+  assert.equal(late.code, 1, late.err);
+  assert.match(late.err, /Run r1 is still queued after 65 s/);
+  // Timed from its first read (the process's start, on a clock 100 times the wall's, takes many seconds of it).
+  const first = never.reads[0].at;
+  assert.ok(never.reads.at(-1).at - first < 66_000, `its last read came ${never.reads.at(-1).at - first} ms in, past its 65 s`);
+  // Read on to within one pace step (12 s) of its deadline, not stopped once its first reads were spent.
+  assert.ok(never.reads.at(-2).at - first >= 45_000, `it read on to its deadline: its last read before the end ${never.reads.at(-2).at - first} ms in`);
 });

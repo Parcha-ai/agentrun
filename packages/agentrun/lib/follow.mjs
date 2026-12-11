@@ -11,10 +11,13 @@ const PERSON = new Set(["input_required", "paused"]);
 /** Exit codes, gh's: 8 is its "pending". */
 const EXIT = { completed: 0, failed: 1, cancelled: 1, person: 8 };
 const MAX_WAIT_MS = 25_000; // the route's wait_ms maximum
-/** The reads of one run a wait makes in any minute, at most: under the lowest per-run read limit a hosted server sets
- *  (12 reads of a run a minute per key), so a wait never meets it. */
-const READS_PER_MINUTE = 10;
-const MINUTE_MS = 60_000;
+/** How a wait paces its reads of one run: up to READ_BURST at once, then one every READ_EVERY_MS. In any minute that is
+ *  at most READ_BURST + 60 s / READ_EVERY_MS = 11 reads, under the lowest per-run read limit a hosted server sets (12 reads
+ *  of a run a minute per key), so a wait never meets it; and its reads are spread through the minute, never spent at
+ *  its start. */
+const READ_BURST = 6;
+const READ_EVERY_MS = 12_000;
+const READS_PER_MINUTE = READ_BURST + 60_000 / READ_EVERY_MS;
 const RETRIES = 5; // tries in a row that get nothing before giving up, exit 3
 const BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 30_000;
@@ -109,17 +112,21 @@ export const backoff = (tries, floor = 0) => Math.max(floor, Math.min(MAX_BACKOF
 // The final read of a wait past its --timeout, which prints the run as it is: bounded too.
 const LAST_READ_MS = 1_000;
 
-/** A wait's pace: `await pace(deadline)` holds a read until it keeps to READS_PER_MINUTE (the minute's first read aged
- *  out), then counts it; false once `deadline` comes first, the read not made. */
+/** A wait's pace (a bucket of READ_BURST reads, one back every READ_EVERY_MS): `await pace(deadline)` holds a read until
+ *  the bucket has one, then takes it; once the next comes at or past `deadline`, it waits to `deadline` and is false, the
+ *  read not made, so the wait ends at its deadline, never before it. */
 function paced() {
-  const times = [];
+  let reads = READ_BURST;
+  let counted = Date.now();
   return async (deadline) => {
     for (;;) {
       const now = Date.now();
-      while (times.length && times[0] <= now - MINUTE_MS) times.shift();
-      if (times.length < READS_PER_MINUTE) return times.push(now), true;
-      if (times[0] + MINUTE_MS >= deadline) return false;
-      await pause(times[0] + MINUTE_MS - now);
+      reads = Math.min(READ_BURST, reads + (now - counted) / READ_EVERY_MS);
+      counted = now;
+      if (reads >= 1) return (reads -= 1), true;
+      const next = now + (1 - reads) * READ_EVERY_MS;
+      if (next >= deadline) return await pause(deadline - now), false;
+      await pause(next - now);
     }
   };
 }
@@ -150,9 +157,11 @@ function refusalWords(bytes) {
  *  time, not failing. With `pace` (paced), every try keeps to the wait's reads a minute. */
 async function getJson(client, path, reached, deadline, pace) {
   for (let tries = 1; ; tries++) {
+    if (deadline - Date.now() <= 0) return { late: true };
+    if (pace && !(await pace(deadline))) return { late: true };
+    // Read after the pace's hold: the request gets only the time left then.
     const left = deadline - Date.now();
     if (left <= 0) return { late: true };
-    if (pace && !(await pace(deadline))) return { late: true };
     let response;
     let bytes;
     try {
