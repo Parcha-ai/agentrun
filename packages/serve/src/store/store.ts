@@ -1798,10 +1798,6 @@ export type AgentComputerRecordChange =
   | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
   | { readonly kind: "remove"; readonly expected: string };
 
-export type BrowserHoldChange =
-  | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
-  | { readonly kind: "clear"; readonly expected: string };
-
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
@@ -1837,6 +1833,10 @@ export interface Settings {
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
 }
+
+export type BrowserHoldChange =
+  | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string };
 
 /** A sealed key as a row (store schema `sealed_keys`): its name and the bytes the server sealed (store/seal.ts, AAD
  *  sealed_keys|<name>|sealed), which the store never opens. */
