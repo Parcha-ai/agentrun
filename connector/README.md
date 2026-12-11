@@ -139,6 +139,12 @@ connector accepts up to 2,000 new events per minute, 100,000 receipts in the rol
 sessions; the server allows 100 connectors. Capacity refusal is visible and supplies retry guidance instead of
 silently dropping deduplication records. The console reads observations through authenticated `/v2/observations`.
 
+Polling connectors can request `/api/v2/control/connectors/capabilities?usage_ids=true`. When the receiver
+advertises `measurement_ids`, the heartbeat supplies a workspace scope that lets separate installations
+identify the same native request. This keeps its tokens counted once across retries, restarts and overlapping
+selections. The `cumulative_request` capability lets later Claude Code readings complete the same request.
+Historical polling totals received without request IDs retain their original counts.
+
 Observation does not inject lessons into subsequent backend jobs. For checked self-improvement while your
 application keeps starting jobs, use the [Claude Agent SDK](../docs/tutorials/claude-sdk-learning.md) or
 [Codex SDK](../docs/tutorials/codex-sdk-learning.md) integration and verify accepted learning on a fresh run.
