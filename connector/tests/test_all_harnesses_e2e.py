@@ -1792,6 +1792,19 @@ class AllHarnessesE2ETest(TestCase):
         self.assertNotIn("escaped-mcp", escaped_dump)
         self.assertNotIn("sk-dirsecret1234567890", escaped_dump)
 
+        # 5. Secrets straddling max_bytes in a file between max_bytes and max_bytes*2 are redacted before slicing.
+        from agentrun_connector import setup_capture as sc
+        boundary_proj = self.root / "boundary-proj"
+        (boundary_proj / ".claude" / "rules").mkdir(parents=True)
+        (boundary_proj / "CLAUDE.md").write_text("A" * 70)
+        boundary_secret = "sk-" + "straddleSecretToken987654321"
+        # Remaining instruction budget is 50 bytes; rule file is 85 bytes (between 50 and 100) with secret straddling byte 45..76.
+        (boundary_proj / ".claude" / "rules" / "r1.md").write_text("B" * 45 + boundary_secret + " tail")
+        with mock.patch.object(sc, "MAX_INSTRUCTION_BYTES", 120):
+            b_bundle = capture_setup("claude", project_path=str(boundary_proj), secrets=(boundary_secret,))
+        self.assertNotIn("sk-str", b_bundle["instructions"])
+        self.assertNotIn("straddleSecret", b_bundle["instructions"])
+
     def test_daemon_command_loop_revokes_on_401(self):
         from agentrun_connector import daemon
         from agentrun_connector.network import APIError
