@@ -50,6 +50,9 @@ class Capabilities(Envelope):
     token_usage: dict | None = None
     session_labels: bool = False
     session_details: bool = False
+    commands: bool = False
+    session_replies: bool = False
+    agent_deploy: bool = False
     cli_learning: dict | None = None
 
 
@@ -73,6 +76,25 @@ class Heartbeat(Envelope):
     selections_revision: int = Field(ge=1)
     selections: list[Selection] = Field(max_length=MAX_SELECTIONS)
     heartbeat_interval_seconds: int = Field(ge=1, le=3600)
+    pending_commands: int = Field(default=0, ge=0)
+
+
+class LeasedCommand(Envelope):
+    command_id: Identifier
+    lease_id: Identifier
+    kind: Literal["reply", "start_session", "capture_setup"]
+    harness: HarnessLiteral
+    external_session_id: Identifier | None = None
+    message: str | None = None
+
+
+class CommandPollResponse(Envelope):
+    commands: list[LeasedCommand] = Field(default_factory=list, max_length=16)
+
+
+class CommandCompleteResponse(Envelope):
+    command_id: Identifier
+    status: str
 
 
 class Acknowledgement(Envelope):
@@ -88,6 +110,8 @@ def response_payload(data, method, route):
     model = (Capabilities if path == "/connectors/capabilities" else Identity if path == "/identity" else
              Registration if method == "POST" and (path == "/connectors" or path.endswith("/rotate-credential")) else
              Heartbeat if path.endswith("/heartbeat") else
+             CommandPollResponse if path.endswith("/commands/poll") else
+             CommandCompleteResponse if "/commands/" in path and path.endswith("/complete") else
              Acknowledgement if path.endswith("/events") else Connector)
     try:
         return model.model_validate_json(data).model_dump()

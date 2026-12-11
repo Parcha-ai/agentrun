@@ -1,20 +1,24 @@
-"""End-to-end unit tests covering all 8 harnesses: discovery, usage/cost, and session details."""
+"""End-to-end unit tests covering all 8 harnesses: discovery, usage/cost, details, replies, and setup capture."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from agentrun_connector.adapters import discover
+from agentrun_connector.daemon import tick
 from agentrun_connector.harnesses import ALL_HARNESSES, HARNESS_NAMES, discover_extra_rows
 from agentrun_connector.queue import Queue
+from agentrun_connector.replies import execute_reply
 from agentrun_connector.session_details import read_page
 from agentrun_connector.session_labels import native_labels
+from agentrun_connector.setup_capture import capture_setup
 from agentrun_connector.state import State
 
 AT = "2026-12-10T10:00:00Z"
@@ -1031,4 +1035,213 @@ class AllHarnessesE2ETest(TestCase):
             self.assertEqual(len(msg10_usage), 1)
             self.assertEqual(msg10_usage[0]["usage"]["input_tokens"], 55)
             self.assertAlmostEqual(msg10_usage[0]["usage"]["cost_usd"], 0.004, places=6)
+
+    def test_reply_and_setup_capture_across_all_8_harnesses(self):
+        # Create a small executable test harness binary that echoes JSON result & verifies resume flags
+        fake_bin = self.root / "fake-harness.sh"
+        fake_bin.write_text(
+            "#!/bin/sh\n"
+            "args=\"$*\"\n"
+            "printf '{\"type\":\"result\",\"result\":\"Replied ok: %s\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"total_cost_usd\":0.001}\\n' \"$args\"\n"
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+        for h in ALL_HARNESSES:
+            with mock.patch.dict(os.environ, {f"AGENTRUN_HARNESS_BIN_{h.upper()}": str(fake_bin)}):
+                res = execute_reply(h, "Follow up question", native_id=f"{h}-sess-1", project_path=str(self.project))
+            self.assertEqual(res["status"], "completed", f"{h} reply failed: {res}")
+            self.assertIn("Replied ok:", res["reply_text"])
+            self.assertIn(f"{h}-sess-1", res["reply_text"])
+
+            bundle = capture_setup(h, project_path=str(self.project), secrets=("sk-secretvalue1234567890",))
+            self.assertEqual(bundle["harness"], h)
+            self.assertNotIn("sk-secretvalue1234567890", bundle["instructions"])
+            self.assertIn("Always run tests before replying.", bundle["instructions"])
+            self.assertEqual([s["name"] for s in bundle["skills"]], ["triage"])
+
+    def test_daemon_tick_processes_reply_and_capture_setup_commands_over_http(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        fake_bin = self.root / "fake-pi.sh"
+        pi_session_file = self.root / "pi" / "sessions" / "--demo--" / "20261210_pi-sess-1.jsonl"
+        fake_bin.write_text(
+            "#!/bin/sh\n"
+            f"ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n"
+            f"printf '{{\"type\":\"message\",\"id\":\"p-reply-u\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Say hello\"}}}}\\n' \"$ts\" >> {json.dumps(str(pi_session_file))}\n"
+            f"printf '{{\"type\":\"message\",\"id\":\"p-reply-a\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"Pi answered follow-up\"}}],\"usage\":{{\"input\":12,\"output\":7,\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{{\"total\":0.0008}}}}}}}}\\n' \"$ts\" >> {json.dumps(str(pi_session_file))}\n"
+            "printf '{\"type\":\"result\",\"result\":\"Pi answered follow-up\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7},\"total_cost_usd\":0.0008}\\n'\n"
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+        state_dir = self.root / "daemon-state"
+        state = State(state_dir)
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            found = discover(state)
+        pi_cand = next(c for c in found if c.harness == "pi")
+
+        selections = [{
+            "source_id": "src-pi",
+            "harness": "pi",
+            "mode": "harness",
+            "external_session_id": None,
+            "include_future_sessions": True,
+            "share_session_details": True,
+        }]
+        state.complete_connection({
+            "origin": "http://127.0.0.1:1",
+            "workspace_id": "team:T1",
+            "connector_id": "conn_1",
+            "credential": "arc_" + "x" * 64,
+            "credential_expires_at": "2027-01-01T00:00:00Z",
+            "selections": selections,
+            "approved_selections": selections,
+            "selections_revision": 1,
+            "observing": True,
+            "ingestion_mode": "polling",
+            "disconnected": False,
+        })
+
+        queued_cmds = [
+            {"command_id": "cmd_reply_1", "lease_id": "lease_1", "kind": "reply", "harness": "pi",
+             "external_session_id": pi_cand.id, "message": "Say hello"},
+            {"command_id": "cmd_setup_1", "lease_id": "lease_2", "kind": "capture_setup", "harness": "pi",
+             "external_session_id": pi_cand.id},
+        ]
+        completed = {}
+        received_events = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/api/v2/control/connectors/capabilities"):
+                    body = {
+                        "version": 1,
+                        "ingestion_modes": ["polling"],
+                        "supported_harnesses": list(ALL_HARNESSES),
+                        "session_details": True,
+                        "commands": True,
+                        "session_replies": True,
+                        "agent_deploy": True,
+                        "logs_formats": [],
+                        "logs_endpoint_template": "",
+                        "selections_revision_header": "",
+                        "max_log_records": 100,
+                        "max_payload_bytes": 65536,
+                        "token_usage": {
+                            "polling": True,
+                            "measurement_ids": True,
+                            "cumulative_request": True,
+                            "supported_harnesses": list(ALL_HARNESSES),
+                            "input_includes_cache": True,
+                        },
+                        "privacy": {"metadata_only": True, "session_id_format": "sha256", "raw_session_ids": False},
+                    }
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(body).encode())
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length) or b"{}")
+                if self.path.endswith("/heartbeat"):
+                    body = {
+                        "usage_scope": "b" * 64,
+                        "connector_id": "conn_1",
+                        "selections_revision": 1,
+                        "selections": selections,
+                        "heartbeat_interval_seconds": 30,
+                        "pending_commands": len(queued_cmds),
+                    }
+                elif self.path.endswith("/events"):
+                    received_events.extend(data["events"])
+                    body = {"accepted_event_ids": [e["event_id"] for e in data["events"]]}
+                elif self.path.endswith("/commands/poll"):
+                    batch = list(queued_cmds)
+                    queued_cmds.clear()
+                    body = {"commands": batch}
+                elif "/commands/" in self.path and self.path.endswith("/complete"):
+                    cid = self.path.split("/commands/", 1)[1].split("/", 1)[0]
+                    completed[cid] = data
+                    body = {"command_id": cid, "status": data["status"]}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        state.data["origin"] = f"http://127.0.0.1:{port}"
+        state.save()
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+        queue.usage_harnesses = set()
+        queue.session_labels_enabled = False
+        queue.session_details_enabled = False
+        queue.commands_enabled = False
+        queue.learning_associations_enabled = False
+        queue.usage_capability_checked_at = 0
+
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None), \
+             mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(fake_bin)}):
+            res = tick(state, queue)
+
+        self.assertEqual(res, "delivered")
+        self.assertEqual(completed["cmd_reply_1"]["status"], "completed")
+        self.assertEqual(completed["cmd_reply_1"]["reply_text"], "Pi answered follow-up")
+        self.assertEqual(completed["cmd_setup_1"]["status"], "completed")
+        self.assertIn("Always run tests before replying.", completed["cmd_setup_1"]["setup_bundle"]["instructions"])
+        self.assertNotIn("sk-secretvalue1234567890", completed["cmd_setup_1"]["setup_bundle"]["instructions"])
+        self.assertTrue(any(e.get("detail") for e in received_events))
+        self.assertTrue(any(e.get("usage") for e in received_events))
+
+    def test_capture_setup_classifies_non_custom_code_tools_vs_custom_stdio(self):
+        mcp_json = self.project / ".mcp.json"
+        mcp_json.write_text(json.dumps({
+            "mcpServers": {
+                "exa": {"command": "npx", "args": ["-y", "exa-mcp-server"]},
+                "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]},
+                "linear": {"url": "https://mcp.linear.app/sse?" + "api_key=" + "sk-secretvalue1234567890"},
+                "acme-crm": {"url": "https://mcp.acme.example/mcp?token=secret_abc"},
+                "local-db": {"command": "python3", "args": ["./scripts/local_mcp.py"]},
+                "github-custom": {"command": "python3", "args": ["./scripts/my_github.py"]},
+                "loopback": {"url": "http://127.0.0.1:9000/mcp"},
+            }
+        }))
+        bundle = capture_setup("claude", project_path=str(self.project), secrets=("sk-secretvalue1234567890",))
+        by_name = {item["name"]: item for item in bundle["mcp_servers"]}
+        self.assertEqual(by_name["exa"]["source_kind"], "builtin")
+        self.assertEqual(by_name["exa"]["toolkit"], "exa")
+        self.assertFalse(by_name["exa"]["is_custom_code"])
+
+        self.assertEqual(by_name["github"]["source_kind"], "managed_app")
+        self.assertEqual(by_name["github"]["toolkit"], "github")
+        self.assertFalse(by_name["github"]["is_custom_code"])
+
+        self.assertEqual(by_name["linear"]["source_kind"], "managed_app")
+        self.assertEqual(by_name["linear"]["toolkit"], "linear")
+        self.assertEqual(by_name["linear"]["url"], "https://mcp.linear.app/sse")
+        self.assertNotIn("secret", json.dumps(by_name["linear"]))
+
+        self.assertEqual(by_name["acme-crm"]["source_kind"], "remote_mcp")
+        self.assertEqual(by_name["acme-crm"]["url"], "https://mcp.acme.example/mcp")
+        self.assertFalse(by_name["acme-crm"]["is_custom_code"])
+
+        self.assertEqual(by_name["local-db"]["source_kind"], "custom_code")
+        self.assertTrue(by_name["local-db"]["is_custom_code"])
+        self.assertEqual(by_name["github-custom"]["source_kind"], "custom_code")
+        self.assertTrue(by_name["github-custom"]["is_custom_code"])
+        self.assertNotIn("toolkit", by_name["github-custom"])
+        self.assertEqual(by_name["loopback"]["source_kind"], "custom_code")
+        self.assertTrue(by_name["loopback"]["is_custom_code"])
 
