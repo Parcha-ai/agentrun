@@ -189,8 +189,7 @@ const added = <M extends { id: string }>(list: readonly M[], adds: typeof ADDED_
  *  catalog's $0 (model.ts runModels' `unpriced`). */
 export const isRouter = (provider: string, id: string): boolean => provider === "openrouter" && ROUTERS.has(id);
 
-/** Whether a catalog entry runs at $0: the kernel's freeModel (kernel/cap/free.ts, the one rule, what a run on it books
- *  at $0) on the entry's price, its tiers included. An entry with no cost has no price, so is not free. */
+/** freeModel checks the catalog price including its tiers. A missing price does not qualify as free. */
 export function isFree(model: { id: string; api?: string; cost?: ModelPrice | null }): boolean {
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }

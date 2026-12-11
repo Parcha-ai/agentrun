@@ -239,9 +239,8 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
  *  model is on the host's own machine (the route's `local`), which sets its stall bound (tierStallMs). */
 export type TierModel = Pick<PiAdapterOptions, "provider" | "model" | "like" | "price" | "fetch" | "stallMs"> & { readonly contextWindow?: number; readonly local?: boolean };
 
-/** How long a tier's provider may send nothing before its proxy stops the request: its own `stallMs`, else for a model on
- *  the host's own machine (an Ollama tier, which says nothing while it loads) LOCAL_MODEL_STALL_MS, as the session's
- *  (adapters/index.ts piOptionsOf); else the proxy's own bound. pi's client of the tier waits on its proxy as long. */
+/** An explicit tier stallMs wins. Local models otherwise get LOCAL_MODEL_STALL_MS while they load.
+ *  Other tiers default to the proxy's timeout. Pi waits for the proxy for the same interval. */
 export const tierStallMs = (route: TierModel): number | undefined => route.stallMs ?? (route.local ? LOCAL_MODEL_STALL_MS : undefined);
 
 /** The tier proxies a session holds (openTierProxies): each tier's port for a side request under `label`, and their close. */
