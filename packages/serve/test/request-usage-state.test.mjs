@@ -66,6 +66,21 @@ test("request-cost state and journal event table", () => {
     assert.deepEqual(usage([...entries, hold, charge], { settled: true }), settled, `${state} + zero paid charge`);
     assert.deepEqual(usage([...entries, start({ capRefused: true }), assistant([], 0, { stopReason: "error" })], { settled: true }), settled, `${state} + refused request`);
   }
+  // Each column is a state above. Check the amount, count, unpriced count and bound bit after each journal event.
+  const transitions = [
+    ["start", start(), [[null, 2, 2], [null, 2, 1], [null, 2, 2], [null, 2, 1], [null, 2, 2], [null, 2, 1]]],
+    ["end", end({ usd: 0.01 }), [[0.01, 1, 0], [0.01, 1, 0], [0.01, 1, 0], [0.01, 1, 0], [null, 1, 1], [0.02, 1, 0]]],
+    ["answer", answer(0.02), [[0.02, 1, 0], [0, 1, 0], [0.02, 1, 0], [0.02, 1, 0], [null, 2, 1], [0.04, 2, 0]]],
+    ["pending", pending(), [[null, 1, 1], [0, 1, 0], [0.08, 1, 1, true], [0.03, 1, 0], [null, 1, 1], [0.02, 1, 0]]],
+    ["late", late(0.04, 7), [[null, 1, 1], [0.04, 1, 0], [0.12, 1, 1, true], [0.07, 1, 0], [0.04, 1, 0], [0.06, 1, 0]]],
+  ];
+  for (const [name, event, expected] of transitions) {
+    for (const [index, [state, entries]] of states.entries()) {
+      const cost = usage([...entries, event], { settled: true });
+      const [usd, requests, unpriced, upperBound = false] = expected[index];
+      assert.deepEqual([cost.usd, cost.requests, cost.unpriced ?? 0, cost.upper_bound ?? false], [usd, requests, unpriced, upperBound], `${state} + ${name}`);
+    }
+  }
 });
 
 test("pending prices keep the original order of answers missing tokens", () => {
