@@ -669,7 +669,7 @@ Route: `POST /files`.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--size-bytes INTEGER` (integer, required): At most `limits.max_upload_bytes`.
 - `--body JSON|@FILE|-` (application/json, application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any type is sent as given.
 
 ### `agentrun files delete FILE_ID`
 
@@ -746,7 +746,7 @@ Route: `PUT /workspace/disk/files/{path}`. PATH keeps its slashes.
 
 - `--content STRING` (string, required): The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON.
 - `--body JSON|@FILE|-` (application/json, application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any type is sent as given.
 
 ## harness
 
@@ -827,7 +827,7 @@ Write one file of the agent's home.
 Route: `PUT /agents/{agent_id}/home/files/{path}`. PATH keeps its slashes.
 
 - `--body JSON|@FILE|-` (application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/octet-stream, `*/*`; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/octet-stream, `*/*`; any type is sent as given.
 
 ## learning
 
@@ -1092,7 +1092,7 @@ Fire a Composio trigger: a request it checks, no token.
 Route: `POST /hooks/composio/{hook}`.
 
 - `--body JSON|@FILE|-` (`*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of `*/*`; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of `*/*`; any type is sent as given.
 
 ### `agentrun local restore-suggestion SUGGESTION_ID`
 

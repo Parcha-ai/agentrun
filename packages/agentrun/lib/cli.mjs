@@ -100,7 +100,8 @@ const helpOf = (entry, flags) => {
   return [`Usage: ${usageOf(entry)}${flags.length ? " [flags]" : ""}`, "", `${entry.summary}${entry.method ? ` (${entry.method} ${entry.path})` : ""}`, ...(flags.length ? ["", ...flags.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`.trimEnd())] : [])].join("\n");
 };
 /** A route that takes bytes (application/octet-stream, or any type): its body goes with any --body-type but JSON's as given. */
-const takesBytes = (types) => types.includes("application/octet-stream") || types.includes("*/*");
+/** What --body-type's help adds for a route of bytes: a `*` route sends any type as given, an octet-stream one any but JSON. */
+const asGiven = (types) => (types.includes("*/*") ? "; any type is sent as given" : types.includes("application/octet-stream") ? "; any other than JSON is sent as given" : "");
 const defaultType = (types) => (types.includes("application/json") ? "application/json" : types.includes("*/*") ? "application/octet-stream" : types[0]);
 /** The body's type when --body-type is not given. A rawBody operation (a file's write, which also takes JSON for a
  *  browser) sends --body as its bytes, and JSON only when a field flag builds the body; any other, defaultType. */
@@ -117,7 +118,7 @@ function commandHelp(entry) {
   if (ALL.listing(entry)) flags.push(ALL.help);
   if (entry.hasBody) {
     flags.push([BODY, entry.secretBody ? "the body, from stdin or a file only: it holds a secret" : "the body, inline, from a file or from stdin; flags win over a JSON body's fields"]);
-    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${takesBytes(entry.bodyTypes) ? "; any other than JSON is sent as given" : ""}`]);
+    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${asGiven(entry.bodyTypes)}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
   const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
@@ -656,7 +657,9 @@ async function command(entry, argv, env, io) {
   if (entry.secretBody) refuseInline(entry.command.join(" "), values.body);
   const fieldsGiven = entry.bodyFlags.some((f) => values[flag(f.name)] !== undefined);
   const type = values["body-type"] ?? (entry.hasBody ? defaultTypeOf(entry, fieldsGiven) : undefined);
-  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !(takesBytes(entry.bodyTypes) && !JSON_TYPE.test(type))) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
+  // A route that takes any type (*/*) takes JSON too; one that takes octet-stream takes any type but JSON as its bytes.
+  const sentAsGiven = entry.bodyTypes.includes("*/*") || (entry.bodyTypes.includes("application/octet-stream") && !JSON_TYPE.test(type));
+  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !sentAsGiven) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
   let body = values.body === undefined ? undefined : await readBody(values.body, io.stdin);
   const fields = entry.bodyFlags.filter((f) => values[flag(f.name)] !== undefined).map((f) => [f.name, coerce(f, values[flag(f.name)])]);
   if (fields.length && !JSON_TYPE.test(type)) throw usageError(`--${flag(fields[0][0])} is a field of the JSON body, and this body is ${type}.`);
@@ -698,7 +701,9 @@ async function command(entry, argv, env, io) {
   const starting = entry.operationId === "createRun";
   if (starting && headers[IDEMPOTENCY_KEY] === undefined && (body === undefined || jsonOf(body)?.value?.trigger_firing === undefined)) headers[IDEMPOTENCY_KEY] = randomUUID();
   if (values.attach !== undefined) {
-    const files = await attached(client, body, type, values.attach, headers[IDEMPOTENCY_KEY]);
+    const firingId = body === undefined ? undefined : jsonOf(body)?.value?.trigger_firing?.firing_id;
+    const seed = headers[IDEMPOTENCY_KEY] ?? (typeof firingId === "string" && firingId ? `firing ${firingId}` : undefined);
+    const files = await attached(client, body, type, values.attach, seed);
     if (files.code !== undefined) return files.code;
     body = files.body;
   }
@@ -740,10 +745,12 @@ async function keyedStart(client, req) {
 
 /** `runs start --attach PATH`: each file uploaded in one request (POST /files?path=NAME&sha256=HASH, its bytes the
  *  body), named by its last part (a run's files land at inputs/NAME), its file_id added to the JSON body's file_ids
- *  after any the body names. Each upload's Idempotency-Key is the start's with the file's place, so the same command
- *  sent again with the same --idempotency-key uploads each file once. `{ body }`, or `{ code }` once an upload was
- *  refused (its error on stderr), no run started. */
-async function attached(client, body, type, files, key) {
+ *  after any the body names. Each upload's Idempotency-Key is a hash of `seed` (the start's key, or its trigger
+ *  firing's id, the firing's start taking no key of its own), the file's place and its bytes' sha256: the same command
+ *  sent again with the same key or firing uploads each file once, and the upload's key stays well under the server's
+ *  255 characters however long the start's. `{ body }`, or `{ code }` once an upload was refused (its error on
+ *  stderr), no run started. */
+async function attached(client, body, type, files, seed) {
   if (!JSON_TYPE.test(type)) throw usageError(`--attach adds to the JSON body's file_ids, and this body is ${type}.`);
   const object = body === undefined ? {} : jsonOf(body).value;
   if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so --attach cannot add to its file_ids.");
@@ -761,8 +768,10 @@ async function attached(client, body, type, files, key) {
   });
   const ids = [...(object.file_ids ?? [])];
   for (const [i, { file, name, bytes }] of read.entries()) {
-    const query = new URLSearchParams({ path: name, sha256: createHash("sha256").update(bytes).digest("hex") });
-    const up = await request(client, { method: "POST", path: `/files?${query}`, headers: key === undefined ? {} : { [IDEMPOTENCY_KEY]: `${key}.attach.${i}` }, body: bytes, type: "application/octet-stream" });
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const query = new URLSearchParams({ path: name, sha256 });
+    const headers = seed === undefined ? {} : { [IDEMPOTENCY_KEY]: `attach-${createHash("sha256").update(`${seed}\n${i}\n${sha256}`).digest("hex")}` };
+    const up = await request(client, { method: "POST", path: `/files?${query}`, headers, body: bytes, type: "application/octet-stream" });
     if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
     // The answer is the file as reserved and where its bytes go ({file, upload}); one-step, its bytes already arrived.
     const id = jsonOf(up.bytes)?.value?.file?.file_id;

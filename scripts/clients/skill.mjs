@@ -17,7 +17,7 @@ export function allCommands(table, { flags, all, wait, local }) {
       ...[...entry.query, ...entry.headers, ...entry.bodyFlags].map((f) => ({ name: `--${flagOf(f.name)}`, value: f.type === 'boolean' ? '' : f.enum ? f.enum.join('|') : f.type.toUpperCase(), type: f.enum ? 'string, one of these' : f.type, required: f.required, description: f.description })),
       ...(entry.hasBody ? [
         { name: '--body', value: 'JSON|@FILE|-', type: entry.bodyTypes.join(', '), required: entry.bodyRequired, description: entry.secretBody ? 'The body, from stdin (-) or a file only: it holds a secret.' : 'The whole body: inline, from a file or from stdin. The flags above win over a JSON body\'s fields.' },
-        { name: '--body-type', value: 'TYPE', type: 'string', required: false, description: `The body's type, one of ${entry.bodyTypes.join(', ')}${entry.bodyTypes.some((type) => type === 'application/octet-stream' || type === '*/*') ? '; any other than JSON is sent as given' : ''}.` },
+        { name: '--body-type', value: 'TYPE', type: 'string', required: false, description: `The body's type, one of ${entry.bodyTypes.join(', ')}${entry.bodyTypes.includes('*/*') ? '; any type is sent as given' : entry.bodyTypes.includes('application/octet-stream') ? '; any other than JSON is sent as given' : ''}.` },
       ] : []),
       ...(flags[entry.operationId]?.help ?? []).map(([name, text]) => handFlag(name, text)),
       ...(all.listing(entry) ? [handFlag(...all.help)] : []),

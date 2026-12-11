@@ -172,6 +172,9 @@ test("runs start --wait at the concurrency limit waits for a free slot under its
   assert.ok(bounded.requests.at(-1).at - bounded.requests[0].at < 100_000, "no start sent past --timeout");
 });
 
+/** The Idempotency-Key an --attach upload carries: a hash of the start's key (or its firing's id), the file's place and its sha256. */
+const uploadKey = (seed, i, text) => `attach-${createHash("sha256").update(`${seed}\n${i}\n${createHash("sha256").update(text).digest("hex")}`).digest("hex")}`;
+
 test("runs start --attach uploads each file in one request (its name, its sha256, its bytes, a key of the start's) and adds the file ids after the body's; a refused upload or two files of one name start nothing", { timeout: 60_000 }, async (t) => {
   t.after(fastClock(SPEED));
   const { dir } = scratch("start-keyed");
@@ -189,7 +192,7 @@ test("runs start --attach uploads each file in one request (its name, its sha256
     assert.deepEqual([upload.method, query.get("path"), query.get("sha256")], ["POST", name, createHash("sha256").update(text).digest("hex")]);
     assert.equal(upload.type, "application/octet-stream");
     assert.equal(upload.body.toString(), text);
-    assert.equal(upload.key, `k-attach.attach.${i}`, "a key of the start's, so the command sent again uploads nothing twice");
+    assert.equal(upload.key, uploadKey("k-attach", i, text), "a key of the start's, so the command sent again uploads nothing twice");
   }
   assert.equal(start.path, "/agents/a1/runs");
   assert.deepEqual(JSON.parse(start.body.toString()), { input: { content: "Summarize the files." }, file_ids: ["f_kept", "f_1", "f_2"] });
@@ -201,6 +204,22 @@ test("runs start --attach uploads each file in one request (its name, its sha256
   assert.equal(missing.code, 2, missing.err);
   assert.equal(server.requests.length, 3, "nothing sent for either");
 
+  // A start key of the server's longest (255) gives an upload key of 71, not one past the bound.
+  const long = "k".repeat(255);
+  const longest = await cli(["runs", "start", "a1", "--body", BODY, "--attach", join(dir, "notes.md"), "--idempotency-key", long, "--base-url", server.base]);
+  assert.equal(longest.code, 0, longest.err);
+  assert.deepEqual(server.requests.slice(3).map((request) => request.key), [uploadKey(long, 0, "# Notes\nalpha\n"), long]);
+  assert.equal(server.requests[3].key.length, 71);
+
+  // A trigger firing's start takes no key, its firing being one; its uploads are keyed by the firing, the same each time.
+  const fired = JSON.stringify({ input: { content: "Summarize the files." }, trigger_firing: { trigger_id: "trg_1", firing_id: `fir_${"a".repeat(32)}` } });
+  for (let n = 0; n < 2; n++) {
+    const again = await cli(["runs", "start", "a1", "--body", fired, "--attach", join(dir, "notes.md"), "--base-url", server.base]);
+    assert.equal(again.code, 0, again.err);
+  }
+  const firing = server.requests.slice(5);
+  assert.deepEqual(firing.map((request) => [request.path.split("?")[0], request.key]), [0, 1].flatMap(() => [["/files", uploadKey(`firing fir_${"a".repeat(32)}`, 0, "# Notes\nalpha\n")], ["/agents/a1/runs", undefined]]));
+
   const refusing = await scripted(t, (request) => (request.path.startsWith("/files?") ? [413, { error: { code: "payload_too_large", message: "The file is too large.", retryable: false } }] : ACCEPTED));
   const refused = await cli(["runs", "start", "a1", "--body", BODY, "--attach", join(dir, "notes.md"), "--base-url", refusing.base]);
   assert.notEqual(refused.code, 0);
@@ -209,7 +228,7 @@ test("runs start --attach uploads each file in one request (its name, its sha256
   assert.deepEqual(refusing.requests.map((request) => request.method), ["POST"], "no start after a refused upload");
 });
 
-test("files upload sends a --body-type its help allows as given (any but JSON, on a route of bytes); a JSON type the route does not list is refused, and a JSON route's help claims no other", { timeout: 60_000 }, async (t) => {
+test("files upload sends a --body-type its help allows as given (any but JSON, on a route of bytes), home write any (its route takes */*); a JSON type a bytes route does not list is refused, and a JSON route's help claims no other", { timeout: 60_000 }, async (t) => {
   t.after(fastClock(SPEED));
   const { dir } = scratch("start-keyed");
   writeFileSync(join(dir, "notes.md"), "# Notes\n");
@@ -221,5 +240,10 @@ test("files upload sends a --body-type its help allows as given (any but JSON, o
   assert.equal(json.code, 2, json.err);
   assert.equal(server.requests.length, 1);
   assert.match((await cli(["files", "upload", "--help"])).out, /any other than JSON is sent as given/);
+  // A route that takes any type (home write's */*) takes JSON as given too.
+  const home = await cli(["home", "write", "a1", "config.json", "--body", '{"a":1}', "--body-type", "application/json", "--base-url", server.base]);
+  assert.equal(home.code, 0, home.err);
+  assert.deepEqual([server.requests[1].method, server.requests[1].type, server.requests[1].body.toString()], ["PUT", "application/json", '{"a":1}']);
+  assert.match((await cli(["home", "write", "--help"])).out, /any type is sent as given/);
   assert.doesNotMatch((await cli(["agents", "create", "--help"])).out, /any other than JSON is sent as given/);
 });
