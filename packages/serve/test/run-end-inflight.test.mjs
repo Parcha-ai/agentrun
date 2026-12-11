@@ -18,6 +18,7 @@
 //   - the same with no cap (no hold): the cost is unknown, and says why (`cut_at_end`).
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,7 +117,7 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
     const body = JSON.parse(String(init.body ?? "{}"));
     // A capped run's proxy counts a request's input first (Messages' count_tokens): answered here, never a request.
     if (String(url).includes("count_tokens")) return Response.json({ input_tokens: 1_000 });
-    await beforeFetch?.(pass);
+    await beforeFetch?.(pass, body);
     if (JSON.stringify(body.system ?? "").includes(SUMMARY)) {
       summaries.push(pass);
       compactionAtOrigin.resolve();
@@ -1082,6 +1083,8 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     const oldWriteFinished = Promise.withResolvers();
     const sideWriting = Promise.withResolvers();
     const finishSideWrite = Promise.withResolvers();
+    const overlap = mode === "cut" ? Promise.withResolvers() : undefined;
+    const retryAdmissions = [], retrySends = [], fixtureSideTurns = [];
     const writer = new AsyncLocalStorage();
     t.after(retryOpened.resolve);
     t.after(sideResponse.resolve);
@@ -1093,6 +1096,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     let faulted = false;
     let results = 0;
     let ending = false;
+    let sideStarted = false;
     let side;
     let sideBooking;
     if (oldWriter) {
@@ -1110,6 +1114,12 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
       cap: 5, answer: () => Promise.resolve(), waitForCompaction: oldWriter, storeOf: flush?.storeOf ?? held.tapStore, last: { call: "read_page" },
       // The kernel's handoffs use the runner, run ID and session key. Each fixture has its own store but reuses run-1.
       runnerName: `runner-booking-${mode.replace(" ", "-")}`,
+      beforeFetch: overlap && ((pass, body) => {
+        if (pass === 2) retrySends.push({
+          kind: JSON.stringify(body.system ?? "").includes(SUMMARY) ? "compaction" : "generation",
+          fingerprint: createHash("sha256").update(JSON.stringify(body)).digest("hex"),
+        });
+      }),
       beforeLast: () => withinAdmissionTest(oldWriter ? oldWriting.promise : flush?.flushing ?? held.entered),
       afterEnd: async () => {
         if (earlyEnd) {
@@ -1195,8 +1205,18 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
                   ...io.models,
                   async beforeRequest(request) {
                     const ticket = await io.models.beforeRequest(request);
-                    if (!oldAdmission && !side && !request.side && request.host === undefined) {
+                    const eligible = !oldAdmission && !request.side && request.host === undefined;
+                    if (overlap && eligible) {
+                      retryAdmissions.push({ turn: ticket?.turn, kind: request.unanswered ? "compaction" : "generation" });
+                      if (retryAdmissions.length === 2) overlap.resolve();
+                    }
+                    if (eligible && !sideStarted) {
+                      // The retry's generation and compaction can both enter this wrapper. Claim the fixture's side request once.
+                      sideStarted = true;
+                      if (overlap && retryAdmissions.length === 1)
+                        await withinAdmissionTest(overlap.promise, "both real requests in the retry to reach the side branch");
                       side = await io.models.beforeRequest({ model: MODEL, side: true, inputTokensMax: 100, outputTokensAsked: 1024 });
+                      if (overlap) fixtureSideTurns.push(side.turn);
                       order.push("side sent");
                       sideBooking = sideResponse.promise.then(() => writer.run("retry", () => io.models.afterRequest(
                         { input: 100, output: 1, cacheRead: 0, usd: sideUsd }, side, { end: "answered", usd: sideUsd },
@@ -1252,7 +1272,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
           },
         };
       },
-    }).finally(() => { flush?.release(); held.release(); sideResponse.resolve(); retryOpened.resolve(); finishOldWrite.resolve(); finishSideWrite.resolve(); });
+    }).finally(() => { overlap?.resolve(); flush?.release(); held.release(); sideResponse.resolve(); retryOpened.resolve(); finishOldWrite.resolve(); finishSideWrite.resolve(); });
     if (earlyEnd) {
       assert.equal(got.row.state, "failed");
       assert.match(got.row.summary, /replacement computer did not open/);
@@ -1290,11 +1310,21 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     assert.ok(part.request.heldUsd > sideUsd);
     const [turn] = part.turns;
     if (mode === "cut") {
+      const kinds = rows => rows.map(({ kind }) => kind).sort();
+      assert.deepEqual(kinds(retryAdmissions), ["compaction", "generation"], JSON.stringify(retryAdmissions));
+      assert.deepEqual(kinds(retrySends), ["compaction", "generation"], JSON.stringify(retrySends));
+      assert.equal(new Set(retrySends.map(({ fingerprint }) => fingerprint)).size, 2);
+      for (const { turn } of retryAdmissions) {
+        assert.ok(Number.isSafeInteger(turn));
+        assert.equal(got.closedEntries.filter(entry => entry.kind === "runner.request" && entry.data.turn === turn).length, 1);
+        assert.equal(parts.find(({ request }) => request?.turn === turn)?.turns.length, 1);
+      }
       assert.equal(turn.cut, true);
       assert.equal(turn.usd, null);
       assert.equal(turn.bookedUsd, part.request.heldUsd);
       assert.equal(turn.atMost, true);
       assert.deepEqual(order, ["side sent", "old booking finished", "end waited", "end cut"]);
+      assert.deepEqual(fixtureSideTurns, [side.turn]);
     } else {
       assert.equal(turn.usd, sideUsd, `the retry's side request used its price: ${JSON.stringify(order)}`);
       assert.equal(turn.cut, undefined);
