@@ -15,7 +15,7 @@
 // A tool's own result is not a provider error: a shell's stdout and stderr, a file read's error about the agent's own
 // path, a program's exit. Those are the agent's working material and pass as they are.
 import type { ComputerErrorCode } from "@parcha/agentrun-computer";
-import { redactSecrets } from "../learn/secrets.js";
+import { redactSecrets } from "../redact/secrets.js";
 
 /** The seven things a provider's failure can be, for a person: its key refused; its account out of quota or credit;
  *  the provider down or not reached; the machine refused or gone; this server's own computerd build missing, which the

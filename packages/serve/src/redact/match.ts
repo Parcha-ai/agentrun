@@ -1,4 +1,4 @@
-// The one matcher served text is redacted with (learn/secrets.ts redactSecrets and redactLearned run on it): the secret
+// The one matcher served text is redacted with (redact/secrets.ts redactSecrets and redactLearned run on it): the secret
 // and bank shapes as scanners, the held values' forms found as they stand, and the whole-text check over the views a
 // value can hide in (whitespace gone, NFKC, percent-decoded, folded, a JSON text's strings joined). Shape scans start
 // at known prefixes. A scan of an unbounded run advances past it. A format regex reads only a bounded run of that
@@ -550,7 +550,7 @@ const BEARER_TOKEN: Pick<Shape, "scan"> = {
 };
 
 /** Each name a credential parameter goes by, as written after "?" or "&" and lowered; and each key, lowered, of a held
- *  JSON value whose string is held as itself (learn/secrets.ts heldFields). */
+ *  JSON value whose string is held as itself (redact/secrets.ts heldFields). */
 export const CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
   ...["api", "access", "auth", "id", "refresh", "client"].flatMap((head) => {
     const tail = head === "api" ? "key" : head === "client" ? "secret" : "token";
@@ -782,7 +782,7 @@ export function shapeKinds(text: string, shapes: readonly Shape[]): string[] {
 
 // ---- Held values.
 
-/** What the matcher looks for of a set of held values (learn/secrets.ts derives it of each value and its spellings):
+/** What the matcher looks for of a set of held values (redact/secrets.ts derives it of each value and its spellings):
  *  - `forms`: found as they stand and cut in place (as written, as JSON writes it, squeezed, base64, percent);
  *  - `hexes`: a value's hex, lowered, found in any case and cut in place;
  *  - `folds`: a hex identifier's digits, found in any case with one separator ("-", "_", ":", ".") allowed between any

@@ -7,7 +7,7 @@
 import type { ComputerError } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { ServerCantDial } from "./computer-unoffered.js";
-import { redactSecrets } from "./learn/secrets.js";
+import { redactSecrets } from "./redact/secrets.js";
 import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, providerError } from "./workspace/provider-error-words.js";
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */

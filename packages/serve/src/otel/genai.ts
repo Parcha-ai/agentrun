@@ -15,7 +15,7 @@
 import { headCut, type Redact } from "../runner/redact.js";
 import { normalizeUsage, otelUsage, type OtelUsage } from "@parcha/agentrun-import";
 import type { AdapterEvent, Ended, ModelUsage } from "@parcha/agentrun-kernel";
-import { redactSecrets } from "../learn/secrets.js";
+import { redactSecrets } from "../redact/secrets.js";
 import { argumentsText, held } from "./content.js";
 
 /** The GenAI semantic conventions this mapping follows, stamped on every span until the spec has a schema URL. */

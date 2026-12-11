@@ -10,7 +10,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { handedValuesOf, launchRowOf, launchValuesOf } from "./handed-values.js";
 import { keyRefusal, runKeyOf } from "./key-refusal.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { censusDigest } from "./run-census.js";
 import { importedTexts, personSaid, personTexts } from "./person-text.js";
 import { journalEntries } from "./runner/journal-reader.js";

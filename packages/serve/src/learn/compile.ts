@@ -17,7 +17,7 @@ import { LEARNED_MAX_TURNS, WORKFLOW_NAME } from "./workflow-draft.js";
 import { type AuditDisagreement, type AuditHold, championOf, type CheckDisagreement, type CheckRecord, checkShares, type PromotionRecord, promotionOf, resetAtOf } from "./promote.js";
 import { listed } from "../learning-words.js";
 import { jointSaid } from "./field-check.js";
-import { excerptShown, redactSecrets } from "./secrets.js";
+import { excerptShown, redactSecrets } from "../redact/secrets.js";
 import { isShadowRun } from "./audit.js";
 import { workflowCallsIn } from "../learning-cost.js";
 import type { Problem } from "./check.js";

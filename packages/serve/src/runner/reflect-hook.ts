@@ -110,7 +110,7 @@ export interface ReflectDeps {
 const keptRow = (proposal: Record<string, unknown>): AlsoRow => ({ table: "learning_proposals", row: { turn: null, proposal } });
 const dropped = (reason: string, detail: string, extra: object = {}): AlsoRow => keptRow({ ...extra, state: "dropped", reason, detail });
 
-/** A kept row with every string in it cut of `refuse` in every form and of every secret-shaped run (learn/secrets.ts
+/** A kept row with every string in it cut of `refuse` in every form and of every secret-shaped run (redact/secrets.ts
  *  redactSecrets), with an empty list too. */
 const cutRow = (row: AlsoRow, refuse: readonly string[]): AlsoRow =>
   row.table === "learning_proposals" ? { table: row.table, row: cutStrings(row.row, (text) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY)) as typeof row.row } : row;

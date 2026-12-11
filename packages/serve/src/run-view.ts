@@ -20,7 +20,7 @@ import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
 import { cutStrings, redacted, withoutLoopback } from "./key-refusal.js";
 import { pointerHash, type signInReads } from "./sign-ins-store.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
 import type { CostParts } from "@parcha/agentrun-kernel";
 

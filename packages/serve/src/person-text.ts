@@ -8,7 +8,7 @@
 // says: only what the person said is read by them. The cut is a read's: the model still gets the message as typed, the
 // store keeps it so, and a run made before reads cut.
 import { createHash } from "node:crypto";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { SCRUB_RULES, scrub } from "./secret-cut.js";
 import { decodedTimes, VIEW_DEPTH } from "./secret-rules.js";
 import { servedSince } from "./store-reads/journal.js";

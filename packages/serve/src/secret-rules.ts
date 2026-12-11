@@ -9,7 +9,7 @@
 // three times, an escape a boundary in each; the engine takes the union of what every view finds. Every pattern is a
 // named module-level constant (RULE_PATTERNS) and every run it reads is bounded, so each rule reads a text in time linear
 // in its length (secret-scrub.test.mjs walks them).
-import { heldNeedles, MIN_SECRET } from "./learn/secrets.js";
+import { heldNeedles, MIN_SECRET } from "./redact/secrets.js";
 import { credentialSpans, cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
 import { CREDENTIAL_FORMATS, DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
 import { argWords, commandLimit, lex, lexCount, type Misses, type Word, wordFrom, wordText } from "./shell-lex.js";
@@ -1464,7 +1464,7 @@ const SECRETLINT = rule("secretlint", "format", async (text, ctx) => (await ctx.
 // ---------- held
 
 /** Every place a held value stands in `text`: each form, hex and folded identifier redact/match.ts cuts in place
- *  (cutSpans over learn/secrets.ts heldNeedles), and each form split by one run of blanks (blankSplitPlaces). A form found
+ *  (cutSpans over redact/secrets.ts heldNeedles), and each form split by one run of blanks (blankSplitPlaces). A form found
  *  nowhere as it stands (partly encoded, split twice) is still seen by valueMatcher over what is left. */
 export function heldSpans(text: string, values: readonly string[]): Span[] {
   const needles = heldNeedles(values);

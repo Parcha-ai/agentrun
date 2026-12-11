@@ -2,7 +2,7 @@
 // of the wire: the one credential scrubber, the one cap on an upstream answer, and the one SDK client the two build.
 // A leaf: no store, no run, nothing sent here.
 
-import { MIN_SECRET, valueMatcher } from "./learn/secrets.js";
+import { MIN_SECRET, valueMatcher } from "./redact/secrets.js";
 
 /** The most of one upstream answer read, by the probe and the gateway alike. */
 export const MAX_RESPONSE = 4 * 1024 * 1024;
