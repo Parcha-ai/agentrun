@@ -263,6 +263,21 @@ test("a runtime read disposition covers only the named reader and occurrence", (
   assert.deepEqual(lintFixture(t, "", {}, dispositions), ["unused disposition: entry.ts read env[name]"]);
 });
 
+test("a runtime read disposition cannot move between same-named methods", (t) => {
+  const dispositions = new Map([["entry.ts First.read env[name]", 1]]);
+  const method = "read(env, name) { return env[name]; }";
+  for (const declare of [
+    (name) => `const ${name} = { ${method} };`,
+    (name) => `class ${name} { ${method} }`,
+  ]) {
+    assert.deepEqual(lintFixture(t, declare("First"), {}, dispositions), []);
+    assert.deepEqual(lintFixture(t, declare("Second"), {}, dispositions), [
+      "unresolved env[name] (entry.ts:1, Second.read)",
+      "unused disposition: entry.ts First.read env[name]",
+    ]);
+  }
+});
+
 test("the env lint reports an unlisted read through a plain constant", (t) => {
   assert.deepEqual(lintFixture(t, 'const SETTING = "FIXTURE_UNLISTED_ENV"; void env[SETTING];'),
     ["FIXTURE_UNLISTED_ENV (entry.ts)"]);
