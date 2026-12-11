@@ -102,11 +102,11 @@ function assertChecks(file) {
         assert.throws(() => item(db, n, "invalid", null), /CHECK constraint failed/);
       }
       assert.throws(() => item(db, 1, "broken", "{"), /CHECK constraint failed/);
-      assert.throws(() => db.exec("UPDATE learning_items SET writers = 'broken'"), /CHECK constraint failed/);
       save(db, 7, "new-id");
       item(db, 1, "absent", null);
       item(db, 1, "valid", '{"file":"writer"}');
       item(db, 1, "json null", "null");
+      assert.throws(() => db.exec("UPDATE learning_items SET writers = 'broken'"), /CHECK constraint failed/);
       assert.throws(() => save(db, 8, "new-id"), /UNIQUE constraint failed/);
       assert.throws(() => item(db, 1, "valid", null), /UNIQUE constraint failed/);
     } finally { db.exec("ROLLBACK"); }
