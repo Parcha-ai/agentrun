@@ -208,6 +208,6 @@ for (const newResource of [false, true]) {
       await ending;
     }
     assert.deepEqual(run.changes.at(-1), { change: "released", tag: opened.tag, resourceId: opened.resourceId, liveView: null, reason: "ended" });
-    assert.equal(await run.link(), newResource ? replacement : undefined, name);
+    assert.deepEqual(await run.link(), newResource ? replacement : undefined, name);
   });
 }
