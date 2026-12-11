@@ -25,7 +25,7 @@
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, rateWaitOf, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
@@ -247,7 +247,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     overHold(name, chargeOf(paid.result), held.usd);
     return paid;
   };
-  return async (name, args, context) => {
+  return offPastLongWait(runId, async (name, args, context) => {
     const at = Object.hasOwn(pin, name) ? monidNameOf(name) : undefined;
     if (!at) return uncharged({ error: `${name} is not a monid endpoint this run was granted; nothing was sent.` });
     const pinned = pin[name]!;
@@ -292,8 +292,39 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
       return { error: paid.refused };
     }
     return paid.result;
+  });
+}
+
+/** The longest wait a 429 (monid's, or a provider's it passes through: monid.ts rateWaitOf) may name and leave its
+ *  endpoint on for the run: 15 minutes, as the built-in web search holds a rate limit (agentrun-web search.ts
+ *  MAX_WAIT_MS). A run has no clock of its own to measure a wait against, and a provider naming a longer one (AnyAPI's
+ *  "resend the same request in 80881 seconds") has spent a count the run will not see reset. */
+const MONID_LONGEST_WAIT_S = 15 * 60;
+
+/** `call`, with each endpoint whose 429 names a wait past MONID_LONGEST_WAIT_S off for the rest of the run (`runId` names
+ *  it in the log), until that wait ends: the call that met it says so plainly, and every later call of the endpoint,
+ *  whatever its input, is refused unsent, before it is held or asked about, so the model is not led to send it again
+ *  under another input (another of its routes) into the same limit or a hang. The run's other endpoints are untouched.
+ *  It holds for the caller's life, one claim of the run (monidCaller). */
+function offPastLongWait(runId: string | undefined, call: MonidCall): MonidCall {
+  const off = new Map<string, { until: number; seconds: number }>();
+  const words = (name: string, { until, seconds }: { until: number; seconds: number }) =>
+    `${name} is unavailable for the rest of this run: its provider is rate-limiting it for ${waitWords(seconds)} (until ${new Date(until).toISOString().replace(/\.\d{3}Z$/, "Z")}), longer than a run waits; answer from what you have, or use another tool`;
+  return async (name, args, context) => {
+    const held = off.get(name);
+    if (held && Date.now() < held.until) return uncharged({ error: `${words(name, held)}; nothing was sent.` });
+    const answer = await call(name, args, context);
+    const seconds = rateWaitOf(answer);
+    if (answer.error === undefined || seconds === undefined || seconds <= MONID_LONGEST_WAIT_S) return answer;
+    // Held to a year, so any wait named is a date.
+    const turned = { until: Date.now() + Math.min(seconds, 365 * 86_400) * 1000, seconds };
+    off.set(name, turned);
+    console.error(`[runner] run ${runId ?? "(unnamed)"}: ${name}: a 429 named a wait of ${seconds} s; off for the rest of the run`);
+    return Object.assign(answer, { error: `${words(name, turned)}; it is not sent again in this run. ${answer.error}` });
   };
 }
+/** A wait of `seconds` in words: hours, else minutes, rounded. */
+const waitWords = (seconds: number) => (seconds >= 3600 ? `${Math.round(seconds / 3600)} h` : `${Math.round(seconds / 60)} min`);
 
 type Endpoint = { provider: string; endpoint: string };
 /** monid's estimate for a call priced by usage, in USD; or its answer when monid gave none (refused unrun, or ran it,

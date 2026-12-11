@@ -116,6 +116,23 @@ const namedEstimate = (body: Json): number | undefined => {
   const usd = said === undefined ? NaN : Number(said);
   return Number.isFinite(usd) && usd >= 0 ? usd : undefined;
 };
+/** On a run refused for its rate (a 429: monid's own, or a provider's that monid passes through): the wait it named, in
+ *  seconds. A symbol, as UNCHARGED. */
+const RATE_WAIT = Symbol("monid.rateWait");
+/** The wait in seconds the rate limit that refused `answer` named; undefined for any other answer, or one naming none. */
+export const rateWaitOf = (answer: MonidAnswer): number | undefined => (answer as { [RATE_WAIT]?: number })[RATE_WAIT];
+/** The wait a 429 names, in seconds: its Retry-After header (`retryAfter`), else a number its error `said` gives
+ *  (`retryAfter`, `retry_after`), else one its words give ("resend the same request in 80881 seconds", AnyAPI's). */
+const namedWait = (retryAfter: number | undefined, said: unknown): number | undefined => {
+  if (retryAfter !== undefined) return retryAfter;
+  const field = isObject(said) ? (said.retryAfter ?? said.retry_after) : undefined;
+  if (typeof field === "number" && Number.isFinite(field) && field >= 0) return field;
+  const words = typeof said === "string" ? said : isObject(said) ? JSON.stringify(said) : "";
+  const named = /\b(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)\b/i.exec(words)?.[1];
+  return named === undefined ? undefined : Number(named);
+};
+/** `answer` marked with the wait its rate limit named (RATE_WAIT), when it named one. */
+const rateLimited = (answer: MonidAnswer, seconds: number | undefined): MonidAnswer => seconds === undefined ? answer : Object.assign(answer, { [RATE_WAIT]: seconds });
 export type MonidOptions = {
   key: string;
   fetch?: typeof fetch;
@@ -204,16 +221,19 @@ export function providerWords(error: unknown, key: string, status = 0): string {
 }
 
 /** A run's record as the model reads it: its output, or why it has none, with its id and cost. A provider's error is
- *  said in its own words (providerWords), cut of `key`. */
-function outcome(status: number, record: Json, key: string): MonidAnswer {
+ *  said in its own words (providerWords), cut of `key`. A 429, monid's or the provider's, is marked with the wait it
+ *  names (rateWaitOf), from the answer's Retry-After header `retryAfter` or its error. */
+function outcome(status: number, record: Json, key: string, retryAfter?: number): MonidAnswer {
   const cost = costOf(record);
   const at = { ...(typeof record.runId === "string" ? { runId: record.runId } : {}), ...(cost ? { cost } : {}) };
   const state = typeof record.status === "string" ? record.status : status === 408 ? "TIMED_OUT" : undefined;
   const provider = isObject(record.providerResponse) ? record.providerResponse : {};
   const code = Number(provider.httpStatus ?? 200);
   if (state === "COMPLETED" && code >= 400) {
-    const said = providerWords(provider.error ?? provider.body ?? provider.detail ?? record.output, key, code);
-    return uncharged({ error: `the provider answered ${code}: ${said} (monid charges nothing for a provider's error)`, status: code, ...at });
+    const error = provider.error ?? provider.body ?? provider.detail ?? record.output;
+    const said = providerWords(error, key, code);
+    const answer = uncharged({ error: `the provider answered ${code}: ${said} (monid charges nothing for a provider's error)`, status: code, ...at });
+    return code === 429 ? rateLimited(answer, namedWait(retryAfter, error)) : answer;
   }
   if (state === "COMPLETED") return { ...record, ...at };
   if (state === "BLOCKED") return uncharged({ error: `a control gate of the monid workspace, such as its budget, refused the run (BLOCKED): ${typeof record.reason === "string" ? record.reason : "no reason given"}`, ...(record.controls !== undefined ? { controls: record.controls } : {}), ...at });
@@ -223,6 +243,7 @@ function outcome(status: number, record: Json, key: string): MonidAnswer {
   // Refused as it was sent (a 4xx other than a timeout): it never ran. Any other answer with no state may have run, so
   // it says so, and is never sent again: sending it again could run and charge it twice.
   const refused = { ...failure(status, record), ...at };
+  if (status === 429) return rateLimited(uncharged(refused), namedWait(retryAfter, record.message));
   if (status >= 400 && status < 500 && status !== 408) return uncharged(refused);
   return { ...refused, error: `${refused.error}: the run may have gone ahead at monid, and is not sent again` };
 }
@@ -307,7 +328,7 @@ export function monidClient(options: MonidOptions) {
       const first = await call("POST", "/v1/run", { provider: args.provider, endpoint: args.endpoint, input: args.input ?? {}, ...maxCost }, signal, waitMs);
       if (first.status === 0) return { error: `${first.body.message}: the run may have gone ahead at monid, and is not sent again` };
       if (first.status !== 202 || typeof first.body.runId !== "string") {
-        const answered = outcome(first.status, first.body, key);
+        const answered = outcome(first.status, first.body, key, first.retryAfter);
         const estimate = first.status === 400 ? namedEstimate(first.body) : undefined;
         return estimate === undefined ? answered : Object.assign(answered, { [ESTIMATE]: estimate });
       }

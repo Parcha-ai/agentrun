@@ -406,6 +406,24 @@ const twice = (t, requests) => monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN
 /** The error lines logged about a monid charge above its hold. */
 const overHoldLines = (errors) => errors.mock.calls.map((call) => call.arguments.join(" ")).filter((line) => line.includes("more than the"));
 
+test("a run whose provider answers a 429 naming a 22 h wait, as prod's X search did: the endpoint is off for the rest of the run, its next calls on other routes refused unsent and never held, and the run ends", async (t) => {
+  const sent = callLog(t);
+  const errors = t.mock.method(console, "error", () => {});
+  const LIMITED = "monid:faux/limited";
+  const requests = [];
+  const script = [...["giraffe", "bison", "axolotl"].map((route) => ({ call: "monid__faux__limited", args: { body: { query: "agents", route } } })), { say: "done" }];
+  const run = await monidRun(t, { tools: [LIMITED], pin: { [LIMITED]: { description: "faux /limited.", input: { type: "object" }, usd: null } }, toolSettings: { [LIMITED]: { permission: "allow" } }, requests, script });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.deepEqual(sent().map((call) => call.endpoint), ["/limited"], "sent once, on its first route");
+  const told = JSON.stringify(requests.at(-1));
+  assert.equal(told.match(/monid:faux\/limited is unavailable for the rest of this run/g)?.length, 3, "each of its three answers says so");
+  assert.equal(told.match(/nothing was sent/g)?.length, 2, "the two after it were not sent");
+  assert.match(told, /resend the same request in 80881 seconds/, "the provider's words, on the call that met it");
+  const held = paidBookings(run.records.entries).filter((row) => row.tool === LIMITED && row.kind === "agentrun.tool_started");
+  assert.equal(held.length, 1, `held once, for the call that was sent: ${JSON.stringify(held)}`);
+  assert.ok(errors.mock.calls.some((call) => call.arguments.join(" ").includes(`run ${RUN}: ${LIMITED}: a 429 named a wait of 80881 s`)));
+});
+
 test("a monid charge above its call's hold, the run still within its cap, is booked at what monid charged and logged, and the run goes on", async (t) => {
   const sent = callLog(t);
   // Pinned (and held) at $0.026, its maxCost; monid re-priced it after the read and charges $0.05, under the $1 cap.

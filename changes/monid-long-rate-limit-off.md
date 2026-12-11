@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A monid endpoint whose provider answers a rate limit naming a wait past 15 minutes is now off for the rest of the run. AnyAPI's X search answered one run with a 429 saying to resend in 80,881 s (about 22 h). The model read it as one more refusal and tried the endpoint again on two other routes: the first was refused because AnyAPI no longer serves that route, and the second hung for 150 s before monid would not stop it. Now the call that meets such a limit says the endpoint is unavailable for the rest of this run, with the wait and when it ends. Every later call of that endpoint in the run, whatever its input, is refused before anything is held or sent. The wait is read from the 429's Retry-After header, else a `retry_after` number in the provider's error, else its words ("in 80881 seconds"). The run's other endpoints are not affected. A shorter wait leaves the endpoint on, as before. 15 minutes is the bound the built-in web search already uses for a rate limit.
