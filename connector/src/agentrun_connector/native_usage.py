@@ -11,12 +11,11 @@ import stat
 import time
 
 from .codex_usage import MAX_COUNTER, MAX_READ_BYTES, valid_model
+from .harnesses import harness_root
 
 
 def native_root(harness):
-    if harness == 'codex':
-        return Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve() / 'sessions'
-    return Path(os.environ.get('CLAUDE_CONFIG_DIR', Path.home() / '.claude')).resolve() / 'projects'
+    return harness_root(harness)
 
 
 @contextmanager
@@ -221,6 +220,10 @@ def claude_record(db, line, candidate, since):
         if reading.get('cache_read_tokens', 0) + reading.get('cache_write_tokens', 0) > reading['input_tokens']:
             reading.pop('cache_read_tokens', None)
             reading.pop('cache_write_tokens', None)
-    return {'record_key': key, 'request_usage': {'model': message['model'], **cumulative},
+    cost_val = record.get('costUSD') if isinstance(record.get('costUSD'), (int, float)) else (
+        record.get('total_cost_usd') if isinstance(record.get('total_cost_usd'), (int, float)) else None
+    )
+    extra_cost = {'cost_usd': round(float(cost_val), 8)} if cost_val is not None and not isinstance(cost_val, bool) and 0 <= float(cost_val) <= 100_000 else {}
+    return {'record_key': key, 'request_usage': {'model': message['model'], **cumulative, **extra_cost},
             'occurred_at': when.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'),
-            'usage': {'model': message['model'], **delta}}
+            'usage': {'model': message['model'], **delta, **extra_cost}}

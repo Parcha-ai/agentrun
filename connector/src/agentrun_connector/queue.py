@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from .codex_usage import read_usage
+from .harnesses import EXTRA_HARNESSES, extra_harness_usage
 from .native_usage import claude_usage
 from .session_labels import label
 from .session_details import read_page
@@ -33,7 +34,7 @@ Activity = Literal["unknown", "working", "idle", "waiting_input", "finished", "f
 class Metadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
     activity: Activity
-    harness: Literal["claude", "codex"]
+    harness: Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
     display_name: str | None = None
     project_name: str | None = None
     cli_learning: dict | None = None
@@ -69,6 +70,7 @@ class Queue:
           CREATE TABLE IF NOT EXISTS usage_sources (source TEXT PRIMARY KEY, since REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS claude_offsets (path TEXT PRIMARY KEY, session TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, offset INTEGER NOT NULL, skipping INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS claude_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS harness_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS usage_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS detail_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS metadata_labels (session TEXT PRIMARY KEY, labels TEXT NOT NULL);
@@ -90,7 +92,7 @@ class Queue:
                     if previous is None or previous[0] != binding:
                         self.db.execute("DELETE FROM events")
                         self.db.execute("DELETE FROM observations")
-                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'detail_checkpoints'):
+                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'harness_requests', 'detail_checkpoints'):
                             self.db.execute('DELETE FROM ' + table)
                         self.db.execute("DELETE FROM metadata_labels")
                         self.db.execute("UPDATE counters SET value=0 WHERE name='dropped'")
@@ -150,6 +152,9 @@ class Queue:
             if collect_usage:
                 if candidate.harness == 'claude':
                     usage_events = claude_usage(self.db, candidate, since)
+                    self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, '{}'))
+                elif candidate.harness in EXTRA_HARNESSES:
+                    usage_events = extra_harness_usage(self.db, candidate, since)
                     self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, '{}'))
                 else:
                     saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
@@ -245,7 +250,7 @@ class Queue:
             self.db.executemany("DELETE FROM detail_checkpoints WHERE session=?", removed_details)
             self.db.executemany("DELETE FROM usage_sources WHERE source=?", removed_sources)
             removed_usage = [(session,) for session, source in self.db.execute("SELECT session,source FROM usage_checkpoints") if source not in sources]
-            for table in ('usage_checkpoints', 'claude_offsets', 'claude_requests'):
+            for table in ('usage_checkpoints', 'claude_offsets', 'claude_requests', 'harness_requests'):
                 self.db.executemany('DELETE FROM ' + table + ' WHERE session=?', removed_usage)
             removed = [(identifier, json.loads(payload)["external_session_id"])
                        for identifier, source, payload in self.db.execute("SELECT id, source, payload FROM events")
