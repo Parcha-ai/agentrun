@@ -28,7 +28,7 @@
 import { noExecWords } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, daytonaBoxDesktopSize, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -304,16 +304,7 @@ export async function registryHere<Registry extends { readonly PROVIDERS: readon
     PROVIDERS: registry.PROVIDERS.map((entry) => {
       const here = entryHere(entry, (name) => values.has(name), optionsOf?.(entry.id));
       const image = entry.imageEnv === undefined ? undefined : values.get(entry.imageEnv);
-      if (image === undefined) return here;
-      const desktop = here.id === "daytona" ? daytonaBoxDesktopSize(image) : undefined;
-      return {
-        ...here,
-        namedImage: image,
-        ...(desktop === undefined ? {} : {
-          sizes: { ...here.sizes, desktop: { default: desktop } },
-          defaultImage: { ...here.defaultImage, desktop: image },
-        }),
-      };
+      return image === undefined ? here : withConfiguredImage(here, image);
     }),
   };
 }

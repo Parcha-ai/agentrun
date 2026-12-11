@@ -801,9 +801,11 @@ test("Daytona desktop discovery and start price the shipped box snapshot's fixed
   assert.deepEqual(answer.body.size, fixed);
   assert.deepEqual(routes.bodies[0].definition.computer, { kind: "desktop", provider: "daytona", image: snapshot }, "a snapshot start sends no mutable size");
 
-  const custom = fakeRoutes({ kind: "desktop", ready: ["daytona"], providers: () => here("agentrun-box-ffffffffffff"), table: [] });
-  const customList = await custom.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop" }) });
-  assert.equal(customList.body.picks.find((one) => one.provider === "daytona")?.size, null, "an operator's unknown snapshot has no assumed capacity");
+  for (const image of [undefined, "agentrun-box-ffffffffffff"]) {
+    const other = fakeRoutes({ kind: "desktop", ready: ["daytona"], providers: () => here(image), table: [] });
+    const listed = await other.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop" }) });
+    assert.equal(listed.body.picks.find((one) => one.provider === "daytona")?.size, null, "only the configured stock snapshot has a known size");
+  }
 });
 
 test("an image the operator names here (E2B's template, Daytona's snapshot) is offered first, routed by and started, as a run's start takes it", async () => {

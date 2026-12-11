@@ -1,6 +1,5 @@
 // Daytona's descriptor: a sandbox on Daytona's cloud, with GPUs when asked; the run's folder on an Archil disk only where
 // the operator gives an Archil egress relay (a self-hosted Daytona target), never on Daytona's hosted cloud.
-import { boxRecipeHash } from "../box-image.js";
 import { defineProvider } from "../descriptor.js";
 import type { GpuCapability } from "../provider.js";
 import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
@@ -26,12 +25,6 @@ export const DAYTONA_NO_ARCHIL = `Archil mounts don't work on Daytona's hosted c
 
 /** The image a Daytona computer starts from when its spec names "default": Daytona's own default snapshot. */
 export const DAYTONA_DEFAULT_SNAPSHOT = "default";
-
-/** The shipped box snapshot is registered with this shape by box/build-daytona.py. An arbitrary
- * operator snapshot can have different resources, even if its name starts with `agentrun-box-`. */
-export function daytonaBoxDesktopSize(snapshot: string) {
-	return snapshot === `agentrun-box-${boxRecipeHash()}` ? { name: "default", cpus: 2, memoryGb: 4, diskGb: 10 } : undefined;
-}
 
 /** The one region Daytona runs a GPU sandbox in, whatever the provider's target. */
 export const DAYTONA_GPU_REGION = "earth";
@@ -181,6 +174,12 @@ export const DAYTONA = defineProvider({
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).
 	imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT",
+	// box/build-daytona.py registers this release's box snapshot at this shape. Other snapshots can have different sizes.
+	boxImageSize: {
+		imagePrefix: "agentrun-box-",
+		kind: "desktop",
+		size: { name: "default", cpus: 2, memoryGb: 4, diskGb: 10 },
+	},
 	// A sandbox starts from a snapshot its caller names, or one Daytona builds from a spec (daytona-bake.ts buildImage: a
 	// snapshot named by the spec's digest, its Dockerfile FROM the ref with the env and each step), found by that name
 	// once built.
