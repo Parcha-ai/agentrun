@@ -5941,9 +5941,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: {
         version: { type: ["integer", "null"], description: "The store's schema version now, read at this answer; null when none is set up." },
         runner_floor: { type: ["integer", "null"], description: "The oldest schema version a runner's build must know to run on this store: the newest migration that breaks earlier runners (on SQLite, the version itself). A runner whose build knows less claims nothing more, hands its runs back and exits 3." },
-        known: { type: "integer", description: "The schema version this server's build knows. A build that knows less than `version` cannot be deployed on this store: its server refuses it." },
+        known: { type: "integer", description: "The schema version this server's build knows. On Postgres a build that knows less than `version` opens this store while `runner_floor` is at most what it knows, and is refused past it; on SQLite it is refused." },
       },
-      description: "The store's schema and runner floor beside this server's own, for a deploy's check that refuses a build older than the store. `agentrun-serve store-schema --build` prints a build's `known` without a store.",
+      description: "The store's schema and runner floor beside this server's own, for a deploy's skew check: on Postgres a server opens a store ahead of its build while the runner floor is at most its `known`. `agentrun-serve store-schema --build` prints a build's `known` without a store.",
       "x-agentrun-serve": "runnerfloor/1",
     },
     learning: {

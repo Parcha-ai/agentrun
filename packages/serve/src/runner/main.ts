@@ -37,7 +37,7 @@ import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, secret, withSecrets } from "../secrets.js";
-import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
+import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { warnSchemaUnread } from "../store-schema-warning.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
@@ -177,6 +177,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
     };
   } catch (error) {
     if (error instanceof StoreAwaitsServer) throw new RunnerRefused(`The store in ${where} is behind this runner: start the server first, which upgrades the store in place, then the runner.`, { cause: error });
+    if (error instanceof AppliedMigrationChanged) throw new RunnerRefused(error.message, { cause: error });
     if (error instanceof RunnerBelowFloor) throw new RunnerRefused(`The store in ${where} is at schema version ${error.found}, and a runner on it must know version ${error.floor} or later; this runner (agentrun ${serveVersion()}) knows ${error.known}: run a runner of the server's release.`, { cause: error });
     if (!(error instanceof SchemaVersionUnknown)) throw error;
     const { found, known } = error;
@@ -341,9 +342,10 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const warn = options.warn ?? runnerWarn;
   const env = options.env ?? process.env;
   const { store, kind, schema, schemaName } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
-  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs.
+  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
+  // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
   const opened = await store.schemaState?.().catch((error) => warnSchemaUnread("startup", schemaName, error, warn));
-  if (opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
+  if (kind !== "postgres" && opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
   // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
   // run claimed reserves what it has still to grow of its weight while it starts.
   const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
@@ -840,7 +842,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   } catch (error) {
     unlisten();
     console.error(`agentrun-serve runner: ${(error as Error)?.message ?? String(error)}`);
-    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer) ? 3 : 1;
+    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer || error.cause instanceof AppliedMigrationChanged) ? 3 : 1;
   }
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.
