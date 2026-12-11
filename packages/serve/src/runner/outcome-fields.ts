@@ -1,4 +1,5 @@
 import { HARNESSES, harnessOfBody } from "../harness.js";
+import { builtinHarness } from "../harness-table.js";
 import { SDK_RUNTIMES } from "../sdk/runtimes.js";
 import { type RevisionRow, type RunRow } from "../store/store.js";
 import { isObject } from "../validate.js";
@@ -58,7 +59,7 @@ export async function hostedOutcomeFields(
   // Pane and attached runtimes can make requests outside the runner's model hook.
   return {
     analytics: "hosted", harness: harnesses.has(harness) ? harness : "unknown", model: model ?? "unknown",
-    ...(launched && launched.pane === undefined && !binding && harness === "codex" ? { observesFirstRequest: true } : {}),
+    ...(launched && launched.pane === undefined && !binding && builtinHarness(harness)?.observesFirstModelRequest ? { observesFirstRequest: true } : {}),
   };
 }
 
