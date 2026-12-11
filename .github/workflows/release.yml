@@ -295,7 +295,7 @@ jobs:
                 echo "$line" >> "$dir/log"
               else
                 status=$?
-                stop_check "$dir" "$status" "the trusted-publisher check of $package stopped the release (exit $status): ${line%.}"
+                stop_check "$dir" "$status" "the trusted-publisher check of $package stopped the release (exit $status)${line:+: ${line%.}}"
                 return 0
               fi
             fi

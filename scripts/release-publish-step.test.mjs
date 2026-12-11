@@ -119,13 +119,15 @@ if (process.env.LAG_FAIL) process.exit(1);
 console.log('| lag table |');
 `;
 // Stub of the trusted-publisher check (scripts/npm-trusted-publisher.mjs --package <directory>): logs it with its package and
-// passes, refuses for a package in UNTRUSTED (exit 1, as npm refusing the job's OIDC token), or can't ask for one in TRUST_UNKNOWN (exit 2).
+// passes, refuses for a package in UNTRUSTED (exit 1, as npm refusing the job's OIDC token), can't ask for one in TRUST_UNKNOWN (exit 2),
+// or exits 1 saying nothing for one in TRUST_SILENT, as a crash would.
 const trust = `import { appendFileSync } from 'node:fs';
 const [flag, pkg, ...rest] = process.argv.slice(2);
 if (flag !== '--package' || !pkg || rest.length) { console.log('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
 const has = name => (process.env[name] ?? '').split(' ').includes(pkg);
 appendFileSync('events.log', 'trust ' + pkg + '\\n');
 if (has('UNTRUSTED')) { console.log("npm refused this workflow's OIDC token for " + pkg + ' (HTTP 404: No matching trusted publisher found), so its publish would fail with ENEEDAUTH.'); process.exit(1); }
+if (has('TRUST_SILENT')) process.exit(1);
 if (has('TRUST_UNKNOWN')) { console.log(pkg + ": npm's trusted publisher could not be checked: this job has no OIDC token."); process.exit(2); }
 console.log("npm's trusted publisher for " + pkg + ' accepts this workflow.');
 `;
@@ -460,6 +462,9 @@ test('a package whose trusted publisher npm says does not name this workflow sto
   assert.equal(unknown.status, 2, 'a check that could not ask stops it too');
   assert.deepEqual(unknown.npm, []);
   assert.match(unknown.stderr, /the trusted-publisher check of c stopped the release \(exit 2\): c: npm's trusted publisher could not be checked: this job has no OIDC token; nothing was published/);
+  const silent = await publish({ TRUST_SILENT: 'a' });
+  assert.deepEqual([silent.status, silent.npm], [1, []]);
+  assert.match(silent.stderr, /the trusted-publisher check of a stopped the release \(exit 1\); nothing was published/);
   const passed = await publish({});
   assert.deepEqual(passed.events.filter(event => event.startsWith('trust ')).sort(), ['trust a', 'trust b', 'trust c'], 'every package to upload is checked');
   assert.ok(['a', 'b', 'c'].every(pkg => passed.events.indexOf(`trust ${pkg}`) < passed.events.indexOf('publish-start a')), 'before any upload');

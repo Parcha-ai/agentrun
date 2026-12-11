@@ -11,7 +11,7 @@ const NAME = '@parcha/agentrun-workflow-ui';
 const ENV = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.example/request?api-version=2.0', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token' };
 const ID_TOKEN = 'the-job-id-token';
 const PUBLISH_TOKEN = 'npm-publish-token-never-printed';
-const json = (status, body) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const json = (status, body, headers = {}) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
 // `exchange` is the list of answers npm's exchange gives, one per request (the last repeats); `issue` GitHub's, likewise.
 function fake({ issue = [json(200, { value: ID_TOKEN })], exchange = [json(201, { token: PUBLISH_TOKEN })] } = {}) {
@@ -50,7 +50,7 @@ test('npm refusing the exchange (a package with no trusted publisher for this wo
   const { code, line } = await checkTrustedPublisher(NAME, options(fetchImpl));
   assert.equal(code, 1);
   assert.match(line, /npm refused this workflow's OIDC token for @parcha\/agentrun-workflow-ui \(HTTP 404: No matching trusted publisher found\)/);
-  assert.match(line, /ENEEDAUTH/);
+  assert.match(line, /missing or names another workflow, or npm rejected the token, so its publish would fail with ENEEDAUTH/);
   assert.match(line, /repository Parcha-ai\/agentrun, workflow release\.yml, environment npm-release/);
   for (const status of [400, 401, 403]) assert.equal((await checkTrustedPublisher(NAME, options(fake({ exchange: [json(status, 'refused')] }).fetchImpl))).code, 1, `HTTP ${status}`);
 });
@@ -94,4 +94,30 @@ test('the command reads the package name from its manifest, and exits 2 on bad a
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('a throttled or timed-out exchange (429, 408) is asked again, honouring Retry-After, and is never taken for a missing publisher', async () => {
+  const waits = [];
+  const later = fake({ exchange: [json(429, 'slow down', { 'retry-after': '7' }), json(408, 'timeout'), json(201, { token: PUBLISH_TOKEN })] });
+  assert.equal((await checkTrustedPublisher(NAME, { ...options(later.fetchImpl), wait: async ms => { waits.push(ms); } })).code, 0);
+  assert.deepEqual(waits, [7_000, 4_000]);
+  const always = await checkTrustedPublisher(NAME, options(fake({ exchange: [json(429, 'slow down')] }).fetchImpl));
+  assert.equal(always.code, 2);
+  assert.match(always.line, /could not be checked: the exchange gave HTTP 429: slow down/);
+});
+
+test('an error body that echoes a token never reaches the line: the job\'s tokens and anything shaped like a JWT are masked', async () => {
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.c2lnbmF0dXJl';
+  const refused = await checkTrustedPublisher(NAME, options(fake({ exchange: [json(401, { message: `bad bearer ${ID_TOKEN} or ${jwt}` })] }).fetchImpl));
+  assert.equal(refused.code, 1);
+  assert.ok(!refused.line.includes(ID_TOKEN) && !refused.line.includes(jwt), refused.line);
+  assert.match(refused.line, /bad bearer \*\*\* or \*\*\*/);
+  const github = await checkTrustedPublisher(NAME, options(fake({ issue: [json(500, 'request-token rejected')] }).fetchImpl));
+  assert.ok(!github.line.includes('request-token'), github.line);
+});
+
+test('a malformed OIDC request URL exits 2, never 1', async () => {
+  const result = await checkTrustedPublisher(NAME, { ...options(fake().fetchImpl), env: { ...ENV, ACTIONS_ID_TOKEN_REQUEST_URL: 'not a url' } });
+  assert.equal(result.code, 2);
+  assert.match(result.line, /request URL is not a URL/);
 });
