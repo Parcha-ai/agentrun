@@ -6,7 +6,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { inspectWorkflow, resolveSchemaForWorkflow } from "@parcha/agentrun-dsl";
 import { ApiError, invalid } from "../errors.js";
 import { canonical, isObject, cliLearningOf, learningSettingForBody, type AgenticBody } from "../store/agent-body.js";
-import { RunPurged, type Claim, type LearningAt, type RunOrigin, type Store, type SettingRow, type SettingsGuard } from "../store/store.js";
+import { RunPurged, type Claim, type LearningAt, type RunOrigin, type Store, type SettingRow, type Settings, type SettingsGuard } from "../store/store.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import type { AgentEntry } from "../agents-store.js";
 import { uuidv7 } from "../ids.js";
@@ -104,6 +104,12 @@ export type SdkInbox = {
 const keyOf = (id: string) => `sdk-run:${id}`;
 /** The settings key an SDK run's record is kept under (the run's delete with its agent's: agent-delete.ts). */
 export const sdkRunKey = keyOf;
+
+/** Remove only this run's inbox. Other inboxes that copied its learning are scrubbed by forgetSdkCopies. */
+export function forgetSdkInbox(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
+  return settings.remove(sdkRunKey(runId));
+}
+
 /** An inbox takes evidence until an hour after its start or its latest events batch, and never past a day after its start. */
 const SDK_OPEN_MS = 3_600_000;
 export const SDK_MAX_OPEN_MS = 86_400_000;

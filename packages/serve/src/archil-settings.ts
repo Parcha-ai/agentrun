@@ -234,6 +234,11 @@ export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, ru
   await store.settings.put(runDiskKey(runId), { diskId });
 }
 
+/** Drop the pin after folder cleanup. Until then a retried DELETE still needs the disk id. */
+export function forgetRunDisk(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
+  return settings.remove(runDiskKey(runId));
+}
+
 /** The settings key of the workspace launch disk `diskId` belongs to (launchDiskHolder). */
 export const launchDiskKey = (diskId: string): string => `${ARCHIL_SETTINGS_KEY}.launch.${diskId}`;
 
