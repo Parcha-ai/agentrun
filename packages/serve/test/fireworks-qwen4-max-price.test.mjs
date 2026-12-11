@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { priceOf } from "../dist/adapters.js";
+import { GATEWAY_PRICE_IDS } from "../dist/local-models.js";
 import { catalogPrice, catalogPrices, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 
 /** Fireworks' figures, written out here, not read from serve, so a catalog that drifts fails. */
@@ -33,9 +34,17 @@ test("a request on fireworks/qwen4-max is priced as the gateway bills it, its un
   assert.ok(Math.abs(cost - 0.0735) < 1e-9, `${cost}`);
 });
 
-test("a Fireworks id pi-ai lists under no other provider stays unpriced, and a bare qwen4-max keeps its price", async () => {
+test("no Fireworks id but GATEWAY_PRICE_IDS' gets a bare-id price, and a bare qwen4-max keeps its price", async () => {
   const catalog = await catalogPrices();
   assert.equal(catalogPrice(catalog, `${MODEL_PROVIDER}/fireworks/not-a-catalog-model`, MODEL_PROVIDER), undefined);
+  // pi-ai lists Fireworks' models only under accounts/fireworks/ (models/<id>, routers/<id>), so a Fireworks entry under
+  // any other id is one GATEWAY_PRICE_IDS put there. A blanket alias over every Fireworks model would add more, pricing
+  // ids that are unpriced today.
+  const aliased = GATEWAY_PRICE_IDS.filter((entry) => entry.provider === "fireworks").map((entry) => entry.id);
+  const fireworksElsewhere = [...catalog]
+    .filter(([key, listed]) => !key.startsWith("accounts/fireworks/") && listed.some((entry) => entry.provider === "fireworks"))
+    .map(([key]) => key);
+  assert.deepEqual(fireworksElsewhere.sort(), [...aliased].sort());
   // No vendor named: the highest paid entry under the bare id, as before (opencode-go's, the first of equals).
   assert.deepEqual(catalogPrice(catalog, "qwen4-max", undefined), { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.875 });
 });
