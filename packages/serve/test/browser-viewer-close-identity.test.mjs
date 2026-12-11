@@ -9,6 +9,8 @@ import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { createLiveView, liveViewProvider } from "@parcha/pi-browser/live-view";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
 import { dropLiveViewer, liveViewerLink, putLiveViewer, sessionHandovers } from "../dist/browser-live.js";
+import { heldFor } from "../dist/runner/run-child-host.js";
+import { heldRedactor } from "../dist/runner/redact.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 const KEY = randomBytes(32);
@@ -101,7 +103,7 @@ async function viewerRun(t, { fail = null, onStatus } = {}) {
     await handovers.reopened(tag, fullscreen);
     return link();
   };
-  return { backend, browserProvider, calls, changes, link, release, reopen, turn, view };
+  return { backend, browserProvider, calls, changes, claim, link, release, reopen, store, turn, view };
 }
 
 for (const fail of ["barrier", 401, 403]) {
@@ -211,3 +213,25 @@ for (const newResource of [false, true]) {
     assert.deepEqual(await run.link(), newResource ? replacement : undefined, name);
   });
 }
+
+test("a child publication must match the bound session's resource", { timeout: 30_000 }, async (t) => {
+  const run = await viewerRun(t);
+  await run.turn();
+  const [{ tag, resourceId }] = run.changes;
+  const child = () => heldFor({ store: run.store, sealKey: KEY, env: {} }, {
+    claim: run.claim, run: { agentId: "agent-1" }, launch: { input: { content: "test" } },
+    revision: { kind: "agentic", body: {} }, claimed: {}, viewer: { port: 45123 },
+  }, heldRedactor((text) => text), () => {}).held;
+  const receipt = { tag, id: randomBytes(16).toString("base64url") };
+  const offered = { ...receipt, token: randomBytes(32).toString("base64url"), port: 9 };
+  const owner = child();
+  const first = await run.link();
+  assert.equal(await owner.liveViewerPut({ ...offered, resourceId: "other-resource" }), false, "a mismatched resource is refused");
+  assert.deepEqual(await run.link(), first);
+  assert.equal(await owner.liveViewerPut({ ...offered, resourceId }), true);
+  await child().liveViewerDrop(receipt);
+  await owner.liveViewerDrop(tag);
+  assert.match((await run.link()).viewer, new RegExp(receipt.id));
+  await owner.liveViewerDrop(receipt);
+  assert.equal(await run.link(), undefined);
+});
