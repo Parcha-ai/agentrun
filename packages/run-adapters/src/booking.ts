@@ -19,7 +19,10 @@
  *   reasoned in the time it was open), priced by the path (`stoppedPrice`),
  *   never past the hold. That figure is the request's cost, an estimate (turnCostOf): the provider bills a request it was
  *   streaming when the stop cut it, and its usage never comes. At the hold (no price for what streamed, or one that
- *   reached it) it is `atMost`: the most it can have cost.
+ *   reached it) it is `atMost`: the most it can have cost. A stop behind a gateway that keeps no record of a stopped
+ *   stream (`seenOnly`: LiteLLM's, which writes no spend row for it) is the one place this rule counts under: its input
+ *   and the content that streamed, at list, with no allowance and no hidden reasoning. A row-less stop is billed at
+ *   this figure, so it never stands at the ceiling; what the provider billed past it is absorbed by the host.
  * With no hold (no cap), a figure no one knows is `null`, as it always was. A request on a free model (`free`: its known
  * price is $0 for every token) is 0 however it ended: whatever it was billed for costs nothing.
  */
@@ -39,12 +42,14 @@ export type Ended =
   | { end: "nothing"; label: "status" | "never_left" }
   | { end: "nothing"; label: "refused"; reason?: string }
   | { end: "lost"; label: "error_before" | "error_after" | "gateway_timeout" | "retried" | "cut"; began?: boolean }
-  | { end: "stopped"; streamedTokens: number; input?: InputRead };
+  | { end: "stopped"; streamedTokens: number; input?: InputRead; seenOnly?: true };
 
 /** What a path prices a request with: what its cap held for it, and what it counts at when stopped having streamed
- *  `tokens` (its input, those tokens and the stop's allowance, at most its output limit, at its price). `free`: its model's
- *  known price is $0 for every token, with no fee beside (runner.ts Admitted.free). */
-export type Priced = { hold?: number; stoppedPrice?: (streamedTokens: number, input?: InputRead) => number; free?: boolean };
+ *  `tokens` (its input, those tokens and the stop's allowance, at most its output limit, at its price; `seenOnly`: no
+ *  allowance, only what was seen). `free`: its model's known price is $0 for every token, with no fee beside
+ *  (runner.ts Admitted.free). */
+export type StoppedPrice = (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number;
+export type Priced = { hold?: number; stoppedPrice?: StoppedPrice; free?: boolean };
 
 /** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. `atMost`: a
  *  stopped request booked at its hold, the most it can have cost (turnCostOf), never less. */
@@ -89,7 +94,7 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       return { usd: hold ?? null, rule };
     case "stopped": {
       const streamed = figure(ended.streamedTokens);
-      const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input))) : undefined;
+      const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input), ended.seenOnly === true)) : undefined;
       if (hold === undefined) return { usd: null, rule };
       return stopped !== undefined && stopped < hold ? { usd: stopped, rule } : { usd: hold, rule, atMost: true };
     }

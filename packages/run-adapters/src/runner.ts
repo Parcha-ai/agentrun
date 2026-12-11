@@ -147,7 +147,7 @@ export type InFlight = { turn: number; model: string; inputTokensMax?: number; o
 /** `chargedBy`: on a run with allowances, who charges for a model request (its model's CapModel.chargedBy), written on
  *  its runner.request as `charged_by`, as a paid call's is, so every later admission counts it against that provider's
  *  allowance. */
-export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd?: (streamedTokens: number, input?: InputRead) => number; withoutNote?: true; note?: { [key: string]: JsonValue }; freeRequest?: true; localRequest?: true; capCut?: CapCut & { again?: CapCutAgain }; chargedBy?: string };
+export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd?: (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number; withoutNote?: true; note?: { [key: string]: JsonValue }; freeRequest?: true; localRequest?: true; capCut?: CapCut & { again?: CapCutAgain }; chargedBy?: string };
 
 /** An admission as a host gives it: with `free` when the request is on a free model (its known price is $0 for every
  *  token, with no fee beside), so it costs nothing however it ends: booked a known $0 (booking.ts), its own cost 0, its
@@ -566,7 +566,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let turns = inherited.length;
   const held = read.held;
   /** What the host counts each request of this process at if its client stops it part way (Admission.stoppedUsd). */
-  const stoppedAt = new Map<number, (streamedTokens: number, input?: InputRead) => number>();
+  const stoppedAt = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
   /** The host's record of a note each request of this process carries (Admission.note), for its runner.turn. */
   const notes = new Map<number, { [key: string]: JsonValue }>();
   /** The requests of this process on a free model (Admitted.free): each booked a known $0 however it ends. */
@@ -576,7 +576,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   /** Each request of this process whose runner.turn write failed, as its afterRequest read it as admitted, and the figure
    *  it counted in `spentUsd`: an afterRequest asked again on the same ticket (a paid step's settle asked again) books it
    *  as that one would have, its spend counted once, at the figure it is booked at. */
-  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number, input?: InputRead) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined; capCounted: number | undefined }>();
+  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined; capCounted: number | undefined }>();
   const answered = read.answered;
   let spentUsd: number | null = read.spentUsd;
   // The cap's reading of the same (capSpentUsd, capHeldUsd): on a run with rates, each request at the rate of the
@@ -805,7 +805,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const hidden = figure0(usage.stoppedHiddenTokens);
       const reasoned = figure0(usage.stoppedReasoningBytes);
       const sent = typeof usage.stoppedAfterBytes === "number" && usage.stoppedAfterBytes >= 0 ? usage.stoppedAfterBytes : undefined;
-      const stopped = usage.usd === null && hold !== undefined && stoppedUsd && sent !== undefined ? heldFigure(stoppedUsd(sent + Math.max(0, hidden - reasoned))) : undefined;
+      // A stop behind a gateway that keeps no record of it counts only what was seen (booking.ts `seenOnly`), here too.
+      const seenOnly = ended?.end === "stopped" && ended.seenOnly === true;
+      const stopped = usage.usd === null && hold !== undefined && stoppedUsd && sent !== undefined ? heldFigure(stoppedUsd(sent + Math.max(0, hidden - reasoned), undefined, seenOnly)) : undefined;
       // How its path saw it end, booked by the one rule (booking.ts); a host from before that says nothing of it: as
       // before, its own cost, else what streamed of a stop, else the hold.
       const booking = ended ? bookRequest(ended, { ...(hold === undefined ? (plan ? { hold: 0 } : {}) : { hold }), ...(stoppedUsd ? { stoppedPrice: stoppedUsd } : {}), ...(free ? { free } : {}) }) : undefined;

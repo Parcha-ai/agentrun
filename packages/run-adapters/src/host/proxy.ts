@@ -1211,6 +1211,16 @@ export function providerIdsOf(headers: Headers): Record<string, string> | undefi
   return Object.keys(ids).length ? ids : undefined;
 }
 
+/** LiteLLM's own call id, the id its spend log records a request by (providerIdsOf keeps it). */
+const LITELLM_CALL_ID = "x-litellm-call-id";
+
+/** Whether a response came through a gateway that keeps no record of a stream its client stopped: LiteLLM's (its call id
+ *  among the response's ids), which writes no spend row for a stream cut part way, so the host's figure for the stop is
+ *  the one billed. Such a stop counts what was seen of it (booking.ts `seenOnly`), never the stop's bound. */
+export function gatewayKeepsNoStop(ids: Record<string, string> | undefined): boolean {
+  return ids !== undefined && Object.hasOwn(ids, LITELLM_CALL_ID);
+}
+
 /** The header in which LiteLLM names the api_base of the deployment that served a response. */
 const API_BASE_HEADER = "x-litellm-model-api-base";
 /** A host as DNS writes one, lowercased: letters, digits, dots and dashes, at most 253 characters. */
@@ -1725,10 +1735,13 @@ function bookingEndOf(evidence: {
   wholeBody: boolean | undefined;
   rate: number;
   stopInput: InputRead | undefined;
+  /** Answered through a gateway that keeps no record of a stopped stream (gatewayKeepsNoStop): a stop counts what was
+   *  seen of it, its input and its content, never reasoning it did not show nor the stop's allowance (booking.ts). */
+  seenOnly: boolean;
 }) {
   const {
     seen, answered, failedCode, routeAnsweredError, refusedIn, erredIn, filtered, usd, tableUsd, noUsage,
-    stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
+    stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, seenOnly,
   } = evidence;
   // Only streamed answers contribute measured content. A whole JSON body keeps its budget and its hold.
   const bounded = openMs !== undefined && wholeBody !== true;
@@ -1736,15 +1749,16 @@ function bookingEndOf(evidence: {
   // A millisecond more than the clock read keeps the bound above what could have streamed. Once content arrived,
   // use its measured bytes without adding part of the model's hidden reasoning budget.
   const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
+  const stoppedSeenOnly = stoppedByClient && usd === null && seenOnly;
   const stopped = stoppedByClient && usd === null ? {
     stoppedAfterBytes: streamed,
-    ...(hiddenTokens > 0 ? {
+    ...(hiddenTokens > 0 && !stoppedSeenOnly ? {
       stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted),
       stoppedReasoningBytes: reasonedBytes,
     } : {}),
   } : {};
   const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
-    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted, ...(stopInput === undefined ? {} : { input: stopInput }) }
+    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + (stoppedSeenOnly ? 0 : unseenCounted), ...(stopInput === undefined ? {} : { input: stopInput }), ...(stoppedSeenOnly ? { seenOnly: true as const } : {}) }
     : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
     : !seen.ok ? (routeAnsweredError ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(seen.status) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
     : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
@@ -3036,6 +3050,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
         refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
         stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
+        seenOnly: gatewayKeepsNoStop(ids),
       });
       // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start
       // of its body (kept to read its usage, nothing more): the host may ask OpenRouter what it cost by it.

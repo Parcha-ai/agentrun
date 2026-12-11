@@ -124,7 +124,7 @@ export interface Admission {
   readonly fitUsd?: number;
   readonly outputTokensMax?: number;
   readonly thinkingBudget?: number;
-  stoppedUsd(streamedTokens: number, input?: InputRead): number;
+  stoppedUsd(streamedTokens: number, input?: InputRead, seenOnly?: boolean): number;
 }
 
 /** A refusal for room's figures, beside its words: what the run had spent (never a hold), what its steps in flight held,
