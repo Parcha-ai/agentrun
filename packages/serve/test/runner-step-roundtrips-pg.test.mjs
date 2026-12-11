@@ -10,6 +10,7 @@
 //     claim ends the run with one answer, the tool run once.
 // Postgres only (the round trips are a network store's): CI's serve-postgres job.
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -108,13 +109,14 @@ const withCommit = (journal, commit) => new Proxy(journal, {
 
 /** The round trips of run `id` of `calls` bash calls, on a runner whose store goes through `proxy` (its own store, opened
  *  and closed here), from the runner's start to its close. */
-async function countRun({ run, schema }, proxy, id, calls) {
+async function countRun({ run, schema }, proxy, id, calls, beforeClose) {
   const { start, ended, ran } = await run(id, { calls });
   const store = await openPostgresStore({ url: proxy.url, schema, role: "runner", testClock: () => Date.now() });
   try {
     const before = proxy.count();
     const runner = start(`runner-${id}`, store, QUIET);
     const row = await ended();
+    await beforeClose();
     await runner.close();
     const trips = proxy.count() - before;
     assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
@@ -127,12 +129,29 @@ async function countRun({ run, schema }, proxy, id, calls) {
 
 test("on Postgres a tool step waits for a few dozen store round trips, not one per statement", { ...PG, timeout: 180_000 }, async (t) => {
   const opened = await setup(t);
-  const proxy = await roundTripProxy(t, PG_URL);
   const schema = opened.file.replace(/^pg:/, "");
+  const listening = Promise.withResolvers();
+  const reconnected = Promise.withResolvers();
+  let reconnect = false;
+  let listens = 0;
+  const proxy = await roundTripProxy(t, PG_URL, { onReady(connection, close) {
+    if (connection.app !== `agentrun-store-listen:${schema}` || !connection.log.at(-2)?.sql?.startsWith("LISTEN ")) return;
+    listens++;
+    if (reconnect && listens === 2) setImmediate(close);
+    if (listens === 1) listening.resolve();
+    if (listens === 3) reconnected.resolve();
+  } });
+  const waitForListen = (ack, what) => Promise.race([
+    ack.promise,
+    once(AbortSignal.timeout(15_000), "abort").then(() => assert.fail(`Postgres did not acknowledge ${what}`)),
+  ]);
   // The step's own share: a run of four calls less a run of one, over the three steps between them (a run's start and
   // end make round trips of their own, the same in both).
-  const one = await countRun({ ...opened, schema }, proxy, "run-one", 1);
-  const four = await countRun({ ...opened, schema }, proxy, "run-four", 4);
+  const one = await countRun({ ...opened, schema }, proxy, "run-one", 1, () => waitForListen(listening, "the one-call LISTEN"));
+  assert.equal(listens, 1, "the one-call runner subscribed once");
+  reconnect = true;
+  const four = await countRun({ ...opened, schema }, proxy, "run-four", 4, () => waitForListen(reconnected, "the replacement LISTEN"));
+  assert.equal(listens - 1, 2, "the four-call runner subscribed, then reconnected once");
   const perToolResult = (four - one) / 3;
   const told = JSON.stringify({ one, four, perToolResult });
   t.diagnostic(told);

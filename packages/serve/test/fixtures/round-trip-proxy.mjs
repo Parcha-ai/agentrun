@@ -7,8 +7,9 @@ import { connect, createServer } from "node:net";
 
 /** The proxy to `target` (a postgres:// URL), closed after test `t`: `url`, the target through it; `connections`, each with
  *  its application_name (`app`), round trips (`trips`) and messages (`log`); `count()`, the round trips of every
- *  connection but a store's lease connection (its renews run on their own timer, never in a run's step). */
-export async function roundTripProxy(t, target) {
+ *  connection but a store's lease connection (its renews run on their own timer, never in a run's step).
+ *  `onReady` observes a ReadyForQuery and can close that connection. */
+export async function roundTripProxy(t, target, { onReady } = {}) {
   const to = new URL(target);
   const connections = [];
   const sockets = new Set();
@@ -72,6 +73,7 @@ export async function roundTripProxy(t, target) {
         if (type === "Z") {
           pending = Math.max(0, pending - 1);
           seen.log.push({ from: "server", type });
+          onReady?.(seen, end);
         }
       }
     });
