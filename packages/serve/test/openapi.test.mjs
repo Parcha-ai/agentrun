@@ -916,6 +916,7 @@ test("an ended run whose booking a host has not settled yet reads `settling` (ru
   const usage = doc.paths["/runs/{run_id}/usage"].get.responses["200"].content["application/json"].schema;
   assert.equal(usage.properties.reason["x-agentrun-serve"], "runusage/10");
   assert.match(usage.properties.reason.description, /This server never answers `settling`/);
+  for (const field of ["total", "ended_at"]) assert.match(usage.properties[field].description, /`settling`/, `${field} says how it reads while settling`);
   const settling = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: { usd: null, so_far_usd: 0, unpriced: 1 }, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "settling" };
   assert.deepEqual(schemaProblems(doc, usage, settling), []);
 });
