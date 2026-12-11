@@ -182,18 +182,19 @@ at `as`. A later agent node reads that list and writes the combined answer:
       {
         "node": "map", "label": "each company", "itemsPath": "companies", "as": "findings",
         "maxConcurrency": 8, "onItemFailure": "collect", "failedAs": "failed",
-        "body": { "node": "agent", "label": "research one", "instructions": "Research the company {item.name}: what it does and who it sells to.", "out": "Finding", "as": "finding" }
+        "body": { "node": "agent", "label": "research one", "instructions": "Research the company {item.name}: what it does and who it sells to.", "tools": ["web_search", "web_fetch"], "out": "Finding", "as": "finding" }
       },
       {
-        "node": "agent", "label": "combine", "instructions": "Write one report from the findings. Name the companies in failed separately.",
-        "state": { "findings": "{findings}", "failed": "{failed}" }, "out": "Report", "as": "report"
+        "node": "agent", "label": "combine", "instructions": "Write one report from the findings. Name the companies that failed separately: each entry of failed has the item_index of its company in companies.",
+        "state": { "companies": "{companies}", "findings": "{findings}", "failed": "{failed}" }, "tools": [], "out": "Report", "as": "report"
       }
     ]
   }
 }
 ```
 
-Save it as an agent's `workflow`, then start one run with the list as its input:
+Save it as an agent's `workflow`, with `web_search` and `web_fetch` in the agent's `tools`: a node uses only the tools
+it names, and only those its agent grants. Then start one run with the list as its input:
 
 ```sh
 agentrun runs start "$AGENT" --body '{"input": {"companies": [{"name": "Acme"}, {"name": "Globex"}]}}' --wait
@@ -209,18 +210,20 @@ results as a file:
 ```sh
 #!/bin/sh
 # map-reduce.sh: one MAPPER run per line of inputs.txt, 4 at a time, then one REDUCER run over their results.
-# Run it in a directory of its own for each batch: out/ keeps each input's run.
+# Run it in a directory of its own for each batch: out/ keeps each input's run, and out/batch the batch's id.
 set -eu
 export MAPPER
 mkdir -p out
+[ -s out/batch ] || od -An -tx1 -N8 /dev/urandom | tr -d ' \n' > out/batch
+export BATCH="$(cat out/batch)"
 
 # Map. --wait prints the run once it ends: exit 0 completed, 1 failed (a failed run is kept: the reducer sees it).
 # An input with no run printed (a refused start, no server) or one waiting on a person (exit 8) fails its sh, so
 # xargs and this script stop before the reduce. Running the script again sends each start with the same
-# --idempotency-key, which replays a run that already started instead of starting a second one. Each input is its
-# line number and its text, so a line given twice is two runs and two results.
+# --idempotency-key, which replays a run that already started instead of starting a second one. The key is the batch's
+# id, the line's number and its text: a line given twice is two runs, and another batch directory starts runs of its own.
 awk '{ print NR; print }' inputs.txt | tr '\n' '\0' | xargs -0 -n 2 -P 4 sh -c '
-  key="map-$1-$(printf %s "$2" | shasum -a 256 | cut -c1-32)"
+  key="map-$BATCH-$1-$(printf %s "$2" | shasum -a 256 | cut -c1-32)"
   run=$(agentrun runs start "$MAPPER" --idempotency-key "$key" --wait \
     --body "$(jq -n --arg c "$2" "{input: {content: \$c}}")") && code=0 || code=$?
   [ "$code" -le 1 ] || exit 1
