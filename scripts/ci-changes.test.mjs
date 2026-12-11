@@ -21,7 +21,7 @@ const on = (changed, event = 'pull_request') => {
 };
 
 test('a change no side job reads runs none of them', () => {
-  assert.deepEqual(on(['docs/guide.md', 'changes/a-fix.md', 'CONTRIBUTING.md', 'spec/lean/AgentRun/Model.lean', 'examples/typed-research.ts']), []);
+  assert.deepEqual(on(['changes/a-fix.md', 'CONTRIBUTING.md', 'spec/lean/AgentRun/Model.lean', 'docs/images/flow.png', 'examples/data.json']), []);
   assert.deepEqual(on(['packages/eve/src/index.ts']), ['deploy-compose'], 'a package nothing else takes reaches only the image, built from every package');
 });
 
@@ -35,16 +35,19 @@ test('a package reaches the jobs that take it, or a package that depends on it',
   assert.deepEqual(on(['python/agentrun/client.py', 'connector/src/x.py']), ['python-client']);
   assert.deepEqual(on(['packages/dsl/README.md']), ['serve-postgres', 'console', 'deploy-compose', 'console-e2e', 'python-client', 'stranger', 'macos-local-run'], "the console's tests read every package's Markdown");
   assert.deepEqual(on(['.bun-version']), ['binary']);
+  // The console's tests read the guides, examples and deploy templates for the server's address variable.
+  for (const path of ['docs/guide.md', 'examples/typed-research.ts', 'examples/starter/run.mjs', 'deploy/fly/README.md']) assert.ok(on([path]).includes('console'), path);
+  assert.deepEqual(on(['docs/guide.md']), ['console']);
 });
 
 test('an unknown path, a shared root, an unreadable or empty diff and any event but a pull request run every job', () => {
   for (const path of ['some-new-folder/file.txt', 'spec/computer/protocol.json', '.github/workflows/ci.yml', '.github/actions/changed-paths/action.yml', 'scripts/ci-changes.mjs', 'scripts/stranger.mjs', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.base.json', '.nvmrc']) {
-    assert.deepEqual(on(['docs/guide.md', path]), every, path);
+    assert.deepEqual(on(['changes/a-fix.md', path]), every, path);
   }
   assert.match(jobsFor({ event: 'pull_request', changed: ['weird/file'] }).all, /weird\/file is a path no job names/);
   assert.deepEqual(on(Object.assign([], { error: 'bad revision' })), every);
   assert.deepEqual(on([]), every);
-  for (const event of ['merge_group', 'push', 'workflow_dispatch', '']) assert.deepEqual(on(['docs/guide.md'], event), every, event || 'no event');
+  for (const event of ['merge_group', 'push', 'workflow_dispatch', '']) assert.deepEqual(on(['changes/a-fix.md'], event), every, event || 'no event');
 });
 
 test("a package's jobs take every workspace package it depends on, of every kind, read from the manifests", () => {
@@ -74,7 +77,7 @@ test("the command writes every job's output, and runs every job when the diff ca
   const output = join(dir, 'output');
   const run = (args, cwd = repo) => spawnSync(process.execPath, [script, ...args], { cwd, env: { ...process.env, GITHUB_OUTPUT: output }, encoding: 'utf8' });
   const outputs = () => Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=')));
-  const docs = run(['--event', 'pull_request', 'docs/guide.md']);
+  const docs = run(['--event', 'pull_request', 'changes/a-fix.md']);
   assert.equal(docs.status, 0, docs.stderr);
   assert.deepEqual(outputs(), Object.fromEntries(every.map((job) => [outputName(job), 'false'])));
   assert.match(docs.stdout, /^receipts-spec: skipped, no changed path reaches it$/m);

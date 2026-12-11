@@ -29,9 +29,11 @@ export const INERT = ['docs/', 'changes/', /^[^/]+\.md$/, 'LICENSE', 'NOTICE', '
 
 const STRANGER = ['@parcha/agentrun-dsl', '@parcha/agentrun-jev', '@parcha/pi-browser', '@parcha/agentrun-kernel', '@parcha/agentrun-harness-claude', '@parcha/agentrun-harness-codex', '@parcha/agentrun-harness-acp', '@parcha/agentrun-serve'];
 const SERVE = '@parcha/agentrun-serve';
-// The console's own folder, and what it imports from outside it (the Dockerfile's console stage copies the same): source of
-// these packages, packages/agentrun's scripts and every Markdown file a test reads for the server's address.
-const CONSOLE = ['apps/console/', 'README.md', 'python/README.md', /^packages\/.*\.md$/, 'packages/agentrun/lib/', 'packages/dsl/', 'packages/client/', 'packages/serve/', 'packages/web/', 'packages/pi-browser/', 'packages/workflow-ui/'];
+// The console's own folder and the source it builds from outside it (vite.config.ts's aliases, the Dockerfile's console
+// stage); its tests also read every file that may name the server's address (src/lib/addressVariable.test.ts):
+// packages/agentrun's scripts, every package's Markdown, the guides, examples and deploy templates.
+const CONSOLE_SOURCE = ['apps/console/', 'packages/dsl/', 'packages/client/', 'packages/serve/', 'packages/web/', 'packages/pi-browser/', 'packages/workflow-ui/'];
+const CONSOLE = [...CONSOLE_SOURCE, 'README.md', 'python/README.md', /^packages\/.*\.md$/, 'packages/agentrun/lib/', /^(?:docs|examples|deploy)\/.*\.(?:md|mjs|ts|yaml|yml)$/];
 
 /**
  * ci.yml's gated jobs: job id to what reaches it, `{ paths, packages }`. `packages` are workspace package names, each taken
@@ -49,7 +51,7 @@ export const JOBS = {
   'image-custody': { paths: ['packages/serve/', '.dockerignore'] },
   'real-chrome': { packages: ['@parcha/pi-browser'] },
   phoned: { packages: ['@parcha/agentrun-computer'] },
-  'console-e2e': { paths: CONSOLE, packages: [SERVE] },
+  'console-e2e': { paths: CONSOLE_SOURCE, packages: [SERVE] },
   'python-client': { paths: ['python/', 'connector/', 'examples/computers/'], packages: [SERVE] },
   stranger: { packages: STRANGER },
   'macos-local-run': { packages: [SERVE] },
