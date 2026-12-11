@@ -10997,7 +10997,7 @@ class FeaturesUsage(TypedDict):
     meters: list[Meter]
 
 
-Meter: TypeAlias = "Literal[\"tokens\", \"agent_time\", \"browser_time\", \"disk\", \"tools\", \"learning\"]"
+Meter: TypeAlias = "Literal[\"tokens\", \"agent_time\", \"browser_time\", \"disk\", \"tools\", \"learning\", \"compute_time\"]"
 
 
 class FeaturesArchive(TypedDict):

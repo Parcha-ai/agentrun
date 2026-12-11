@@ -280,9 +280,10 @@ function spentOfUsage(entries: readonly EntryLike[], rows: readonly TimelineEven
 /** /usage's meters for a run that ended, from its store: `tools`, each TOOL_COST's `usd`, unknown (null) when one is,
  *  or when a call was cut (marked, never settled: what it charged no one knows); and `tokens`, the rest of its root
  *  conversation as its settled timeline prices it; `browser`, the part of `tools` that is browser session time
- *  (browser-cost.ts), with its seconds; and `others`, the rest of `tools`, each unknown (null) apart; and `notMetered`, the tool calls it ran with no price (TOOL_UNMETERED, an MCP tool its owner set none for), outside every figure here (absent when none). A mark is never a charge here (the cap's alone). Never for a live run: its process
+ *  (browser-cost.ts), with its seconds; `compute`, the part of `tools` that is its computers' time (compute-cost.ts
+ *  COMPUTE_TOOL); and `others`, the rest of `tools`, each unknown (null) apart; and `notMetered`, the tool calls it ran with no price (TOOL_UNMETERED, an MCP tool its owner set none for), outside every figure here (absent when none). A mark is never a charge here (the cap's alone). Never for a live run: its process
  *  holds the store exclusively. */
-export type Meters = { tools: number | null; tokens: number | null; browser: { usd: number | null; seconds: number }; others: number | null; notMetered?: number };
+export type Meters = { tools: number | null; tokens: number | null; browser: { usd: number | null; seconds: number }; compute: number | null; others: number | null; notMetered?: number };
 /** A browser charge's record on the run's root when the run books its money on the runner's one ledger (browser-cost.ts
  *  browserSpend's `paid`): the same record a browser TOOL_COST is, for what the browser's process holds and the seconds
  *  it was for, under a kind no cost reads. The charge's money is the ledger's paid step alone, which the cap counts and
@@ -290,6 +291,9 @@ export type Meters = { tools: number | null; tokens: number | null; browser: { u
  *  as every paid tool's on the runner: a TOOL_COST beside it would count the same charge twice. Its seconds are the
  *  browser_time meter's (meterFiguresFrom). */
 export const BROWSER_CHARGED = "agentrun.browser_charged";
+/** The tool a computer's time names on the run's ledger (compute-cost.ts books it): GET /runs/{run_id}/usage reads its
+ *  bookings as its `compute_time` lines, and /usage's meters (meterFiguresFrom) as its `compute` figure. */
+export const COMPUTE_TOOL = "compute";
 /** The tag prefix of a BROWSER_CHARGED record for a browser a create race left running that the run never held
  *  (browser-cost.ts unheldTag): its time is booked on the run's ledger and absorbed, never billed (run-usage.ts). */
 export const UNHELD_BROWSER_TAG = "unheld:";
@@ -320,7 +324,7 @@ export async function meterFiguresFromYielding(rows: readonly { conversation: nu
 }
 
 /** A run's /usage meters with each meter's known dollars (meterFiguresFrom). */
-type MeterFigures = Meters & { known: { tokens: number; browser: number; others: number } };
+export type MeterFigures = Meters & { known: { tokens: number; browser: number; compute: number; others: number } };
 
 /** meterFiguresFrom's figures read off the charges alone, and `rest`: the root's entries its tokens meter is rendered from. */
 function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[]) {
@@ -328,10 +332,11 @@ function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[
   const marks = new Set<unknown>();
   const charges: (number | undefined)[] = [];
   const browser = { usd: 0 as number | null, seconds: 0 };
+  const compute: (number | undefined)[] = [];
   const others: (number | undefined)[] = [];
   // Each meter's known dollars, whether or not one of its charges is unknown: what a run of unknown cost is known to
   // have spent on it (server.ts /usage).
-  const known = { tokens: 0, browser: 0, others: 0 };
+  const known = { tokens: 0, browser: 0, compute: 0, others: 0 };
   for (const { entry } of rows) {
     const data = (entry.data ?? {}) as Record<string, unknown>;
     // On the runner a browser charge's money reaches here from the run's ledger (a TOOL_COST of tool "browser", with no
@@ -339,7 +344,9 @@ function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[
     if (entry.kind === BROWSER_CHARGED && data.tool === "browser") browser.seconds += figureOf(data.seconds) ?? 0;
     if (entry.kind === TOOL_STARTED) marks.add(data.call);
     else if (entry.kind === TOOL_COST) marks.delete(data.call), charges.push(figureOf(data.usd));
-    if (entry.kind === TOOL_COST && data.tool !== "browser") others.push(figureOf(data.usd)), (known.others += figureOf(data.usd) ?? 0);
+    // A computer's time (compute-cost.ts) is its own meter, never another paid call's.
+    if (entry.kind === TOOL_COST && data.tool === COMPUTE_TOOL) compute.push(figureOf(data.usd)), (known.compute += figureOf(data.usd) ?? 0);
+    else if (entry.kind === TOOL_COST && data.tool !== "browser") others.push(figureOf(data.usd)), (known.others += figureOf(data.usd) ?? 0);
     if (entry.kind !== TOOL_COST || data.tool !== "browser") continue;
     const usd = figureOf(data.usd);
     known.browser += usd ?? 0;
@@ -348,18 +355,20 @@ function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[
   }
   const tools = marks.size || charges.some((usd) => usd === undefined) ? null : (charges as number[]).reduce((sum, usd) => sum + usd, 0);
   const rest = rows.filter(({ conversation, entry }) => conversation === root && entry.kind !== TOOL_STARTED && entry.kind !== TOOL_COST).map(({ entry }) => entry);
-  return { marks, charges, browser, others, known, tools, rest };
+  return { marks, charges, browser, compute, others, known, tools, rest };
 }
 
 /** The meters from their `parts` (meterPartsOf) and the settled `rows` of the root's rest, rendered with a hold read as no
  *  charge (/usage says no "at most"): a cost no one knows, beside the exact charges. */
-function metersOfUsage({ marks, others, known: charged, tools, browser }: ReturnType<typeof meterPartsOf>, rows: readonly TimelineEvent[]): MeterFigures {
+function metersOfUsage({ marks, compute, others, known: charged, tools, browser }: ReturnType<typeof meterPartsOf>, rows: readonly TimelineEvent[]): MeterFigures {
   const known = { ...charged };
   const usage = rows.find((row) => row.kind === "usage");
+  // A call still marked (cut, never settled) is a paid call's, never a computer's: computer time is booked with no call.
   const otherTools = marks.size || others.some((usd) => usd === undefined) ? null : (others as number[]).reduce((sum, usd) => sum + usd, 0);
+  const computeTime = compute.some((usd) => usd === undefined) ? null : (compute as number[]).reduce((sum, usd) => sum + usd, 0);
   known.tokens = usage ? (usage.usage?.usd ?? usage.usage?.so_far_usd ?? 0) : 0;
   const notMetered = usage?.usage?.not_metered;
-  return { tools, tokens: usage ? (usage.usage?.usd ?? null) : 0, browser, others: otherTools, known, ...(notMetered ? { notMetered } : {}) };
+  return { tools, tokens: usage ? (usage.usage?.usd ?? null) : 0, browser, compute: computeTime, others: otherTools, known, ...(notMetered ? { notMetered } : {}) };
 }
 
 /** An amount in words: two decimals, or as many as it takes (up to eight) to show it whole ($0.50, $0.105, $0.0005). */
