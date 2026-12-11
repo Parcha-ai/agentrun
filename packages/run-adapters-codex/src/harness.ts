@@ -312,6 +312,16 @@ export function hostSaid(stderr: string): string | undefined {
   return last.length ? last.join(' | ').slice(0, 240) : undefined;
 }
 
+/** What app-server wrote to its stderr since `before`, the tail as it was when a turn began, read off `now`, the tail as it
+ *  is (machine.ts keeps a tail): what follows the end of `before` in `now`, or all of `now` once the tail moved past it.
+ *  An earlier turn's host words never explain a later turn's failure. */
+export function stderrSince(before: string, now: string): string {
+  if (before === '') return now;
+  const mark = before.slice(-256);
+  const at = now.lastIndexOf(mark);
+  return at < 0 ? now : now.slice(at + mark.length);
+}
+
 /** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn),
  *  with what the host said on its stderr first, when it said anything: Codex's own words for a host that did not start
  *  are a transport error, and they come after. */
@@ -330,6 +340,8 @@ interface ActiveTurn {
   cut?: { outputTokens?: number; capCut?: CapCut };
   /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
   hostFailed?: string;
+  /** app-server's stderr tail as the turn began: what the host says on it after this is the turn's (stderrSince). */
+  stderrAt?: string;
   /** The harness stopped the turn itself (a command past the invocation's deadline): Codex's answer to an exec it stopped
    *  ("aborted by user ...") is the stop's, not the host's. */
   stopped?: true;
@@ -1435,7 +1447,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         let done!: ActiveTurn['done'];
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
-        const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), done, completed };
+        const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), done, completed, stderrAt: proc?.stderrTail() ?? '' };
         active = t;
         const endsBefore = turnEnds;
         const started = await guard(
@@ -1468,7 +1480,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
         // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
-        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed, proc?.stderrTail());
+        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed, proc ? stderrSince(t.stderrAt ?? '', proc.stderrTail()) : undefined);
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
@@ -1577,7 +1589,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
           // crash took the failed end the live turn was given. It ends failed here as it did there.
           const unrun = await code.unrunInLastTurn(lines);
-          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun, proc?.stderrTail()));
+          // This app-server is a new one: what the turn's host said went with the one that crashed.
+          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
         } else {
           let text = note.text;
           if (owed.length) {
