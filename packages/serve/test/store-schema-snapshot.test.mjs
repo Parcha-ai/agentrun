@@ -5,7 +5,7 @@ import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOn } from "./store-helpers.mjs";
 import { postgresOnly } from "./store-target.mjs";
 import { catalogAt, loadSnapshot, withFreshSqlite } from "./store-schema-snapshot-support.mjs";
-import { expectedPostgres, KNOWN_DIFFERENCES } from "./store-schema-known-differences.mjs";
+import { expectedPostgres, INTENDED_DIFFERENCES, KNOWN_DIFFERENCES } from "./store-schema-known-differences.mjs";
 import { normalizeCatalog } from "./store-schema-normalizer.mjs";
 
 test("the fresh SQLite catalog matches the store schema snapshot", async () => {
@@ -31,6 +31,23 @@ test("known differences contain only the outstanding collation and check fixes",
     ["D7", "learning_items.checks"],
     ["D8", "learning_saves.checks"],
   ]);
+});
+
+test("intended differences identify the three runner widths, journal index and firing tie key", () => {
+  assert.deepEqual(labeledPaths(INTENDED_DIFFERENCES), [
+    ["D10", "trigger_firings.columns.ord"],
+    ["D3", "runners.columns.port.type"],
+    ["D4", "runners.columns.slots.type"],
+    ["D5", "runners.columns.knows.type"],
+    ["D9", "pi_entries.indexes.pi_entries_by_commit"],
+  ]);
+  for (const entry of INTENDED_DIFFERENCES) {
+    assert.ok(entry.reason.trim(), entry.path);
+    if (entry.path.startsWith("runners.")) {
+      assert.ok(entry.domain.trim(), entry.path);
+      assert.ok(entry.enforcement.trim(), entry.path);
+    }
+  }
 });
 
 // Check the projection even in a SQLite-only run. The two fresh-catalog
@@ -62,8 +79,10 @@ test("firing ties use SQLite's implicit rowid and PostgreSQL's generated ord", a
   const columns = sqlite.trigger_firings.columns;
   assert.equal(Object.hasOwn(columns, "ord"), false);
   assert.equal(Object.hasOwn(columns, "rowid"), false);
-  assert.equal(SQLITE.firingOrder, "rowid");
-  assert.equal(postgresDialect("fixture").firingOrder, "ord");
+  const { tieKey } = INTENDED_DIFFERENCES.find(({ label }) => label === "D10");
+  assert.deepEqual(tieKey, { sqlite: "rowid", postgres: "ord" });
+  assert.equal(SQLITE.firingOrder, tieKey.sqlite);
+  assert.equal(postgresDialect("fixture").firingOrder, tieKey.postgres);
   assert.deepEqual(postgres.trigger_firings.columns.ord, {
     type: "int64",
     nullable: false,
