@@ -50,7 +50,7 @@ export const TOOLS_CATALOG = {
     ["--grant GRANT", "only the entries of exactly this grant (monid:<provider>/<endpoint> lists that endpoint's input_schema)"],
     ["--connected true|false", "only the Composio toolkits you have connected (true) or have not (false); reads every page, as --all does"],
     ["--limit N", `entries per page, 1 to ${MAX_LIMIT} (default 20)`],
-    ["--cursor CURSOR", "the page after the one whose next_cursor this is"],
+    ["--cursor STRING", "the page after the one whose next_cursor this is"],
     ["--all", `every page: follows next_cursor and prints one list, its next_cursor null; stops past ${MAX_PAGES} pages, exit 1`],
     ["", "An entry's `grant` goes in an agent's tools as it is. A Composio toolkit with `connected` false carries `connect`, the route that links an account: agentrun api POST <its path without /v2>, or connect it in the console's Connections."],
   ],
