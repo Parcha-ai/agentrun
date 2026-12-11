@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// What one whole-text redaction pass costs (key-refusal.ts redactedOutputWhole, as a run's view checks its input, and
-// redactedAnswer, as it serves an answer) on a long text of each shape: a document of mixed-language records with
-// quoted stretches and escaped line breaks inside the text (`mixed`), the same with its non-ASCII letters made ASCII
-// (`ascii`), the same with its quotes and braces made spaces (`unquoted`), and plain accented prose (`prose`). Four
-// held values, none of them in the text, so every pass reads the whole text and cuts nothing. It prints each shape's
-// p50 and fastest pass in ms and the SHA-256 of what every pass returned (`served`), so two builds can be shown to
-// return the same bytes. On demand, never on a PR: nothing here fails on time. Run it from packages/serve after a build:
+// What one whole-text redaction pass costs: key-refusal.ts redactedOutputWhole on an input `{ content }`, as a run's
+// view checks its input (the whole object's JSON read first, then each string), and redactedAnswer, as it serves an
+// answer. On a long text of each shape: a document of mixed-language records with quoted stretches and escaped line
+// breaks inside the text (`mixed`), the same with its non-ASCII letters made ASCII (`ascii`), the same with its quotes
+// and braces made spaces (`unquoted`), and plain accented prose (`prose`). Four held values, none of them in the text,
+// so every pass reads the whole text and cuts nothing. It prints each shape's p50 and fastest pass in ms and the
+// SHA-256 of what every pass returned (`served`), so two builds can be shown to return the same bytes. On demand, never
+// on a PR: nothing here fails on time. Run it from packages/serve after a build:
 //   node scripts/redact-pass-bench.mjs [--chars 300000] [--passes 5] [--json]
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
@@ -73,7 +74,7 @@ for (const [shape, text] of Object.entries(shapes)) {
   const ms = { outputWhole: [], answer: [] };
   for (let i = 0; i < PASSES; i++) {
     let t0 = performance.now();
-    served.update(JSON.stringify(redactedOutputWhole(text, values)));
+    served.update(JSON.stringify(redactedOutputWhole({ content: text }, values)));
     ms.outputWhole.push(performance.now() - t0);
     t0 = performance.now();
     served.update(redactedAnswer(text, values));
