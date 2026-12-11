@@ -909,13 +909,16 @@ const MARKS = /\p{M}+/gu;
  *  SEPARATOR goes too, so no needle holds it (a join's view keeps it, never squeezing it). */
 export const squeeze = (text: string): string => text.replace(IGNORABLE, "").normalize("NFKD").replace(MARKS, "").normalize("NFKC").replace(GONE, "");
 
-/** The longest stretch a view's build squeezes once and reuses (UTF-16 units). */
+/** The longest stretch a view's build squeezes once and reuses (UTF-16 units), and how many it keeps. */
 const SQUEEZE_KEPT_MAX = 16;
+const SQUEEZE_KEPT_COUNT = 4096;
 
-/** squeeze for one view's build: each short stretch squeezed once and its result reused. A long text with non-ASCII
- *  characters squeezes the same few stretches (an accented letter, a quote, an emoji) again and again, and squeeze
- *  normalizes twice per call. squeeze is a function of its text alone, so the view is the same. The map is the build's own
- *  and is gone with it: nothing read is kept past the call. */
+/** squeeze for one view's build: each short stretch squeezed once and its result reused. An ordinary long text with
+ *  non-ASCII characters squeezes the same few stretches (an accented letter, a quote, an emoji) again and again, and
+ *  squeeze normalizes twice per call. A text whose stretches never repeat would only fill the map, so it keeps the
+ *  first SQUEEZE_KEPT_COUNT stretches and squeezes any other each time, as with no map. squeeze is a function of its
+ *  text alone, so the view is the same. The map is the build's own and is gone with it: nothing read is kept past the
+ *  call. */
 function squeezeOnce(): (text: string) => string {
   const made = new Map<string, string>();
   return (text) => {
@@ -923,7 +926,7 @@ function squeezeOnce(): (text: string) => string {
     let out = made.get(text);
     if (out === undefined) {
       out = squeeze(text);
-      made.set(text, out);
+      if (made.size < SQUEEZE_KEPT_COUNT) made.set(text, out);
     }
     return out;
   };
