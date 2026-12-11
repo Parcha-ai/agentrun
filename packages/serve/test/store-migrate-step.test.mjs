@@ -6,10 +6,14 @@
 // and one more, applied as its migrate would (migrate()).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { AppliedMigrationChanged, migrate, migrateMode, migrationsIn, openPostgresStore, openStore, SchemaVersionUnknown, StoreAwaitsMigration } from "../dist/store/index.js";
 import { fileOf } from "../dist/store/postgres/migrate.js";
 import { migrateMain, planLines, planMigrations } from "../dist/store/migrate-command.js";
+import { readStoreSchema } from "../dist/store/store-schema.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
 const ONLY = postgresOnly("the Postgres store's migrate step");
@@ -92,6 +96,32 @@ test("on the SQLite store, a server refuses AGENTRUN_MIGRATE=off and any unknown
     console.error = error;
   }
   assert.match(err[0], /the store is SQLite \(no AGENTRUN_STORE_URL\), which has no migrate step/);
+});
+
+test("store-schema on SQLite says the server refuses AGENTRUN_MIGRATE=off, as its start does, and fails the read on an unknown value", async (t) => {
+  const dataDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-migrate-off-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  assert.equal((await readStoreSchema(dataDir, {}, "")).server, "sets up");
+  assert.equal((await readStoreSchema(dataDir, { AGENTRUN_MIGRATE: "off" }, "")).server, "refuses");
+  await assert.rejects(readStoreSchema(dataDir, { AGENTRUN_MIGRATE: "manual" }, ""), /AGENTRUN_MIGRATE is auto/);
+});
+
+test("migrate's read of the ledger before it applies is bounded by the migration lock limit: a ledger held by another transaction fails the command, never holds it", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED.slice(0, -1));
+  const holder = await client();
+  t.after(() => holder.end());
+  await holder.query(`BEGIN; LOCK TABLE ${schema}.schema_migrations IN ACCESS EXCLUSIVE MODE`);
+  try {
+    const started = Date.now();
+    const held = await main(t, schema, [], { AGENTRUN_STORE_MIGRATION_LOCK_MS: "200", AGENTRUN_STORE_MIGRATION_ATTEMPTS: "1" });
+    assert.equal(held.code, 1, held.out);
+    assert.match(held.err, /lock timeout/);
+    assert.ok(Date.now() - started < 10_000, "refused at its lock limit");
+  } finally {
+    await holder.query("ROLLBACK");
+  }
+  assert.equal((await sql.query(`SELECT max(version) AS v FROM ${schema}.schema_migrations`)).rows[0].v, KNOWN - 1, "nothing applied");
 });
 
 test("with AGENTRUN_MIGRATE=off, a server on a schema behind its build refuses to start, naming the pending files and agentrun-serve migrate, and schema_migrations is unchanged", ONLY, async (t) => {

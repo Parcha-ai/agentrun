@@ -12,7 +12,9 @@
 //   server       what this build's server does at its start: "sets up", "opens", "migrates", or "refuses". On Postgres it
 //                opens a store ahead of this build (a rollback across additive migrations) while the runner floor is at
 //                most this build's version, and refuses one past it; with AGENTRUN_MIGRATE=off it refuses a store behind
-//                this build, or none, which `agentrun-serve migrate` brings to it. On SQLite it refuses a store ahead of it.
+//                this build, or none, which `agentrun-serve migrate` brings to it. On SQLite it refuses a store ahead of it,
+//                and any store with AGENTRUN_MIGRATE=off. An AGENTRUN_MIGRATE that is neither auto nor off fails the read
+//                (exit 1), as it stops the server's start.
 //   runner       what this build's runner does: "opens", "waits" (for the server to migrate), or "refused" (none set up,
 //                or the floor is above this build)
 import { existsSync } from "node:fs";
@@ -41,12 +43,13 @@ export interface StoreSchemaReport {
  *  version's files (SQLite only), which this build's server refuses to start beside (StoreFromEarlierVersion). `awaits`:
  *  on SQLite at this build's version, a column this build's runner needs that the file lacks (SQLITE_RUNNER_NEEDS), which
  *  its server adds at its start: the runner waits for it, as openSqliteStore makes it. `migrating`: the server's
- *  AGENTRUN_MIGRATE (migrateMode), which off makes refuse a Postgres store behind it, or none. */
+ *  AGENTRUN_MIGRATE (migrateMode): off makes it refuse a Postgres store behind it, or none, and any SQLite store. */
 export function storeSchemaReport(target: StoreTarget, state: SchemaState, build: number, earlier = false, awaits = false, migrating: "auto" | "off" = "auto"): StoreSchemaReport {
   const { version } = state;
   const postgres = target.kind === "postgres";
   const off = postgres && migrating === "off";
-  const server: StoreSchemaReport["server"] = earlier
+  // A SQLite server refuses AGENTRUN_MIGRATE=off whatever its store holds (store/open.ts openStore).
+  const server: StoreSchemaReport["server"] = earlier || (!postgres && migrating === "off")
     ? "refuses"
     : version === null ? (off ? "refuses" : "sets up")
     : version === build ? "opens"
@@ -111,7 +114,7 @@ export async function readStoreSchema(dataDir: string, env: NodeJS.ProcessEnv = 
   const target = url === undefined ? storeTarget(dataDir, env) : storeTarget(dataDir, env, url);
   if (target.kind === "sqlite") {
     const { awaits, ...state } = await sqliteState(dataDir);
-    return storeSchemaReport(target, state, SCHEMA_VERSION, earlierVersionIn(dataDir, 5_000).length > 0, awaits);
+    return storeSchemaReport(target, state, SCHEMA_VERSION, earlierVersionIn(dataDir, 5_000).length > 0, awaits, migrateMode(env));
   }
   return storeSchemaReport(target, await postgresState(target.url, target.schema), migrationsIn().at(-1)!.version, false, false, migrateMode(env));
 }

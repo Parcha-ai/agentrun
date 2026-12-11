@@ -86,21 +86,35 @@ export function planLines(schema: string, plan: MigrationPlan): string[] {
   return lines;
 }
 
-/** How long a plan may wait for any answer from the database (ms): a database that took the connection and went silent
- *  fails the plan instead of holding it. Its statements are bounded by the migration limits (migrationLimits). */
-export const PLAN_ANSWER_MS = 60_000;
+/** How long the command waits for any one answer from the database (ms): past every limit a statement or a lock has
+ *  (migrationLimits), so it fires only for a database that took the connection and went silent, and fails the command
+ *  instead of holding the deploy. */
+export const answerMs = (limits: MigrationLimits): number => Math.max(limits.lock, limits.statement, limits.validation) + 10_000;
 
-async function connect(url: string, plan: boolean): Promise<pg.Client> {
+async function connect(url: string, plan: boolean, limits: MigrationLimits): Promise<pg.Client> {
   const { default: postgres } = await import("pg");
   const client = new postgres.Client({
     connectionString: url,
     connectionTimeoutMillis: STORE_CONNECT_TIMEOUT_MS,
     application_name: plan ? "agentrun-migrate-plan" : "agentrun-migrate",
-    ...(plan ? { query_timeout: PLAN_ANSWER_MS } : {}),
+    query_timeout: answerMs(limits),
   });
   client.on("error", () => undefined);
   await client.connect();
   return client;
+}
+
+/** `read` in a READ ONLY transaction of its own, under the migration's lock and statement limits, rolled back: a read of
+ *  the ledger outside migrate's own transaction (its version before, the versions it does not know after) never waits
+ *  on a lock past AGENTRUN_STORE_MIGRATION_LOCK_MS. */
+async function boundedRead<T>(client: pg.ClientBase, limits: MigrationLimits, read: () => Promise<T>): Promise<T> {
+  await client.query("BEGIN TRANSACTION READ ONLY");
+  try {
+    await client.query("SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)", [String(limits.lock), String(limits.statement)]);
+    return await read();
+  } finally {
+    await client.query("ROLLBACK").catch(() => undefined);
+  }
 }
 
 /** `agentrun-serve migrate [--plan] [--data DIR]`: the exit code (the file's head). `url`: the store's URL, for a test;
@@ -132,18 +146,18 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
   const known = migrations.at(-1)!.version;
   let client: pg.Client | undefined;
   try {
-    client = await connect(target.url, plan === true);
+    client = await connect(target.url, plan === true, limits);
     if (plan) {
       const found = await planMigrations(client, schema, migrations, limits);
       for (const line of planLines(schema, found)) console.log(line);
       return found.refusals.length === 0 ? 0 : 1;
     }
-    const before = await versionOf(client, schema);
+    const before = await boundedRead(client, limits, () => versionOf(client!, schema));
     const warn = (words: string) => console.error(`agentrun-serve migrate: ${words}`);
     const found = await migrate(client, schema, Date.now(), migrations, warn, limits);
     const left = await validateChecks(client, schema, undefined, limits);
     for (const words of left) warn(words);
-    if (found > known) warn(`${newerSchemaWords(schema, found, known, (await ledgerOf(client, schema, migrations)).unknown)}.`);
+    if (found > known) warn(`${newerSchemaWords(schema, found, known, (await boundedRead(client, limits, () => ledgerOf(client!, schema, migrations))).unknown)}.`);
     const applied = found > known ? [] : migrations.slice(before ?? 0, found);
     console.log(applied.length === 0
       ? `${placeOf(schema)} is at migration ${found}; this build knows ${known}. Nothing to apply.`
