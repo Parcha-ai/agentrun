@@ -75,7 +75,7 @@ import type { WorkflowBody } from "../store/agent-body.js";
 import { SUBMIT_TOOL } from "../workflow/host-tools.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
-import { warnHoldShort } from "../print.js";
+import { warnHoldShort, warnNoUsage } from "../print.js";
 import { type KeyHeard, keyWatchOf } from "../key-refusals.js";
 import { agentOfRun, routeTrace, type RouteTrace, type SpecTrace, written } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
@@ -582,6 +582,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           onEvent: async (event) => {
             if (event.type === "request_start") await deps.store.flush();
             warnHoldShort(claim.runId, "workflow", event);
+            warnNoUsage(claim.runId, "workflow", event);
           },
         });
         // An earlier claim's requests, before the workflow sends anything: one this runner's lost claim saw answer, its

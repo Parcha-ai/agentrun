@@ -1083,6 +1083,14 @@ export function gatewayOutputCeiling(catalog: ReadonlyMap<string, readonly Liste
   return listed === undefined ? GATEWAY_OUTPUT : Math.max(GATEWAY_OUTPUT, Math.min(listed, GATEWAY_OUTPUT_MOST));
 }
 
+/** The base ceiling (the kernel's CapModel.baseCeiling) of a model on `provider` whose cap ceiling is `ceiling`: for a
+ *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT, the ceiling every gateway model had. A
+ *  request on it that reports no usage is booked at its input and at most that many output tokens, as before the raise,
+ *  and one the cap still sent with that much output is not the cap's cut (kernel cap port.ts). Undefined for any other. */
+export function gatewayBaseCeiling(provider: string, ceiling: number | null | undefined): number | undefined {
+  return provider === MODEL_PROVIDER && typeof ceiling === "number" && ceiling > GATEWAY_OUTPUT ? GATEWAY_OUTPUT : undefined;
+}
+
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
  *  version form: the vendor's entry (the id's segment before it, else `named`); else each level every entry that says
  *  agrees on (gpt-6.1-sol's entries differ on `minimal` alone: openai-codex's asks low), a level they differ on left to

@@ -42,6 +42,13 @@ export interface CapModel {
    *  allowances (RunCapOptions.allowances). Absent: a model no provider bills the run for (a plan's, a local one, the faux
    *  model), or one whose vendor is not known: it draws the run's pool alone. */
   readonly chargedBy?: string;
+  /** The output ceiling its host held it at before its listed ceiling was raised (serve's gateway models: 32,000, where
+   *  their catalog's is up to 64,000), below `outputCeiling`. Two readings keep a request on it as it was: a request
+   *  that ends with no usage reported is booked at its input and at most this many output tokens (beforeRequestOf's
+   *  `noUsageUsd`), never its hold's whole output; and a request the cap sent with at least this many output tokens
+   *  (or all it asked, where it asked fewer) is not the cap's cut (no `capCut`): an answer cut there is cut at the
+   *  model's output limit, as it was when this was the ceiling. Absent: its ceiling alone. */
+  readonly baseCeiling?: number;
 }
 
 /** A model request about to be sent, from any harness (pi in process, a CLI's through the model proxy). */
