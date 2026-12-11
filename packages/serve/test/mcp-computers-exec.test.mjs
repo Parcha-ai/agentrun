@@ -231,7 +231,7 @@ test("served: a command started while its computer's release reads the ones befo
         .then(async (res) => ({ status: res.status, body: await res.json() }));
       await late;
     }
-    return { processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: false, running: one.running, exitCode: null, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 };
+    return { processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: one.pty, running: one.running, exitCode: null, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 };
   };
   const first = await mcp.tool("computers_exec", { id: got.id, argv: ["sleep", "300"] });
   assert.equal(first.taskId, `exec:${got.id}:p8`, JSON.stringify(first));
@@ -246,25 +246,35 @@ test("served: a command started while its computer's release reads the ones befo
   assert.equal(read.status, 404, "nothing kept of a command refused");
 });
 
+/** What a process in a terminal wrote there, in boxProcesses: a prompt. */
+const TERMINAL = Buffer.from("$ ");
+
 /** Processes on held computer `box` as process.start, process.list, process.read and process.signal answer them: each
  *  runs until the test ends it (`procs`) or a KILL does, the KILLs in `signals`. */
 function boxProcesses(box) {
   const procs = new Map();
   const signals = [];
   let next = 8;
-  box.overrides["process.start"] = ({ argv }) => {
+  box.overrides["process.start"] = ({ argv, pty }) => {
     const id = `p${next++}`;
-    procs.set(id, { id, argv, running: true, exitCode: null, signal: null, startedAt: Date.now() });
+    procs.set(id, { id, argv, pty: pty !== undefined, running: true, exitCode: null, signal: null, startedAt: Date.now() });
     return { id, pid: 70 + next };
   };
-  box.overrides["process.read"] = ({ id, offset }) => ({ data: "", nextOffset: offset, dropped: 0, exited: !procs.get(id)?.running, size: 0 });
+  // A process in a terminal has one stream, "pty" (what it wrote there: TERMINAL); any other has stdout and stderr,
+  // empty. A read of a stream the process does not have is refused, as the daemon refuses it.
+  box.overrides["process.read"] = ({ id, stream, offset }) => {
+    const one = procs.get(id);
+    if (one && (one.pty ? stream !== "pty" : stream === "pty")) throw new Error(`process ${id} has no ${stream} stream`);
+    const all = one?.pty ? TERMINAL : Buffer.alloc(0);
+    return { data: all.subarray(offset).toString("base64"), nextOffset: all.length, dropped: 0, exited: !one?.running, size: all.length };
+  };
   box.overrides["process.signal"] = (params) => {
     signals.push(params);
     const one = procs.get(params.id);
     if (one && params.signal === "KILL") Object.assign(one, { running: false, signal: "KILL" });
     return {};
   };
-  const list = () => ({ processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: false, running: one.running, exitCode: one.exitCode, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 });
+  const list = () => ({ processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: one.pty, running: one.running, exitCode: one.exitCode, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 });
   box.overrides["process.list"] = list;
   return { procs, signals, list };
 }
@@ -289,6 +299,23 @@ test("served: a server started with process.start through POST /computers/held/{
   assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the server before it let the computer go");
   const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
   assert.deepEqual([kept.status, kept.body.ended_by, kept.body.signal], [200, "release", "KILL"], JSON.stringify(kept.body));
+});
+
+test("served: a process.start in a terminal (pty) through POST /computers/held/{id}/call is killed by its computer's release and kept, its terminal's output as its stdout", { timeout: 120_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const { signals } = boxProcesses(seam.boxes[0]);
+  const shell = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sh", "-i"], pty: { cols: 80, rows: 24 } } });
+  assert.deepEqual([shell.status, shell.body.value?.id], [200, "p8"], JSON.stringify(shell.body));
+
+  const released = await server.api("DELETE", `/computers/held/${got.id}`);
+  assert.equal(released.status, 200, JSON.stringify(released.body));
+  assert.deepEqual(released.body.processes, [{ process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
+  assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the shell before it let the computer go");
+  const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
+  assert.deepEqual([kept.status, kept.body.ended_by, kept.body.signal], [200, "release", "KILL"], JSON.stringify(kept.body));
+  assert.deepEqual([Buffer.from(kept.body.stdout.data, "base64").toString(), kept.body.stdout.size, kept.body.stderr.size], [TERMINAL.toString(), TERMINAL.length, 0], JSON.stringify(kept.body));
 });
 
 test("served: a process.start through POST /computers/held/{id}/call that lands once its computer's release began is killed and refused computer_not_live, never answered and then lost", { timeout: 120_000 }, async (t) => {

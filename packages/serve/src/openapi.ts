@@ -1731,7 +1731,7 @@ const HELD_EXEC_READ = {
   }, {
     unread: { const: true, description: "Its end could not be read before its computer was let go at its cap or idle minutes (the read outlived its bound): the computer's delete killed it, and what it wrote is not known (its streams empty). Absent on an end that was read." },
   }),
-  description: "A command on the computer: running, or ended (its end as it was kept).",
+  description: "A command on the computer: running, or ended (its end as it was kept). A process started in a terminal (a process.start with `pty` through /call) has one stream, its terminal's: its `stdout`, with `stderr` empty.",
 };
 const HELD_RELEASED_PROCESSES = {
   type: "array",
