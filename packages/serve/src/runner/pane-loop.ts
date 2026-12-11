@@ -657,7 +657,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
