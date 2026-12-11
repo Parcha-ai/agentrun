@@ -1547,7 +1547,7 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 - `--attach PATH` (string, this CLI's own): upload a local file (POST /files, its bytes in one request) and add its file_id to the body's file_ids: the run finds it at inputs/<its name>. Repeat it for each file. A refusal of an upload starts no run
-- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes
+- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes. The wait reads the run at most 11 times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for until 45 s after the command began when --timeout is shorter, so the run it made is named
 
 ### `agentrun runs start-held RUN_ID`
@@ -1611,7 +1611,7 @@ Wait until the run ends or waits on a person, and print it.
 
 Route: `GET /runs/{run_id}/timeline, long-polled, then GET /runs/{run_id}`.
 
-- `--timeout SECONDS` (number, this CLI's own): stop waiting after this long, exit 1 (the run goes on)
+- `--timeout SECONDS` (number, this CLI's own): stop waiting after this long, exit 1 (the run goes on). With or without it, the wait reads the run at most 11 times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names
 - `--message MESSAGE_ID` (string, this CLI's own): wait for that message's turn (the message_id runs message answers): its row on the timeline, then the run's end or wait on a person after it. A person's message row whose id is MESSAGE_ID or ends :MESSAGE_ID is its row; with none, the first one after the run's end as the wait first reads it, or on a run already working, the one its turn took. So a turn that ended before the wait started counts only on a server whose rows carry the id: runs message --wait has no such gap
 
 ## sdk-runs
