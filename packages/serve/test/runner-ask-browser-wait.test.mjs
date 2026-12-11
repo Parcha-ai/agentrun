@@ -241,18 +241,23 @@ test("a second question in the same claim is told too: run.needs_input once for 
 
 // Watch the real runner and gate the real Store call before it enters a transaction.
 for (const child of [false, true]) {
-  for (const outcome of ["commits", "times out", "throws"]) {
+  for (const outcome of ["commits", "renews", "times out", "throws"]) {
     const stalled = outcome === "times out";
     const failed = outcome === "throws";
-    const what = outcome === "commits" ? "a park keeps its claim until its browser wait mark commits"
+    const renews = outcome === "renews";
+    const what = renews ? "a park drains the mark after its claim renews"
+      : outcome === "commits" ? "a park keeps its claim until its browser wait mark commits"
       : `a browser wait mark that ${outcome} warns and gives the park back`;
     test(`${what} (${child ? "child" : "in-process"})`, { timeout: 25_000 }, async (t) => {
       const began = Promise.withResolvers();
       const continueWrite = Promise.withResolvers();
       const marked = Promise.withResolvers();
       const next = Promise.withResolvers();
+      const renewed = Promise.withResolvers();
+      let loopClaim;
+      const renewals = new Set();
       const order = [];
-      t.after(continueWrite.resolve);
+      t.after(() => { renewed.resolve(); continueWrite.resolve(); });
       const warning = t.mock.method(console, "warn", () => {});
       const bound = 887;
       let loopReturned = false;
@@ -263,16 +268,30 @@ for (const child of [false, true]) {
       });
       const w = await asking(t, "Browse the example page.", { FAUX_BROWSER_PERSON_MS: "3000,60000" }, undefined, {
         ...(child ? { childRuns: {} } : {}),
-        runnerTiming: { cleanupMs: bound, releaseMarginMs: 0 },
+        runnerTiming: { cleanupMs: bound, releaseMarginMs: 0, ...(renews ? { renewEveryMs: 100 } : {}) },
         watchRunnerLoop(loop) {
           const start = loop.start.bind(loop);
           loop.start = async (...args) => {
+            loopClaim = args[0];
+            if (renews) await renewed.promise;
             const end = await start(...args);
             loopReturned = end.state === "parked";
             return end;
           };
         },
         watchRunnerStore(store) {
+          if (renews) {
+            const renewMany = store.renewMany.bind(store);
+            store.renewMany = (claims, options) => {
+              // A subsequent call sees each new object only after the runner installed that renewal.
+              const current = claims.find((claim) => claim.runId === loopClaim?.runId);
+              if (current && current !== loopClaim) {
+                renewals.add(current);
+                if (renewals.size >= 2) renewed.resolve();
+              }
+              return renewMany(claims, options);
+            };
+          }
           const put = store.settings.put.bind(store.settings);
           const gate = async (write) => {
             began.resolve();
@@ -291,6 +310,11 @@ for (const child of [false, true]) {
           else store.settings.put = (key, value) => key.startsWith("browser_wait_ended:") ? gate(() => put(key, value)) : put(key, value);
           const release = store.release.bind(store);
           store.release = (claim, options) => {
+            if (renews) {
+              assert.ok(renewals.size >= 2, "two lease renewals reached the runner");
+              assert.notEqual(claim, loopClaim, "finish uses the renewed claim for release");
+              assert.equal(claim.epoch, loopClaim.epoch, "the loop and renewed claim have the same epoch at finish");
+            }
             order.push("give-back");
             next.resolve();
             return release(claim, options);
