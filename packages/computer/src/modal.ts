@@ -9,7 +9,7 @@
 // modal-client@64880502 (js/src) and Modal's docs.
 import type { App, Image, ModalClient, Sandbox, SandboxCreateParams } from "modal";
 import { boxImageRef } from "./box-image.js";
-import { MODAL } from "./descriptors/modal.js";
+import { MODAL, MODAL_MAX_MEMORY_GIB } from "./descriptors/modal.js";
 import { DEFAULT_CPUS, DEFAULT_MEMORY_MB, WORK } from "./drift.js";
 import { createHash } from "node:crypto";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
@@ -325,7 +325,9 @@ class ModalHost implements MachineHost {
 		if (cpus !== undefined && !(isNumber(cpus) && cpus >= CPU_REQUEST * CPUS_PER_CORE)) {
 			refuse("cpus", `cpus must be a number of CPUs of at least ${CPU_REQUEST * CPUS_PER_CORE}: Modal counts physical cores, 2 CPUs each, and requests ${CPU_REQUEST} of one by default`);
 		}
-		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb > 0)) refuse("memoryMb", "memoryMb must be a whole number of MiB above 0");
+		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb > 0 && memoryMb <= MODAL_MAX_MEMORY_GIB * 1024)) {
+			refuse("memoryMb", `Modal memoryMb must be a whole number of MiB above 0 and at most ${MODAL_MAX_MEMORY_GIB} GiB`);
+		}
 		return refusals;
 	}
 
