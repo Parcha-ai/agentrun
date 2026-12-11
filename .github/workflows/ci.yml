@@ -87,8 +87,12 @@ jobs:
           # Go's build cache, keyed by the module's go.mod (it has no go.sum: no dependencies).
           cache: true
           cache-dependency-path: packages/computer/daemon/go.mod
+      # Without the commit stamped in (as the release builds it): the daemon's bytes depend on its source alone, so an output
+      # restored for the same inputs from another commit is the one this commit builds.
       - if: steps.output.outputs.cache-hit != 'true'
         run: pnpm --filter @parcha/agentrun-computer run build:daemon
+        env:
+          GOFLAGS: -buildvcs=false
       - name: Pack what the build wrote
         if: steps.output.outputs.cache-hit != 'true'
         run: node scripts/ci-build-output.mjs pack "$RUNNER_TEMP/build"
@@ -154,6 +158,8 @@ jobs:
           go-version-file: packages/computer/daemon/go.mod
           cache: false
       - run: pnpm --filter @parcha/agentrun-computer run build:daemon
+        env:
+          GOFLAGS: -buildvcs=false
       - run: node scripts/ci-build-output.mjs pack "$RUNNER_TEMP/fresh"
       - name: Fresh and restored, file by file
         run: |
