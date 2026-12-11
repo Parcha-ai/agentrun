@@ -56,7 +56,7 @@ import { answerIn, answerOnce } from "./runner/hand-back.js";
 import { waitingAsk } from "./browser-commands.js";
 import { type Redact, runnerSecrets } from "./runner/redact.js";
 import { HANDOVER_WAITING, type HandoverAnswered } from "./runner/journal-kinds.js";
-import type { LiveHandover, LiveViewerStore } from "./browser-live.js";
+import type { ViewerSeam, LiveViewerStore } from "./browser-live.js";
 import { provenFor, type RunnerLive } from "./live-reach.js";
 import { waitEndedWriter } from "./browser-wait-ended.js";
 import { browserHoldWriter } from "./browser-hold.js";
@@ -130,11 +130,11 @@ export type ToolHost = {
   rowSummaryOn?(kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null): void;
   /** The run is on the runner: its live viewers are handed over through the store, not through files in its directory
    *  (browser-live.ts putLiveViewer/dropLiveViewer). The browser tool's live-viewer writers hang off this: `put` hands a
-   *  session's viewer over (its token sealed under the run's `sealKey`), `drop` takes one (or all of the run's) back. The
+   *  session's viewer over (its token sealed under the run's `sealKey`), `drop` takes that exact viewer back. The
    *  three fields below are what builds these (the one store, the claim the row is written under, the seal key); a tool's
    *  binding reads `liveViewers`, never them directly. Absent, no viewer is handed over (browser-live.ts
    *  sessionHandovers), and nothing is written in the run's folder. */
-  liveViewers?: { put(handover: LiveHandover): Promise<boolean>; drop(tag?: string): Promise<void> };
+  liveViewers?: ViewerSeam;
   /** On a runner on another host than its server (live-reach.ts runnerLiveOf): where its browser's viewer listens, the host
    *  its hand-over names, and the key the server's proof is checked with. Absent: loopback. */
   liveAt?: RunnerLive;
@@ -708,7 +708,7 @@ const browserTool: ToolEntry = {
     // Each session's viewer reaches the server as it launches, and goes as it ends: through the store, under the run's claim
     // (host.liveViewers); never a file in the run's folder, which is the agent's workspace.
     const viewers = live.sessionHandovers(host.liveViewers, at?.host);
-    const onSession = (row: { session: { tag: string }; liveView: { fullscreen: string } | null }, change: string) => viewers.changed(row, change);
+    const onSession = viewers.changed;
     // Where the agent's computer records (its claim's `record`, computer.record): each session's video, by its computer,
     // from its launch (or its reopening after a restart) to its release, through the live view's one screencast of it.
     const recordSession = sessionRecordings(view, computer?.record);
@@ -848,7 +848,7 @@ const browserTool: ToolEntry = {
       for (const row of kept.filter((r) => (r.state === "live" || r.state === "held") && r.resourceId !== null)) {
         try {
           const opened = await watched?.liveView?.({ id: row.resourceId!, tag: row.tag });
-          await viewers.reopened(row.tag, opened?.fullscreen);
+          await viewers.reopened(row.tag, row.resourceId, opened?.fullscreen);
           if (opened) await recordSession(row.tag, row.resourceId);
         } catch {
           // A browser that cannot be reached has no view to give: the owner reads none, as for any session without one.
