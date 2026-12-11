@@ -1157,7 +1157,9 @@
     "unique": [],
     "foreignKeys": [],
     "checks": [
-      "kind in ( 'note' , 'workflow' , 'label' )"
+      "( writers is null or json_valid ( writers ) )",
+      "kind in ( 'note' , 'workflow' , 'label' )",
+      "version >= 1"
     ],
     "indexes": {
       "learning_items_run": {
@@ -1512,7 +1514,8 @@
     "foreignKeys": [],
     "checks": [
       "json_valid ( change )",
-      "kind in ( 'init' , 'run' , 'person' , 'purged' )"
+      "kind in ( 'init' , 'run' , 'person' , 'purged' )",
+      "version >= 1"
     ],
     "indexes": {
       "learning_saves_id": {
