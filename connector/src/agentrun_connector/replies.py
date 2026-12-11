@@ -149,6 +149,8 @@ def _parse_stream_output(harness, stdout_text):
             model = obj["model"]
 
         etype = obj.get("type")
+        if etype == "session" and isinstance(obj.get("id"), str) and obj["id"]:
+            session_id = obj["id"]
         if etype == "result":
             if isinstance(obj.get("result"), str) and obj["result"].strip():
                 final_result = obj["result"]
@@ -159,19 +161,28 @@ def _parse_stream_output(harness, stdout_text):
             if isinstance(obj.get("total_cost_usd"), (int, float)):
                 usage = dict(usage or {})
                 usage["cost_usd"] = round(float(obj["total_cost_usd"]), 8)
-        elif etype == "assistant" and isinstance(obj.get("message"), dict):
+        elif etype in ("assistant", "message_end") and isinstance(obj.get("message"), dict):
             msg = obj["message"]
-            if isinstance(msg.get("model"), str):
-                model = msg["model"]
+            if etype == "message_end" and msg.get("role") != "assistant":
+                continue
+            prov, mid = msg.get("provider"), msg.get("model")
+            if isinstance(prov, str) and isinstance(mid, str) and prov and mid and "/" not in mid:
+                model = f"{prov}/{mid}"
+            elif isinstance(mid, str) and mid:
+                model = mid
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
                 reply_parts.append(content)
             elif isinstance(content, list):
                 for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
                         reply_parts.append(block["text"])
             if isinstance(msg.get("usage"), dict):
-                usage = dict(msg["usage"])
+                raw_usage = dict(msg["usage"])
+                cost_obj = raw_usage.get("cost")
+                if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float)) and not isinstance(cost_obj.get("total"), bool):
+                    raw_usage["cost_usd"] = round(float(cost_obj["total"]), 8)
+                usage = raw_usage
         elif etype == "item.completed" and isinstance(obj.get("item"), dict):
             item = obj["item"]
             if item.get("type") in ("agent_message", "message") and isinstance(item.get("text"), str):

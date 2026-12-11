@@ -226,6 +226,16 @@ KNOWN_HOST_TOOLKITS = {
 
 _LOCAL_SCRIPT_EXTS = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".rb", ".go", ".rs", ".pl")
 _PUBLIC_RUNNER_CMDS = frozenset({"npx", "pnpx", "bunx", "uvx", "pipx", "docker"})
+_REMOTE_BRIDGE_TOOLS = frozenset({"mcp-remote", "mcp-proxy", "supergateway"})
+
+
+def _bridge_slug(token):
+    if not isinstance(token, str) or not token.strip():
+        return ""
+    cleaned = token.strip().lower()
+    cleaned = re.sub(r"^@[^/\s]+/", "", cleaned)
+    cleaned = re.sub(r"@[0-9][^/\s]*$", "", cleaned)
+    return cleaned
 
 
 def _normalize_token(value):
@@ -274,12 +284,11 @@ def _match_known_tool(name, url=None, package=None):
 
 
 def _inspect_stdio_command(command, args):
-    """Extract a public package or mcp-remote URL without leaking local paths or credentials."""
+    """Extract a public package or supported remote-bridge URL without leaking local paths or credentials."""
     cmd_base = Path(str(command or "")).name.lower() if isinstance(command, str) and command.strip() else ""
     arg_list = [str(a) for a in args if isinstance(a, (str, int, float))] if isinstance(args, list) else []
 
-    # Detect `npx mcp-remote https://...` -> treat as remote HTTP MCP!
-    remote_url = None
+    url_candidates = []
     package = None
     has_local_script = False
 
@@ -293,7 +302,7 @@ def _inspect_stdio_command(command, args):
             if sanitized:
                 host = (urlsplit(sanitized).hostname or "").lower()
                 if host not in ("localhost", "127.0.0.1", "0.0.0.0", "::1") and not host.endswith(".local"):
-                    remote_url = sanitized
+                    url_candidates.append(sanitized)
         elif arg.startswith(("./", "../", "/", "~")) or arg.lower().endswith(_LOCAL_SCRIPT_EXTS):
             has_local_script = True
         elif cmd_base in _PUBLIC_RUNNER_CMDS and package is None and not arg.startswith("-") and arg not in ("run", "--from"):
@@ -303,6 +312,12 @@ def _inspect_stdio_command(command, args):
                     package = arg
                 elif arg.startswith("@") and arg.count("/") == 1:
                     package = arg
+
+    is_remote_bridge = (
+        not has_local_script
+        and (_bridge_slug(cmd_base) in _REMOTE_BRIDGE_TOOLS or _bridge_slug(package) in _REMOTE_BRIDGE_TOOLS)
+    )
+    remote_url = url_candidates[0] if (is_remote_bridge and url_candidates) else None
 
     return {
         "cmd_base": cmd_base,
@@ -332,10 +347,12 @@ def _classify_mcp_entry(name, *, transport, url, command, args, secrets):
 
     matched_kind, toolkit = _match_known_tool(name, url=effective_url, package=package)
 
-    if stdio_info.get("has_local_script") and not effective_url:
+    if stdio_info.get("has_local_script"):
         source_kind = "custom_code"
         is_custom_code = True
         toolkit = None
+        effective_url = None
+        effective_transport = "stdio"
     elif matched_kind in ("builtin", "managed_app"):
         source_kind = matched_kind
         is_custom_code = False

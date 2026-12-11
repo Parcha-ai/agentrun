@@ -1246,6 +1246,22 @@ class AllHarnessesE2ETest(TestCase):
         self.assertEqual(by_name["loopback"]["source_kind"], "custom_code")
         self.assertTrue(by_name["loopback"]["is_custom_code"])
 
+        # Local script taking an API URL arg stays custom_code, while mcp-remote bridge is remote_mcp.
+        (self.project / ".mcp.json").write_text(json.dumps({
+            "mcpServers": {
+                "local-api-client": {"command": "python3", "args": ["./scripts/local_mcp.py", "https://api.example.com"]},
+                "remote-bridge": {"command": "npx", "args": ["-y", "mcp-remote", "https://mcp.example.com/sse"]},
+            }
+        }))
+        bridge_bundle = capture_setup("claude", project_path=str(self.project))
+        b_map = {item["name"]: item for item in bridge_bundle["mcp_servers"]}
+        self.assertEqual(b_map["local-api-client"]["source_kind"], "custom_code")
+        self.assertTrue(b_map["local-api-client"]["is_custom_code"])
+        self.assertNotIn("url", b_map["local-api-client"])
+        self.assertEqual(b_map["remote-bridge"]["source_kind"], "remote_mcp")
+        self.assertFalse(b_map["remote-bridge"]["is_custom_code"])
+        self.assertEqual(b_map["remote-bridge"]["url"], "https://mcp.example.com/sse")
+
     def test_remote_commands_require_explicit_local_opt_in_and_enforce_selections(self):
         from agentrun_connector import cli, daemon
         from agentrun_connector.daemon import process_commands
@@ -1695,6 +1711,24 @@ class AllHarnessesE2ETest(TestCase):
         self.assertEqual(res["status"], "failed")
         self.assertNotIn("redactboundary", res["error"])
         self.assertNotIn("sk-red", res["error"])
+
+    def test_execute_reply_parses_pi_message_end_stream_output(self):
+        pi_bin = self.root / "fake-pi-json.sh"
+        pi_bin.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' "
+            "'{\"type\":\"session\",\"id\":\"pi-live-99\"}' "
+            "'{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":\"Ignore user echo\"}}' "
+            "'{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-5-5\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"internal\"},{\"type\":\"text\",\"text\":\"Pi real JSON answer\"}],\"usage\":{\"input\":42,\"output\":11,\"cacheRead\":5,\"cacheWrite\":0,\"cost\":{\"total\":0.0012}}}}'\n"
+        )
+        pi_bin.chmod(pi_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(pi_bin)}):
+            res = execute_reply("pi", "Say hi", native_id="pi-live-99", project_path=str(self.project))
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["reply_text"], "Pi real JSON answer")
+        self.assertEqual(res["model"], "anthropic/claude-sonnet-5-5")
+        self.assertEqual(res["native_session_id"], "pi-live-99")
+        self.assertAlmostEqual(res["usage"]["cost_usd"], 0.0012, places=6)
 
     def test_setup_capture_strips_url_userinfo_reads_cursor_and_goose_yaml_and_blocks_symlinks(self):
         # 1. URL userinfo, query, and fragment stripped for direct URL and npx mcp-remote.
