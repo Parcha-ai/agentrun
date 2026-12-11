@@ -1572,6 +1572,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let admissionsPending = 0;
   let admissionsDrained: (() => void) | undefined;
   let admissionClosed: Error | undefined;
+  const parkAdmissions = new WeakMap<Gate, { closed?: Error }>();
+  const closeParkAdmission = (theGate: Gate): void => {
+    parkAdmissions.get(theGate)!.closed ??= new Error("the run parked before the request could be sent");
+  };
   let modelBooking: ModelBooking | undefined;
   /** Of those, the ones whose booking has begun (the request answered or ended, its runner.turn on its way to the
    *  store), and who waits for none: a booking under way is waited for past CLOSE_MS (bookingsSettled), so a busy store
@@ -2218,7 +2222,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     try {
       passes: for (let restarts = 0; ; restarts += 1) {
         fault = undefined;
-        gate = new Gate(deps.journal(claim));
+        const passGate = new Gate(deps.journal(claim));
+        gate = passGate;
+        const parkAdmission: { closed?: Error } = {};
+        parkAdmissions.set(passGate, parkAdmission);
+        // An admission can finish after a fault restarts the pass. Its park decision still belongs to the old pass.
+        const stoppedAdmission = () => admissionClosed ?? parkAdmission.closed;
+        const requireAdmission = () => {
+          const closed = stoppedAdmission();
+          if (closed) throw closed;
+        };
         if (deps.signal.aborted) gate.seal(new Interrupted("its claim's signal aborted"));
         const registry = createRegistry();
         let models: Models = createModels();
@@ -2487,7 +2500,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         phaseNow = phase;
         leftForNextTurn = false;
-        const passGate = gate;
         const rowSummaryOn = (kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null): void => {
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
@@ -2758,7 +2770,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // resumes, and the run would be left parked with nothing to wake it.
               pausing = true;
               try {
-                await pauseAtCap(harness, root ?? (await harness.root(context)), on, { pending: park.pending, words: park.words });
+                await pauseAtCap(harness, root, on, { pending: park.pending, words: park.words });
                 pausedAtRefusal = true;
               } catch {
                 // Not landed: the turn's end parks the run, or the claim's next holder does.
@@ -3039,7 +3051,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
               await cliRecord?.flushSaid().catch(() => undefined);
-              if (admissionClosed) return;
+              if (stoppedAdmission()) return;
               // A pi run's answers are its own entries, so a request that leaves is marked on the root before it does: one
               // with no answer by the time the run settles (a stop or cancel cut it mid-answer) was cut, and a cut request's
               // cost is unknown, never the $0 an unmarked one reads (timeline REQUEST_STARTED). The other harnesses' requests
@@ -3048,7 +3060,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (spec.record !== "loop" && event.host === undefined && event.label === spec.session.label && harness && gate && !gate.sealed) {
                 const on = harness;
                 const conversation = root ?? (await on.root(context));
-                if (admissionClosed) return;
+                if (stoppedAdmission()) return;
                 const starting = on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_STARTED, data: {} as unknown as JsonValue }), context);
                 startMarks.set(event.turn, starting);
                 await starting;
@@ -3078,7 +3090,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               await on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_ENDED, data: data as unknown as JsonValue }), context).catch(() => undefined);
             }
           },
-          stopped: () => admissionClosed,
+          stopped: stoppedAdmission,
           deferRequestReady: true,
         });
         bookingNow = booking;
@@ -3343,7 +3355,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A run with no cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures).
           measures: () => capNow() !== undefined,
           beforeRequest: async (request) => {
-            if (admissionClosed) throw admissionClosed;
+            requireAdmission();
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
             if (askCut.armed && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
@@ -3356,11 +3368,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (mcpStale && mcp) {
                 mcpStale = false;
                 await mcp.fresh();
-                if (admissionClosed) throw admissionClosed;
+                requireAdmission();
               }
               // The request holds its note until it ends. A refusal or a dropped note gives it back.
               taken = (request as { noted?: boolean }).noted === true && carried?.turn === undefined ? carried : undefined;
               ticket = await port.beforeRequest(request);
+              if (parkAdmission.closed) throw parkAdmission.closed;
               // Park waits for an issued ticket, including one still reading the wrap-up's spend.
               unbooked += 1;
               issued = true;
@@ -3379,7 +3392,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 capNote.restUsd = null;
                 console.warn(`[runner] the run's other sessions' spend was not read; no wrap-up until it is: ${said(error)}`);
               }
-              if (admissionClosed) throw admissionClosed;
+              requireAdmission();
               // Register after the last check. The synchronous work below can still throw before a ticket is returned.
               // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
               // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
@@ -3421,8 +3434,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return ticket;
             } catch (error) {
               if (taken && carried === taken) carried = undefined;
-              if (issued) {
-                if (ticket) await booking.withdrawRequest(ticket.turn).catch(() => undefined);
+              if (ticket) await booking.withdrawRequest(ticket.turn).catch(() => undefined);
+              // A withdrawal from an abandoned park cannot finish a booking of the pass that replaced it.
+              if (issued && (!parkAdmission.closed || gate === passGate)) {
                 finishedBooking();
               }
               throw error;
@@ -4098,6 +4112,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const cutBy = stopReason as StopReason | undefined;
             if (step === "park" && cutBy?.kind !== "command") {
               await releaseHost(harness);
+              await drainParkAdmissions();
               await keepAtPark(harness, "workflow");
               gate.seal(new Parked());
               return { state: "parked" };
@@ -4573,8 +4588,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  park (the ask entry with the run parked, in one commit). The ask is main's approval card: the call's input, when it
    *  was asked and its `price`; asked again on a resume, it is the same request. */
   async function answerOf(call: AskedCall, price: ApprovalPrice | null, asked: string = call.tool, destructive = mcp?.effectOf(asked) === "destructive"): Promise<AnswerData | "park"> {
-    const conversation = await harness!.root(context);
-    const entries = await entriesOf(gate!.journal, conversation.id, context);
+    const [on, theGate] = [harness!, gate!];
+    const conversation = await on.root(context);
+    const entries = await entriesOf(theGate.journal, conversation.id, context);
     const first = findData<AskData>(entries, KINDS.ask, (data) => data.callId === call.callId);
     if (first) askedCalls.add(call.callId);
     const known = findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === call.callId);
@@ -4584,10 +4600,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // An MCP tool its run's pin marks destructive (ClaimMcp.effectOf), or a call whose allow covers one (`destructive`):
     // its card asks a second confirm of an allow.
     const ask: AskData = first ?? { callId: call.callId, tool: asked, args: call.args ?? null, ...(call.because !== undefined ? { because: call.because } : {}), requestedAt: isoNow(), price, ...(destructive ? { destructive: true as const } : {}) };
-    const entryLands = (kind: string, data: AskData | AnswerData, staged: Parameters<Gate["expect"]>[1]) => landEntry(conversation, kind, data, staged);
+    const parkLands = () => {
+      closeParkAdmission(theGate);
+      return landEntry(conversation, KINDS.ask, ask, { run: { state: "parked" } }, on, theGate);
+    };
     if (first === undefined) {
       // Asked and parked; or held as the parked call is, when another call of the round parked the run first.
-      if (await entryLands(KINDS.ask, ask, { run: { state: "parked" } })) {
+      if (await parkLands()) {
         parkedCalls.add(call.callId);
         parked();
       }
@@ -4599,7 +4618,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         inbox.splice(inbox.indexOf(row), 1);
         const approved = row.kind === "approve";
         const data: AnswerData = { callId: call.callId, approved, decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
-        if (!(await entryLands(KINDS.answer, data, { take: [row.id] }))) return "park";
+        if (!(await landEntry(conversation, KINDS.answer, data, { take: [row.id] }, on, theGate))) return "park";
         return data;
       }
       if (stopReason) return "park";
@@ -4607,7 +4626,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // no waiting call and was refused): the call is asked again and the run parks on it, so it never waits here
       // holding the claim while it reads running.
       if (delivered || refusals > 0) {
-        if (await entryLands(KINDS.ask, ask, { run: { state: "parked" } })) {
+        if (await parkLands()) {
           parkedCalls.add(call.callId);
           parked();
         }
@@ -4619,16 +4638,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** Commits the root's entry of `kind`, staging `staged` with it. False when the journal is sealed first (another call
    *  of the round parked the run): nothing landed, and the expectation's failure is no one's to wait on. */
-  async function landEntry(conversation: { readonly id: ConversationId }, kind: string, data: AskData | AnswerData, staged: Parameters<Gate["expect"]>[1]): Promise<boolean> {
-    const landed = gate!.expect(writesEntry(kind, (entry) => entry.callId === data.callId), staged);
+  async function landEntry(conversation: { readonly id: ConversationId }, kind: string, data: AskData | AnswerData, staged: Parameters<Gate["expect"]>[1], on = harness!, theGate = gate!): Promise<boolean> {
+    const landed = theGate.expect(writesEntry(kind, (entry) => entry.callId === data.callId), staged);
     // A seal while the commit is in flight fails it before it is awaited: handled here, read by the await below.
     landed.catch(() => undefined);
     try {
-      await harness!.commit((tx) => tx.appendEntry(conversation.id, { kind, data: data as unknown as JsonValue }), context);
+      await on.commit((tx) => tx.appendEntry(conversation.id, { kind, data: data as unknown as JsonValue }), context);
       await landed;
       return true;
     } catch (error) {
-      if (gate!.sealed) return false;
+      if (theGate.sealed) return false;
       throw error;
     }
   }
@@ -4781,6 +4800,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  wrote, so nothing is re-asked or re-billed. The summary is plain words, never the question. */
   async function parkOnAsk(on: Harness, conversation: Conversation, theGate: Gate, callId: string): Promise<LoopEnd> {
     parkingOnAsk();
+    closeParkAdmission(theGate);
     const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
     parkedAt.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), context);
@@ -5245,6 +5265,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The run parked again at the pause it was woken from, which no raise of this claim answered: nothing is written (its
    *  budget entry and the row's words stand), and the release parks the row again (LoopEnd `again`). */
   async function parkAgain(on: Harness, theGate: Gate): Promise<LoopEnd> {
+    closeParkAdmission(theGate);
     const end = await parkClaim(on, theGate, "cap");
     return end.state === "parked" ? { ...end, again: true } : end;
   }
@@ -5328,7 +5349,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const never = specNow?.neverWaits;
     if (never !== undefined && root) return writeEnd(on, root, theGate, { state: "failed", summary: `${never}: it would wait on ${WAITS_ON[cause]}`, cause: "refused" }, []);
     await releaseHost(on);
-    await bookingsSettled();
+    await drainParkAdmissions();
     await keepAtPark(on, cause);
     theGate.seal(new Parked());
     return { state: "parked" };
@@ -5350,12 +5371,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   }
 
   /** The run's pause at its cap: its agentrun.budget entry, in one commit with the run parked in the cap's words. */
-  async function pauseAtCap(on: Harness, conversation: Conversation, theGate: Gate, data: BudgetData): Promise<void> {
+  async function pauseAtCap(on: Harness, conversation: Conversation | undefined, theGate: Gate, data: BudgetData): Promise<void> {
+    closeParkAdmission(theGate);
+    const target = conversation ?? (await on.root(context));
     const parkedAt = theGate.expect(writesEntry(KINDS.budget), { run: { state: "parked", summary: data.words } });
     // A seal while the commit is in flight fails it before it is awaited: handled here, read below.
     parkedAt.catch(() => undefined);
     try {
-      await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.budget, data: data as unknown as JsonValue }), context);
+      await on.commit((tx) => tx.appendEntry(target.id, { kind: KINDS.budget, data: data as unknown as JsonValue }), context);
     } catch (error) {
       parkedAt.catch(() => undefined);
       throw error;
@@ -5411,7 +5434,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (admissionsPending > 0) console.warn(`[runner] model request admission did not settle within the booking bound (${boundMs / 1000} s)`);
   }
 
-  async function withdrawAdmissions(): Promise<boolean> {
+  async function drainParkAdmissions(): Promise<void> {
+    await Promise.all([bookingsSettled(), admissionsSettled()]);
+    await withdrawAdmissions("park");
+  }
+
+  async function withdrawAdmissions(at: "end" | "park" = "end"): Promise<boolean> {
     if (!modelBooking) return true;
     const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
     let timer: NodeJS.Timeout | undefined;
@@ -5421,7 +5449,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs))),
       ]);
     } catch (error) {
-      console.warn(`[runner] an unsent model request could not be withdrawn at the run's end: ${said(error)}`);
+      console.warn(`[runner] an unsent model request could not be withdrawn at the run's ${at}: ${said(error)}`);
       return false;
     } finally {
       clearTimeout(timer);

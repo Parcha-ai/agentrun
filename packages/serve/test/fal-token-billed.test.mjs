@@ -33,11 +33,14 @@ test("one image is quoted from its resolution's image tokens, the rest of its ou
   }
 });
 
-test("the prompt and system prompt are held at one token per 2 characters, beyond the input's 4,000", async () => {
+test("the prompt and system prompt are held at a token per UTF-8 byte, beyond the input's 4,000: dense or CJK text is never under", async () => {
   const { unitsBefore } = await load();
   const prompt = "x".repeat(10_000);
   const units = unitsBefore(NB3, "units", { prompt, system_prompt: "y".repeat(2_000) });
-  assert.equal(units.units, quote({ image: 1120, thinking: LIMIT - 1120, input: 4000 + 6_000 }));
+  assert.equal(units.units, quote({ image: 1120, thinking: LIMIT - 1120, input: 4000 + 12_000 }));
+  // 1,000 CJK characters, 3 bytes each: a tokenizer can make one a token of its own, so each is held at 3, not at 1/2.
+  const cjk = unitsBefore(NB3, "units", { prompt: "猫".repeat(1_000) });
+  assert.equal(cjk.units, quote({ image: 1120, thinking: LIMIT - 1120, input: 4000 + 3_000 }));
 });
 
 test("num_images multiplies the quote; a count that is not a whole number above 0 is refused", async () => {

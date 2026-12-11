@@ -244,17 +244,16 @@
     "https://example.com/in-1.png"
    ]
   },
-  "typical_usd": null,
+  "typical_usd": 0.075,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
    "image_urls": [
     "https://example.com/in-1.png"
    ],
-   "image_size": "square_hd",
    "num_images": 6
   },
-  "worst_usd": 0.24
+  "worst_usd": 0.45
  },
  {
   "id": "alibaba/qwen-image-3/text-to-image",
@@ -405,12 +404,56 @@
   "worst_usd": 16.000001
  },
  {
+  "id": "blackforestlabs/flux-3.1/fast/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 2.0,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "2160p",
+   "duration": 20
+  },
+  "worst_usd": 7.8
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/fast/reference-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 2.2,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2160p",
+   "duration": 20
+  },
+  "worst_usd": 8.400001
+ },
+ {
+  "id": "blackforestlabs/flux-3.1/fast/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 2.0,
+  "fal_list_usd": null,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "2160p",
+   "duration": 20
+  },
+  "worst_usd": 7.8
+ },
+ {
   "id": "blackforestlabs/flux-3.1/image-to-video",
   "typical": {
    "prompt": "example prompt",
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 2.4,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -425,7 +468,7 @@
   "typical": {
    "prompt": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 2.6,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -439,7 +482,7 @@
   "typical": {
    "prompt": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 2.4,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -454,7 +497,7 @@
    "prompt": "example prompt",
    "video_url": "https://example.com/in.mp4"
   },
-  "typical_usd": null,
+  "typical_usd": 8.2,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -470,7 +513,7 @@
    "prompt": "example prompt",
    "video_url": "https://example.com/in.mp4"
   },
-  "typical_usd": null,
+  "typical_usd": 2.4,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -520,7 +563,7 @@
    "prompt": "example prompt",
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 3.4,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -536,7 +579,7 @@
    "prompt": "example prompt",
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 1.2,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -601,7 +644,7 @@
   "typical": {
    "prompt": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 3.4,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -615,7 +658,7 @@
   "typical": {
    "prompt": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 1.2,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -660,11 +703,10 @@
   "typical": {
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 1.227,
   "fal_list_usd": null,
   "worst": {
    "image_url": "https://example.com/in.png",
-   "image_size": "auto_2K",
    "max_images": 100
   },
   "worst_usd": 4.062
@@ -791,7 +833,7 @@
   "typical": {
    "text": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 0.06,
   "fal_list_usd": null,
   "worst": {
    "text": "example prompt",
@@ -804,7 +846,7 @@
   "typical": {
    "text": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 0.044,
   "fal_list_usd": null,
   "worst": {
    "text": "example prompt",
@@ -3216,6 +3258,36 @@
   "worst_usd": 3.0
  },
  {
+  "id": "google/gemini-omni-flash/v1.2/image-to-video",
+  "typical": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png"
+  },
+  "typical_usd": 0.851809,
+  "fal_list_usd": 0.6552,
+  "worst": {
+   "prompt": "example prompt",
+   "image_url": "https://example.com/in.png",
+   "resolution": "4k",
+   "duration": 15
+  },
+  "worst_usd": 3.882109
+ },
+ {
+  "id": "google/gemini-omni-flash/v1.2/text-to-video",
+  "typical": {
+   "prompt": "example prompt"
+  },
+  "typical_usd": 0.851809,
+  "fal_list_usd": 0.6552,
+  "worst": {
+   "prompt": "example prompt",
+   "resolution": "4k",
+   "duration": 15
+  },
+  "worst_usd": 3.882109
+ },
+ {
   "id": "heygen/heygen-video/image-to-video",
   "typical": {
    "prompt": "example prompt",
@@ -3497,7 +3569,7 @@
    "prompt": "example prompt",
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 2.6,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -3513,7 +3585,7 @@
    "prompt": "example prompt",
    "image_url": "https://example.com/in.png"
   },
-  "typical_usd": null,
+  "typical_usd": 1.7,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -3528,7 +3600,7 @@
   "typical": {
    "prompt": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 2.6,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",
@@ -3542,7 +3614,7 @@
   "typical": {
    "prompt": "example prompt"
   },
-  "typical_usd": null,
+  "typical_usd": 1.7,
   "fal_list_usd": null,
   "worst": {
    "prompt": "example prompt",

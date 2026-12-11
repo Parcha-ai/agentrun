@@ -15,7 +15,7 @@ export * from "./core/host.js";
 export * from "./core/images.js";
 export * from "./core/lease.js";
 export * from "./core/page-classifier.js";
-export { isPrivateAddress, NotTextError, type NotText, pinnedLookup, PUBLIC_MAX_BYTES, publicCheck, publicDownload, publicFetch, publicUpload, type PublicAnswer, type PublicFetchOptions, type PublicFile, type PublicUpload } from "./core/public-fetch.js";
+export { isPrivateAddress, NotTextError, type NotText, pinnedLookup, PUBLIC_MAX_BYTES, publicCheck, publicDownload, publicFetch, publicHead, publicUpload, type PublicAnswer, type PublicFetchOptions, type PublicFile, type PublicUpload } from "./core/public-fetch.js";
 export { PageReadOutOfMemory, READ_DEADLINE_MS, READ_LINKS_MAX, READ_LINKS_MAX_CHARS, READ_MAX_CHARS, READ_WORKER_HEAP_MB, readPage, type PageRead, type ReadPageOptions } from "./core/read-page.js";
 export { MAX_WAIT_S, SCROLL_TO, type MoveAction } from "./core/moves.js";
 export * from "./core/receipts.js";

@@ -91,7 +91,7 @@ test('serve\'s table names each endpoint with the units it prices it in, and the
   const table = falTable();
   const of = (endpoint) => table.endpoints.find((entry) => entry.endpoint === endpoint);
   assert.deepEqual(of('fal-ai/veo3.1'), { endpoint: 'fal-ai/veo3.1', units: ['seconds'], base: 0.4, named: ['NAMED_LENGTH', 'RATE_TIERS'] });
-  assert.deepEqual(of('fal-ai/sync-lipsync/v2'), { endpoint: 'fal-ai/sync-lipsync/v2', units: ['minutes'], base: 3, named: ['BY_INPUT_MEDIA', 'RATE_TIERS'] });
+  assert.deepEqual(of('fal-ai/sync-lipsync/v2'), { endpoint: 'fal-ai/sync-lipsync/v2', units: ['minutes'], base: 3, named: ['BY_INPUT_MEDIA', 'BILLING_STEP', 'RATE_TIERS'] });
   assert.deepEqual(of('fal-ai/elevenlabs/music'), { endpoint: 'fal-ai/elevenlabs/music', units: ['seconds', 'minutes'], named: ['NAMED_LENGTH', 'BILLING_STEP'] });
   assert.deepEqual(of('fal-ai/bytedance/omnihuman/v1.5'), { endpoint: 'fal-ai/bytedance/omnihuman/v1.5', units: ['seconds', 'minutes'], named: ['TALKING_HEADS', 'BILLING_STEP'] });
   assert.deepEqual(of('fal-ai/ffmpeg-api/compose'), { endpoint: 'fal-ai/ffmpeg-api/compose', units: ['seconds', 'minutes'], named: ['COMPOSE'] });

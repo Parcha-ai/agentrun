@@ -6,6 +6,7 @@
 // past it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { AgentRun, AgentRunRefused } from "../dist/index.js";
 import { fastClock } from "./fast-clock.mjs";
 import { JSON_HEADERS, listener } from "./helpers.mjs";
@@ -105,4 +106,86 @@ test("a 503 whose body never comes is still tried again, on its status and Retry
   const client = new AgentRun({ baseUrl: server.base, apiKey: KEY, maxRetries: 1, timeoutMs: 500 });
   assert.deepEqual(await client.agents.list(), { agents: [], next_cursor: null });
   assert.equal(server.requests.length, 2);
+});
+
+const epoch = Date.parse("2026-11-01T00:00:00Z");
+const run = { run_id: "r1", status: "queued" };
+const page = (next, final) => ({ run_id: "r1", status: final ? "completed" : "working", state: "idle", rows: [], drop: [], reset: false, unchanged: false, final, has_more: false, next_after: next });
+const response = (...args) => { const [status, headers, body] = json(...args); return new Response(body, { status, headers }); };
+const sse = (text) => new Response(text, { headers: { "content-type": "text/event-stream" } });
+
+/** Use a fake wall clock and real turns to let the injected fetch and Web Streams finish their microtasks. */
+function fakeServer(t, answer) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: epoch });
+  const sent = [];
+  const client = new AgentRun({ baseUrl: "https://run.example", apiKey: KEY, maxRetries: 1, fetch: async (url, init) => {
+    const headers = new Headers(init.headers);
+    sent.push({ at: Date.now() - epoch, url, method: init.method, key: headers.get("idempotency-key"), cursor: headers.get("last-event-id"), body: init.body });
+    return answer(sent.length - 1);
+  } });
+  async function settled(promise) {
+    let outcome;
+    void promise.then((value) => { outcome = { value }; }, (error) => { outcome = { error }; });
+    for (let elapsed = 0; elapsed <= 125_000; elapsed += 100) {
+      await setImmediate();
+      if (outcome) return outcome;
+      t.mock.timers.tick(100);
+    }
+    assert.fail("the restart case did not settle within the fake-clock bound");
+  }
+  return { client, sent, settled };
+}
+
+const floorCases = [
+  { name: "a body-only delay does not change the SDK's first retry", headers: {}, bodyMs: 2700, at: 500 },
+  { name: "the SDK's header floor does not take the body delay", headers: { "retry-after": "1" }, bodyMs: 2700, at: 1000 },
+  { name: "the SDK reads an HTTP-date header", headers: { "retry-after": new Date(epoch + 3000).toUTCString() }, at: 3000 },
+];
+for (const { name, headers, bodyMs, at } of floorCases) {
+  test(name, async (t) => {
+    const replay = fakeServer(t, (index) => index
+      ? response(200, page(1, true))
+      : response(503, { error: { ...RESTARTING.error, retry_after_ms: bodyMs } }, headers));
+    const outcome = await replay.settled(replay.client.runs.timeline("r1"));
+    assert.deepEqual(outcome, { value: page(1, true) });
+    assert.deepEqual(replay.sent.map(({ at }) => at), [0, at]);
+  });
+}
+
+test("SDK restart retries preserve the original start key and body", async (t) => {
+  const replay = fakeServer(t, (index) => index < 2 ? response(503, RESTARTING) : response(202, run));
+  const result = await replay.settled(replay.client.runs.start("calc", { input: { text: "sample" } }, { "Idempotency-Key": "sample-key" }));
+  assert.deepEqual(result, { value: run });
+  assert.deepEqual(replay.sent.map(({ at, method, key, body }) => [at, method, key, body]),
+    [0, 500, 1500].map((at) => [at, "POST", "sample-key", '{"input":{"text":"sample"}}']));
+});
+
+test("SDK recognized restarts stop at the two-minute time budget", async (t) => {
+  const replay = fakeServer(t, () => response(503, RESTARTING));
+  const { error } = await replay.settled(replay.client.runs.timeline("r1"));
+  assert.equal(error?.status, 503);
+  assert.deepEqual(replay.sent.map(({ at }) => at),
+    [0, 500, 1500, 3500, 7500, ...Array.from({ length: 22 }, (_, i) => 12500 + i * 5000)]);
+});
+
+test("SDK abort during a restart wait keeps the abort reason and sends once", async (t) => {
+  const replay = fakeServer(t, () => response(503, RESTARTING));
+  const abort = new AbortController();
+  const reason = new Error("Stopped following");
+  setTimeout(() => abort.abort(reason), 100);
+  const { error } = await replay.settled(replay.client.runs.timeline("r1", undefined, { signal: abort.signal }));
+  assert.equal(error, reason);
+  assert.deepEqual(replay.sent.map(({ at }) => at), [0]);
+});
+
+test("SDK follow keeps its retry floor and Last-Event-ID through a restart", async (t) => {
+  const first = page(44, false), last = page(45, true);
+  const replay = fakeServer(t, (index) => {
+    if (index === 0) return sse(`id: 44\nretry: 1700\nevent: rows\ndata: ${JSON.stringify(first)}\n\nevent: end\ndata: {"reason":"reconnect"}\n\n`);
+    if (index === 1) return response(503, { error: { ...RESTARTING.error, retry_after_ms: 2700 } }, { "retry-after": "1" });
+    return sse(`id: 45\nevent: rows\ndata: ${JSON.stringify(last)}\n\nevent: end\ndata: {"reason":"terminal"}\n\n`);
+  });
+  const consume = async () => { const pages = []; for await (const value of replay.client.runs.follow("r1")) pages.push(value); return pages; };
+  assert.deepEqual(await replay.settled(consume()), { value: [first, last] });
+  assert.deepEqual(replay.sent.map(({ at, cursor }) => [at, cursor]), [[0, null], [1700, "44"], [3400, "44"]]);
 });
