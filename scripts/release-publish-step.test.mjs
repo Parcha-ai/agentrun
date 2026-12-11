@@ -118,6 +118,17 @@ appendFileSync('events.log', 'listing-lag ' + uploaded.map(line => line.split(' 
 if (process.env.LAG_FAIL) process.exit(1);
 console.log('| lag table |');
 `;
+// Stub of the trusted-publisher check (scripts/npm-trusted-publisher.mjs --package <directory>): logs it with its package and
+// passes, refuses for a package in UNTRUSTED (exit 1, as npm refusing the job's OIDC token), or can't ask for one in TRUST_UNKNOWN (exit 2).
+const trust = `import { appendFileSync } from 'node:fs';
+const [flag, pkg, ...rest] = process.argv.slice(2);
+if (flag !== '--package' || !pkg || rest.length) { console.log('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
+const has = name => (process.env[name] ?? '').split(' ').includes(pkg);
+appendFileSync('events.log', 'trust ' + pkg + '\\n');
+if (has('UNTRUSTED')) { console.log("npm refused this workflow's OIDC token for " + pkg + ' (HTTP 404: No matching trusted publisher found), so its publish would fail with ENEEDAUTH.'); process.exit(1); }
+if (has('TRUST_UNKNOWN')) { console.log(pkg + ": npm's trusted publisher could not be checked: this job has no OIDC token."); process.exit(2); }
+console.log("npm's trusted publisher for " + pkg + ' accepts this workflow.');
+`;
 const LAG_LINE = '| lag table |\n';
 // Stub of the timed dist-tag move (scripts/release-tag-move.mjs --package <directory>): logs it with its package and prints a line
 // for the step summary; MOVE_FAIL makes it fail, as a move it could not measure does.
@@ -211,6 +222,7 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
+    await writeFile(join(dir, 'scripts/npm-trusted-publisher.mjs'), trust);
     await writeFile(join(dir, 'scripts/release-prebuilt.mjs'), archiveCheck);
     // The archives, and the receipt and the plan that name each one's sha256, as the verify job leaves them.
     await mkdir(join(dir, '.release/packages'));
@@ -434,6 +446,28 @@ test('a version already published with other bytes is never published over, and 
   assert.deepEqual(npm, [], 'a check that stops holds back every package, not only the ones after it');
   assert.deepEqual(receipts, { a: undefined, b: undefined, c: undefined });
   assert.match(stderr, /the registry check of b stopped the release \(exit 1\); nothing was published/);
+});
+
+// beta.589 to beta.600: npm had @parcha/agentrun-workflow-ui but no trusted publisher for this workflow, so its upload failed with
+// ENEEDAUTH after every other package had gone out, and no release tagged its server image. The check asks npm first.
+test('a package whose trusted publisher npm says does not name this workflow stops the release before anything is published', async () => {
+  const { status, stderr, events, npm, receipts } = await publish({ UNTRUSTED: 'b' });
+  assert.equal(status, 1);
+  assert.deepEqual(npm, [], 'npm is never asked to publish');
+  assert.deepEqual(receipts, { a: undefined, b: undefined, c: undefined });
+  assert.match(stderr, /the trusted-publisher check of b stopped the release \(exit 1\): npm refused this workflow's OIDC token for b \(HTTP 404: No matching trusted publisher found\), so its publish would fail with ENEEDAUTH; nothing was published/);
+  const unknown = await publish({ TRUST_UNKNOWN: 'c' });
+  assert.equal(unknown.status, 2, 'a check that could not ask stops it too');
+  assert.deepEqual(unknown.npm, []);
+  assert.match(unknown.stderr, /the trusted-publisher check of c stopped the release \(exit 2\): c: npm's trusted publisher could not be checked: this job has no OIDC token; nothing was published/);
+  const passed = await publish({});
+  assert.deepEqual(passed.events.filter(event => event.startsWith('trust ')).sort(), ['trust a', 'trust b', 'trust c'], 'every package to upload is checked');
+  assert.ok(['a', 'b', 'c'].every(pkg => passed.events.indexOf(`trust ${pkg}`) < passed.events.indexOf('publish-start a')), 'before any upload');
+});
+test('a re-run asks only about the packages it would upload: one npm holds already is not checked again', async () => {
+  const [, again] = await publishRuns([{ PUBLISH_FAILS: 'b' }, {}]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(again.events.filter(event => event.startsWith('trust ')), ['trust b']);
 });
 
 test('a publish npm refuses does not hold back the others: every package published is verified, and the step fails naming it', async () => {
