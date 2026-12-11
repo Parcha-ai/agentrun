@@ -148,9 +148,11 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const launcher = step('Publish the launcher once npm lists its pins').run;
   // One publish command in the release packages step, every package but the launcher under the tag its check picked; one in the
   // launcher step, the launcher under the holding tag: at once when npm accepted every other upload, so npm lists it while it lists
-  // serve, and after a refused upload only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
+  // serve, and after a refused upload it pins only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
   // launcher step alone moves tags: its own tag to the version uploaded once npm serves it and its pins, then the holding tag off it.
-  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload');
+  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*pinned="\$\(node scripts\/release-pins\.mjs "\$1" \.release\/publish\/refused\)" \|\| pinned=unread\n\s*if \[ -n "\$pinned" \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload it pins, or pins it can\'t read');
+  // serve is held back only for a refused package it pins (beta.603 and beta.604 held it back for workflow-ui, which it does not).
+  assert.match(run, /pinned="\$\(node scripts\/release-pins\.mjs "\$package" \.release\/publish\/refused\)" \|\| pinned="[^"\n]+"\n\s*if \[ -n "\$pinned" \]; then\n[^\n]*held back[^\n]*\n\s*echo "\$package" >> \.release\/publish\/refused\n\s*continue\n/, 'serve is held back only for a refused package it pins, or pins it can\'t read');
   assert.equal((run.match(/\bnpm publish\b|npm-publish-signed\.sh/g) ?? []).length, 1, 'one publish command');
   assert.match(run, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
   assert.match(run, /^ *tag="\$\(cat "\.release\/check\/\$1\/tag"\)"$/m, 'each under the tag its check picked');
