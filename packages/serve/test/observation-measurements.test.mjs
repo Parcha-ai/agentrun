@@ -211,3 +211,21 @@ test("a cross-connector correction obeys the original observer's exact token cap
   assert.equal((await s.view()).usage.total_tokens, Number.MAX_SAFE_INTEGER);
   assert.equal((await report({ ...update, usage: usage(1) })).status, 200, "the refused delivery ID may retry");
 });
+
+test("polling capabilities advertise cost_usd and usage validation accepts finite non-negative cost_usd while refusing invalid values", async (t) => {
+  const s = await receiver(t);
+  const caps = (await s.request("GET", "/connectors/capabilities?usage_ids=true", undefined, "")).body;
+  assert.equal(caps.token_usage.cost_usd, true);
+  const valid = pollingEvent(1, { model: "claude-sonnet-5-5", input_tokens: 100, output_tokens: 25, cost_usd: 0.0042 }, {
+    usage_id: "c".repeat(64), usage_mode: "cumulative_request", source_id: source.source_id,
+    metadata: { harness: "claude", activity: "working" },
+  });
+  assert.equal((await s.scoped("events", { selections_revision: 1, events: [valid] })).status, 200);
+  for (const badCost of [-0.01, "0.01", 200_000, null]) {
+    const bad = pollingEvent(2, { model: "claude-sonnet-5-5", input_tokens: 10, output_tokens: 5, cost_usd: badCost }, {
+      usage_id: "d".repeat(64), usage_mode: "cumulative_request", source_id: source.source_id,
+      metadata: { harness: "claude", activity: "working" },
+    });
+    assert.equal((await s.scoped("events", { selections_revision: 1, events: [bad] })).status, 422);
+  }
+});

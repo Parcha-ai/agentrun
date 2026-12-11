@@ -137,6 +137,18 @@ def anchor(file, cursor):
     return sha256(file.read(min(offset, 128))).hexdigest()
 
 
+def _prepare_extra_entry(candidate, ident, bidx, raw_detail, secrets):
+    detail = dict(raw_detail)
+    text, truncated = clipped(clean(detail.get('text', ''), secrets))
+    detail['text'] = text
+    if 'tool_name' in detail:
+        detail['tool_name'] = clean(detail['tool_name'], secrets)[:256]
+    if truncated:
+        detail['truncated'] = True
+    eid = digest([candidate.id, ident, bidx, detail])
+    return eid, detail
+
+
 def _read_extra_page(candidate, previous, secrets):
     """Incrementally emit redacted, bounded session entries for pi, opencode, goose, cursor, antigravity, copilot."""
     extracted = extract_extra_entries(candidate)
@@ -144,19 +156,32 @@ def _read_extra_page(candidate, previous, secrets):
         return [], previous
     sent_ids = set(previous.get('sent_ids', []))
     max_position = int(previous.get('max_position', -1))
+    start_idx = 0
+    if previous.get('mode') == 'extra' and isinstance(previous.get('next_index'), int) and previous['next_index'] > 0:
+        prev_idx = previous['next_index']
+        anchor_id = previous.get('anchor_id')
+        if anchor_id and prev_idx <= len(extracted):
+            _, a_ident, a_bidx, a_raw = extracted[prev_idx - 1]
+            a_eid, _ = _prepare_extra_entry(candidate, a_ident, a_bidx, a_raw, secrets)
+            if a_eid == anchor_id:
+                start_idx = prev_idx
+        if start_idx == 0 and anchor_id:
+            for scan_idx, (_, s_ident, s_bidx, s_raw) in enumerate(extracted):
+                s_eid, _ = _prepare_extra_entry(candidate, s_ident, s_bidx, s_raw, secrets)
+                if s_eid == anchor_id:
+                    start_idx = scan_idx + 1
+                    break
     batch = []
     size = 0
     new_sent = list(previous.get('sent_ids', []))
-    for idx, (stamp, ident, bidx, raw_detail) in enumerate(extracted):
-        detail = dict(raw_detail)
-        text, truncated = clipped(clean(detail.get('text', ''), secrets))
-        detail['text'] = text
-        if 'tool_name' in detail:
-            detail['tool_name'] = clean(detail['tool_name'], secrets)[:256]
-        if truncated:
-            detail['truncated'] = True
-        eid = digest([candidate.id, ident, bidx, detail])
+    last_idx = start_idx - 1
+    last_eid = previous.get('anchor_id')
+    for idx in range(start_idx, len(extracted)):
+        stamp, ident, bidx, raw_detail = extracted[idx]
+        eid, detail = _prepare_extra_entry(candidate, ident, bidx, raw_detail, secrets)
         if eid in sent_ids:
+            last_idx = idx
+            last_eid = eid
             continue
         position = max_position + 1
         if position > (1 << 53) - 1:
@@ -170,10 +195,18 @@ def _read_extra_page(candidate, previous, secrets):
         sent_ids.add(eid)
         new_sent.append(eid)
         max_position = position
+        last_idx = idx
+        last_eid = eid
     if not batch:
         return [], previous
-    # Keep bounded sent-id memory while preserving full dedup across normal sessions.
-    state = {'mode': 'extra', 'sent_ids': new_sent[-4096:], 'max_position': max_position}
+    # Keep monotonic index + anchor ID alongside bounded dedup IDs so sessions past 4,096 entries never loop.
+    state = {
+        'mode': 'extra',
+        'next_index': last_idx + 1,
+        'anchor_id': last_eid,
+        'sent_ids': new_sent[-4096:],
+        'max_position': max_position,
+    }
     return batch, state
 
 
@@ -182,7 +215,10 @@ def read_page(candidate, previous, secrets):
     if not candidate.usage_path or not candidate.native_id or not candidate.project_path:
         return [], previous
     if candidate.harness in EXTRA_HARNESSES:
-        return _read_extra_page(candidate, previous, secrets)
+        try:
+            return _read_extra_page(candidate, previous, secrets)
+        except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
+            return [], previous
     path = Path(candidate.usage_path)
     if candidate.harness == 'claude' and (path.stem != candidate.native_id or path.suffix != '.jsonl'):
         return [], previous

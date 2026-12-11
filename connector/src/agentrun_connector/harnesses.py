@@ -1,5 +1,6 @@
 """Unified adapter registry for all supported CLI harnesses: discovery, usage/cost, and session details."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 import heapq
@@ -10,6 +11,7 @@ import re
 import sqlite3
 import stat
 import time
+from urllib.parse import quote
 
 from .codex_usage import MAX_COUNTER, MAX_READ_BYTES, valid_model
 
@@ -139,20 +141,66 @@ def _sanitize_model(value):
     return candidate if valid_model(candidate) else None
 
 
-def _open_sqlite_ro(path):
-    p = Path(path)
-    if p.is_symlink() or not p.is_file():
-        return None
-    info = p.stat(follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-        return None
+@contextmanager
+def safe_open_file(path, root):
+    """Open a regular user-owned file contained strictly under root without following any symlink component."""
+    root_path = Path(root)
+    target = Path(path)
+    relative = target.relative_to(root_path)
+    if not relative.parts or ".." in relative.parts:
+        raise ValueError("invalid_session_path")
+    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    directory = os.open(root_path, dir_flags)
     try:
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
+        for component in relative.parts[:-1]:
+            child = os.open(component, dir_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("invalid_session_file")
+        yield handle, info
+
+
+def _loads_dict(raw):
+    if not isinstance(raw, str):
+        return {}
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _read_json_safe(path, root, max_bytes=65536):
+    try:
+        with safe_open_file(path, root) as (handle, _):
+            raw = handle.read(max_bytes).decode("utf-8", errors="replace")
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+
+
+def _open_sqlite_ro(path, root):
+    p = Path(path)
+    try:
+        with safe_open_file(p, root):
+            pass
+    except (OSError, ValueError):
+        return None
+    quoted = quote(str(p), safe="/")
+    try:
+        conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=1.0)
         conn.row_factory = sqlite3.Row
         return conn
     except sqlite3.Error:
         try:
-            conn = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True, timeout=1.0)
+            conn = sqlite3.connect(f"file:{quoted}?mode=ro&immutable=1", uri=True, timeout=1.0)
             conn.row_factory = sqlite3.Row
             return conn
         except sqlite3.Error:
@@ -182,26 +230,22 @@ def _text_of(value):
     return ""
 
 
-def _read_jsonl_safe(path, max_bytes=MAX_READ_BYTES * 4):
-    p = Path(path)
-    if p.is_symlink() or not p.is_file():
-        return []
-    info = p.stat(follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-        return []
-    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _read_jsonl_safe(path, root, max_bytes=MAX_READ_BYTES * 4):
     rows = []
-    with os.fdopen(fd, "rb") as handle:
-        data = handle.read(max_bytes)
-        for line in data.splitlines():
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except (ValueError, UnicodeError, RecursionError):
-                continue
-            if isinstance(obj, dict):
-                rows.append(obj)
+    try:
+        with safe_open_file(path, root) as (handle, _):
+            data = handle.read(max_bytes)
+    except (OSError, ValueError):
+        return rows
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
     return rows
 
 
@@ -269,8 +313,7 @@ def _discover_pi(root, since):
     rows = []
     for _, path in heapq.nlargest(256, candidates):
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as handle:
+            with safe_open_file(path, root) as (handle, info):
                 lines = handle.read(65536).splitlines()[:16]
             sid = None
             cwd = None
@@ -298,9 +341,9 @@ def _discover_pi(root, since):
                 "cwd": cwd,
                 "path": str(path),
                 "model": model,
-                "activity": "working" if time.time() - path.stat().st_mtime < 30 else "idle",
+                "activity": "working" if time.time() - info.st_mtime < 30 else "idle",
             })
-        except OSError:
+        except (OSError, ValueError):
             continue
     return rows
 
@@ -311,13 +354,15 @@ def _discover_opencode(root, since):
     rows = {}
     db_files = []
     db_override = os.environ.get("OPENCODE_DB")
-    if db_override and Path(db_override).is_file():
-        db_files.append(Path(db_override).resolve())
+    if db_override:
+        override_path = root / Path(db_override).name
+        if override_path.is_file() and not override_path.is_symlink():
+            db_files.append(override_path)
     for p in sorted(root.glob("opencode*.db")):
-        if p.resolve() not in db_files:
-            db_files.append(p.resolve())
+        if p not in db_files:
+            db_files.append(p)
     for db_path in db_files:
-        conn = _open_sqlite_ro(db_path)
+        conn = _open_sqlite_ro(db_path, root)
         if conn is None:
             continue
         try:
@@ -371,13 +416,13 @@ def _discover_opencode(root, since):
             conn.close()
     # Legacy JSON storage/session/*/*.json
     storage = root / "storage" / "session"
-    if storage.is_dir():
+    if storage.is_dir() and not storage.is_symlink():
         for path in storage.glob("*/*.json"):
             try:
                 info = path.stat(follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode) or info.st_mtime < since:
                     continue
-                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                data = _read_json_safe(path, root)
                 if not isinstance(data, dict) or not isinstance(data.get("id"), str):
                     continue
                 sid = data["id"]
@@ -400,7 +445,7 @@ def _discover_goose(root, since):
     rows = {}
     db_path = root / "sessions.db"
     if db_path.is_file():
-        conn = _open_sqlite_ro(db_path)
+        conn = _open_sqlite_ro(db_path, root)
         if conn is not None:
             try:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -432,7 +477,7 @@ def _discover_goose(root, since):
             info = path.stat(follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_mtime < since:
                 continue
-            lines = _read_jsonl_safe(path, max_bytes=65536)
+            lines = _read_jsonl_safe(path, root, max_bytes=65536)
             sid = path.stem
             cwd = str(root)
             title = None
@@ -476,17 +521,13 @@ def _discover_cursor(root, since):
         cwd = str(path.parent)
         title = None
         meta_json = path.with_name("meta.json")
-        if meta_json.is_file():
-            try:
-                meta = json.loads(meta_json.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(meta, dict):
-                    if isinstance(meta.get("cwd"), str) and meta["cwd"]:
-                        cwd = meta["cwd"]
-                    if isinstance(meta.get("name"), str) and meta["name"]:
-                        title = meta["name"]
-            except (OSError, ValueError):
-                pass
-        conn = _open_sqlite_ro(path)
+        meta = _read_json_safe(meta_json, root)
+        if isinstance(meta, dict):
+            if isinstance(meta.get("cwd"), str) and meta["cwd"]:
+                cwd = meta["cwd"]
+            if isinstance(meta.get("name"), str) and meta["name"]:
+                title = meta["name"]
+        conn = _open_sqlite_ro(path, root)
         if conn is not None:
             try:
                 row = conn.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
@@ -535,7 +576,7 @@ def _discover_antigravity(root, since):
         cwd = str(root)
         model = None
         try:
-            lines = _read_jsonl_safe(path, max_bytes=131072)
+            lines = _read_jsonl_safe(path, root, max_bytes=131072)
             for obj in lines[:24]:
                 if isinstance(obj.get("cwd"), str) and obj["cwd"]:
                     cwd = obj["cwd"]
@@ -571,7 +612,7 @@ def _discover_copilot(root, since):
     for mtime, path in heapq.nlargest(256, candidates):
         sid = path.parent.name if path.name == "events.jsonl" else path.stem
         cwd = str(root)
-        lines = _read_jsonl_safe(path, max_bytes=65536)
+        lines = _read_jsonl_safe(path, root, max_bytes=65536)
         for obj in lines[:16]:
             data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
             if obj.get("type") == "session.start":
@@ -593,20 +634,23 @@ def _discover_copilot(root, since):
 
 
 def discover_extra_rows(harness, since):
-    root = harness_root(harness)
-    if harness == "pi":
-        return _discover_pi(root, since)
-    if harness == "opencode":
-        return _discover_opencode(root, since)
-    if harness == "goose":
-        return _discover_goose(root, since)
-    if harness == "cursor":
-        return _discover_cursor(root, since)
-    if harness == "antigravity":
-        return _discover_antigravity(root, since)
-    if harness == "copilot":
-        return _discover_copilot(root, since)
-    return []
+    try:
+        root = harness_root(harness)
+        if harness == "pi":
+            return _discover_pi(root, since)
+        if harness == "opencode":
+            return _discover_opencode(root, since)
+        if harness == "goose":
+            return _discover_goose(root, since)
+        if harness == "cursor":
+            return _discover_cursor(root, since)
+        if harness == "antigravity":
+            return _discover_antigravity(root, since)
+        if harness == "copilot":
+            return _discover_copilot(root, since)
+        return []
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, UnicodeError, RecursionError, OverflowError):
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -702,7 +746,7 @@ def _commit_harness_request(db, harness, candidate, req_key, occurred_at, model,
 def _pi_usage(db, candidate, since):
     if not candidate.usage_path:
         return []
-    rows = _read_jsonl_safe(candidate.usage_path)
+    rows = _read_jsonl_safe(candidate.usage_path, harness_root("pi"))
     events = []
     current_model = candidate.model
     for idx, obj in enumerate(rows):
@@ -752,7 +796,7 @@ def _opencode_usage(db, candidate, since):
     path = Path(candidate.usage_path)
     events = []
     if path.suffix == ".db":
-        conn = _open_sqlite_ro(path)
+        conn = _open_sqlite_ro(path, harness_root("opencode"))
         if conn is None:
             return []
         try:
@@ -762,11 +806,8 @@ def _opencode_usage(db, candidate, since):
                     "SELECT id, data, time_created FROM session_message WHERE session_id = ? ORDER BY time_created ASC",
                     (candidate.native_id,),
                 ):
-                    try:
-                        data = json.loads(r["data"]) if isinstance(r["data"], str) else {}
-                    except ValueError:
-                        continue
-                    if not isinstance(data, dict) or data.get("role") != "assistant":
+                    data = _loads_dict(r["data"])
+                    if data.get("role") != "assistant":
                         continue
                     tokens = data.get("tokens")
                     if not isinstance(tokens, dict):
@@ -790,21 +831,15 @@ def _opencode_usage(db, candidate, since):
             if "part" in tables and "message" in tables:
                 msg_models = {}
                 for r in conn.execute("SELECT id, data, time_created FROM message WHERE session_id = ?", (candidate.native_id,)):
-                    try:
-                        d = json.loads(r["data"]) if isinstance(r["data"], str) else {}
-                    except ValueError:
-                        continue
+                    d = _loads_dict(r["data"])
                     prov, mid = d.get("providerID"), d.get("modelID")
                     msg_models[r["id"]] = (_sanitize_model(f"{prov}/{mid}" if prov and mid else str(mid or "")), r["time_created"])
                 for r in conn.execute(
                     "SELECT id, message_id, data, time_created FROM part WHERE session_id = ? ORDER BY time_created ASC",
                     (candidate.native_id,),
                 ):
-                    try:
-                        d = json.loads(r["data"]) if isinstance(r["data"], str) else {}
-                    except ValueError:
-                        continue
-                    if not isinstance(d, dict) or d.get("type") != "step-finish":
+                    d = _loads_dict(r["data"])
+                    if d.get("type") != "step-finish":
                         continue
                     tokens = d.get("tokens")
                     if not isinstance(tokens, dict):
@@ -834,9 +869,10 @@ def _goose_usage(db, candidate, since):
     if not candidate.usage_path:
         return []
     path = Path(candidate.usage_path)
+    root = harness_root("goose")
     events = []
     if path.suffix == ".db":
-        conn = _open_sqlite_ro(path)
+        conn = _open_sqlite_ro(path, root)
         if conn is None:
             return []
         try:
@@ -862,7 +898,7 @@ def _goose_usage(db, candidate, since):
         finally:
             conn.close()
     else:
-        rows = _read_jsonl_safe(path)
+        rows = _read_jsonl_safe(path, root)
         model = _sanitize_model(candidate.model or "goose/default")
         for idx, obj in enumerate(rows):
             if isinstance(obj.get("model"), str):
@@ -892,7 +928,7 @@ def _goose_usage(db, candidate, since):
 def _cursor_usage(db, candidate, since):
     if not candidate.usage_path:
         return []
-    conn = _open_sqlite_ro(candidate.usage_path)
+    conn = _open_sqlite_ro(candidate.usage_path, harness_root("cursor"))
     if conn is None:
         return []
     events = []
@@ -956,9 +992,9 @@ def _cursor_usage(db, candidate, since):
 def _antigravity_usage(db, candidate, since):
     if not candidate.usage_path:
         return []
-    rows = _read_jsonl_safe(candidate.usage_path)
+    rows = _read_jsonl_safe(candidate.usage_path, harness_root("antigravity"))
     events = []
-    last_model = _sanitize_model(candidate.model or "google/gemini-4-neon")
+    last_model = _sanitize_model(candidate.model)
     for idx, obj in enumerate(rows):
         rtype = obj.get("type")
         if rtype not in ("PLANNER_RESPONSE", "CHECKPOINT", "MODEL_RESPONSE"):
@@ -966,6 +1002,7 @@ def _antigravity_usage(db, candidate, since):
         model = _sanitize_model(obj.get("model")) or last_model
         if model:
             last_model = model
+        model = model or "antigravity/default"
         inp = _safe_int(obj.get("input_tokens"))
         out = _safe_int(obj.get("output_tokens"))
         if inp is None or out is None:
@@ -992,7 +1029,7 @@ def _antigravity_usage(db, candidate, since):
 def _copilot_usage(db, candidate, since):
     if not candidate.usage_path:
         return []
-    rows = _read_jsonl_safe(candidate.usage_path)
+    rows = _read_jsonl_safe(candidate.usage_path, harness_root("copilot"))
     events = []
     seen_assistant_usage = False
     for idx, obj in enumerate(rows):
@@ -1056,20 +1093,23 @@ def _copilot_usage(db, candidate, since):
 
 
 def extra_harness_usage(db, candidate, since):
-    h = candidate.harness
-    if h == "pi":
-        return _pi_usage(db, candidate, since)
-    if h == "opencode":
-        return _opencode_usage(db, candidate, since)
-    if h == "goose":
-        return _goose_usage(db, candidate, since)
-    if h == "cursor":
-        return _cursor_usage(db, candidate, since)
-    if h == "antigravity":
-        return _antigravity_usage(db, candidate, since)
-    if h == "copilot":
-        return _copilot_usage(db, candidate, since)
-    return []
+    try:
+        h = candidate.harness
+        if h == "pi":
+            return _pi_usage(db, candidate, since)
+        if h == "opencode":
+            return _opencode_usage(db, candidate, since)
+        if h == "goose":
+            return _goose_usage(db, candidate, since)
+        if h == "cursor":
+            return _cursor_usage(db, candidate, since)
+        if h == "antigravity":
+            return _antigravity_usage(db, candidate, since)
+        if h == "copilot":
+            return _copilot_usage(db, candidate, since)
+        return []
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, UnicodeError, RecursionError, OverflowError):
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -1080,14 +1120,14 @@ def _make_tool(kind, call_id, text, name=None, error=None):
     cid = str(call_id) if call_id else sha256(f"{kind}:{name}:{text[:64]}".encode()).hexdigest()[:16]
     entry = {"type": kind, "tool_call_id": sha256(cid.encode("utf-8", "replace")).hexdigest(), "text": text or ""}
     if isinstance(name, str) and name:
-        entry["tool_name"] = name[:256]
+        entry["tool_name"] = name
     if isinstance(error, bool):
         entry["is_error"] = error
     return entry
 
 
 def _extract_pi_entries(candidate):
-    rows = _read_jsonl_safe(candidate.usage_path)
+    rows = _read_jsonl_safe(candidate.usage_path, harness_root("pi"))
     out = []
     for idx, obj in enumerate(rows):
         if obj.get("type") != "message" or not isinstance(obj.get("message"), dict):
@@ -1129,14 +1169,14 @@ def _extract_opencode_entries(candidate):
     out = []
     if path.suffix != ".db":
         return out
-    conn = _open_sqlite_ro(path)
+    conn = _open_sqlite_ro(path, harness_root("opencode"))
     if conn is None:
         return out
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "session_message" in tables and "session_part" in tables:
             msgs = {
-                r["id"]: (json.loads(r["data"]), r["time_created"])
+                r["id"]: (_loads_dict(r["data"]), r["time_created"])
                 for r in conn.execute(
                     "SELECT id, data, time_created FROM session_message WHERE session_id = ? ORDER BY time_created ASC",
                     (candidate.native_id,),
@@ -1148,7 +1188,7 @@ def _extract_opencode_entries(candidate):
             ):
                 mdata, mts = msgs.get(r["message_id"], ({}, r["time_created"]))
                 role = mdata.get("role", "assistant")
-                pdata = json.loads(r["data"]) if isinstance(r["data"], str) else {}
+                pdata = _loads_dict(r["data"])
                 stamp = _iso_utc(_parse_iso(r["time_created"] or mts) or datetime.now(timezone.utc))
                 ptype = pdata.get("type")
                 if ptype == "text" and isinstance(pdata.get("text"), str) and pdata["text"].strip():
@@ -1166,7 +1206,7 @@ def _extract_opencode_entries(candidate):
                         out.append((stamp, r["id"], 1, _make_tool("tool_result", cid, res_txt, tname, err)))
         elif "message" in tables and "part" in tables:
             msgs = {
-                r["id"]: (json.loads(r["data"]), r["time_created"])
+                r["id"]: (_loads_dict(r["data"]), r["time_created"])
                 for r in conn.execute(
                     "SELECT id, data, time_created FROM message WHERE session_id = ? ORDER BY time_created ASC",
                     (candidate.native_id,),
@@ -1178,7 +1218,7 @@ def _extract_opencode_entries(candidate):
             ):
                 mdata, mts = msgs.get(r["message_id"], ({}, r["time_created"]))
                 role = mdata.get("role", "assistant")
-                pdata = json.loads(r["data"]) if isinstance(r["data"], str) else {}
+                pdata = _loads_dict(r["data"])
                 stamp = _iso_utc(_parse_iso(r["time_created"] or mts) or datetime.now(timezone.utc))
                 ptype = pdata.get("type")
                 if ptype == "text" and isinstance(pdata.get("text"), str) and pdata["text"].strip():
@@ -1232,8 +1272,9 @@ def _extract_goose_entries(candidate):
                 txt = _text_of(val) if not isinstance(val, str) else val
                 out.append((stamp, ident, bidx, _make_tool("tool_result", block.get("id") or block.get("tool_use_id"), txt, block.get("name"), err)))
 
+    root = harness_root("goose")
     if path.suffix == ".db":
-        conn = _open_sqlite_ro(path)
+        conn = _open_sqlite_ro(path, root)
         if conn is None:
             return out
         try:
@@ -1257,7 +1298,7 @@ def _extract_goose_entries(candidate):
         finally:
             conn.close()
     else:
-        for idx, obj in enumerate(_read_jsonl_safe(path)):
+        for idx, obj in enumerate(_read_jsonl_safe(path, root)):
             role = obj.get("role")
             if role in ("user", "assistant"):
                 emit_message(obj.get("id") or f"goose:{idx}", role, obj.get("content"), obj.get("created") or obj.get("timestamp"))
@@ -1265,7 +1306,7 @@ def _extract_goose_entries(candidate):
 
 
 def _extract_cursor_entries(candidate):
-    conn = _open_sqlite_ro(candidate.usage_path)
+    conn = _open_sqlite_ro(candidate.usage_path, harness_root("cursor"))
     if conn is None:
         return []
     out = []
@@ -1295,7 +1336,8 @@ def _extract_cursor_entries(candidate):
                 continue
             if not isinstance(msg, dict):
                 continue
-            stamp = _iso_utc(_parse_iso(msg.get("timestamp"))) if msg.get("timestamp") else base_stamp
+            parsed_ts = _parse_iso(msg.get("timestamp"))
+            stamp = _iso_utc(parsed_ts) if parsed_ts is not None else base_stamp
             role = msg.get("role")
             if role == "user":
                 txt = _text_of(msg.get("content"))
@@ -1334,7 +1376,7 @@ def _extract_cursor_entries(candidate):
 
 
 def _extract_antigravity_entries(candidate):
-    rows = _read_jsonl_safe(candidate.usage_path)
+    rows = _read_jsonl_safe(candidate.usage_path, harness_root("antigravity"))
     out = []
     pending_calls = []
     for idx, obj in enumerate(rows):
@@ -1375,7 +1417,7 @@ def _extract_antigravity_entries(candidate):
 
 
 def _extract_copilot_entries(candidate):
-    rows = _read_jsonl_safe(candidate.usage_path)
+    rows = _read_jsonl_safe(candidate.usage_path, harness_root("copilot"))
     out = []
     call_names = {}
     for idx, obj in enumerate(rows):
@@ -1416,17 +1458,20 @@ def _extract_copilot_entries(candidate):
 def extract_extra_entries(candidate):
     if not candidate.usage_path:
         return []
-    h = candidate.harness
-    if h == "pi":
-        return _extract_pi_entries(candidate)
-    if h == "opencode":
-        return _extract_opencode_entries(candidate)
-    if h == "goose":
-        return _extract_goose_entries(candidate)
-    if h == "cursor":
-        return _extract_cursor_entries(candidate)
-    if h == "antigravity":
-        return _extract_antigravity_entries(candidate)
-    if h == "copilot":
-        return _extract_copilot_entries(candidate)
-    return []
+    try:
+        h = candidate.harness
+        if h == "pi":
+            return _extract_pi_entries(candidate)
+        if h == "opencode":
+            return _extract_opencode_entries(candidate)
+        if h == "goose":
+            return _extract_goose_entries(candidate)
+        if h == "cursor":
+            return _extract_cursor_entries(candidate)
+        if h == "antigravity":
+            return _extract_antigravity_entries(candidate)
+        if h == "copilot":
+            return _extract_copilot_entries(candidate)
+        return []
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, UnicodeError, RecursionError, OverflowError):
+        return []

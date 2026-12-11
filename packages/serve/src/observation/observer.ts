@@ -289,6 +289,7 @@ export const observationCapabilities = (usageIds = false) => ({
   max_payload_bytes: MAX_OTLP_PAYLOAD_BYTES,
   token_usage: {
     polling: true,
+    cost_usd: true,
     ...(usageIds ? { measurement_ids: true, cumulative_request: true } : {}),
     supported_harnesses: [...NATIVE_OBSERVATION_HARNESSES],
     model_attribute: "agentrun.model",
@@ -647,13 +648,14 @@ export class Observations {
       }
       if (Object.hasOwn(e, "usage")) {
         const usage = obj(e.usage);
-        exact(usage, ["model", ...COUNTS]);
+        exact(usage, ["model", ...COUNTS, "cost_usd"]);
         if (
           typeof usage.model !== "string" ||
           !/^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,127}$/.test(usage.model) ||
           !safeInt(usage.input_tokens) ||
           !safeInt(usage.output_tokens) ||
           COUNTS.some((k) => Object.hasOwn(usage, k) && !safeInt(usage[k])) ||
+          (Object.hasOwn(usage, "cost_usd") && (typeof usage.cost_usd !== "number" || !Number.isFinite(usage.cost_usd) || usage.cost_usd < 0 || usage.cost_usd > 100_000)) ||
           (usage.cache_read_tokens ?? 0) + (usage.cache_write_tokens ?? 0) > usage.input_tokens ||
           !Number.isSafeInteger(usage.input_tokens + usage.output_tokens)
         )

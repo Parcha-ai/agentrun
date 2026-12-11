@@ -129,7 +129,7 @@ class Queue:
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (event.event_id, source_id, event.model_dump_json(exclude_none=True)))
         return sequence
 
-    def observe(self, source_id, candidate, collect_usage=False, collect_labels=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
+    def observe(self, source_id, candidate, collect_usage=False, collect_cost=False, collect_labels=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
         with self.db:
             # Acquire the writer lock before reading counters or native checkpoints.
             # A crash cannot commit a cursor while losing its queued usage deltas.
@@ -161,6 +161,11 @@ class Queue:
                     state, usage_events = read_usage(candidate, json.loads(saved[0]) if saved else None, since=since, measurement_ids=usage_workspace is not None)
                     if state is not None:
                         self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, json.dumps(state)))
+                def strip_cost(payload):
+                    if collect_cost or not isinstance(payload, dict) or 'cost_usd' not in payload:
+                        return payload
+                    return {k: v for k, v in payload.items() if k != 'cost_usd'}
+
                 # Coalesce increments within each actual UTC day/model. Source dates
                 # remain truthful without flooding the receiver after a busy interval.
                 grouped = {}
@@ -169,19 +174,23 @@ class Queue:
                         identity = [usage_workspace, candidate.harness, event['record_key']]
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
                         cumulative = event.get('request_usage')
-                        self._enqueue(source_id, candidate, event['occurred_at'], cumulative or event['usage'],
+                        self._enqueue(source_id, candidate, event['occurred_at'], strip_cost(cumulative or event['usage']),
                                       labels, cli_learning, connector_id, digest, 'cumulative_request' if cumulative else None)
                         continue
-                    if event['usage']['input_tokens'] + event['usage']['output_tokens'] == 0:
+                    usage = strip_cost(event['usage'])
+                    if usage['input_tokens'] + usage['output_tokens'] == 0:
                         continue
                     day = datetime.fromisoformat(event['occurred_at'].replace('Z', '+00:00')).astimezone(timezone.utc).date().isoformat()
-                    usage = event['usage']; key = (day, usage['model'], tuple(sorted(usage)))
+                    key = (day, usage['model'], tuple(sorted(usage)))
                     if key not in grouped:
                         grouped[key] = {'occurred_at': event['occurred_at'], 'usage': dict(usage)}
                     else:
                         grouped[key]['occurred_at'] = event['occurred_at']
                         for counter in usage.keys() - {'model'}:
-                            grouped[key]['usage'][counter] += usage[counter]
+                            if counter == 'cost_usd':
+                                grouped[key]['usage'][counter] = round(grouped[key]['usage'][counter] + usage[counter], 8)
+                            else:
+                                grouped[key]['usage'][counter] += usage[counter]
                 for event in grouped.values():
                     if event['usage']['input_tokens'] + event['usage']['output_tokens'] > MAX_SEQUENCE:
                         self.db.execute("UPDATE counters SET value=value+1 WHERE name='dropped'")
