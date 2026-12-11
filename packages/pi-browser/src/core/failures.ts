@@ -141,7 +141,11 @@ export function classifyBrowserError(error: unknown, effectful: boolean, facts: 
   if (isStaleSnapshot(own)) return browserFailure("stale_snapshot", message, { retryable: true, detail });
   if (fact.errorName === NAVIGATION_DOWNLOAD_ERROR) {
     // The same goto downloads again: not retryable. The document is read the way a PDF in the viewer is (core/tools.ts).
-    const target = typeof field(error, "url") === "string" ? (facts.redact ?? ((text: string) => text))(String(field(error, "url"))).slice(0, 500) : "this URL";
+    // The URL is read from the same error that carries the name: a batch's driver wraps it in an Error whose cause it is.
+    let download: unknown = error;
+    for (let depth = 0; depth < 6 && download && field(download, "name") !== NAVIGATION_DOWNLOAD_ERROR; depth += 1) download = field(download, "cause");
+    const url = field(download, "url");
+    const target = typeof url === "string" ? (facts.redact ?? ((text: string) => text))(url).slice(0, 500) : "this URL";
     const note = `Fetch ${target} with web_fetch, which reads a PDF's text and files it as evidence.`;
     return { ok: false, code: "not_content", retryable: false, effect, message: `${target} is a file the site serves for download (a PDF or another document), not a page: the browser did not open it, and it is still on the page it was on, so browser_read and a screenshot would show that page. ${note}`, detail, next: { action: "other_source", note } };
   }

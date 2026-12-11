@@ -212,6 +212,11 @@ test("through pageTools' run: a goto Chrome answers as a download is a file, not
   assert.ok(failure.message.includes(pdf), failure.message);
   assert.equal(page.state.url, "https://example.test/form", "the page stayed where it was");
   assert.equal(new NavigationDownloadError(pdf).name, NAVIGATION_DOWNLOAD_ERROR, "the failure reads the vendored page's error by its name");
+  // In a batch, after an action that ran, the driver wraps the download in an Error whose cause it is: the URL still comes through.
+  const batch = JSON.parse((await pageTools().run({ actions: [{ op: "goto", url: "https://example.test/next" }, { op: "goto", url: pdf }] }, port, { ...call, callId: "d1b" })).content[0].text);
+  assert.equal(batch.code, "not_content", JSON.stringify(batch));
+  assert.equal(batch.retryable, false);
+  assert.ok(batch.next.note.includes(pdf), batch.next.note);
   // An abort that is not a download (another navigation took over, say) keeps its own words and code.
   const other = JSON.parse((await pageTools().run({ actions: [{ op: "goto", url: "https://example.test/superseded" }] }, port, { ...call, callId: "d2" })).content[0].text);
   assert.equal(other.code, "code_error");
