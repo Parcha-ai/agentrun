@@ -4774,6 +4774,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { entry, warnings };
   }
 
+  /** Whether an edit's revision is checked as one naming no tools (saveRefusals' `toolsUnnamed`): a workflow edit whose
+   *  body names none, or an agentic one its caller says is unnamed (an apply's update of a package that became agentic
+   *  again naming no tools). reviseAgentOf's rule, and an apply's plan's for the update it plans. */
+  const editToolsUnnamed = (body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean =>
+    (isObject(body.definition) && body.definition.tools === undefined && revision.kind === "workflow") || (agenticUnnamed && revision.kind === "agentic");
+
   /** A definition edit's body made into a new revision of agent `entry`, as PUT /agents/{id}/definition makes one
    *  (commitAgent: the definition's checks and what this host refuses of it, saveable), with what this host still lacks for
    *  it; then its computer reconciled. `template`: the package an apply with agent_id wrote it from; `fromPackage`: the
@@ -4786,11 +4792,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed, except an apply's update
     // of a package that became agentic again naming no tools (options.toolsUnnamed), whose place is checked as its fresh
     // apply's is (createAgentOf).
-    const unnamed = isObject(body.definition) && body.definition.tools === undefined;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
       // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
       // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: (unnamed && revision.kind === "workflow") || (options.toolsUnnamed === true && revision.kind === "agentic") });
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: editToolsUnnamed(body, revision, options.toolsUnnamed === true) });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -4920,9 +4925,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     let saveWarned: InputIssue[] = [];
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
+      let toolsUnnamed = p.toolsUnnamed;
       if (p.onto) {
-        const edit = checkDefinitionBody({ ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
+        const body = { ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) };
+        const edit = checkDefinitionBody(body, { creating: false, harnesses });
         revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
+        toolsUnnamed = editToolsUnnamed(body, revision, p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json));
       } else {
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
@@ -4930,7 +4938,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
       // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
       const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
-      ({ warnings: saveWarned } = await saveWarnings(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json) : p.toolsUnnamed, workspace, asker: "package" }));
+      ({ warnings: saveWarned } = await saveWarnings(revision, p.onto?.revision ?? null, { toolsUnnamed, workspace, asker: "package" }));
     }
     // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
     // connection, a feed's URLs, a launch hook), not_an_option for one it never makes.

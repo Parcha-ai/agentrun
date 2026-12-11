@@ -51,3 +51,40 @@ test("an uncapped package on the same model: neither the plan nor the apply warn
   assert.deepEqual(modelWarnings(applied.body.warnings), []);
   assert.deepEqual(planned.body.plan.warnings, applied.body.warnings);
 });
+
+/** A workflow package `reader-flow` that names no tools, whose one call node fetches a page; `version`, its manifest's. */
+function readerFlowTemplate(root, version = "0.1.0") {
+  const dir = join(root, "templates", "reader-flow");
+  mkdirSync(dir, { recursive: true });
+  const flow = {
+    v: 2, name: "read-site",
+    schemas: {
+      In: { type: "object", required: ["website"], properties: { website: { type: "string" } } },
+      Page: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } },
+    },
+    input: { schemaId: "In" },
+    output: { schemaId: "Page", path: "home" },
+    root: { node: "chain", steps: [{ node: "call", label: "Read the home page", via: "tool", tool: "web_fetch", args: { url: "{website}" }, out: "Page", as: "home", deadline_s: 60 }] },
+  };
+  writeFileSync(join(dir, "reader-flow.workflow.json"), JSON.stringify(flow, null, 2));
+  writeFileSync(join(dir, "agent.md"), ["---", "name: reader-flow", `version: ${version}`, "description: Reads a site's home page.", "workflow: reader-flow.workflow.json", "---", ""].join("\n"));
+  return join(root, "templates");
+}
+
+test("a workflow package that names no tools, its call node fetching a page: the plan of its update warns what the update warns, as the plan of its create warns what the create warns (no tool its tools leave out: a package naming none names them all)", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  const { api } = await serve(t, { templates: readerFlowTemplate(dir), runner: false });
+  const planned = await api("POST", "/templates/reader-flow/apply", { dry_run: true });
+  assert.equal(planned.status, 200, JSON.stringify(planned.body));
+  const made = await api("POST", "/templates/reader-flow/apply", {});
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(planned.body.plan.warnings, made.body.warnings, "the create");
+  readerFlowTemplate(dir, "0.2.0");
+  const update = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id, dry_run: true });
+  assert.equal(update.status, 200, JSON.stringify(update.body));
+  assert.equal(update.body.plan.action, "revise");
+  const updated = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.ok(!updated.body.warnings.some((one) => one.code === "TOOL_NOT_LISTED"), JSON.stringify(updated.body.warnings));
+  assert.deepEqual(update.body.plan.warnings, updated.body.warnings, "the update");
+});
