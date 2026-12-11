@@ -16,7 +16,7 @@ import { FAUX_ENV } from "./model.js";
 import { paidRequest } from "./paid-calls.js";
 import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
-import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
+import { type HeldView, heldViewOf, webHoldOptions } from "./web-holds.js";
 import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
 import { type Robots, robotsFor } from "./fetch-robots.js";
 
@@ -216,9 +216,9 @@ export function robotsOf(env: NodeJS.ProcessEnv): Robots {
 
 /** The run's Web. Each keyed provider either web tool asks has its key read here, once, from the variable its registry
  *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
- *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Each
- *  page web_fetch would send for is first checked against its host's robots.txt, past the run's first pages of the host
- *  (robotsOf), then counted against web_fetch's budget for its host (fetch-budget.ts: the run's and its workspace's,
+ *  where it runs in the server). The same handoff reports the live limits it meets. Each page web_fetch would send for
+ *  is first checked against its host's robots.txt, past the run's first pages of the host (robotsOf), then counted
+ *  against web_fetch's budget for its host (fetch-budget.ts: the run's and its workspace's,
  *  kept by its runner; where the run's tools run in the server, by the server, for the run its claim named,
  *  fetchRunOf); a page robots.txt refuses is never counted. Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
  *  keyless, any hold known then, and its classifier (Jev's model and that it ranks, or off); never a key. A search's deadlines
@@ -265,11 +265,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     // refusal logged, under the run its claim names (fetchRunOf), an id of this Web's own where no claim made the
     // environment.
     admit: async (host, url) => (await robots.check(url, await fetchOptions(env, FAUX_ENV))) ?? budget(host),
-    holds: [...holdsFromEnv(env), ...activeHolds()],
-    onHold: (hold) => {
-      serverLog(logLine("web_provider_held", { provider: hold.provider, tool: hold.tool, kind: hold.kind, until: Number.isFinite(hold.until) ? new Date(hold.until).toISOString() : "run" }));
-      reportHold(hold);
-    },
+    ...webHoldOptions(env, serverLog),
   });
   webs.set(env, web);
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} rerank+label` : "off" }));
