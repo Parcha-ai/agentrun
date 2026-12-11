@@ -56,7 +56,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
-import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
+import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchStart, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
 
 /** The meters a run's lines are on: the contract's `tokens` and `browser_time`, and this server's `tools` and
@@ -366,8 +366,12 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const atOf = new Map<string, AttemptTag>();
   for (const e of entries) {
     if (!(e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) || atOf.has(turnOf(e))) continue;
-    const ref = (e.data as { ref?: unknown } | undefined)?.ref;
-    atOf.set(turnOf(e), (typeof ref === "string" ? chargeAt.get(ref) : undefined) ?? (unfinished(e) ? tags.redoneAt(e.id) : tags.atEntry(e.id)));
+    const { ref, tool } = (e.data ?? {}) as { ref?: unknown; tool?: unknown };
+    // A lost claim's compute can be booked by the next claim (bookOwed). The stretch's start matches the
+    // interval's time window even if the computer was deleted before the booking landed.
+    const from = typeof ref === "string" && conv(e) === paidConv && tool === COMPUTE_TOOL ? computeStretchStart(ref) : undefined;
+    const chargedAt = typeof ref === "string" ? chargeAt.get(ref) : undefined;
+    atOf.set(turnOf(e), from !== undefined ? tags.atTime(from) : chargedAt ?? (unfinished(e) ? tags.redoneAt(e.id) : tags.atEntry(e.id)));
   }
   const at = (e: EntryLike) => atOf.get(turnOf(e)) ?? tags.atEntry(e.id);
   // Each booked request's group, by its turn: a model request's or a decision's, the model its runner.request was sent on;
