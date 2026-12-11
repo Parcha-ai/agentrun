@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+from pathlib import Path
 import random
 import re
 import selectors
@@ -18,8 +19,10 @@ from .network import APIError, request
 from .queue import Queue, destination
 from .replies import execute_reply
 from .learning_association import discover_learning
-from .session_details import secret_values
+from .session_details import clean, secret_values
 from .setup_capture import capture_setup
+
+LEASE_RENEWAL_SECONDS = 25.0
 
 
 def lock(directory):
@@ -75,7 +78,8 @@ def tick(state, queue, stopping=None):
             queue.usage_cost_enabled = usage.get('cost_usd') is True or capabilities.get('usage_cost') is True or capabilities.get('session_details') is True
             queue.session_labels_enabled = capabilities.get('session_labels') is True
             queue.session_details_enabled = capabilities.get('session_details') is True
-            queue.commands_enabled = capabilities.get('commands') is True or capabilities.get('session_replies') is True
+            server_commands = capabilities.get('commands') is True or capabilities.get('session_replies') is True
+            queue.commands_enabled = bool(state.data.get('allow_remote_commands') is True and server_commands)
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
             queue.usage_harnesses = set()
@@ -86,7 +90,11 @@ def tick(state, queue, stopping=None):
             queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = time.monotonic()
     try:
-        response = request(api_origin, token, "POST", prefix + "/heartbeat", {"dropped_events": queue.dropped()})
+        heartbeat_body = {"dropped_events": queue.dropped()}
+        active_ids = sorted(getattr(queue, "active_command_ids", ()))
+        if active_ids:
+            heartbeat_body["active_command_ids"] = active_ids
+        response = request(api_origin, token, "POST", prefix + "/heartbeat", heartbeat_body)
         if not state.accept_heartbeat(heartbeat, response, queue.retain_sources):
             return "connection_changed"
         usage_scope = response.get('usage_scope')
@@ -144,6 +152,7 @@ def tick(state, queue, stopping=None):
             session_locations[candidate.id] = {
                 "harness": candidate.harness,
                 "native_id": native_id,
+                "project_id": getattr(candidate, "project_id", None),
                 "project_path": project_path,
                 "usage_path": usage_path,
                 "model": getattr(candidate, "model", None),
@@ -234,7 +243,7 @@ def tick(state, queue, stopping=None):
             if detail_status is None:
                 return "connection_changed"
             details_pending = detail_status == "pending"
-        if getattr(queue, 'commands_enabled', False):
+        if getattr(queue, 'commands_enabled', False) and epoch.get('allow_remote_commands') is True:
             ran_commands = process_commands(state, queue, epoch, stopping)
             if ran_commands is None:
                 return "connection_changed"
@@ -331,25 +340,77 @@ def deliver_details(state, queue, epoch, sessions, stopping):
     return "pending" if pending else "delivered"
 
 
-def _resolve_session_target(state, harness, external_session_id):
-    """Look up local (native_id, project_path, usage_path, model) for a session or harness."""
+def _selection_allows_session(selections, harness, external_session_id, loc):
+    if not isinstance(loc, dict) or loc.get("harness") != harness:
+        return False
+    project_id = loc.get("project_id")
+    for source in selections:
+        if source.get("harness") != harness:
+            continue
+        mode = source.get("mode")
+        if mode == "session" and external_session_id and source.get("external_session_id") == external_session_id:
+            return True
+        if source.get("include_future_sessions") is True:
+            if mode == "harness":
+                return True
+            if mode == "project" and project_id and source.get("source_id") == project_id:
+                return True
+    return False
+
+
+def _selection_allows_harness_run(selections, harness):
+    return any(
+        source.get("harness") == harness
+        and source.get("mode") == "harness"
+        and source.get("include_future_sessions") is True
+        for source in selections
+    )
+
+
+def _has_valid_project_dir(loc):
+    path = loc.get("project_path") if isinstance(loc, dict) else None
+    return isinstance(path, str) and bool(path) and Path(path).is_dir()
+
+
+def _resolve_session_target(state, selections, harness, external_session_id, *, require_project_dir=False):
+    """Look up an authorized local target (native_id, project_path, usage_path, model) within epoch selections."""
     locations = state.data.get("session_locations", {})
     detail_files = state.data.get("detail_files", {})
     if external_session_id:
-        loc = locations.get(external_session_id) or detail_files.get(external_session_id)
-        if isinstance(loc, dict):
+        loc = locations.get(external_session_id)
+        if not isinstance(loc, dict):
+            saved = detail_files.get(external_session_id)
+            if isinstance(saved, dict):
+                if saved.get("harness") == harness:
+                    loc = saved
+                elif "harness" not in saved and any(
+                    s.get("harness") == harness and s.get("mode") == "session" and s.get("external_session_id") == external_session_id
+                    for s in selections
+                ):
+                    loc = {**saved, "harness": harness}
+        if not _selection_allows_session(selections, harness, external_session_id, loc):
+            return None
+        if require_project_dir and not _has_valid_project_dir(loc):
+            return None
+        return loc
+
+    # Harness-level lookup: prefer most recently seen authorized session of this harness.
+    for mapping in (locations, detail_files):
+        for sid, raw in reversed(list(mapping.items())):
+            if not isinstance(raw, dict):
+                continue
+            loc = raw
+            if "harness" not in loc and mapping is detail_files and any(
+                s.get("harness") == harness and s.get("mode") == "session" and s.get("external_session_id") == sid
+                for s in selections
+            ):
+                loc = {**loc, "harness": harness}
+            if not _selection_allows_session(selections, harness, sid, loc):
+                continue
+            if require_project_dir and not _has_valid_project_dir(loc):
+                continue
             return loc
-        # Reverse-lookup identities table as fallback
-        prefix = f"{harness}:"
-        for key, opaque in state.data.get("identities", {}).items():
-            if opaque == external_session_id and key.startswith(prefix):
-                return {"harness": harness, "native_id": key[len(prefix):], "project_path": None, "usage_path": None}
-        return None
-    # Harness-level lookup (for start_session or capture_setup): prefer most recently seen session of this harness
-    for loc in reversed(list(locations.values())):
-        if isinstance(loc, dict) and loc.get("harness") == harness:
-            return loc
-    return {"harness": harness, "native_id": None, "project_path": None, "usage_path": None}
+    return None
 
 
 def process_commands(state, queue, epoch, stopping=None):
@@ -357,6 +418,8 @@ def process_commands(state, queue, epoch, stopping=None):
 
     Returns True if at least one reply/start command ran, False if none ran, or None if connection changed.
     """
+    if epoch.get("allow_remote_commands") is not True:
+        return False
     if stopping is not None and stopping():
         return False
     prefix = "/connectors/" + epoch["connector_id"]
@@ -371,7 +434,29 @@ def process_commands(state, queue, epoch, stopping=None):
     if not isinstance(commands, list) or not commands:
         return False
 
+    selections = epoch.get("selections") or []
     secrets = secret_values(epoch["credential"])
+    connection = tuple(epoch.get(key) for key in ("origin", "workspace_id", "connector_id", "credential"))
+    active_ids = getattr(queue, "active_command_ids", None)
+    if active_ids is None:
+        active_ids = set()
+        queue.active_command_ids = active_ids
+
+    def post_complete(cmd_id, lease_id, result_payload):
+        try:
+            request(
+                epoch["origin"],
+                epoch["credential"],
+                "POST",
+                f"{prefix}/commands/{cmd_id}/complete",
+                {**result_payload, "lease_id": lease_id},
+            )
+        except APIError as error:
+            if error.status == 401:
+                raise
+        except OSError:
+            pass
+
     ran_turn = False
     for cmd in commands:
         if stopping is not None and stopping():
@@ -387,7 +472,17 @@ def process_commands(state, queue, epoch, stopping=None):
             continue
 
         if kind == "capture_setup":
-            target = _resolve_session_target(state, harness, ext_session) or {}
+            if ext_session:
+                target = _resolve_session_target(state, selections, harness, ext_session)
+                authorized = target is not None
+            else:
+                authorized = any(source.get("harness") == harness for source in selections)
+                target = _resolve_session_target(state, selections, harness, None) if authorized else None
+            if not authorized:
+                post_complete(cmd_id, lease_id, {"status": "failed", "error": "Command target is not authorized by local selections."})
+                continue
+            target = target or {}
+            active_ids.add(cmd_id)
             try:
                 bundle = capture_setup(
                     harness,
@@ -396,64 +491,103 @@ def process_commands(state, queue, epoch, stopping=None):
                     display_name=target.get("display_name"),
                     secrets=secrets,
                 )
-                body = {"lease_id": lease_id, "status": "completed", "setup_bundle": bundle}
+                result_payload = {"status": "completed", "setup_bundle": bundle}
             except (ValueError, OSError) as exc:
-                body = {"lease_id": lease_id, "status": "failed", "error": str(exc)[:500]}
-            try:
-                request(epoch["origin"], epoch["credential"], "POST", f"{prefix}/commands/{cmd_id}/complete", body)
-            except (APIError, OSError):
-                pass
+                result_payload = {"status": "failed", "error": clean(str(exc), secrets)[:500]}
+            finally:
+                active_ids.discard(cmd_id)
+            post_complete(cmd_id, lease_id, result_payload)
             continue
 
         if kind in ("reply", "start_session"):
             if not queue.mark_command_started(cmd_id):
+                saved = queue.get_command_result(cmd_id)
+                if saved and isinstance(saved.get("payload"), dict):
+                    post_complete(cmd_id, lease_id, saved["payload"])
+                    if saved.get("status") == "completed":
+                        ran_turn = True
+                else:
+                    post_complete(
+                        cmd_id,
+                        lease_id,
+                        {"status": "failed", "error": "Command already dispatched locally; duplicate execution refused."},
+                    )
+                continue
+
+            if kind == "reply":
+                target = _resolve_session_target(state, selections, harness, ext_session, require_project_dir=True) if ext_session else None
+                if not target or not target.get("native_id"):
+                    failure = {"status": "failed", "error": "Local session is not authorized or could not be resolved on this machine."}
+                    queue.mark_command_finished(cmd_id, "failed", payload=failure)
+                    post_complete(cmd_id, lease_id, failure)
+                    continue
+            else:
+                if not _selection_allows_harness_run(selections, harness):
+                    failure = {"status": "failed", "error": "Harness is not authorized for new sessions by local selections."}
+                    queue.mark_command_finished(cmd_id, "failed", payload=failure)
+                    post_complete(cmd_id, lease_id, failure)
+                    continue
+                target = _resolve_session_target(state, selections, harness, None, require_project_dir=True)
+                if not target:
+                    failure = {"status": "failed", "error": "No selected working directory is available for this harness on this machine."}
+                    queue.mark_command_finished(cmd_id, "failed", payload=failure)
+                    post_complete(cmd_id, lease_id, failure)
+                    continue
+
+            last_renew = [time.monotonic()]
+            lease_revoked = [False]
+
+            def renew_lease():
+                now = time.monotonic()
+                if now - last_renew[0] < LEASE_RENEWAL_SECONDS:
+                    return False
+                last_renew[0] = now
+                if not state.apply_connection_epoch(epoch, lambda _: None):
+                    return True
                 try:
                     request(
                         epoch["origin"],
                         epoch["credential"],
                         "POST",
-                        f"{prefix}/commands/{cmd_id}/complete",
-                        {"lease_id": lease_id, "status": "failed", "error": "Command already dispatched locally; duplicate execution refused."},
+                        prefix + "/heartbeat",
+                        {"dropped_events": queue.dropped(), "active_command_ids": sorted(active_ids)},
                     )
-                except (APIError, OSError):
+                except APIError as error:
+                    if error.status == 401:
+                        revoked(state, connection)
+                        lease_revoked[0] = True
+                        return True
+                except OSError:
                     pass
-                continue
-            target = _resolve_session_target(state, harness, ext_session if kind == "reply" else None)
-            if kind == "reply" and (not target or not target.get("native_id")):
-                queue.mark_command_finished(cmd_id, "failed")
-                try:
-                    request(
-                        epoch["origin"],
-                        epoch["credential"],
-                        "POST",
-                        f"{prefix}/commands/{cmd_id}/complete",
-                        {"lease_id": lease_id, "status": "failed", "error": "Local session could not be resolved on this machine."},
-                    )
-                except (APIError, OSError):
-                    pass
-                continue
-            result = execute_reply(
-                harness,
-                str(cmd.get("message") or ""),
-                native_id=target.get("native_id") if (kind == "reply" and target) else None,
-                project_path=target.get("project_path") if target else None,
-                usage_path=target.get("usage_path") if target else None,
-                secrets=secrets,
-            )
-            queue.mark_command_finished(cmd_id, result["status"])
-            payload = {"lease_id": lease_id, "status": result["status"]}
-            if result.get("reply_text"):
-                payload["reply_text"] = result["reply_text"]
-            if result.get("model"):
-                payload["model"] = result["model"]
-            if result.get("usage"):
-                payload["usage"] = result["usage"]
-            if result.get("error"):
-                payload["error"] = result["error"]
+                return False
+
+            active_ids.add(cmd_id)
             try:
-                request(epoch["origin"], epoch["credential"], "POST", f"{prefix}/commands/{cmd_id}/complete", payload)
-            except (APIError, OSError):
-                pass
+                result = execute_reply(
+                    harness,
+                    str(cmd.get("message") or ""),
+                    native_id=target.get("native_id") if kind == "reply" else None,
+                    project_path=target.get("project_path"),
+                    usage_path=target.get("usage_path") if kind == "reply" else None,
+                    secrets=secrets,
+                    stopping=stopping,
+                    on_tick=renew_lease,
+                )
+            finally:
+                active_ids.discard(cmd_id)
+
+            result_payload = {"status": result["status"]}
+            if result.get("reply_text"):
+                result_payload["reply_text"] = result["reply_text"]
+            if result.get("model"):
+                result_payload["model"] = result["model"]
+            if result.get("usage"):
+                result_payload["usage"] = result["usage"]
+            if result.get("error"):
+                result_payload["error"] = result["error"]
+            queue.mark_command_finished(cmd_id, result["status"], payload=result_payload)
+            if not lease_revoked[0]:
+                post_complete(cmd_id, lease_id, result_payload)
             if result["status"] == "completed":
                 ran_turn = True
     return ran_turn
@@ -553,6 +687,7 @@ def run(state, once=False, interval=30, ready_fd=None):
         queue.session_labels_enabled = False
         queue.session_details_enabled = False
         queue.commands_enabled = False
+        queue.active_command_ids = set()
         queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = 0
         if not once:
@@ -589,7 +724,12 @@ def run(state, once=False, interval=30, ready_fd=None):
                     remaining = wait_until - time.monotonic()
                     if remaining <= 0:
                         break
-                    step = min(remaining, 2.0) if getattr(queue, 'commands_enabled', False) and state.data.get("failures", 0) == 0 else remaining
+                    poll_commands = (
+                        getattr(queue, 'commands_enabled', False)
+                        and state.data.get("allow_remote_commands") is True
+                        and state.data.get("failures", 0) == 0
+                    )
+                    step = min(remaining, 2.0) if poll_commands else remaining
                     if selector.select(step):
                         client, _ = listener.accept()
                         client.settimeout(1)
@@ -598,15 +738,22 @@ def run(state, once=False, interval=30, ready_fd=None):
                             stop_requested = True
                             break
                         client.close()
-                    elif getattr(queue, 'commands_enabled', False) and state.data.get("failures", 0) == 0 and not stopping():
+                    elif poll_commands and not stopping():
+                        cmd_epoch = None
                         try:
                             state.data = state.read()
-                            if state.data.get("observing"):
+                            if state.data.get("observing") and state.data.get("allow_remote_commands") is True:
                                 cmd_epoch = state.heartbeat_epoch()
                                 ran = process_commands(state, queue, cmd_epoch, stopping)
                                 if ran or ran is None:
                                     break
-                        except (APIError, OSError):
+                        except APIError as error:
+                            if error.status == 401:
+                                active_epoch = cmd_epoch or state.heartbeat_epoch()
+                                conn = tuple(active_epoch.get(key) for key in ("origin", "workspace_id", "connector_id", "credential"))
+                                revoked(state, conn)
+                                break
+                        except OSError:
                             pass
                 if stop_requested:
                     break
