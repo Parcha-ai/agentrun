@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
@@ -8,9 +8,14 @@ import { raw } from "./store-target.mjs";
 
 test("source authority settings keys have one owner", async () => {
   const matches = [];
-  for (const file of ["registry", "local", "destination", "checkpoint-gate"]) {
-    const source = await readFile(new URL(`../src/source-sync/${file}.ts`, import.meta.url), "utf8");
-    for (const match of source.matchAll(/source-sync\.(?:agent|local|tool|checkpoint)\./g)) matches.push(`${file}.ts ${match[0]}`);
+  const src = new URL("../src/", import.meta.url);
+  for (const file of (await readdir(src, { recursive: true })).sort()) {
+    if (!file.endsWith(".ts") || file === "source-sync/store.ts") continue;
+    const source = await readFile(new URL(file, src), "utf8");
+    for (const match of source.matchAll(/["'`]source-sync\.(?:agent|local|tool|checkpoint)\./g)) {
+      const line = source.slice(0, match.index).split("\n").length;
+      matches.push(`${file}:${line} ${match[0].slice(1)}`);
+    }
   }
   assert.deepEqual(matches, []);
 });
