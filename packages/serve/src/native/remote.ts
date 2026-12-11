@@ -2,7 +2,8 @@
  * The ordinary runner owns runs, journals and learning. A leased command is NEVER dispatched again after uncertainty.
  * CAS settings rows keep this contract across API/runner processes and restarts without a second run registry. */
 import type { AdoptionResolver } from "../source-sync/adoption.js";
-import { sourceKey, type SourceAuthority, type SourceRecord } from "../source-sync/registry.js";
+import type { SourceAuthority } from "../source-sync/registry.js";
+import { readSource } from "../source-sync/store.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import { cliCaptureOf } from "../source-sync/capture.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -194,7 +195,7 @@ export class RemoteConnectors {
       const moved=sourceSyncOf(entry.revision?.body);
       const captured=await cliCaptureOf(this.store,entry);
       if(moved){
-        const source=await this.store.settings.get(sourceKey(agentId)) as SourceRecord|undefined;
+        const source=await readSource(this.store.settings,agentId);
         if(!source||source.id!==moved.id||source.connection?.connector_id!==id||source.connection.target_id!==b.target_id)throw new ApiError('forbidden','The managed agent no longer has this source association.');
         // Metadata refresh is allowed after Move; execution never becomes native again.
       }else if(prior.cli_connection_id){
@@ -220,7 +221,7 @@ export class RemoteConnectors {
     const entry=await getAgent(this.store,target.agent_id);
     if(!entry?.revision||entry.agent.archivedAt||entry.agent.purgedAt)throw new ApiError('not_found','The connected agent is unavailable.');
     const native=nativeOf(entry.revision.body), moved=sourceSyncOf(entry.revision.body), capture=await cliCaptureOf(this.store,entry);
-    const record=await this.store.settings.get(sourceKey(entry.agent.id)) as SourceRecord|undefined;
+    const record=await readSource(this.store.settings,entry.agent.id);
     if(moved?record?.id!==moved.id||record?.connection?.connector_id!==id||record?.connection?.target_id!==targetId:target.cli_connection_id?capture?.binding.connection_id!==target.cli_connection_id:native?.remote?.connector_id!==id||native.remote.target_id!==targetId)
       throw new ApiError('forbidden','This connector no longer owns the agent’s source association.');
     const guards:SettingsGuard[]=[{key:keyOf('connector',id),fields:{revoked:false,config_sync:true,credential_hash:connector.credential_hash,expires:connector.expires}},

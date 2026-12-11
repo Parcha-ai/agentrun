@@ -13,6 +13,9 @@ export const replaceSource = (settings: Settings, agentId: string, before: Sourc
 export const sourceGuard = (record: SourceRecord): SettingsGuard => ({ key: sourceKey(record.agent_id), fields: {
   id: record.id, generation: record.generation, enabled: true, snapshot: record.snapshot, sequence: record.sequence,
 } });
+export const captureRevisionGuard = (agentId: string, record: Pick<SourceRecord, "id" | "capture_revision">): SettingsGuard => ({
+  key: sourceKey(agentId), fields: { id: record.id, capture_revision: record.capture_revision },
+});
 
 export type LocalRecord = {
   readonly version: 1; readonly agent_id: string; readonly active: boolean; readonly generation: string;
@@ -34,7 +37,8 @@ export const localGuard = (agentId: string, row: LocalRecord): SettingsGuard => 
 
 const sha = (value: string | Uint8Array): string => createHash("sha256").update(value).digest("hex");
 export const toolDigest = (value: unknown): string => sha(canonical(value));
-const toolKey = (agentId: string, name: string): string => `source-sync.tool.${agentId}.${toolDigest(name)}`;
+const toolPrefix = (agentId: string): string => `source-sync.tool.${agentId}.`;
+const toolKey = (agentId: string, name: string): string => toolPrefix(agentId) + toolDigest(name);
 export const toolStamp = (row: McpServerRow) => ({ url: row.url, auth: row.auth, credential: row.credentialChangedAt,
   sealedHash: row.sealed ? sha(row.sealed) : null, tools: toolDigest(row.tools) });
 type ToolBinding = { requirement: string; server: string; stamp: ReturnType<typeof toolStamp> };
@@ -48,3 +52,13 @@ export const checkpointAckPrefix = (agentId: string): string => `source-sync.che
 const checkpointKey = (agentId: string, runId: string): string => checkpointAckPrefix(agentId) + sha(runId);
 export const readCheckpointAck = (settings: Settings, agentId: string, runId: string) => settings.get(checkpointKey(agentId, runId)) as Promise<ProjectIssue | undefined>;
 export const writeCheckpointAck = (settings: Settings, agentId: string, issue: ProjectIssue) => settings.put(checkpointKey(agentId, issue.run_id), issue);
+
+/** Remove the exact agent's settings. A dotted sibling can share a scan prefix, but its suffix includes a dot. */
+export async function forgetSourceAuthority(settings: Settings, agentId: string): Promise<void> {
+  for (const key of [sourceKey(agentId), sourceLocalKey(agentId)]) await settings.remove(key);
+  for (const prefix of [toolPrefix(agentId), checkpointAckPrefix(agentId)]) {
+    for (const row of await settings.all({ prefix })) {
+      if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await settings.remove(row.key);
+    }
+  }
+}
