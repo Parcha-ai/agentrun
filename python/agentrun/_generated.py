@@ -10560,7 +10560,7 @@ class _GetRunUsageResponseRequired(TypedDict):
     browser_sends: GetRunUsageResponseBrowserSends | None
     computer_intervals: list[GetRunUsageResponseComputerIntervalsItem] | None
     infra_usd: float | None
-    reason: Literal["running", "not_booked", "credits"] | None
+    reason: Literal["running", "settling", "not_booked", "credits"] | None
 
 
 class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
