@@ -1,7 +1,7 @@
 import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { parsePointerWarning } from "@dsl/pointer-warning";
-import { ArrowLeftRight, CircleAlert, CircleCheck, Code2, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
+import { ArrowLeftRight, CircleAlert, CircleCheck, Code2, Plus, Redo2, RotateCw, TriangleAlert, Undo2 } from "lucide-react";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
@@ -99,8 +99,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   nodeForm?: boolean;
   /** What the form offers beyond the document: the host's GET /v2/capabilities answer, as it is (NodeForm's `options`). */
   nodeFormOptions?: NodeFormOptions;
-  /** Whether the workflow's JSON opens beside the graph. The graph's header shows and hides it ("Code"); it is shown
-   *  while the text does not parse, as the canvas edits nothing then. */
+  /** Whether the workflow's JSON opens beside the graph. The graph's header shows and hides it ("Code"). Text that does
+   *  not parse shows it, as the canvas edits nothing then, and it stays shown once the text is fixed, until hidden. */
   defaultShowCode?: boolean;
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
@@ -110,6 +110,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const [codeShown, setCodeShown] = useState(defaultShowCode);
   const codeId = useId();
   const showCode = codeShown || !parsed.ok;
+  // Text that does not parse opens the code, and the code stays open once it parses again: the fix is typed there.
+  useEffect(() => { if (!parsed.ok) setCodeShown(true); }, [parsed.ok]);
   const good = useRef<{ value: Json; spans: Map<string, { start: number; end: number }> } | null>(null);
   if (parsed.ok) good.current = { value: parsed.value, spans: parsed.spans };
   const doc = good.current?.value;
@@ -351,10 +353,16 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             <span className="truncate" title={movingWords}>{movingWords}</span>
             <Button type="button" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
-          {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list, which the button opens. */}
+          {/* With the JSON hidden, the check's result is here; its problems are in the JSON's list, which the button opens.
+              A server check that failed is said here too, with its Retry, and never shown as Valid. */}
           {!showCode && !readOnly && (errors
             ? <Button type="button" variant="destructive" size="xs" className="shrink-0" onClick={() => setCodeShown(true)} title="Show the problems in the code">
               <CircleAlert aria-hidden />{errors}{!tight && ` ${errors === 1 ? "problem" : "problems"}`}{tight && <span className="sr-only">{errors === 1 ? " problem" : " problems"}</span>}</Button>
+            : server.mode === "failed"
+            ? <span role="status" data-check-failed="" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-warning-text" title={`The server's check failed (${server.failed}); the console's own checks find no problem`}>
+              <TriangleAlert className="size-3.5 shrink-0" aria-hidden />{tight ? <span className="sr-only">Server check failed</span> : "Check failed"}
+              <Button type="button" size="xs" className={cn("shrink-0", tight && "w-7 px-0")} onClick={server.retry} aria-label={tight ? "Retry the server's check" : undefined}>{tight ? <RotateCw aria-hidden /> : "Retry"}</Button>
+            </span>
             : <span role="status" className="inline-flex shrink-0 items-center gap-1.5 font-mono text-label text-success-text"
               title={server.mode === "server" ? "The server's validator takes this workflow" : "No problems the console can see; the server checks again on save"}>
               <CircleCheck className="size-3.5" aria-hidden />{tight ? <span className="sr-only">Valid</span> : "Valid"}

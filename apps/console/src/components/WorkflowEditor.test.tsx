@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { ClientError } from "@/lib/client";
+import { WORKFLOW_STARTER } from "@/lib/workflowStarter";
 import type { WorkflowCheck } from "@/workflow-ui/client";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,6 +40,20 @@ describe("WorkflowEditor", () => {
     await act(async () => { root!.render(createElement(WorkflowEditor, { text: "{", onText: () => {}, validate })); });
     expect(code().className).not.toMatch(/\bhidden\b/);
     expect(button(/^Code$/).disabled).toBe(true);
+    // Fixed, it stays open where the person is typing, until Code hides it.
+    await act(async () => { root!.render(createElement(WorkflowEditor, { text: JSON.stringify(wf(["a"]), null, 2), onText: () => {}, validate })); });
+    expect(code().className).not.toMatch(/\bhidden\b/);
+    expect(button(/^Code$/).disabled).toBe(false);
+    expect(button(/^Code$/).getAttribute("aria-pressed")).toBe("true");
+    await act(async () => { button(/^Code$/).click(); });
+    expect(code().className).toMatch(/\bhidden\b/);
+  });
+  it("opens with broken JSON in the code, and keeps the code open once the JSON is fixed", async () => {
+    const code = () => box.querySelector<HTMLElement>("[data-code]")!;
+    await mount({ text: "{", onText: () => {} });
+    expect(code().className).not.toMatch(/\bhidden\b/);
+    await act(async () => { root!.render(createElement(WorkflowEditor, { text: JSON.stringify(wf(["a"]), null, 2), onText: () => {} })); });
+    expect(code().className).not.toMatch(/\bhidden\b/);
   });
   it("counts reordered steps as a change, not as the same revision", async () => {
     await mount({ text: JSON.stringify(wf(["b", "a", "c"]), null, 2), onText: () => {}, base: wf(["a", "b", "c"]), baseLabel: "rev 1" });
@@ -91,14 +106,28 @@ describe("WorkflowEditor", () => {
   it("names a failed server check, shows the local checks, and asks again on Retry", async () => {
     vi.useFakeTimers();
     const validate = vi.fn(async () => { throw new ClientError(500, "internal", "boom"); });
-    await mount({ text: JSON.stringify(wf(["a"]), null, 2), onText: () => {}, validate });
+    // The starter, which the console's own checks find no problem in: the failed check is all there is to say.
+    await mount({ text: JSON.stringify(WORKFLOW_STARTER, null, 2), onText: () => {}, validate });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(box.textContent).toContain("server check failed");
     expect(box.textContent).not.toContain("checking...");
-    const retry = [...box.querySelectorAll("button")].find((b) => b.textContent === "Retry")!;
-    await act(async () => { retry.click(); });
+    // With the code hidden, the graph's header says the check failed, never Valid, and has its own Retry.
+    const code = box.querySelector<HTMLElement>("[data-code]")!;
+    expect(code.className).toMatch(/\bhidden\b/);
+    const header = box.querySelector("[aria-label='Undo']")!.parentElement!.parentElement!;
+    expect(code.contains(header)).toBe(false);
+    const failed = header.querySelector<HTMLElement>("[data-check-failed]")!;
+    expect(failed.textContent).toBe("Check failedRetry");
+    expect(failed.title).toContain("boom");
+    expect(header.textContent).not.toContain("Valid");
+    await act(async () => { [...failed.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(validate).toHaveBeenCalledTimes(2);
+    // The code's own Retry asks again too.
+    const retry = [...code.querySelectorAll("button")].find((b) => b.textContent === "Retry")!;
+    await act(async () => { retry.click(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(validate).toHaveBeenCalledTimes(3);
   });
   it("read-only shows the graph marked against the current revision, takes no edit, asks no check and lists no problems", async () => {
     vi.useFakeTimers();
