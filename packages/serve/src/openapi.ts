@@ -6798,6 +6798,14 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     schema["x-agentrun-serve"] ??= "learning/1";
     fields.push(`${name}.${value}`);
   }
+  // computemeter/1: GET /usage's `compute_time` meter, the time of the computers a run made (its run usage's compute_time
+  // lines summed), in dollars alone: UsageLine's units have none for it. The newest addition that widened the enum, as
+  // ErrorCode's: a client that validates against toolcost/1 or learning/1 refuses compute_time.
+  if (Array.isArray(meter.enum) && !meter.enum.includes("compute_time")) {
+    meter.enum = [...meter.enum, "compute_time"];
+    meter["x-agentrun-serve"] = "computemeter/1";
+    fields.push("Meter.compute_time");
+  }
   // This server's own error codes (errors.ts), beside the contract's closed list.
   const errorCode = schemas.ErrorCode as Json & { enum?: string[] };
   const own = Object.keys(ERROR_STATUS).filter((code) => Array.isArray(errorCode.enum) && !errorCode.enum.includes(code));

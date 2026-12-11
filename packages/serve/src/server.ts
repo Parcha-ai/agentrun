@@ -1381,7 +1381,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  `header` from a server token, the operator's words in `note_header`. */
       browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
       quotes: false,
-      usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
+      usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "compute_time", "learning"] },
       efforts: [...EFFORTS],
       thinking: [...THINKING_LEVELS],
       /** The browser a run's `browser` tool drives: the vendor it resolves to under the server's settings when the tool is
@@ -6110,8 +6110,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const usd = row.costUsd ?? null;
       bases.push(row.costBasis);
       const key = group === "agent" ? row.agent : group === "day" ? row.startedAt.slice(0, 10) : group === "meter" ? "tokens" : "local";
-      // By meter, what a run's paid tools charged (monid's) is `tools`, its browser session time `browser_time`, the rest
-      // `tokens`, all from the same records: a live run's rows (a call still marked is no charge), else its store as it
+      // By meter, what a run's paid tools charged (monid's) is `tools`, its browser session time `browser_time`, its
+      // computers' time `compute_time`, the rest `tokens`, all from the same records: a live run's rows (a call still marked is no charge), else its store as it
       // ended (a call a crash cut makes `tools` unknown, never `tokens`). An unknown meter counts the run as unpriced on it.
       // An ended run's are its store's figures (metersOf keeps them, never its timeline), read for its lines by meter and,
       // by any group, for what a run of unknown cost is known to have spent. Read once per run (the store read is async): by
@@ -6121,7 +6121,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A run whose cost is unknown still spent what is known of it (so_far: each meter's known dollars): that is in the
       // total and its lines, and the run is counted unpriced, so a total is never below a line of its own and reads as
       // the lower bound unpriced_runs says it is.
-      const soFar = usd !== null || !read ? 0 : read.known.tokens + read.known.browser + read.known.others;
+      const soFar = usd !== null || !read ? 0 : read.known.tokens + read.known.browser + read.known.compute + read.known.others;
       const meters = group === "meter" && usd !== 0 ? read : undefined;
       if (meters && meters.browser.usd !== 0) browserSeconds = browserSeconds === null || meters.browser.seconds === null ? null : browserSeconds + meters.browser.seconds;
       // Its parts of the lines (usage-lines.ts): an unknown one counts the run unpriced there and adds what is known of it.

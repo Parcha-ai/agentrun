@@ -33,6 +33,7 @@
 // usage read (`unheld_quantity`) and in no cap.
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import type { Refusal } from "@parcha/agentrun-kernel";
+import { COMPUTE_TOOL } from "./cap.js";
 import { type PaidBooking, paidStep } from "./paid-calls.js";
 import { logLine } from "./print.js";
 import type { ComputerIntervals, OwedPrice } from "./store/store.js";
@@ -134,8 +135,6 @@ export function pricedOf(provider: string, figures: ComputeFigures, env: NodeJS.
 
 /** How long a stretch is: what the claim holds ahead, and how often it books what ran. */
 export const COMPUTE_STRETCH_S = 300;
-/** The tool a computer's time names on the run's ledger (GET /runs/{run_id}/usage reads its bookings as compute lines). */
-export const COMPUTE_TOOL = "compute";
 /** The tag of a booking of one resource: its resource, and a GPU's type. */
 export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): string => (one.resource === "gpu" ? `gpu:${one.gpuType ?? ""}` : one.resource);
 

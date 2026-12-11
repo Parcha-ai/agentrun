@@ -1835,7 +1835,7 @@ export type Features = {
   };
 };
 
-export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning";
+export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
 
 export type Region = {
   id: string;
