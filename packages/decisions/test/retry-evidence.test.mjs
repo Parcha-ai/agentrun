@@ -482,3 +482,31 @@ test("Parallel may finish cancellation after the deadline and still refuses to r
   assert.deepEqual(run.sends.map((send) => send.at), [0]);
   record(t, "parallel deadline during cancellation", run, result);
 });
+
+test("terminal refusals preserve the clock, cancellation and reference-ID read order", async (t) => {
+  const order = {
+    parallel: { missing: ["read JSON"], equal: ["clock", "read JSON"] },
+    anthropic: { missing: ["cancel body"], equal: ["cancel body", "clock"] },
+    openrouter: { missing: ["cancel body"], equal: ["clock", "cancel body"] },
+  };
+  for (const provider of Object.keys(providers)) {
+    for (const [name, header] of [["missing", undefined], ["equal", "0.1"]]) {
+      const events = [];
+      const clock = t.mock.method(Date, "now", () => {
+        events.push(["clock", at()]);
+        return START + at();
+      });
+      try {
+        const run = fixture(provider, [limited(header), success], {}, 100, events);
+        const result = await onlyAt(run);
+        assert.deepEqual(events.map(([event]) => event), ["clock", "send", ...order[provider][name]]);
+        assert.equal(result.error?.code, "rate_limited");
+        assert.equal(result.error.attempts, 1);
+        assert.equal(result.error.refId, provider === "parallel" ? "retry-fixture" : undefined);
+        record(t, `${provider} terminal refusal ${name}`, run, result);
+      } finally {
+        clock.mock.restore();
+      }
+    }
+  }
+});
