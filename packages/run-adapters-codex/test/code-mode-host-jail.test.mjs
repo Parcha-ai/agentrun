@@ -17,7 +17,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { CodexHostJailNotInstalled, codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
 import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, heldBackEnv, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostJailFor, heldReadOnly, hostWrapperOf, installHostWrapper, replaceableBy, walkBeyond } from '../dist/host-jail.js';
 import { trustedCodex } from './trusted-codex.mjs';
@@ -200,7 +200,7 @@ function realPackage({ wrapper = true } = {}) {
 }
 
 /** Makes the adapter and opens a session on `model` (and closes it), with the jail `jail`: the refusal's words (the
- *  adapter's or the session's), or undefined; what was logged; and whether the provider was asked anything. */
+ *  adapter's or the session's) and the error, or undefined; what was logged; and whether the provider was asked anything. */
 async function openWith(codex, jail, model = 'gpt-6-sol') {
   const logged = [];
   let asked = 0;
@@ -212,9 +212,13 @@ async function openWith(codex, jail, model = 'gpt-6-sol') {
     await session.close();
     return { refused: undefined, logged, asked };
   } catch (error) {
-    return { refused: String(error?.message ?? error), logged, asked };
+    return { refused: String(error?.message ?? error), logged, asked, error };
   }
 }
+
+/** A refused code-mode session's error is typed and coded, so a run that ends on it reads as a harness install a
+ *  runner has to fix (serve's failureOf: any *_NOT_INSTALLED code), not as an internal error. */
+const typed = (r) => r.error instanceof CodexHostJailNotInstalled && r.error.code === 'CODEX_HOST_JAIL_NOT_INSTALLED' && r.error.name === 'CodexHostJailNotInstalled';
 
 const words = (why) => `agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
 
@@ -228,6 +232,7 @@ test('required, a Codex the run user could change: made, said once; a code-mode 
   const code = await openWith(wrapped, { mode: 'required', binary: fakeJail() }, 'gpt-6-sol');
   assert.ok(code.refused?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex: "), code.refused);
   assert.ok(code.refused.includes(`is the run user's (uid ${uid})`) && code.refused.endsWith("and a code-mode model's scripts run jailed or not at all. Nothing was run."), code.refused);
+  assert.ok(typed(code), `typed: ${code.error?.name} ${code.error?.code}`);
   assert.equal(code.asked, 0);
   assert.equal(code.logged.filter((line) => line.startsWith(replaceable(wrapped))).length, 1, JSON.stringify(code.logged));
   const classic = await openWith(wrapped, { mode: 'required', binary: fakeJail() }, 'gpt-5.5');
@@ -238,6 +243,7 @@ test('required, a Codex the run user could change: made, said once; a code-mode 
   assert.deepEqual(heldBackEnv(wrapped), { [HOST_JAIL_ENV]: 'unset' });
   const misset = await openWith(wrapped, { mode: 'misset', value: 'on' });
   assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
+  assert.ok(typed(misset), `typed: ${misset.error?.name} ${misset.error?.code}`);
 });
 
 /** Every process this test's process starts, by child_process, while `during` runs (given the list as it grows): the adapter's Codex (app-server, its
@@ -339,6 +345,7 @@ test('required, with Codex beyond the run user\'s reach, a code-mode model\'s se
     const { result: r, started } = await startedDuring(() => openWith(codex, { mode: 'required', binary }));
     assert.ok(r.refused?.startsWith(`agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}`), `${why}: ${r.refused}`);
     assert.ok(r.refused.endsWith('and a code-mode model\'s scripts run jailed or not at all. Nothing was run.'), r.refused);
+    assert.ok(typed(r), `${why}: typed: ${r.error?.name} ${r.error?.code}`);
     assert.equal(r.asked, 0);
     assert.deepEqual(started.filter((line) => !line.endsWith(' --version')), [], `${why}: only the pin check's --version ran`);
   }

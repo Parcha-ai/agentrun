@@ -106,6 +106,9 @@ test("a failure's class is read off its type or its setup code, never its words;
   const { ChannelClosed, FrameTooLarge } = await import("../dist/runner/run-channel.js");
   assert.equal(failureOf(Object.assign(new Error("Claude Agent SDK not installed"), { code: "CLAUDE_AGENT_NOT_INSTALLED" })), "harness_install");
   assert.equal(failureOf(Object.assign(new Error("not the pinned build"), { code: "CODEX_PIN_MISMATCH" })), "harness_install");
+  // A code-mode Codex session a runner refused because it can't jail its host: the runner's install is the fix.
+  const { CodexHostJailNotInstalled } = await import("@parcha/agentrun-harness-codex");
+  assert.equal(failureOf(new CodexHostJailNotInstalled("the run user could change Codex: / is the run user's (uid 1001)")), "harness_install");
   assert.equal(failureOf(new ClaimRefused("a handed sign-in will not read back", { failure: "harness_signin" })), "harness_signin");
   assert.equal(failureOf(new ClaimRefused("an MCP pin was refused")), "refused");
   // One made again across the channel (run-channel.ts) has only the fields it was sent: an unknown one reads refused.
