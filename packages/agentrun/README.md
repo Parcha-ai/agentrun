@@ -15,6 +15,12 @@ starts its bundled observer and sends newly reported input and output tokens whe
 supports them. Use `--origin URL` for another server and `agentrun connect status` to check
 delivery. The first connection prepares a private Python runtime on macOS or Linux (including WSL).
 
+To inspect connection options without pairing or starting a server:
+
+```sh
+npx @parcha/agentrun connect --help
+```
+
 It starts [AgentRun Server](https://github.com/Parcha-ai/agentrun/tree/main/packages/serve) on the first free port from
 7340 on this machine's loopback, keeps its data in `~/.agentrun`, prints the address the server says to open and opens
 it in your browser (`--no-open`, a CI run or a machine with no display skips that). The server,
