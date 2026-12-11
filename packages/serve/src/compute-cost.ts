@@ -138,6 +138,20 @@ export const COMPUTE_STRETCH_S = 300;
 /** The tag of a booking of one resource: its resource, and a GPU's type. */
 export const computeTag = (one: Pick<ResourceOf, "resource" | "gpuType">): string => (one.resource === "gpu" ? `gpu:${one.gpuType ?? ""}` : one.resource);
 
+/** The computer and time window in bookStretch's ref, shared by the bookings of every resource in that stretch. */
+export function computeStretchOf(ref: string, tag: string): { key: string; computer: string; from: number; to: number } | undefined {
+  const window = /@(\d+)-(\d+)$/.exec(ref);
+  if (!window || !ref.startsWith("compute:")) return undefined;
+  const suffix = `:${tag}`;
+  const subject = ref.slice(0, window.index);
+  if (!subject.endsWith(suffix)) return undefined;
+  const from = Number(window[1]);
+  const to = Number(window[2]);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return undefined;
+  const computer = subject.slice(0, -suffix.length);
+  return { key: computer + window[0], computer, from, to };
+}
+
 /** One stretch of a computer's time, `ms` from `from` on the runner's clock, booked on `paid`: one owed step per priced
  *  resource, each named by its computer, its resource and the stretch (its ref), so a stretch is booked once on the run's
  *  ledger whichever claim books it (a ref the run's ledger holds already opens no step). True when every step landed or
