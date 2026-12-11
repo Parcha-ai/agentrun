@@ -2275,8 +2275,8 @@ const TEMPLATE_PLAN = closed({
     warnings: {
       type: "array",
       items: ref("schemas/InputIssue"),
-      description: "The apply's warning about its grants, the same the apply answers: `grants` (reason `not_granted`) when it leaves a tool of a required need ungranted, or grants none of the package's MCP tools a saved server here serves, each named. Empty when there is none.",
-      "x-agentrun-serve": "template-plan/2",
+      description: "The warnings the apply answers about the agent it makes, in its order and words: its grants (`grants`, reason `not_granted`, when it leaves a tool of a required need ungranted, or grants none of the package's MCP tools a saved server here serves, each named), a key each run must bring, an MCP need no saved server here serves, a tool this server denies, the model or computer it picks in place of the package's, a pinned send left denied for want of its parameter, and what its save warns of (POST /agents `warnings`: a model with no price here under the package's `budget`, whose capped runs are refused 409, a key a tool lacks, ...). The save's are listed only once the plan lists nothing the apply refuses first (`missing_secrets`, a required `unmatched_mcp`). Not here: each trigger's (in `triggers`), a twin's (in `twins`), and a GitHub tool's App permissions, which only the apply reads. Empty when there is none.",
+      "x-agentrun-serve": "template-plan/3",
     },
   }),
 });

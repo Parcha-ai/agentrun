@@ -4579,9 +4579,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  still lacks, and its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change.
    *  `toolsUnnamed`, `workspace` and `asker` are saveRefusals'. */
   async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
-    const { unlearned, checked } = await saveRefusals(revision, previous, options);
-    if (!checked) return { warnings: unlearned, stamp: {} };
-    const { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } = checked;
+    const { warnings, checked } = await saveWarnings(revision, previous, options);
+    if (!checked) return { warnings, stamp: {} };
+    const { listing, monid, harnessId } = checked;
     // An agent on a harness that installs on first use starts its install, if it is not in yet: its first run waits for less.
     const install = harnessId !== undefined && Object.hasOwn(installs, harnessId) ? installs[harnessId] : undefined;
     if (install) {
@@ -4589,6 +4589,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       void install.ensure().catch((error: Error) => log?.(logLine("harness_install_failed", { harness: install.entry.id, message: error.message, ...(stopping.signal.aborted ? {} : { level: "error" }) })));
     }
     const mcpPin = listing.pin();
+    return { warnings, stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+  }
+
+  /** A definition being saved: refused (422 by field) when it can never run here (saveRefusals); else what this host
+   *  still lacks for it, the save's warnings, and what the save goes on with (saveRefusals' `checked`). It writes and
+   *  starts nothing, so an apply's plan (planTemplate) warns with it what the apply's save would. */
+  async function saveWarnings(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
+    const { unlearned, checked } = await saveRefusals(revision, previous, options);
+    if (!checked) return { warnings: unlearned, checked };
+    const { blockers, usage, shape, harnessId, workflowWarnings } = checked;
     // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
     const denied = await deniedComputer(shape, settings.get(), shellOf);
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
@@ -4600,7 +4610,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const body = revision.body as { tools?: string[]; workflow?: unknown; toolSettings?: unknown };
     const granted = await grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow });
     const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
-    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], checked };
   }
 
   /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the
@@ -4764,6 +4774,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { entry, warnings };
   }
 
+  /** Whether an edit's revision is checked as one naming no tools (saveRefusals' `toolsUnnamed`): a workflow edit whose
+   *  body names none, or an agentic one its caller says is unnamed (an apply's update of a package that became agentic
+   *  again naming no tools). reviseAgentOf's rule, and an apply's plan's for the update it plans. */
+  const editToolsUnnamed = (body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean =>
+    (isObject(body.definition) && body.definition.tools === undefined && revision.kind === "workflow") || (agenticUnnamed && revision.kind === "agentic");
+
   /** A definition edit's body made into a new revision of agent `entry`, as PUT /agents/{id}/definition makes one
    *  (commitAgent: the definition's checks and what this host refuses of it, saveable), with what this host still lacks for
    *  it; then its computer reconciled. `template`: the package an apply with agent_id wrote it from; `fromPackage`: the
@@ -4776,11 +4792,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed, except an apply's update
     // of a package that became agentic again naming no tools (options.toolsUnnamed), whose place is checked as its fresh
     // apply's is (createAgentOf).
-    const unnamed = isObject(body.definition) && body.definition.tools === undefined;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
       // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
       // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: (unnamed && revision.kind === "workflow") || (options.toolsUnnamed === true && revision.kind === "agentic") });
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: editToolsUnnamed(body, revision, options.toolsUnnamed === true) });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -4877,6 +4892,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A fresh apply's twins: the live agents here made from the package `pkgId` with the parameters `digest` digests. The
    *  apply still makes another and warns of each (applyWith); its plan names them first (planTemplate). None for an
    *  apply onto an agent (`onto`). */
+  /** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
+  const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
+    unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
   /** POST /templates/{id}/apply {dry_run: true}: the apply's plan, from the same reads and checks as the apply
@@ -4902,11 +4920,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // plan lists nothing the apply refuses first: the keys and required MCP servers this server lacks (409, before
     // anything is built) and monid's key (its save's pin, before the place), which the plan lists, as the apply names
     // them first.
+    // What the apply's save would warn of (saveWarnings: a model with no price under the package's cap, a tool this host
+    // lacks a key for, ...), once the plan lists nothing the apply refuses first.
+    let saveWarned: InputIssue[] = [];
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
+      let toolsUnnamed = p.toolsUnnamed;
       if (p.onto) {
-        const edit = checkDefinitionBody({ ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
+        const body = { ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) };
+        const edit = checkDefinitionBody(body, { creating: false, harnesses });
         revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
+        toolsUnnamed = editToolsUnnamed(body, revision, p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json));
       } else {
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
@@ -4914,7 +4938,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
       // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
       const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
-      await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json) : p.toolsUnnamed, workspace, asker: "package" });
+      ({ warnings: saveWarned } = await saveWarnings(revision, p.onto?.revision ?? null, { toolsUnnamed, workspace, asker: "package" }));
     }
     // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
     // connection, a feed's URLs, a launch hook), not_an_option for one it never makes.
@@ -4958,7 +4982,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         mcp_tools: p.mcpTools,
         triggers: planned,
         computer: computer ? { kind: computer.kind, provider: computer.provider ?? null } : null,
-        warnings: p.grantWarnings,
+        // The apply's own warnings about the agent, in its order and words, all but those only its writes or GitHub's App
+        // answer: each trigger's is in `triggers`, a twin's in `twins`, and a GitHub tool's permissions are read by the
+        // apply alone.
+        warnings: [...p.warned, ...unpinnedWarnings(p.made.unpinned), ...saveWarned],
       },
     };
   }
@@ -5288,7 +5315,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw error;
     }
     // A pinned send whose destination parameter was not given is denied, never let go anywhere: said, by its gate name.
-    const unpinned: InputIssue[] = made.unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
+    const unpinned = unpinnedWarnings(made.unpinned);
     // A GitHub tool the owner granted (ticked) that an installation of Connect GitHub's App does not hold the permission
     // for (read from GitHub, never assumed), where the github MCP server runs on the App's tokens: said now, before a run's
     // first call is refused; or that the check could not be made (template-github-permissions.ts). An unticked tool is
