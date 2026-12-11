@@ -959,6 +959,37 @@ class CliProcessTests(unittest.TestCase):
                 self.assertNotIn(b"broad-secret-never-retain", file.read_bytes())
         self.assertNotIn("narrow-connector-test", result.stdout + status.stdout)
 
+    def test_fresh_interactive_enrollment_uses_device_sign_in_or_the_legacy_key_prompt(self):
+        # A fresh CLI already knows its destination. No owner key or device-auth flag should be needed.
+        for flow in ("device", "legacy", "denied"):
+            with self.subTest(flow=flow):
+                peer = self.device_peer()
+                if flow == "legacy":
+                    peer.auth_responses["/api/v2/control/auth/device"] = (404, {})
+                elif flow == "denied":
+                    peer.token_responses = [(400, {"error": "access_denied"})]
+                terminal = TerminalProcess([sys.executable, "-I", "-m", "agentrun_connector", "connect",
+                                            "--origin", peer.origin, "--workspace-id", "personal:test",
+                                            "--no-start", "--state-dir", str(self.state_dir)], self.env)
+                self.addCleanup(terminal.close)
+                if flow == "legacy":
+                    terminal.expect("API key for")
+                    terminal.send("fixture-legacy-credential\n")
+                else:
+                    terminal.expect("ABCD-EFGH")
+                if flow == "denied":
+                    terminal.expect("device_authorization_denied")
+                    self.assertEqual(terminal.process.wait(timeout=5), 1)
+                    self.assertFalse(any(path.endswith("/identity") for _, path, *_ in peer.requests))
+                    self.assertNotIn("API key for", terminal.output)
+                else:
+                    terminal.expect("Use this destination workspace?")
+                    terminal.send("n\n")
+                    terminal.expect("cancelled")
+                    self.assertEqual(terminal.process.wait(timeout=5), 0)
+                self.assertFalse(any(path.endswith("/connectors") and method == "POST" for method, path, *_ in peer.requests))
+                self.assertEqual(sum(path.endswith("/auth/device") for _, path, *_ in peer.requests), 1)
+
     def test_device_auth_enrolls_headlessly_and_retains_only_the_connector_credential(self):
         # New auth boundary: a device grant must enroll without a pasted API key or persisted provider token.
         peer = self.device_peer()

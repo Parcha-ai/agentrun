@@ -126,14 +126,14 @@ def authorization_error(error):
     raise error
 
 
-def authenticate(api_origin):
+def authenticate(api_origin, *, if_advertised=False):
     try:
-        return authorize(api_origin)
+        return authorize(api_origin, if_advertised=if_advertised)
     except KeyboardInterrupt:
         raise ValueError("device_authorization_cancelled") from None
 
 
-def authorize(api_origin):
+def authorize(api_origin, *, if_advertised=False):
     try:
         metadata = validated(Metadata, provider_request(api_origin + "/api/v2/control/auth/device"))
         if frozenset(metadata["scope"].split()) not in DEVICE_SCOPES:
@@ -146,6 +146,11 @@ def authorize(api_origin):
     except ValueError:
         raise ValueError("device_invalid_response") from None
     except APIError as error:
+        # Only discovery can select the legacy prompt. After a grant starts, its
+        # denial, expiry or cancellation must end this attempt.
+        disabled = error.status == 503 and error.payload.get("detail", {}) == {"code": "device_authorization_unavailable"}
+        if if_advertised and (error.status in {404, 405, 501} or disabled):
+            return None
         if error.status in {404, 503}:
             raise ValueError("device_authorization_unavailable") from None
         raise

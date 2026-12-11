@@ -9,6 +9,7 @@ npx @parcha/agentrun
 ```
 
 To report existing Codex and Claude Code sessions to a workspace, run `agentrun connect`.
+On your first interactive connection, a server that offers device sign-in gives you a code to approve in your browser.
 Choose the workspace and the sessions or future projects and harnesses to observe. The CLI
 starts its bundled observer and sends newly reported input and output tokens when the server
 supports them. Use `--origin URL` for another server and `agentrun connect status` to check

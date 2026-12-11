@@ -100,6 +100,10 @@ def enrollment_credential(args, api_origin):
         return token
     if not sys.stdin.isatty():
         raise ValueError("credential_file_required")
+    if args.command == "connect" and not args.yes and not args.telemetry:
+        token = device_authenticate(api_origin, if_advertised=True)
+        if token is not None:
+            return token
     token = getpass.getpass("API key for " + api_origin + ": ")
     if not token or len(token) > 8192 or "\n" in token or "\r" in token:
         raise ValueError("invalid_credential")
