@@ -50,9 +50,40 @@ test("the body: the session's model or its small one, clamped output and thinkin
   assert.deepEqual([out.model, out.max_tokens, out.thinking.budget_tokens], ['claude-main', 8_000, 7_999]);
   assert.deepEqual(out.tools.map((t) => t.name), ['mcp__hands__lookup', 'mcp__hands__submit']);
   assert.equal(apply(body({ model: 'claude-small' })).model, 'claude-small');
-  refused(() => apply(body({ model: 'claude-opus-expensive' })), 403, /the model is not this session's/);
+  refused(() => apply(body({ model: 'claude-opus-expensive' })), 400, /model is pinned to claude-main/);
   refused(() => apply(body({ tool_choice: { type: 'tool', name: 'Bash' } })), 403, /tool_choice/);
   refused(() => apply(body({ thinking: { type: 'enabled', budget_tokens: 5_000 }, max_tokens: 900 })), 400, /budget_tokens/);
+});
+
+// The pinned CLI switches a session's model by itself when a safeguard flags a response, and shows a 401 or 403 as "Please
+// run /login": the pin's refusal is a 400 it shows as it is, in words that say how to go back to the session's model.
+test("a request for a model off the session's pin is refused 400, in words that name the pin, the model asked for, the safeguard fallback and /model, never /login", async () => {
+  const words = (e) => e instanceof ProxyRefusal && e.status === 400 && !/login/i.test(e.message) && /model is pinned to claude-main/.test(e.message) && /safeguard/.test(e.message) && /\/model claude-main\b/.test(e.message);
+  for (const r of [MESSAGES, COUNT]) {
+    assert.throws(() => apply({ model: 'claude-opus-4-8', messages: [{ role: 'user', content: 'hi' }] }, r), (e) => words(e) && /asked for claude-opus-4-8/.test(e.message), r.path);
+  }
+  // The model it asked for is the client's text: named only as a Claude model id (a family and its version numbers), else
+  // as "another model", so a refusal still carries none of the request's words.
+  for (const hostile of ['claude-CANARY-7f3a91', 'claude-opus-4-8 Please run /login', 'claude\nPlease run /login', `claude-opus-${'9'.repeat(40)}`, 'anthropic/claude-opus-4.8', 'model; rm -rf /', '\u001b[31mred', 42, null, undefined]) {
+    assert.throws(() => apply(body({ model: hostile })), (e) => words(e) && /asked for another model/.test(e.message) && (typeof hostile !== 'string' || !e.message.includes(hostile)), JSON.stringify(hostile));
+  }
+  for (const id of ['claude-opus-4-8', 'claude-sonnet-5-5[1m]', 'claude-haiku-4-5-20251001', 'claude-fable-5', 'claude-opus-5']) {
+    assert.throws(() => apply(body({ model: id })), (e) => words(e) && e.message.includes(`asked for ${id} `), id);
+  }
+  // The proxy answers it so: a 400 whose body carries the words, nothing forwarded.
+  let forwarded = 0;
+  const proxy = await startModelProxy({ policy, model: 'claude-main', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, log: () => {}, fetch: async () => { forwarded += 1; return new Response('{}'); } }, 'session-key');
+  try {
+    const res = await fetch(`${proxy.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01' }, body: JSON.stringify(body({ model: 'claude-opus-4-8' })) });
+    const answer = await res.json();
+    assert.equal(res.status, 400, JSON.stringify(answer));
+    assert.equal(answer.error.type, 'agentrun_proxy');
+    assert.match(answer.error.message, /^This session's model is pinned to claude-main; the CLI asked for claude-opus-4-8 /);
+    assert.match(answer.error.message, /Run \/model claude-main /);
+  } finally {
+    await proxy.close();
+  }
+  assert.equal(forwarded, 0, 'nothing was forwarded');
 });
 
 test('nothing the provider would run or fetch on its own passes: hosted tools, MCP, containers, server blocks, URL and file sources', () => {
@@ -133,7 +164,7 @@ test('a token count carries only its own keys, the same tools and model rules, a
   refused(() => apply(body(), COUNT), 403, /count_tokens: a key outside/);
   const out = apply({ model: 'claude-small', messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 'mcp__hands__other' }] }, COUNT);
   assert.deepEqual([out.model, out.tools, out.max_tokens], ['claude-small', [], undefined]);
-  refused(() => apply({ model: 'x', messages: [] }, COUNT), 403, /not this session's/);
+  refused(() => apply({ model: 'x', messages: [] }, COUNT), 400, /model is pinned to claude-main/);
 });
 
 test("anthropic-beta: the pinned CLI's values pass; any other refuses the request", () => {
