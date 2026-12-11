@@ -536,22 +536,43 @@ def process_commands(state, queue, epoch, stopping=None):
 
             last_renew = [time.monotonic()]
             lease_revoked = [False]
+            epoch_changed = [False]
+            live_epoch = [epoch]
 
             def renew_lease():
                 now = time.monotonic()
                 if now - last_renew[0] < LEASE_RENEWAL_SECONDS:
                     return False
                 last_renew[0] = now
-                if not state.apply_connection_epoch(epoch, lambda _: None):
+                if not state.apply_connection_epoch(live_epoch[0], lambda _: None):
+                    epoch_changed[0] = True
                     return True
                 try:
-                    request(
+                    hb_response = request(
                         epoch["origin"],
                         epoch["credential"],
                         "POST",
                         prefix + "/heartbeat",
                         {"dropped_events": queue.dropped(), "active_command_ids": sorted(active_ids)},
                     )
+                    if not state.accept_heartbeat(live_epoch[0], hb_response, queue.retain_sources):
+                        epoch_changed[0] = True
+                        return True
+                    updated_epoch = state.heartbeat_epoch()
+                    if updated_epoch != live_epoch[0]:
+                        live_epoch[0] = updated_epoch
+                        epoch_changed[0] = True
+                        updated_selections = updated_epoch.get("selections") or []
+                        if updated_epoch.get("allow_remote_commands") is not True:
+                            return True
+                        if kind == "reply":
+                            still_allowed = _resolve_session_target(
+                                state, updated_selections, harness, ext_session, require_project_dir=True
+                            ) is not None
+                        else:
+                            still_allowed = _selection_allows_harness_run(updated_selections, harness)
+                        if not still_allowed:
+                            return True
                 except APIError as error:
                     if error.status == 401:
                         revoked(state, connection)
@@ -590,6 +611,8 @@ def process_commands(state, queue, epoch, stopping=None):
                 post_complete(cmd_id, lease_id, result_payload)
             if result["status"] == "completed":
                 ran_turn = True
+            if epoch_changed[0]:
+                return None
     return ran_turn
 
 
