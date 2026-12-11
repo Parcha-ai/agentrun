@@ -20,6 +20,10 @@ import { CLAUDE_BETAS, withWebSearches } from '../dist/host/policy.js';
 import { gatewayHandler, isBrandedMachine } from '../dist/host/process.js';
 import { isResumeDir, spawnProblem } from '../dist/spawn.js';
 
+// Requests here come from this test's own process, never the CLI's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file (proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-host-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;

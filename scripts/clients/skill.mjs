@@ -17,7 +17,7 @@ export function allCommands(table, { flags, all, wait, local }) {
       ...[...entry.query, ...entry.headers, ...entry.bodyFlags].map((f) => ({ name: `--${flagOf(f.name)}`, value: f.type === 'boolean' ? '' : f.enum ? f.enum.join('|') : f.type.toUpperCase(), type: f.enum ? 'string, one of these' : f.type, required: f.required, description: f.description })),
       ...(entry.hasBody ? [
         { name: '--body', value: 'JSON|@FILE|-', type: entry.bodyTypes.join(', '), required: entry.bodyRequired, description: entry.secretBody ? 'The body, from stdin (-) or a file only: it holds a secret.' : 'The whole body: inline, from a file or from stdin. The flags above win over a JSON body\'s fields.' },
-        { name: '--body-type', value: 'TYPE', type: 'string', required: false, description: `The body's type, one of ${entry.bodyTypes.join(', ')}; any other than JSON is sent as given.` },
+        { name: '--body-type', value: 'TYPE', type: 'string', required: false, description: `The body's type, one of ${entry.bodyTypes.join(', ')}${entry.bodyTypes.includes('*/*') ? '; any type is sent as given' : entry.bodyTypes.includes('application/octet-stream') ? '; any other than JSON is sent as given' : ''}.` },
       ] : []),
       ...(flags[entry.operationId]?.help ?? []).map(([name, text]) => handFlag(name, text)),
       ...(all.listing(entry) ? [handFlag(...all.help)] : []),
@@ -88,7 +88,7 @@ const RECIPES = (commands) => [
   '',
   'Don\'t set `--max-cost-usd` (`max_cost_usd`) unless the person explicitly asks for a spending cap: a cap too small for the task pauses the run partway (recipe 5).',
   '',
-  '`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes.',
+  '`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes. Every `runs start` carries an Idempotency-Key, made for it when you give none. When a start fails or times out, stderr names the key: run the same command again with `--idempotency-key KEY` to get the run it may have started rather than a second one. Never start it again without it. `--attach FILE` (repeat it) uploads a local file and gives it to the run at `inputs/FILE`.',
   '',
   '### 3. Answer a run that asks',
   '',

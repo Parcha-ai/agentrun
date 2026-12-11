@@ -148,9 +148,11 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const launcher = step('Publish the launcher once npm lists its pins').run;
   // One publish command in the release packages step, every package but the launcher under the tag its check picked; one in the
   // launcher step, the launcher under the holding tag: at once when npm accepted every other upload, so npm lists it while it lists
-  // serve, and after a refused upload only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
+  // serve, and after a refused upload it pins only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
   // launcher step alone moves tags: its own tag to the version uploaded once npm serves it and its pins, then the holding tag off it.
-  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload');
+  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*pinned="\$\(node scripts\/release-pins\.mjs "\$1" \.release\/publish\/refused\)" \|\| pinned=unread\n\s*if \[ -n "\$pinned" \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload it pins, or pins it can\'t read');
+  // serve is held back only for a refused package it pins (beta.603 and beta.604 held it back for workflow-ui, which it does not).
+  assert.match(run, /pinned="\$\(node scripts\/release-pins\.mjs "\$package" \.release\/publish\/refused\)" \|\| pinned="[^"\n]+"\n\s*if \[ -n "\$pinned" \]; then\n[^\n]*held back[^\n]*\n\s*echo "\$package" >> \.release\/publish\/refused\n\s*continue\n/, 'serve is held back only for a refused package it pins, or pins it can\'t read');
   assert.equal((run.match(/\bnpm publish\b|npm-publish-signed\.sh/g) ?? []).length, 1, 'one publish command');
   assert.match(run, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
   assert.match(run, /^ *tag="\$\(cat "\.release\/check\/\$1\/tag"\)"$/m, 'each under the tag its check picked');
@@ -184,7 +186,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public', 'box is watched, not waited for');
 });
 
-test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
+test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged once npm lists the release\'s serve', async () => {
   const { image, 'image-release': release, publish } = jobs;
   assert.deepEqual(needs('image').sort(), ['gate', 'verify'], 'it lays the archives verify checked, never reads npm, so it does not wait for publish');
   assert.equal(image.environment, undefined);
@@ -223,7 +225,10 @@ test('the server image is built natively per architecture from the start, pushed
 
   assert.deepEqual(needs('image-release').sort(), ['fresh-install', 'image'], 'tagged once the approved packages are published and a fresh installation of them passed, and both builds are pushed');
   assert.equal(release.environment, undefined, 'it runs only after the approved publish job, with this run\'s GITHUB_TOKEN');
-  assert.equal(release.if, publish.if);
+  // Once npm lists the release's serve: after a passed fresh installation, or after publish failed on another package (fresh-install
+  // skipped) once image-serve.mjs finds serve on npm (beta.581 to beta.610 tagged nothing while npm's latest serve named 602).
+  assert.equal(release.if, `${publish.if} && !cancelled() && needs.image.result == 'success' && (needs.fresh-install.result == 'success' || needs.fresh-install.result == 'skipped')`);
+  assert.doesNotMatch(release.if, /always\(\)|failure/, 'a failed fresh installation, or a cancelled run, tags nothing');
   assert.deepEqual(release.permissions, { contents: 'read', packages: 'write' });
   assert.equal(release.env.IMAGE, image.env.IMAGE);
   assert.equal(image.env.IMAGE, 'ghcr.io/parcha-ai/agentrun-server');
@@ -241,7 +246,24 @@ test('the server image is built natively per architecture from the start, pushed
   const steps = release.steps;
   const tagged = steps.findIndex(step => /^actions\/checkout@/.test(step.uses ?? ''));
   const moves = steps.findIndex(step => step.name === 'Move beta forward');
-  assert.ok(tagged >= 0 && steps.indexOf(tag) < moves && moves === steps.length - 1, 'beta moves last, once the release tag exists');
+  const published = steps.findIndex(step => step.name === "Check that npm lists the release's serve");
+  assert.equal(steps[published].run, 'node scripts/image-serve.mjs published --tag "$RELEASE_TAG"');
+  assert.equal(steps[published].if, undefined, 'a serve npm does not list fails the job: nothing is tagged, and no chart goes out');
+  assert.ok(tagged < published && published < steps.indexOf(tag), 'it runs from the checkout, before anything is tagged');
+  // The image holds the verified archives: with fresh-install skipped, this alone compares npm's serve tarball with them.
+  const archives = steps.findIndex(step => step.with?.name === 'release-verified');
+  assert.equal(steps[archives].with.path, '.release');
+  const bytes = steps.findIndex(step => step.name === 'Check that npm serves the verified serve');
+  assert.equal(steps[bytes].run, 'node scripts/verify-published.mjs --package serve');
+  assert.equal(steps[bytes].if, undefined, 'a serve npm serves with other bytes fails the job: nothing is tagged');
+  assert.ok(tagged < archives && archives < bytes && bytes < steps.indexOf(tag), 'after the checkout (which would clean .release), before anything is tagged');
+  const pullable = steps.at(-1);
+  assert.equal(pullable.name, "Check that npm's latest serve has an image that pulls");
+  assert.equal(pullable.if, 'always()', 'whatever happened before it in the job');
+  assert.equal(pullable.run, 'node scripts/image-serve.mjs pullable --tag "$RELEASE_TAG"');
+  assert.ok(tagged >= 0 && steps.indexOf(tag) < moves && moves === steps.length - 2, 'beta moves once the release tag exists, then the check that npm\'s latest serve pulls');
+  const { IMAGE: checked } = await import('./image-serve.mjs');
+  assert.equal(checked, release.env.IMAGE, 'the check reads the image the job tags');
   assert.equal(steps[tagged].with.ref, '${{ inputs.tag }}');
   assert.equal(steps[tagged].with['persist-credentials'], false);
   assert.ok(steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');

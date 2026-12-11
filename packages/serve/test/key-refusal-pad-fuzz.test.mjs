@@ -117,7 +117,7 @@ const SHOWN_BY_THE_MATCHER = [
 const known = new Set(SHOWN_BY_THE_MATCHER.map(([, pad, wrap]) => `${wrap} ${pad}`));
 
 test("padding the matcher itself shows 300 times over (its quote pairing) is shown as pinned, past the read after a call's stop and after a run too long to read", async () => {
-  const { redactSecrets } = await import("../dist/learn/secrets.js");
+  const { redactSecrets } = await import("../dist/redact/secrets.js");
   let body = "";
   while (body.length < 8092) body += "word ";
   const changed = [];

@@ -1812,6 +1812,10 @@ export interface Settings {
   browserHoldText(runId: string): Promise<string | undefined>;
   /** Compares the exact text (or absence) of a run's browser take before writing. Publishing needs a live claim. */
   moveBrowserHold(runId: string, change: BrowserHoldChange): Promise<boolean>;
+  /** Exact stored JSON of a run's ended browser wait, including legacy spellings. */
+  browserWaitText(runId: string): Promise<string | undefined>;
+  /** Mark under the live claim, or clear the exact text. Screen cleanup also checks the current run state. */
+  moveBrowserWait(runId: string, change: BrowserWaitChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -1837,6 +1841,11 @@ export interface Settings {
 export type BrowserHoldChange =
   | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
   | { readonly kind: "clear"; readonly expected: string };
+
+export type BrowserWaitChange =
+  | { readonly kind: "mark"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string }
+  | { readonly kind: "screen"; readonly expected: string };
 
 /** A sealed key as a row (store schema `sealed_keys`): its name and the bytes the server sealed (store/seal.ts, AAD
  *  sealed_keys|<name>|sealed), which the store never opens. */

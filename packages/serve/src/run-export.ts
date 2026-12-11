@@ -62,8 +62,7 @@ export interface ExportInput {
   readonly view: Readonly<Record<string, unknown>>;
   /** Its Timeline rows as served (run-timeline-served.ts servedTimelineRows). */
   readonly rows: readonly unknown[];
-  /** Each call's context by its tool_use_id (share-context.ts callContexts): a row's output of that call is cut with it
-   *  (ruling LVI). None: no row's output has any. */
+  /** Output strings inherit the call context indexed by tool_use_id. Without this map, rows supply no context. */
   readonly contexts?: ReadonlyMap<string, CallContext>;
   /** A workflow run's graph as GET /runs/{id}/graph serves it; null for an agentic run. */
   readonly graph: Readonly<Record<string, unknown>> | null;
@@ -274,7 +273,7 @@ export async function bundleOf(input: BundleInput): Promise<{ body: string; sha2
   // dump is run again holding them too, from the start: what comes before the dump in the body is cut as what comes after
   // it. A run with no dump is cut once. A string the first pass found a dump in holds, the second time, only those of them it
   // says outside its dumps (`outside`, by pointer, found as the read-back finds them: saidOutside): a held value inside a
-  // dump would name the dump's cut held (ruling C), and the dump is still cut whole by its command.
+  // dump would label the cut as held. The command still causes the entire dump to be cut.
   // A call's command read once (commandFacts) for every string of its output: each row's or effect's context is one
   // object for all of its strings, and this export's alone, so its facts go when the export does (both passes share it).
   const facts = new WeakMap<CutContext, CommandFacts>();
@@ -326,7 +325,7 @@ export async function bundleOf(input: BundleInput): Promise<{ body: string; sha2
       // A test's stand-in may answer no `why`.
       if (!result.ok) throw result.overBudget ? overBudget() : new ExportFailed(result.why ? `a scrub failed (${result.why})` : "a scrub failed");
       // The dumps the scrubber found, whatever kind names the cut each falls in: a held value printed in a listing names
-      // its cut held (ruling C), and its other assignments are still dumped values to hold.
+      // its cut held. The other assignments in the same listing still contribute values to hold.
       const { dumps } = result;
       if (dumps.length) {
         dumped.push(...dumps.map((span) => text.slice(span.start, span.end)));
@@ -353,8 +352,7 @@ export async function bundleOf(input: BundleInput): Promise<{ body: string; sha2
       }
       return result.text;
     };
-    // Every string, keys in sorted order (the canonical order the body is written in), each scrubbed once. `context` is the
-    // call's whose output the value is (ruling LVI): every string inside it is cut with it.
+    // Walk keys in canonical order. Every nested string inherits the context of the call that produced the output.
     const walk = async (value: unknown, at: string, context?: CallContext): Promise<unknown> =>
       typeof value === "string" ? cutString(value, at, context) : each(value, at, (item, here) => walk(item, here, context));
     // An array's items or an object's fields, each walked by `child` with its key; anything else as walk takes it.

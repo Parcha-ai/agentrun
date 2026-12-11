@@ -2,7 +2,7 @@
 // indirections are never given to Git, even if a task changes them between metadata reads.
 import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
-import { secretShapes, valueMatcher } from "../learn/secrets.js";
+import { secretShapes, valueMatcher } from "../redact/secrets.js";
 import { relativeSegments } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { ProjectGitCapture, ProjectGitOptions, ProjectInventorySelector } from "./capture-project.js";

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { isMain } from './is-main.mjs';
+import { releasePins } from './release-pins.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
@@ -105,17 +106,9 @@ export async function waitForPins(root, selected, { self = false, fetchImpl = fe
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
   assert.equal(plan.status, 'passed');
   assert.equal(plan.registry, 'https://registry.npmjs.org/');
-  const byName = new Map(plan.packages.map(pkg => [pkg.name, pkg]));
-  const needed = new Set();
-  for (const queue = [selected]; queue.length;) {
-    const { dependencies, peerDependencies, optionalDependencies } = JSON.parse(await readFile(join(root, 'packages', queue.shift(), 'package.json'), 'utf8'));
-    for (const name of Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies })) {
-      const pkg = byName.get(name);
-      if (pkg && pkg.directory !== selected && !needed.has(pkg)) { needed.add(pkg); queue.push(pkg.directory); }
-    }
-  }
-  if (self) needed.add(plan.packages.find(pkg => pkg.directory === selected));
-  const pins = plan.packages.filter(pkg => needed.has(pkg));
+  const needed = new Set((await releasePins(root, selected)).map(pkg => pkg.directory));
+  if (self) needed.add(selected);
+  const pins = plan.packages.filter(pkg => needed.has(pkg.directory));
   const started = now();
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
   if (pins.length) await waitForTarballs(plan.registry, pins, { fetchImpl, wait, now, budgetMs: Math.max(0, budgetMs - (now() - started)) });

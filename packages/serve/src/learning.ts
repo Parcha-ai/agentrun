@@ -128,10 +128,10 @@ export type LearnedFile = { file: string; name: string; pending?: true };
 
 /** What a text or a name that leaves shows of the host's secrets now: none (secretsShown). */
 export type Shown = { text: (text: string) => string; name: (name: string) => string; holds: (text: string) => boolean };
-/** What a name holding a secret reads: learn/secrets.ts redactSecrets' mark, the name's whole, never a part of it. */
+/** What a name holding a secret reads: redact/secrets.ts redactSecrets' mark, the name's whole, never a part of it. */
 const REDACTED = "[redacted]";
 /** The host's secrets as a reader cuts them: a text holding a value or a shape is cut of it (whole when long:
- *  learn/secrets.ts redactLearned, a bank's numbers too), and a file's name holding one reads REDACTED whole; any other
+ *  redact/secrets.ts redactLearned, a bank's numbers too), and a file's name holding one reads REDACTED whole; any other
  *  text or name is shown as it is. A text served has no loopback address (key-refusal.ts withoutLoopbackAddresses): the
  *  host's own, never a person's. `local`: kept, for what a run itself is given (its # Learned section), where an address
  *  on the run's own machine is the owner's to give. */

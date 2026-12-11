@@ -5,7 +5,7 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
+import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
 import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
@@ -65,7 +65,7 @@ export const cutPasses = { count: 0 };
 const SHOWN = 2000;
 
 /** `text`, a run's error as serve shows it, with no held secret in it: the one rule learning's checker uses
- *  (learn/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
+ *  (redact/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
  *  and secret-shaped text), over `secrets`, the values the server holds and handed its run.
  *
  *  Only the head serve can show is read: SHOWN characters, plus room for the longest held value in its widest encoded

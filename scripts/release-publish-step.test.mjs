@@ -137,6 +137,10 @@ try { execFileSync(process.execPath, [${JSON.stringify(fileURLToPath(new URL('./
 catch (error) { process.exitCode = error.status ?? 1; }
 `;
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
+// The release packages each manifest pins, unless a run names its own: b pins a, as serve pins the other release packages, and the
+// launcher pins b, as it pins serve. The real scripts/release-pins.mjs reads them, with the plan, from the scratch directory.
+const PINS = { a: [], b: ['a'], c: ['b'] };
+const manifest = (directory, pins, extra = {}) => ({ ...manifests[directory], ...extra, dependencies: Object.fromEntries(pins[directory].map(each => [manifests[each].name, manifests[each].version])) });
 // npm's dist-tags for each package unless a run names its own: older than every version this release publishes.
 const DIST_TAGS = { '@scope/a': { latest: '0.1.0-beta.98' }, '@scope/b': { latest: '0.1.0-beta.98' }, '@scope/launcher': { latest: '0.4.37', next: '0.4.37' } };
 const REGISTRY = '--registry=https://registry.npmjs.org/';
@@ -149,7 +153,8 @@ const moved = tag => `dist-tag add @scope/launcher@0.4.38 ${tag} ${REGISTRY}`;
 const UNHELD = `dist-tag rm @scope/launcher ${HOLD} ${REGISTRY}`;
 const launched = tag => [published('c', HOLD), moved(tag), UNHELD];
 
-// Each run of `runs` is the step again in the same directory, as "Re-run failed jobs" runs it against the same registry: its env,
+// Each run of `runs` is the step again in the same directory, as "Re-run failed jobs" runs it against the same registry: `pins`,
+// what each package pins over PINS; `pinsUnread`, a release-pins.mjs that fails, as one that can't read the plan would; its env,
 // `hosted`, what hosted's capabilities answer (a serve version; a status with no version; or 'hang', no answer at all); and
 // `floor`, the launcher manifest's hostedServeFloor for this run (FLOOR when not named); and `distTags`, npm's dist-tags by
 // package name over DIST_TAGS (an object of tags, or a status with no body).
@@ -201,10 +206,7 @@ async function publishRuns(runs) {
     await mkdir(join(dir, 'scripts'));
     await mkdir(join(dir, 'bin'));
     await mkdir(join(dir, '.release'));
-    for (const [directory, manifest] of Object.entries(manifests)) {
-      await mkdir(join(dir, 'packages', directory), { recursive: true });
-      await writeFile(join(dir, 'packages', directory, 'package.json'), JSON.stringify(manifest));
-    }
+    for (const directory of Object.keys(manifests)) await mkdir(join(dir, 'packages', directory), { recursive: true });
     await writeFile(join(dir, 'scripts/release-preflight.mjs'), preflight);
     await writeFile(join(dir, 'scripts/verify-published.mjs'), verifier);
     await writeFile(join(dir, 'scripts/hosted-serve-floor.mjs'), hold);
@@ -213,6 +215,8 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
     await writeFile(join(dir, 'scripts/release-prebuilt.mjs'), archiveCheck);
+    // The real pin reading, which reads the plan and the manifests of the scratch directory, its root.
+    for (const script of ['release-pins.mjs', 'is-main.mjs']) await writeFile(join(dir, 'scripts', script), readFileSync(new URL(`./${script}`, import.meta.url), 'utf8'));
     // The real retry around npm publish, which runs the stub npm below.
     await writeFile(join(dir, 'scripts/npm-publish-signed.sh'), readFileSync(new URL('./npm-publish-signed.sh', import.meta.url), 'utf8'));
     // The archives, and the receipt and the plan that name each one's sha256, as the verify job leaves them.
@@ -241,9 +245,11 @@ async function publishRuns(runs) {
       current = run;
       asked.length = 0;
       registryAsked.length = 0;
-      const { hosted, floor = FLOOR, distTags, landed, tampered, ...env } = run;
+      const { hosted, floor = FLOOR, distTags, landed, tampered, pins = {}, pinsUnread, ...env } = run;
       if (tampered) await writeFile(join(dir, '.release/packages', `${tampered}.tgz`), 'other bytes\n');
-      await writeFile(join(dir, 'packages/c/package.json'), JSON.stringify({ ...manifests.c, agentrun: { hostedServeFloor: floor } }));
+      for (const directory of ['a', 'b']) await writeFile(join(dir, 'packages', directory, 'package.json'), JSON.stringify(manifest(directory, { ...PINS, ...pins })));
+      await writeFile(join(dir, 'packages/c/package.json'), JSON.stringify(manifest('c', { ...PINS, ...pins }, { agentrun: { hostedServeFloor: floor } })));
+      await writeFile(join(dir, 'scripts/release-pins.mjs'), pinsUnread ? "console.error('the release plan lists no packages'); process.exit(1);\n" : readFileSync(new URL('./release-pins.mjs', import.meta.url), 'utf8'));
       const output = join(dir, 'github-output');
       const summary = join(dir, 'step-summary');
       await writeFile(output, '');
@@ -850,6 +856,44 @@ test('a last upload is held back when npm refused another package: it is never u
   assert.equal(receipts.a, undefined);
   assert.equal(receipts.b, undefined);
   assert.match(stderr, /npm refused publishing a b; every package published was verified/);
+});
+
+// beta.603 and beta.604: npm refused workflow-ui (no trusted publisher), which neither serve nor the launcher pins, and serve was held
+// back for it, so the launcher's wait for serve never ended. A refused package holds back only what pins it.
+test('a refused package the last upload does not pin holds nothing back: it goes up as latest, and the launcher goes up at once', async () => {
+  const { status, stdout, stderr, events, npm, receipts } = await publish({ LAST_UPLOADS: 'b', PUBLISH_FAILS: 'a', DEPS_NEVER: 'c', pins: { b: [] } });
+  assert.equal(status, 1);
+  assert.ok(npm.includes(published('b', 'latest')), `b went up as latest: ${events.join(', ')}`);
+  assert.doesNotMatch(stderr, /held back/);
+  assert.match(stdout, /^npm refused a, which b does not pin, so b goes up\.$/m);
+  assert.ok(!events.some(event => event.startsWith('deps')), `the launcher pins b alone, so it does not wait before its upload: ${events.join(', ')}`);
+  assert.ok(events.includes('tagged c latest'), events.join(', '));
+  assert.deepEqual(receipts, { a: undefined, b: 'passed', c: 'passed' });
+  assert.match(stderr, /npm refused publishing a; every package published was verified/);
+});
+
+// The launcher pins a only through b (c -> b -> a), as it pins the kernel only through serve: a pin at any depth counts.
+test('a refused package the launcher pins only through the last upload holds that back, and the launcher waits for its pins', async () => {
+  const { status, stderr, events, npm } = await publish({ LAST_UPLOADS: 'b', PUBLISH_FAILS: 'a', DEPS_NEVER: 'c' });
+  assert.equal(status, 1);
+  assert.ok(!npm.some(line => line.includes('.release/packages/b.tgz')), 'b never reached npm');
+  assert.ok(events.includes('deps-never c') && !events.includes('publish-start c'), `the launcher pins a through b: ${events.join(', ')}`);
+  assert.match(stderr, /npm refused publishing a b c; every package published was verified/);
+});
+
+test('a refused package the launcher does not pin, at any depth, does not make it wait before its upload', async () => {
+  const { stderr, events } = await publish({ PUBLISH_FAILS: 'a', DEPS_NEVER: 'c', pins: { b: [] } });
+  assert.ok(!events.some(event => event.startsWith('deps')), `no wait before the upload: ${events.join(', ')}`);
+  assert.ok(events.includes(`tagged c ${HOLD}`) && events.includes('tagged c latest'), events.join(', '));
+  assert.match(stderr, /npm refused publishing a; every package published was verified/);
+});
+
+test('pins that cannot be read count as pinned: the last upload is held back, and the launcher waits for its pins', async () => {
+  const { status, stderr, events, npm } = await publish({ LAST_UPLOADS: 'b', PUBLISH_FAILS: 'a', DEPS_NEVER: 'c', pins: { b: [], c: [] }, pinsUnread: true });
+  assert.equal(status, 1);
+  assert.ok(!npm.some(line => line.includes('.release/packages/b.tgz')), 'b never reached npm');
+  assert.match(stderr, /^b is held back: npm refused a \(the pins of b could not be read\), which it pins, so it would go out naming a version npm does not have\.$/m);
+  assert.ok(events.includes('deps-never c') && !events.includes('publish-start c'), `the launcher waited: ${events.join(', ')}`);
 });
 
 test('a last upload npm refuses itself is recorded as refused, after the others went up and were verified', async () => {

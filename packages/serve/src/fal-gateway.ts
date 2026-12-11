@@ -48,7 +48,7 @@ import { clip, URL_MAX } from "@parcha/agentrun-web/server";
 import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import { ApiError, type InputIssue } from "./errors.js";
-import { FAL_LENGTH_RULES, type FalLengthRules } from "./fal-length-rule.js";
+import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
 import { falEstimating, falHidden, falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
@@ -110,9 +110,9 @@ export const FAL_ANSWER_LOST = "fal_answer_lost";
 const POLL_MS = [500, 1_000, 1_000, 2_000, 2_000, 3_000, 5_000];
 /** The most output files one job saves. */
 export const FAL_FILES_MAX = 16;
-/** The extensions an output is saved under: images, audio and video alone, whose bytes web_save checks against their type.
- *  Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for web_save to save where the agent says. */
-const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm"]);
+/** The extensions an output is saved under: images, audio, video and binary glTF 3D models alone, whose bytes web_save
+ *  checks against their type. Any other output (a JSON file) is answered unsaved with its URL. */
+const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm", "glb"]);
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 /** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
@@ -163,6 +163,9 @@ export type FalJobDeps = {
   /** (tests) fal's OpenAPI readings a job's length rule, an unsized job's default image size and a job's worst case are
    *  read from; FAL_LENGTH_RULES by default. */
   lengths?: FalLengthRules;
+  /** The input fields `model`'s submit request takes, as its OpenAPI states them (falInputFieldsOf): a job naming a field
+   *  outside them, or leaving out one they require, is refused unsent. None (tests): no job is checked. */
+  inputs?: (model: string, signal: AbortSignal) => Promise<FalInputFields>;
   /** On the gateway: whether fal's catalog has a model the agent does not list, as one this server can price (falFind).
    *  None: only the agent's models make jobs. */
   find?: (model: string, signal?: AbortSignal) => Promise<{ found: true } | { why: string }>;
@@ -573,6 +576,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // (liveQuote, below).
   const operator = deps.route === "direct" ? undefined : operatorPrice(deps.prices, model);
   if (typeof operator === "object") return { ok: false, model, refused: operator.refused };
+  // Before any hold or charge: a field the model does not take is dropped by fal unread, and a job missing the input it
+  // needs fails at fal after it is paid for (a reference-to-video job sent image_urls, not reference_image_urls).
+  const fieldIssue = await inputFieldIssue(deps, model, input as Record<string, unknown>);
+  if (fieldIssue) return { ok: false, model, refused: fieldIssue };
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
@@ -674,6 +681,32 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   return sized && done.ok ? { ...done, sized } : done;
 }
 
+/** The most of the input fields' words a refusal carries. */
+const FIELDS_SHOWN_MAX = 2_000;
+
+/** Why `input` can't make a job of `model`, by the input fields its OpenAPI states (deps.inputs): a field it does not
+ *  take (unless the schema lets an input carry others) or one it requires left out, in words that list its fields. None
+ *  where the input fits, where no reader is wired, and where the schema can't be read: such a job is sent as before. */
+async function inputFieldIssue(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<string | undefined> {
+  if (!deps.inputs) return undefined;
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  let read: FalInputFields;
+  try {
+    read = await deps.inputs(model, signal);
+  } catch {
+    return undefined;
+  }
+  if ("why" in read || read.fields.length === 0) return undefined;
+  const named = new Set(read.fields.map((field) => field.name));
+  const unknown = read.open ? [] : Object.keys(input).filter((name) => !named.has(name));
+  const missing = read.fields.filter((field) => field.required && (input[field.name] === undefined || input[field.name] === null)).map((field) => field.name);
+  if (!unknown.length && !missing.length) return undefined;
+  const list = (names: string[]) => names.map((name) => JSON.stringify(clip(name, 80))).join(", ");
+  const why = [unknown.length ? `takes no input field ${list(unknown)}` : "", missing.length ? `needs ${list(missing)}, which input leaves out` : ""].filter(Boolean).join(", and ");
+  const fields = read.fields.map((field) => `${field.name}${field.required ? " (required)" : ""}${field.type ? ` ${field.type}` : ""}${field.about ? `: ${field.about}` : ""}`).join("; ");
+  return `refused: ${model} ${why} (its OpenAPI on fal). Its input fields: ${clip(fields, FIELDS_SHOWN_MAX)}. Nothing was sent and nothing was charged: call again with input in these fields.`;
+}
+
 /** `input` with image_size named at the size fal renders `model` at by default, as its OpenAPI states it (sizeFor), and
  *  words saying so; undefined where no default is read. */
 async function sizedByDefault(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<{ input: Record<string, unknown>; words: string } | undefined> {
@@ -752,7 +785,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     try {
       const extension = extensionFor(file);
       if (!SAVED_EXTENSIONS.has(extension)) {
-        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio and video alone; web_save saves it where you say` });
+        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio, video and .glb 3D models alone` });
         continue;
       }
       const path = `${MEDIA_DIR}/${stem}-${n + 1}.${extension}`;
@@ -843,7 +876,7 @@ export function falDescription(models: FalJobDeps["models"], route: FalRoute = "
     ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent"
     : `through this server's model gateway, on the run's own model key: its price is charged to the run like a model request, at fal's price for its input unless the model's price of one job is named below, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): ${estimate ? "a job whose units can't be read from its input is held and charged at its worst case, fal's price for the most the model's own input schema lets one job make (its longest duration, its most outputs, its largest size), and its usd says so: name the duration, count and size to pay for what you ask for; a job whose price can't be worked out at all (no schema bounds it, or fal's price could not be read) is still sent: it holds up to ${money(FAL_UNPRICED_HOLD_USD)} on the run while it runs and is charged what the gateway states for it, which its usd says" : "a job whose price can't be read from its input is refused unsent"}`;
   const heading = route === "direct" ? "Models (each job is priced at fal's price for its own input)" : "Models, with the price of one job where this server's operator names one";
-  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. To find a model (a newer one, or one the user names), call { search: "<words>" }, with category (such as text-to-image) and cursor (an answer's next_cursor) where you need them: it lists fal's models this server can price, with no job and no charge. Search before telling the user a model is not available; ${held ? "a model found makes a job only once this agent's fal models name it" : "any model a search finds makes a job, priced as the ones below are"}. ${heading}: ${names}.${onlyListed && route !== "direct" ? " This agent's fal tool makes jobs on only these models." : ""}`;
+  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it, and its field names differ by model (one takes image_url, another image_urls, a reference-to-video model reference_image_urls): a job naming a field the model's OpenAPI does not have, or leaving out one it requires, is refused unsent, at no charge, with the model's fields listed; give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. To find a model (a newer one, or one the user names), call { search: "<words>" }, with category (such as text-to-image) and cursor (an answer's next_cursor) where you need them: it lists fal's models this server can price, with no job and no charge. Search before telling the user a model is not available; ${held ? "a model found makes a job only once this agent's fal models name it" : "any model a search finds makes a job, priced as the ones below are"}. ${heading}: ${names}.${onlyListed && route !== "direct" ? " This agent's fal tool makes jobs on only these models." : ""}`;
 }
 
 /** The fal tool on `deps` (falJob), each call's signal its own. */
@@ -938,7 +971,9 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown
   // A job serve can't price from its input is held at its worst case unless the operator turned estimates off.
   const estimate = falEstimating(host.env);
   const find = route === "gateway" && !onlyListed ? (model: string, signal?: AbortSignal) => falFind(model, signal, estimate) : undefined;
-  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), estimate, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate);
+  // Each job's input is checked against its model's input fields, read from the OpenAPI the pricer reads and kept with it.
+  const inputs = (model: string, signal: AbortSignal) => FAL_LENGTH_RULES.inputFor!(model, signal);
+  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), estimate, inputs, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate);
 }
 
 /** Whether fal's catalog has `model` as one this server can price (fal-catalog.ts falCatalogModel and offerOf, read with

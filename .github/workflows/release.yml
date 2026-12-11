@@ -236,7 +236,7 @@ jobs:
           last=" $(node --input-type=module -e "import { lastUploads } from './scripts/release-preflight.mjs'; console.log(lastUploads.join(' '))") "
           # Every package is checked at once, then every package the checks clear but the launcher (`ownVersionPackages`) and serve
           # (`lastUploads`, after the others) is uploaded at once. The next step uploads the launcher under a holding tag (right away
-          # when npm accepted every other upload), and
+          # unless npm refused an upload it pins), and
           # moves its own tag to it once npm serves it and what it pins; every package published is verified in the step after. npm does not check dependencies at publish, so no other
           # package waits for the packages it pins: beta.81 spent 18 of its 20 minutes in those waits, one dependency layer after another.
           # The release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
@@ -390,17 +390,24 @@ jobs:
             wait "${pids[$index]}" || status=$?
             record "${started[$index]}" "$status"
           done
-          # `lastUploads` (serve) go up once npm accepted every other release package, and only then: serve pins them exactly, and goes
-          # out as latest, so with one of them refused `npm i @parcha/agentrun-serve` fails on the missing pin (beta.589: serve went up
-          # first, then npm refused the other nine on a Sigstore error, and serve@latest named pins npm never got). One held back is
-          # recorded as refused, so the step fails, and a re-run uploads it once the others are there. npm listed serve last in every
-          # release measured, and the launcher waits for it; its upload after the others costs those uploads' seconds, not minutes.
+          # `lastUploads` (serve) go up once npm accepted every other release package it pins, and only then: serve pins them exactly,
+          # and goes out as latest, so with one of them refused `npm i @parcha/agentrun-serve` fails on the missing pin (beta.589: serve
+          # went up first, then npm refused the other nine on a Sigstore error, and serve@latest named pins npm never got). One held
+          # back is recorded as refused, so the step fails, and a re-run uploads it once the others are there. A refused package it
+          # does not pin holds nothing back (scripts/release-pins.mjs): beta.603 and beta.604 held serve back for workflow-ui, which
+          # npm refused for want of a trusted publisher and which serve does not pin. Pins that can't be read count as pinned. npm
+          # listed serve last in every release measured, and the launcher waits for it; its upload after the others costs those
+          # uploads' seconds, not minutes.
           for package in "${queued[@]}"; do
             [[ "$last" == *" $package "* && "$after_pins" != *" $package "* ]] || continue
             if [ -s .release/publish/refused ]; then
-              echo "$package is held back: npm refused $(paste -sd ' ' .release/publish/refused), which it pins, so it would go out naming a version npm does not have." >&2
-              echo "$package" >> .release/publish/refused
-              continue
+              pinned="$(node scripts/release-pins.mjs "$package" .release/publish/refused)" || pinned="$(paste -sd ' ' .release/publish/refused) (the pins of $package could not be read)"
+              if [ -n "$pinned" ]; then
+                echo "$package is held back: npm refused $pinned, which it pins, so it would go out naming a version npm does not have." >&2
+                echo "$package" >> .release/publish/refused
+                continue
+              fi
+              echo "npm refused $(paste -sd ' ' .release/publish/refused), which $package does not pin, so $package goes up."
             fi
             status=0
             upload "$package" || status=$?
@@ -416,13 +423,15 @@ jobs:
       # a tag), and its own tag (latest, next or superseded, as its check picked) moves to it only once npm lists, in both
       # packuments, the launcher and every release package its install needs (serve, what serve pins, and so on) and serves each
       # one's tarball, the bytes the release verified (scripts/verify-published.mjs --pins --self): npm shows a moved tag in about
-      # 6 s (scripts/release-tag-move.mjs, beta.136 and beta.137). When npm accepted every upload above, the launcher goes up
-      # at once, beside them, so npm's 1.5 to 4 minutes listing it run inside its 5 to 10 minutes listing serve (beta.498 to
+      # 6 s (scripts/release-tag-move.mjs, beta.136 and beta.137). Unless npm refused an upload above that it pins, the launcher goes
+      # up at once, beside them, so npm's 1.5 to 4 minutes listing it run inside its 5 to 10 minutes listing serve (beta.498 to
       # beta.515: serve listed last in every release, the launcher's own listing 1:36 to 5:36 after it). The cost is the window
       # beta.151 hit: until serve is listed, `npx @parcha/agentrun@<that exact version>` fails with ETARGET; `@parcha/agentrun`
-      # and `@latest` never name it before its tag moves. After a refused upload it still goes up only once npm serves its pins
-      # (--pins), so a pin that never comes leaves no launcher on npm that names it. A tag moved later carries no README, so npm's
-      # page keeps the README of the last launcher uploaded as latest. Pins npm never serves hold its tag back, as a refused
+      # and `@latest` never name it before its tag moves. After a refused upload it pins (scripts/release-pins.mjs; pins that can't be
+      # read count) it goes up only once npm serves its pins (--pins), so a pin that never comes leaves no launcher on npm that
+      # names it. workflow-ui, refused from beta.581 for want of a trusted publisher, is not a pin, and the launcher waited for
+      # serve before its upload anyway: its own listing, about 3 minutes, ran after serve's in beta.601 and beta.602. A tag moved
+      # later carries no README, so npm's page keeps the README of the last launcher uploaded as latest. Pins npm never serves hold its tag back, as a refused
       # publish; a package npm refused above that it does not pin does not. Then it waits until every older release's launcher step has ended
       # (release-cut.mjs --wait-for-older-launchers): npm lists an upload minutes after accepting it, so only GitHub's steps can say
       # that an older launcher's tag is still to move, and an older launcher's move after this one would move latest back. The
@@ -438,14 +447,17 @@ jobs:
           # The wait prints the tag to move: the check's, or superseded in place of latest when a newer release's launcher went out
           # already (a re-run of an older release's publish job, which the wait does not order), then the line saying why, which becomes
           # the launcher's note. Each command that fails stops the move, as a refused publish.
-          # `$2` is the check's action: publish uploads the launcher (at once, or after a refused upload once its pins are served); move
+          # `$2` is the check's action: publish uploads the launcher (at once, or after a refused upload it pins once its pins are served); move
           # finds it uploaded by an earlier attempt.
           launch() {
-            local dir=".release/check/$1" out tag spec archive
+            local dir=".release/check/$1" out tag spec archive pinned
             spec="$(node -p 'const { name, version } = JSON.parse(require("node:fs").readFileSync(`packages/${process.argv[1]}/package.json`, "utf8")); `${name}@${version}`' "$1")"
             if [ "$2" = publish ]; then
               if [ -s .release/publish/refused ]; then
-                node scripts/verify-published.mjs --package "$1" --pins || return
+                pinned="$(node scripts/release-pins.mjs "$1" .release/publish/refused)" || pinned=unread
+                if [ -n "$pinned" ]; then
+                  node scripts/verify-published.mjs --package "$1" --pins || return
+                fi
               fi
               archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
               bash scripts/npm-publish-signed.sh ".release/packages/$archive" --ignore-scripts --access public --tag "$hold" --provenance --registry=https://registry.npmjs.org/ || return
@@ -930,14 +942,24 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
 
-  # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once the approved publish job has
-  # published the packages and their fresh installation (fresh-install) passed. A manifest list over the two digests, each with its SBOM and max provenance: seconds.
+  # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once npm serves the release's serve: after
+  # a passed fresh installation (fresh-install), or with fresh-install skipped because publish failed on another package, once npm
+  # lists serve at the release's version (scripts/image-serve.mjs published) and serves its verified tarball byte for byte
+  # (scripts/verify-published.mjs --package serve, the check fresh-install makes of every package). An install of that serve (the
+  # launcher's --vps, Docker) pulls this tag: from beta.581 to beta.610 npm refused workflow-ui (no trusted publisher), publish
+  # failed, nothing was tagged, and npm's latest serve, 0.1.0-beta.602, named an image that did not exist. A serve npm does not
+  # list, or serves with other bytes, fails the job, so no chart goes out for it, and a failed fresh installation still tags
+  # nothing. Then, whatever happened before, the last step fails when npm's latest serve is this release's or older and its tag
+  # does not pull (scripts/image-serve.mjs pullable). A manifest list over the two digests, each with its SBOM and max
+  # provenance: seconds.
   # :beta follows npm's latest serve, which only moves forward, so an older release's run that ends late (a re-run, a slow fresh
   # installation) never takes it back (scripts/image-beta.mjs). No concurrency group: GitHub keeps one job pending in a group and a
   # newer one cancels it, which would skip that release's chart and GitHub release.
   image-release:
     needs: [fresh-install, image]
-    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    if: >-
+      github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false && !cancelled() &&
+      needs.image.result == 'success' && (needs.fresh-install.result == 'success' || needs.fresh-install.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -969,6 +991,17 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.22.3'
+      - name: Check that npm lists the release's serve
+        run: node scripts/image-serve.mjs published --tag "$RELEASE_TAG"
+      # The image holds the verified archives (the Dockerfile's layout stage), so it is tagged only for a serve npm serves byte for
+      # byte as verified: with fresh-install skipped, nothing else in the run has compared serve's tarball on npm with them.
+      - name: Take the verified archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-verified
+          path: .release
+      - name: Check that npm serves the verified serve
+        run: node scripts/verify-published.mjs --package serve
       - name: Tag the release from the two digests
         working-directory: ${{ runner.temp }}/digests
         run: |
@@ -1006,6 +1039,9 @@ jobs:
             moved="$target"
           done
           echo "::warning::npm's latest serve changed on each of 3 reads; $IMAGE:beta names $moved"
+      - name: Check that npm's latest serve has an image that pulls
+        if: always()
+        run: node scripts/image-serve.mjs pullable --tag "$RELEASE_TAG"
 
   # The box image (packages/computer/box): what a remote computer with an Archil mount starts from, published once per
   # recipe as ghcr.io/parcha-ai/agentrun-box:<recipe hash> (box/recipe.mjs recipeHash) and tagged with the release, for

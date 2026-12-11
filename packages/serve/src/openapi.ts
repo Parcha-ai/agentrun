@@ -58,7 +58,7 @@ import { FALLBACK_METADATA, MODEL_SOURCES, THINKING_LEVELS } from "./model.js";
 // Also registers its operations as the owner's alone (secret-writes.ts).
 import { INKLING, INKLING_OLLAMA, LOCAL_MODEL_TAGS, QWEN3_DEFAULT } from "./local-model.js";
 import { MAX_MODEL_KEY_CHARS } from "./run-model-key.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { HANDED_SECRET } from "./handed-secret.js";
 import { BOX_IDS, BOX_NETWORKS, BOX_STATES } from "./place-offers.js";
 import { PLACE_MODES } from "./place.js";

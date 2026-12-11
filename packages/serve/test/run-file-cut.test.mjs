@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { RUN_FILE_CUT_MAX } from "../dist/run-files.js";
 import { plantedValue } from "./fixtures/planted-secrets.mjs";
 import { agent, follow, runDir, serve, startRun, withEnv } from "./support.mjs";

@@ -4,7 +4,7 @@
 // both ways through every view. A failure names its seed: VIEW_TEXT_SEED=<seed> VIEW_TEXT_RUNS=1 reproduces it alone.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { SEPARATOR, viewTexts } from "../dist/redact/match.js";
 
 const RUNS = Number(process.env.VIEW_TEXT_RUNS ?? 20_000);

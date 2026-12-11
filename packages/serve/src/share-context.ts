@@ -1,4 +1,4 @@
-// A tool's output with its call's context (ruling LVI): the file the call read whole (`path`) or the shell command it ran
+// A tool result inherits the call's context, either the file the call read whole (`path`) or the shell command it ran
 // (`command`), so the scrubber reads a credential file's or a dump command's output as the dump it is, though the output
 // stands alone in its field (secret-cut.ts ScrubOptions `path`, `command`). A share's export (run-export.ts) reads it;
 // the scrub command's count is made from that export (scrub-command.ts), so the cuts the count names are the cuts the
@@ -10,11 +10,8 @@ export interface CallContext {
   readonly command?: string;
 }
 
-/** A call that prints one file whole, by its tool's name: its output is that file's content (a write's or an edit's is
- *  not). Claude Code's and pi's `Read`, Gemini's `read_file`, ACP's `fs/read_text_file`. Its file is its input's
- *  `file_path` (Claude Code; Gemini CLI's current `read_file`), `absolute_path` (Gemini CLI's `read_file` in v0.1.18),
- *  `target_file` (Cursor, as ruled: in no published schema found) or `path` (pi; ACP; Cursor CLI's published
- *  `readToolCall.args.path`), ruling LXIV. */
+/** For a whole-file read, take the first non-nullish input among file_path, absolute_path, target_file and path.
+ *  Only strings supply a path. A write or edit does not identify its output as file content. */
 const FILE_READ_TOOL = /^(?:read|read_?file|(?:fs\/)?read_text_file)$/i;
 /** A shell `-c` launch (`["bash", "-lc", "cat ~/.pgpass"]`): its script is the command. */
 const SHELL_LAUNCH = /^(?:(?:\/usr)?\/bin\/)?(?:ba|z|da)?sh$/;

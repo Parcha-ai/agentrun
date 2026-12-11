@@ -2,8 +2,8 @@
 // call node's native search) on the run's one route: the session's model proxy (AdapterSession.port), under a side key
 // minted for LEARNED_WORKFLOW_TOOL. Through it each request gets what the harness's own get: the policy that shapes and
 // checks its body, the provider's origin and credential (the operator's gateway, OpenRouter, the vendor's API: whatever
-// the harness's requests use), the harness's price, and the session's booking, under the run's one cap (harness-app.ts
-// guard), labelled on its runner.request record. No client of their own, no second meter.
+// the harness's requests use), the harness's price and the session's booking under the same run cap.
+// The runner.request record labels the request. The side key adds no second meter.
 //
 // The models here are pi-ai's (the learned node runner and the completer take a pi-ai registry), with one model: the
 // session's, at the proxy, in the API the proxy serves, with the side key as its bearer token. pi-ai's own cost on an
@@ -27,9 +27,8 @@ export const PORT_PROVIDER = "agentrun-session";
  *  own beside the session's (AdapterSession.port's `tier`). */
 export const tierProvider = (tier: string): string => `${PORT_PROVIDER}-${tier}`;
 
-/** Where pi-ai's client of `api` is pointed to reach a session's proxy at `url`: Anthropic's SDK adds /v1/messages to its
- *  base; OpenAI's adds /responses to a base that holds /v1. The one rule for the port's models and pi's own (runner
- *  adapters/pi.ts). */
+/** Anthropic appends /v1/messages to the proxy URL. OpenAI appends /responses, so its base includes /v1.
+ *  Pi and the port use the same base for each API. */
 export const sessionBaseUrl = (api: SessionPort["api"], url: string): string => (api === "anthropic-messages" ? url : `${url}/v1`);
 
 /** The effort a model asks for at each thinking level, as pi-ai's catalog says (null: no effort sent). */
@@ -53,7 +52,7 @@ export type SessionModelPort = SessionPort & { readonly like?: SessionLike };
 /** The context window pi's session takes for a model whose route names none. */
 export const STAND_IN_WINDOW = 200_000;
 
-/** The one model of a session's route as pi-ai lists it, for the port's requests and for pi's own (runner adapters/pi.ts):
+/** Pi and the port share the route's model definition in pi-ai. It lists
  *  `model` in `api` at the proxy `url` (sessionBaseUrl), under `provider`, with `headers` (the session key as the proxy
  *  reads one, a bearer token), its reasoning, limits, price, input and input limits from `like` (the catalog's entry),
  *  `reasoning` when it says none. With no input said it takes images on either wire: a host tool's images (a screenshot)

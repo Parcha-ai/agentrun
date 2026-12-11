@@ -506,7 +506,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         },
         // The key is in app-server's environment, which every process of its user can read: the proxy checks that it comes
         // from a process this machine spawned (app-server), never from that process's children (its code-mode host, a
-        // tool). Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+        // tool). Enforced, unless the host's environment asks for log only or off (PEER_CHECK_ENV).
         peers: { mode: peerModeOf(from), session: ctx.runId },
       }, key);
     } catch (err) {

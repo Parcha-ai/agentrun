@@ -18,7 +18,7 @@ file under `references/` and link it here when it grows.
   a failed end-mark write books once (#1952). A hold saved before admission is not spend (#1861).
 - The DSL's `budget_usd` is the host's: no runner enforces it (by design).
 
-## Secrets: `packages/serve/src/{secrets,secret-cut,tool-keys}.ts`, `packages/serve/src/runner/{live-ticker,redact,store-secrets,claim-secrets}.ts`, `packages/serve/src/learn/secrets.ts`, `packages/run-adapters/src/host/proxy.ts`, `packages/serve/src/timeline/**`
+## Secrets: `packages/serve/src/{secrets,secret-cut,tool-keys}.ts`, `packages/serve/src/runner/{live-ticker,redact,store-secrets,claim-secrets}.ts`, `packages/serve/src/redact/secrets.ts`, `packages/run-adapters/src/host/proxy.ts`, `packages/serve/src/timeline/**`
 
 - Redact whole values before any cut: a 300-character error, a 2 KiB args preview, a first line (#1601, #2323). Titles
   and labels come from the redacted text (#1573); a verdict (failed/ok) comes from the raw one (#1573).
