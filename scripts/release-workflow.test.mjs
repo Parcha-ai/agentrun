@@ -250,6 +250,13 @@ test('the server image is built natively per architecture from the start, pushed
   assert.equal(steps[published].run, 'node scripts/image-serve.mjs published --tag "$RELEASE_TAG"');
   assert.equal(steps[published].if, undefined, 'a serve npm does not list fails the job: nothing is tagged, and no chart goes out');
   assert.ok(tagged < published && published < steps.indexOf(tag), 'it runs from the checkout, before anything is tagged');
+  // The image holds the verified archives: with fresh-install skipped, this alone compares npm's serve tarball with them.
+  const archives = steps.findIndex(step => step.with?.name === 'release-verified');
+  assert.equal(steps[archives].with.path, '.release');
+  const bytes = steps.findIndex(step => step.name === 'Check that npm serves the verified serve');
+  assert.equal(steps[bytes].run, 'node scripts/verify-published.mjs --package serve');
+  assert.equal(steps[bytes].if, undefined, 'a serve npm serves with other bytes fails the job: nothing is tagged');
+  assert.ok(tagged < archives && archives < bytes && bytes < steps.indexOf(tag), 'after the checkout (which would clean .release), before anything is tagged');
   const pullable = steps.at(-1);
   assert.equal(pullable.name, "Check that npm's latest serve has an image that pulls");
   assert.equal(pullable.if, 'always()', 'whatever happened before it in the job');
