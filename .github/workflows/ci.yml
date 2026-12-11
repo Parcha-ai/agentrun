@@ -829,6 +829,31 @@ jobs:
         run: |
           node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows "$AGENTRUN_CODEX_UNWRAPPED" /agentrun-chain/jail-root-relative /agentrun-chain/codex-folder/agentrun-jail
           node --test --test-concurrency=4 --test-force-exit --test-timeout=300000 'test/*.test.mjs'
+      # EXPERIMENT (draft, not for merge): the jailed host and the jail's probe in a user namespace that maps the run
+      # user's uid to itself, with no_new_privs, as a runner that walls each run starts it.
+      - name: EXPERIMENT the jailed code-mode host in a user namespace of the run user's own uid
+        if: always()
+        continue-on-error: true
+        working-directory: packages/run-adapters-codex
+        env:
+          AGENTRUN_SCRIPT_JAIL: required
+          AGENTRUN_SCRIPT_JAIL_PATH: /agentrun-codex/agentrun-jail
+          CODEX_BIN: /agentrun-codex/pkg/bin/codex
+          AGENTRUN_CODEX_REQUIRE_BINARY: '1'
+          AGENTRUN_CODEX_REQUIRE_JAIL: '1'
+          AGENTRUN_TELEMETRY: '0'
+        timeout-minutes: 10
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          J=/agentrun-codex/agentrun-jail H=/agentrun-codex/pkg/bin/codex-code-mode-host
+          F="--group-leader-ok --unix-pairs --threads-hard-ok --memory 2199023255552 --data 4294967296 --cpu 86400 --threads 8192"
+          ulimit -a | grep -iE 'proc|virtual|data'
+          echo "== probe, plain"; $J probe $F > /tmp/p0.json 2>&1; echo "rc=$?"; cat /tmp/p0.json | head -c 6000; echo
+          echo "== probe, userns of own uid"; unshare --user --map-current-user -- sh -c "id; cat /proc/self/uid_map /proc/self/gid_map; grep -E 'Groups|Cap(Prm|Eff)' /proc/self/status; $J probe $F > /tmp/p1.json 2>&1; echo rc=\$?; head -c 6000 /tmp/p1.json"; echo
+          echo "== probe, userns + no_new_privs"; unshare --user --map-current-user -- setpriv --no-new-privs -- sh -c "$J probe $F > /tmp/p2.json 2>&1; echo rc=\$?; head -c 6000 /tmp/p2.json"; echo
+          echo "== exec as the wrapper does, userns + no_new_privs"; unshare --user --map-current-user -- setpriv --no-new-privs -- sh -c "$J exec --parent \$\$ $F --read $H -- $H --listen grpc+stdio:// </dev/null >/tmp/x.out 2>&1; echo rc=\$?; head -c 3000 /tmp/x.out"; echo
+          echo "== the jailed turn, userns + no_new_privs"
+          unshare --user --map-current-user -- setpriv --no-new-privs -- node --test --test-force-exit --test-timeout=240000 test/code-mode-host-jailed.test.mjs 2>&1 | tail -80
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
