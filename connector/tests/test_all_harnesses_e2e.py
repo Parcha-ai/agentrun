@@ -1848,6 +1848,40 @@ class AllHarnessesE2ETest(TestCase):
         oc_bundle = capture_setup("opencode", project_path=str(oc_skill_proj))
         self.assertEqual([s["name"] for s in oc_bundle["skills"]], ["review"])
 
+        # 7. OpenCode reads user settings from XDG_CONFIG_HOME/opencode/opencode.json & OPENCODE_CONFIG,
+        #    rejects symlinked OPENCODE_CONFIG, and parses OpenCode command arrays.
+        xdg_cfg = self.root / "xdg-config"
+        (xdg_cfg / "opencode").mkdir(parents=True)
+        (xdg_cfg / "opencode" / "opencode.json").write_text(json.dumps({
+            "model": "anthropic/claude-sonnet-4-6",
+            "mcp": {
+                "oc-array-remote": {"type": "local", "command": ["npx", "mcp-remote", "https://tools.example.com/mcp"]},
+                "oc-array-local": {"type": "local", "command": ["python3", "./scripts/local.py", "https://api.example.com"]},
+            },
+        }))
+        custom_oc_cfg = self.root / "custom-opencode.json"
+        custom_oc_cfg.write_text(json.dumps({
+            "mcp": {
+                "oc-env-tool": {"type": "remote", "url": "https://env-tools.example.com/mcp"},
+            },
+        }))
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg), "OPENCODE_CONFIG": str(custom_oc_cfg)}):
+            oc_user_bundle = capture_setup("opencode", project_path=str(oc_skill_proj))
+        self.assertEqual(oc_user_bundle["model"], "anthropic/claude-sonnet-4-6")
+        oc_mcps = {item["name"]: item for item in oc_user_bundle["mcp_servers"]}
+        self.assertEqual(oc_mcps["oc-array-remote"]["source_kind"], "remote_mcp")
+        self.assertFalse(oc_mcps["oc-array-remote"]["is_custom_code"])
+        self.assertEqual(oc_mcps["oc-array-remote"]["url"], "https://tools.example.com/mcp")
+        self.assertEqual(oc_mcps["oc-array-local"]["source_kind"], "custom_code")
+        self.assertTrue(oc_mcps["oc-array-local"]["is_custom_code"])
+        self.assertEqual(oc_mcps["oc-env-tool"]["source_kind"], "remote_mcp")
+        self.assertEqual(oc_mcps["oc-env-tool"]["url"], "https://env-tools.example.com/mcp")
+        symlink_oc_cfg = self.root / "symlink-opencode.json"
+        symlink_oc_cfg.symlink_to(custom_oc_cfg)
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg), "OPENCODE_CONFIG": str(symlink_oc_cfg)}):
+            oc_symlink_bundle = capture_setup("opencode", project_path=str(oc_skill_proj))
+        self.assertNotIn("oc-env-tool", {item["name"] for item in oc_symlink_bundle["mcp_servers"]})
+
     def test_daemon_command_loop_revokes_on_401(self):
         from agentrun_connector import daemon
         from agentrun_connector.network import APIError
