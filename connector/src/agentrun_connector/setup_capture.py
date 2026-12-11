@@ -39,7 +39,7 @@ SKILL_DIRS = {
     "claude": (".claude/skills", ".agents/skills"),
     "codex": (".agents/skills", ".codex/skills"),
     "pi": (".pi/skills", ".agents/skills"),
-    "opencode": (".opencode/skills", ".agents/skills"),
+    "opencode": (".opencode/skills", ".opencode/skill", ".agents/skills"),
     "goose": (".goose/skills", ".agents/skills"),
     "cursor": (".cursor/skills", ".agents/skills"),
     "antigravity": (".agents/skills", ".agent/skills"),

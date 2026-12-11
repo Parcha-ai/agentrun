@@ -1805,6 +1805,15 @@ class AllHarnessesE2ETest(TestCase):
         self.assertNotIn("sk-str", b_bundle["instructions"])
         self.assertNotIn("straddleSecret", b_bundle["instructions"])
 
+        # 6. OpenCode captures skills from singular .opencode/skill/ as well as .opencode/skills/.
+        oc_skill_proj = self.root / "opencode-singular-skill"
+        (oc_skill_proj / ".opencode" / "skill" / "review").mkdir(parents=True)
+        (oc_skill_proj / ".opencode" / "skill" / "review" / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Review diffs\n---\nCheck edge cases.\n"
+        )
+        oc_bundle = capture_setup("opencode", project_path=str(oc_skill_proj))
+        self.assertEqual([s["name"] for s in oc_bundle["skills"]], ["review"])
+
     def test_daemon_command_loop_revokes_on_401(self):
         from agentrun_connector import daemon
         from agentrun_connector.network import APIError
@@ -1849,4 +1858,82 @@ class AllHarnessesE2ETest(TestCase):
         self.assertFalse(reloaded.get("observing"))
         self.assertTrue(reloaded.get("reconnect_required"))
         self.assertNotIn("credential", reloaded)
+
+    def test_renew_lease_heartbeat_removal_stops_remaining_batch_commands(self):
+        from agentrun_connector import daemon
+        from agentrun_connector.daemon import process_commands
+
+        executed = []
+        brief = self.root / "fake-renew-batch.sh"
+        brief.write_text(
+            "#!/bin/sh\n"
+            "sleep 0.15\n"
+            "printf '{\"type\":\"result\",\"result\":\"Ran: %s\"}\\n' \"$*\"\n"
+        )
+        brief.chmod(brief.stat().st_mode | stat.S_IXUSR)
+
+        state_dir = self.root / "state-renew-remove"
+        state = State(state_dir)
+        sel_a = {
+            "source_id": "sess-a", "harness": "pi", "mode": "session",
+            "external_session_id": "sess-a", "include_future_sessions": False,
+        }
+        sel_b = {
+            "source_id": "sess-b", "harness": "pi", "mode": "session",
+            "external_session_id": "sess-b", "include_future_sessions": False,
+        }
+        state.complete_connection({
+            "origin": "https://agentrun.example",
+            "workspace_id": "ws-1",
+            "connector_id": "conn-1",
+            "credential": "arc_" + "m" * 64,
+            "credential_expires_at": "2027-01-01T00:00:00Z",
+            "selections": [sel_a, sel_b],
+            "approved_selections": [sel_a, sel_b],
+            "selections_revision": 1,
+            "allow_remote_commands": True,
+            "observing": True,
+            "ingestion_mode": "polling",
+            "disconnected": False,
+            "session_locations": {
+                "sess-a": {"harness": "pi", "native_id": "pi-a", "project_id": "p1", "project_path": str(self.project), "usage_path": None},
+                "sess-b": {"harness": "pi", "native_id": "pi-b", "project_id": "p1", "project_path": str(self.project), "usage_path": None},
+            },
+        })
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+
+        def fake_req(origin, token, method, path, body=None):
+            if path.endswith("/commands/poll"):
+                return {"commands": [
+                    {"command_id": "cmd_a", "lease_id": "la", "kind": "reply", "harness": "pi", "external_session_id": "sess-a", "message": "first"},
+                    {"command_id": "cmd_b", "lease_id": "lb", "kind": "reply", "harness": "pi", "external_session_id": "sess-b", "message": "second"},
+                ]}
+            if path.endswith("/heartbeat"):
+                # Remove sess-b while cmd_a is running.
+                return {
+                    "connector_id": "conn-1",
+                    "selections_revision": 2,
+                    "selections": [sel_a],
+                    "heartbeat_interval_seconds": 30,
+                }
+            if path.endswith("/complete"):
+                cid = path.split("/commands/", 1)[1].split("/", 1)[0]
+                executed.append((cid, body["status"]))
+                return {"command_id": cid, "status": body["status"]}
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        with (
+            mock.patch.object(daemon, "LEASE_RENEWAL_SECONDS", 0.05),
+            mock.patch.object(daemon, "request", side_effect=fake_req),
+            mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(brief)}),
+        ):
+            res = process_commands(state, queue, state.heartbeat_epoch())
+
+        # Selection removal during cmd_a returns None (connection_changed) and never executes cmd_b.
+        self.assertIsNone(res)
+        self.assertEqual(executed, [("cmd_a", "completed")])
+        reloaded = state.read()
+        self.assertEqual(reloaded["selections_revision"], 2)
+        self.assertEqual(reloaded["selections"], [sel_a])
 
