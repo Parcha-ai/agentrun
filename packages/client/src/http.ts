@@ -1,6 +1,7 @@
 // What the client and its live calls (live.ts) share: the request they hand to the client's `send`, timers, backoff, and
 // the check of a path argument.
 import { AgentRunUsage } from "./errors.js";
+import { isServerRestart, RESTART_BUDGET_MS as restartBudgetMs, restartDelayMs } from "./restart-policy.js";
 
 /** What the client's `send` takes: a request already checked, its path under the base URL. */
 export interface Exchange {
@@ -38,13 +39,12 @@ const MAX_BACKOFF_MS = 30_000;
  *  back, which can take a minute or more. A call that may be tried again rides that out by time, not by count: for up
  *  to RESTART_BUDGET_MS from the first such answer, each wait restartWait's, and none of those tries counted against
  *  maxRetries. */
-export const RESTART_BUDGET_MS = 120_000;
-const RESTART_STEP_MS = 5_000;
+export const RESTART_BUDGET_MS = restartBudgetMs;
 /** The wait before restart try `tries + 1`: the backoff capped at RESTART_STEP_MS, and never under the server's
  *  Retry-After (`retryAfterMs`). */
-export const restartWait = (tries: number, retryAfterMs: number) => Math.max(retryAfterMs, Math.min(RESTART_STEP_MS, backoff(tries)));
+export const restartWait = (tries: number, retryAfterMs: number) => Math.max(retryAfterMs, restartDelayMs(tries));
 /** Whether a refusal's error object says the server is restarting. */
-export const restarting = (error: unknown): boolean => (error as { details?: { reason?: unknown } } | undefined)?.details?.reason === "server_unavailable";
+export const restarting = (error: unknown): boolean => isServerRestart(503, error);
 
 /** A count of milliseconds as timers take it: a whole number, at least 1 (AbortSignal.timeout throws on a fraction). */
 export const wholeMs = (ms: number) => Math.max(1, Math.ceil(ms));

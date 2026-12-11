@@ -152,6 +152,7 @@ COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
 COPY packages/dsl/schema packages/dsl/schema
 COPY packages/client/src/run-status.ts packages/client/src/
+COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
