@@ -4280,10 +4280,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the loop's own words.
             const said = outcome.error?.trim();
             turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
-            // Its class: a CLI's turn ended on its harness's own error; pi's, on its model's provider's (its last answer's
-            // error, the run's error row), or on a limit of its own where that answer is a request its model's window
-            // kept from being sent (port-models.ts refusedForItsWindow): no provider was asked.
-            const cause = spec.record === "loop" ? "harness_error" : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
+            // Its class: a CLI's turn ended on its harness's own error, or on a limit of its own where its harness reads
+            // those words as its refusal of an input over its window (its facts' refusedForItsWindow); pi's, on its model's
+            // provider's (its last answer's error, the run's error row), or on a limit of its own where that answer is a
+            // request its model's window kept from being sent (port-models.ts refusedForItsWindow). Neither asked a provider.
+            const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.

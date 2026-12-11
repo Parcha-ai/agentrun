@@ -89,6 +89,16 @@ test("a run whose CLI harness's turn ended on its own error: run_ended says harn
   assert.deepEqual(error.details, { reason: "harness_error", model: MODEL }, JSON.stringify(error));
 });
 
+test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  // The CLI's own result text for such an input, as its turn ends before any request.
+  const { line, error } = await failed(server, lines, "too-long", "hi", { harness: "claude-agent", instructions: "Fail with: Prompt is too long" });
+  assert.equal(line.cause, "limit", JSON.stringify(line));
+  assert.match(error.message, /Prompt is too long/, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
+});
+
 test("a run whose provider answered a failure's status: its error carries that status and its model as data, beside the words it is served in", { timeout: 90_000 }, async (t) => {
   const lines = [];
   const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
