@@ -207,8 +207,8 @@ test("flux/schnell is booked per megapixel, each image rounded up to a whole one
 test("a voiceover is booked per 1000 characters of its text", async (t) => {
   const run = await setup(t, { run: (args) => reply(args, { result: { audio: { url: "https://v3.fal.media/o.mp3", content_type: "audio/mpeg", file_size: 367848 }, timestamps: null } }) });
   await run.call("run_model", { endpoint_id: TTS, input: { text: "a".repeat(1500), voice: "Aria", stability: 0.4 } });
-  near(run.spent(), 0.15, "1500 characters at $0.10 per 1000");
-  assert.equal(run.admits[0].basis, `fal's price for ${TTS}: $0.1 per 1000 characters × 1.5 (the 1500 characters of its text), from get_pricing at 2026-11-20T12:00:00.000Z`);
+  near(run.spent(), 0.2, "1500 characters, 2 thousands begun at $0.10");
+  assert.equal(run.admits[0].basis, `fal's price for ${TTS}: $0.1 per 1000 characters × 2 (the 1500 characters of its text, held in whole thousands), from get_pricing at 2026-11-20T12:00:00.000Z`);
 });
 
 test("a job is held and booked at the rate its settings are billed at: get_pricing's rate times the model page's ratio, a default included", async (t) => {
@@ -252,17 +252,17 @@ test("a job is held and booked at the rate its settings are billed at: get_prici
   const undecided = await variants.call("run_model", { endpoint_id: "fal-ai/veo3.1/ultra", input: { prompt: "a sunrise", duration: "8s" } });
   assert.equal(textOf(undecided), "mcp:fal/run_model was not sent: fal bills fal-ai/veo3.1 by its settings and fal-ai/veo3.1/ultra has no rate decided here, so a run with a spend cap can't send it. Nothing was sent.");
   assert.equal(variants.received("run_model"), 2, "fal received the two priced jobs, not the undecided one");
-  // Nano Banana Pro under another id at its rates; Nano Banana 2 at 4K; Ideogram v4 tiling, whose rate is not decided,
-  // refused; a job whose prompt may ask for more images than num_images, refused (the lead's examples, 2026-11-23).
+  // Nano Banana Pro under another id at its rates; Nano Banana 2 at 4K; Ideogram v4 tiling at its page's per-megapixel
+  // rate; a job whose prompt may ask for more images than num_images, refused (the lead's examples, 2026-11-23).
   await variants.call("run_model", { endpoint_id: "fal-ai/gemini-3-pro-image-preview", input: { prompt: "a poster", num_images: 4, resolution: "4K", enable_web_search: true } });
   near(variants.admits[2].holdUsd, 1.26, "Gemini 3 Pro: 4 images at 4K, each with the web search's $0.015");
   await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-2", input: { prompt: "a poster", resolution: "4K" } });
   near(variants.admits[3].holdUsd, 0.16, "Nano Banana 2: 1 image at 4K, double its $0.08");
-  const tiling = await variants.call("run_model", { endpoint_id: "ideogram/v4/tiling", input: { prompt: "a pattern" } });
-  assert.equal(textOf(tiling), "mcp:fal/run_model was not sent: fal bills ideogram/v4 by its settings and ideogram/v4/tiling has no rate decided here, so a run with a spend cap can't send it. Nothing was sent.");
+  await variants.call("run_model", { endpoint_id: "ideogram/v4/tiling", input: { prompt: "a pattern", expansion_model: "None" } });
+  near(variants.admits[4].holdUsd, 0.24, "Ideogram v4 tiling: square_hd, its default, held at 4 megapixels at BALANCED's $0.06");
   const unlimited = await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "4 separate variations", num_images: 1, limit_generations: false } });
   assert.equal(textOf(unlimited), "mcp:fal/run_model was not sent: fal bills fal-ai/nano-banana-pro per image, and this job's limit_generations false lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true), so a run with a spend cap can't send it. Nothing was sent.");
-  assert.equal(variants.received("run_model"), 4, "fal received the four priced jobs, none of the refused");
+  assert.equal(variants.received("run_model"), 5, "fal received the five priced jobs, none of the refused");
   // Settled at the images returned, at the same rate, the web search's charge per image.
   const done = await setup(t, { capUsd: 5, run: (args) => reply(args, { result: { images: [{ url: "https://v3.fal.media/1.png" }, { url: "https://v3.fal.media/2.png" }] } }) });
   await done.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", num_images: 2 } });
@@ -395,21 +395,24 @@ test("a price that can't be read makes the job unpriceable: get_pricing failing,
 
 test("a job billed by the media it is given is priced at the length its media play, read before the call: the longest", async (t) => {
   const media = { "https://v3.fal.media/files/voice.mp3": SAMPLES.mp3Info.bytes, "https://v3.fal.media/files/voice.wav": SAMPLES.wav.bytes, "https://v3.fal.media/files/page.html": new TextEncoder().encode("<html></html>") };
-  const run = await setup(t, { media, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
+  // A cap over the $3 whole minute sync-lipsync v2 is held at.
+  const run = await setup(t, { capUsd: 10, media, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
   const job = { endpoint_id: "fal-ai/sync-lipsync/v2", input: { video_url: "https://v3.fal.media/files/voice.wav", audio_url: "https://v3.fal.media/files/voice.mp3" } };
   await run.call("run_model", job);
   assert.deepEqual(run.asked.media.sort(), ["https://v3.fal.media/files/voice.mp3", "https://v3.fal.media/files/voice.wav"], "each was read");
   assert.deepEqual(run.asked.reads, [{ httpsOnly: true, maxRedirects: 0 }, { httpsOnly: true, maxRedirects: 0 }], "fal's own media read https only, following no redirect");
   assert.deepEqual(run.asked.uploads, [], "media already on fal's media is not copied");
   assert.deepEqual(run.asked.jobs[0].args.input, job.input, "and fal is sent the job as the agent made it");
-  near(run.spent(), (3.096 / 60) * 3, "the 3.096 s voice, longer than the 2 s one, at $3 a minute");
+  // fal's page states $3 a minute of video and no fractional or per-second billing, so it is held in whole minutes.
+  near(run.spent(), 3, "the 3.096 s voice, longer than the 2 s one, as 1 whole minute at $3 a minute");
   // A length its input names is not what fal bills: the media are, read before the call.
   await run.call("run_model", { ...job, input: { ...job.input, duration: 0.001 } });
-  near(run.admits.at(-1).holdUsd, (3.096 / 60) * 3, "held at the 3.096 s voice, not the 0.001 s it names");
+  near(run.admits.at(-1).holdUsd, 3, "held at the 3.096 s voice, a whole minute, not the 0.001 s it names");
   run.admits.pop();
-  assert.equal(run.admits[0].basis, "fal's price for fal-ai/sync-lipsync/v2: $3 per minute × 0.0516 (the longest of its input media, read before the call), from get_pricing at 2026-11-20T12:00:00.000Z");
+  assert.equal(run.admits[0].basis, "fal's price for fal-ai/sync-lipsync/v2: $3 per minute × 1 (the longest of its input media, 3.096 s read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
   await run.call("run_model", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://v3.fal.media/files/voice.wav" } });
-  near(run.admits[1].holdUsd, (2 / 60) * 0.03, "2 s at $0.03 a minute");
+  near(run.admits[1].holdUsd, 0.03, "2 s at $0.03 a minute, a whole minute");
+  assert.match(run.admits[1].basis, /× 1 \(its input media's length, 2 s read before the call, in whole minutes\)/);
 
   // Media whose length can't be read as it plays (not media, not there): the job is unpriceable.
   for (const audio_url of ["https://v3.fal.media/files/page.html", "https://v3.fal.media/files/gone.mp3"]) {
@@ -427,7 +430,8 @@ test("media on another host is priced at the length it plays, never a length its
   const run = await setup(t, { media, run: (args) => reply(args, { status: "processing" }) });
   // The forged Info header claims 1 frame (26 ms); the file plays 3.096 s.
   await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/forged.mp3" } });
-  near(run.admits[0].holdUsd, (played / 60) * 0.03, "held at the frames it plays, not its header's 1 frame");
+  near(run.admits[0].holdUsd, 0.03, "held at the frames it plays, a whole minute");
+  assert.match(run.admits[0].basis, new RegExp(`its input media's length, ${Math.round(played * 1e6) / 1e6} s read before the call`), "the frames it plays, not its header's 1 frame");
   // An mp4's only length is the one its movie header states: whoever sends the job made the file, so it is not priced.
   const refused = await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/dubbing", input: { video_url: "https://media.example/clip.mp4", target_lang: "es" } });
   assert.equal(textOf(refused), "mcp:fal/submit_job was not sent: fal bills fal-ai/elevenlabs/dubbing per minute of its input media, and the length https://media.example/clip.mp4 plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted), so a run with a spend cap can't send it. Nothing was sent.");
@@ -446,11 +450,11 @@ test("media on another host is read once and copied to fal's storage, and the jo
   assert.deepEqual(run.asked.reads, [{ maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 }], "read https only, under the byte cap, following no redirect");
   assert.deepEqual(run.asked.uploads, [{ data: Buffer.from(SAMPLES.wav.bytes).toString("base64"), file_name: "input.wav" }], "the bytes read were the bytes uploaded");
   assert.deepEqual(run.asked.jobs.map((job) => job.args.input), [{ audio_url: "https://v3.fal.media/files/up/1-input.wav", language_code: "en" }], "fal was sent its own copy, never the host's URL");
-  near(run.admits[0].holdUsd, (2 / 60) * 0.03, "held at the 2 s that were read and copied");
-  assert.match(run.admits[0].basis, /its input media's length, read before the call/);
+  near(run.admits[0].holdUsd, 0.03, "held at the 2 s that were read and copied, a whole minute");
+  assert.match(run.admits[0].basis, /its input media's length, 2 s read before the call, in whole minutes/);
 
   // submit_jobs: each job's own media copied, a job on fal's media left as it is; the same file in two fields, once.
-  const many = await setup(t, { media: { "https://media.example/a.wav": SAMPLES.wav.bytes, "https://v3.fal.media/files/voice.mp3": SAMPLES.mp3Info.bytes }, run: (args) => reply(args, { status: "processing" }) });
+  const many = await setup(t, { capUsd: 10, media: { "https://media.example/a.wav": SAMPLES.wav.bytes, "https://v3.fal.media/files/voice.mp3": SAMPLES.mp3Info.bytes }, run: (args) => reply(args, { status: "processing" }) });
   await many.call("submit_jobs", { requests: [
     { index: 0, endpoint_id: "fal-ai/sync-lipsync/v2", input: { video_url: "https://media.example/a.wav", audio_url: "https://media.example/a.wav" } },
     { index: 1, endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://v3.fal.media/files/voice.mp3" } },
@@ -518,7 +522,8 @@ test("media on another host over 64 KB is copied through a signed PUT: upload_fi
   assert.deepEqual(run.asked.uploads, [{ prepare_upload: true, file_name: "input.wav", file_size: big.byteLength }], "upload_file was asked to prepare a PUT of the file's size, its bytes not sent as data");
   assert.deepEqual(run.asked.puts, [{ url: "https://storage.fal.example/put/big-input.wav?sig=1", bytes: [...big] }], "the bytes read were the bytes PUT, to the URL fal signed");
   assert.deepEqual(run.asked.jobs.map((job) => job.args.input), [{ audio_url: "https://v3.fal.media/files/up/big-input.wav", language_code: "en" }], "fal was sent its own copy, never the host's URL");
-  near(run.admits[0].holdUsd, (20 / 60) * 0.03, "held at the 20 s that were read and copied");
+  near(run.admits[0].holdUsd, 0.03, "held at the 20 s that were read and copied, a whole minute");
+  assert.match(run.admits[0].basis, /its input media's length, 20 s read before the call, in whole minutes/);
 
   // A file at the base64 limit still goes as data, no PUT.
   const small = await setup(t, { media: { "https://media.example/short.wav": SAMPLES.wav.bytes }, run: (args) => reply(args, { status: "processing" }) });
@@ -576,7 +581,7 @@ test("only an endpoint fal bills by the length of the media it is given is price
   await dub.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/dubbing", input: { audio_url: "https://media.example/voice.mp3", target_lang: "es" } });
   // fal bills dubbing by the minute, rounded up (its model page, read 2026-11-23): the 3.096 s voice is a whole minute.
   near(dub.admits[0].holdUsd, 0.6, "dubbing: the 3.096 s voice, billed as 1 whole minute, at $0.60 a minute");
-  assert.equal(dub.admits[0].basis, "fal's price for fal-ai/elevenlabs/dubbing: $0.6 per minute × 1 (its input media's length, read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
+  assert.equal(dub.admits[0].basis, "fal's price for fal-ai/elevenlabs/dubbing: $0.6 per minute × 1 (its input media's length, 3.096 s read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
   // LatentSync bills per second of its output video, with a minimum up to 40 s that get_pricing does not state;
   // infinitalk and merge-audio-video bill an output no input states either.
   const capped = await setup(t, { media });
@@ -635,14 +640,14 @@ const TALKING_MEDIA = {
 };
 const head = (endpoint_id, input) => ({ endpoint_id, input: { image_url: "https://v3.fal.media/files/face.png", audio_url: "https://v3.fal.media/files/voice.mp3", ...input } });
 
-test("a talking head is held at its voice's length in whole seconds, read before the call from its audio_url alone, https only, under the voice's byte cap", async (t) => {
+test("a talking head is held at the next whole second past its voice's length, read before the call from its audio_url alone, https only, under the voice's byte cap", async (t) => {
   const run = await setup(t, { media: TALKING_MEDIA, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4", content_type: "video/mp4" } } }) });
   const fabric = await run.call("run_model", head(FABRIC, { resolution: "480p" }));
   assert.equal(fabric.isError, undefined, textOf(fabric));
   assert.deepEqual(run.asked.media, ["https://v3.fal.media/files/voice.mp3"], "only the voice was read, never the image");
   assert.deepEqual(run.asked.reads, [{ maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 }], "read https only, under the voice's cap, following no redirect");
-  near(run.admits[0].holdUsd, 4 * 0.08, "the 3.096 s voice, billed as 4 whole seconds, at $0.08 a second");
-  assert.equal(run.admits[0].basis, "fal's price for veed/fabric-1.0: $0.08 per second × 4 (its voice at audio_url, read before the call, in whole seconds), from get_pricing at 2026-11-20T12:00:00.000Z");
+  near(run.admits[0].holdUsd, 4 * 0.08, "the 3.096 s voice, held at 4 whole seconds, at $0.08 a second");
+  assert.equal(run.admits[0].basis, "fal's price for veed/fabric-1.0: $0.08 per second × 4 (its voice at audio_url, 3.096 s read before the call, to the next whole second past it, in whole seconds), from get_pricing at 2026-11-20T12:00:00.000Z");
   // Fabric's output states no length: it is booked at its hold, the voice's length.
   near(run.spent(), 0.32, "booked at the hold");
 
@@ -650,7 +655,8 @@ test("a talking head is held at its voice's length in whole seconds, read before
   // A length its input states is not what fal bills: the voice is.
   await omni.call("run_model", head(OMNIHUMAN, { audio_url: "https://v3.fal.media/files/voice.wav", duration: 1 }));
   assert.deepEqual(omni.asked.media, ["https://v3.fal.media/files/voice.wav"], "only the voice was read");
-  near(omni.admits[0].holdUsd, 2 * 0.16, "the 2 s voice at $0.16 a second, not the 1 s its input states");
+  // A video's last frame can run past its audio: a voice of exactly 2 s is held at 3.
+  near(omni.admits[0].holdUsd, 3 * 0.16, "the 2 s voice, held at 3 s at $0.16 a second, not the 1 s its input states");
   // OmniHuman's output states the length fal billed ("Duration of audio input/video output as used for billing"): it
   // settles there, in whole seconds.
   near(omni.spent(), 3 * 0.16, "settled at the 2.4 s it states, billed as 3 whole seconds");
@@ -659,9 +665,9 @@ test("a talking head is held at its voice's length in whole seconds, read before
   const forged = await setup(t, { media: TALKING_MEDIA, run: (args) => reply(args, { result: { video: { url: "https://v3.fal.media/o.mp4" } } }) });
   await forged.call("run_model", head(FABRIC, { resolution: "480p", audio_url: "https://v3.fal.media/files/forged.mp3" }));
   near(forged.admits[0].holdUsd, 4 * 0.08, "the forged MP3's frames, 4 whole seconds, not its header's 1 frame");
-  // A length a hair over a whole second from summing its frames is that whole second.
+  // A length a hair over a whole second from summing its frames is that whole second, held at the next one past it.
   await forged.call("run_model", head(FABRIC, { resolution: "480p", audio_url: "https://v3.fal.media/files/three.mp3" }));
-  near(forged.admits[1].holdUsd, 3 * 0.08, "125 frames of 24 ms: 3 s, not 4");
+  near(forged.admits[1].holdUsd, 4 * 0.08, "125 frames of 24 ms: 3 s, held at 4");
 });
 
 test("a talking head whose voice can't be read, or whose rate get_pricing doesn't state, is refused unsent under a cap", async (t) => {
@@ -700,7 +706,7 @@ test("a talking head whose voice can't be read, or whose rate get_pricing doesn'
   // A hold over the cap: refused unsent, its voice read and its price stated.
   const small = await setup(t, { capUsd: 0.3, media: TALKING_MEDIA });
   const over = await small.call("run_model", head(FABRIC, { resolution: "480p" }));
-  assert.match(textOf(over), /^spend_cap_reached: Not sent: this run has spent \$0 of its \$0\.30 cap, and the next step, mcp:fal\/run_model, could cost up to \$0\.32 \(fal's price for veed\/fabric-1\.0: \$0\.08 per second × 4 \(its voice at audio_url, read before the call, in whole seconds\)/);
+  assert.match(textOf(over), /^spend_cap_reached: Not sent: this run has spent \$0 of its \$0\.30 cap, and the next step, mcp:fal\/run_model, could cost up to \$0\.32 \(fal's price for veed\/fabric-1\.0: \$0\.08 per second × 4 \(its voice at audio_url, 3\.096 s read before the call, to the next whole second past it, in whole seconds\)/);
   assert.equal(small.received("run_model"), 0, "fal never received the job");
   near(small.spent(), 0, "nothing booked");
 

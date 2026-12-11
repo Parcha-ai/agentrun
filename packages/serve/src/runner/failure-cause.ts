@@ -15,8 +15,8 @@
  *  - `protocol`: the runner and the run's process could not go on talking (a record past the channel, a broken frame);
  *  - `platform`: the machine or the store, not the run (memory, a store that would not answer, a runner lost too often);
  *  - `limit`: the run passed a limit of its own (its cap, its output) and ended there;
- *  - `no_answer`: the model ended its turn of its own accord with no answer (no text, no call), and again when the
- *    server asked it once to go on: the run delivered nothing;
+ *  - `no_answer`: the model ended its turn of its own accord with no answer (no text after its last call), and again
+ *    when the server asked it once to go on: the run delivered nothing;
  *  - `workflow_failed`: a workflow run failed at one of its own nodes (the reason its error already carried);
  *  - `internal`: any other failure: the words say what. */
 export const FAILURE_CAUSES = ["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "workflow_failed", "internal"] as const;

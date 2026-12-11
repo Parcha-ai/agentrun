@@ -1137,7 +1137,8 @@ async function escPane(t, { generation, maxCostUsd = 2, generationWaitMs = 10_00
     }
     const chunks = [
       { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "two" }, finish_reason: "stop" }] },
-      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100, cost: 0.0075 } },
+      // OpenRouter's charge, apart from the table's price for it ($3 in, $15 out per million tokens: $0.0075).
+      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100, cost: 0.0061, is_byok: false } },
     ];
     return new Response(`${chunks.map(piece).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
@@ -1172,7 +1173,7 @@ const notYet = () => new Response(JSON.stringify({ error: { code: 404, message: 
 const record = (data) => new Response(JSON.stringify({ data: { id: STOPPED_GEN, ...data } }), { status: 200 });
 
 test("an agy pane on OpenRouter: a request a person stopped is booked at what OpenRouter's record of it says it cost, asked again until the record comes, its bound kept beside it; the run's next request is judged on that", { timeout: 120_000 }, async (t) => {
-  const { asks, turns, askAgain, said } = await escPane(t, { generation: (n) => (n < 3 ? notYet() : record({ total_cost: 0.0004, is_byok: false })) });
+  const { server, asks, turns, askAgain, said } = await escPane(t, { generation: (n) => (n < 3 ? notYet() : record({ total_cost: 0.0004, is_byok: false })) });
   const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
   assert.deepEqual(asks.map((a) => a.id), [STOPPED_GEN, STOPPED_GEN, STOPPED_GEN], "asked by OpenRouter's id of the answer, again until its record came");
   assert.ok(asks.every((a) => a.auth === `Bearer not-a-secret-openrouter`), "on the server's OpenRouter key");
@@ -1184,7 +1185,23 @@ test("an agy pane on OpenRouter: a request a person stopped is booked at what Op
   assert.equal(first.streamed, undefined);
   assert.match(await askAgain(), /ASKED AGAIN 200 two/);
   const both = await until(async () => ((await turns()).length >= 2 ? await turns() : undefined), `the second turn booked: ${said()}`);
-  assert.equal(both[1].usd, 0.0075, "the second turn at what OpenRouter stated in its answer");
+  const second = both.find((d) => d.turn !== 1);
+  assert.deepEqual([second.usd, second.tableUsd, second.estimated], [0.0061, 0.0075, undefined], `the second turn at what OpenRouter stated in its answer, reported, the table's price beside it: ${JSON.stringify(second)}`);
+  // Both requests carry OpenRouter's own figure: the run's cost is reported, never an estimate.
+  const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.equal(cost.basis, "reported", JSON.stringify(cost));
+  assert.ok(Math.abs(cost.usd - (0.0004 + 0.0061)) < 1e-9, JSON.stringify(cost));
+});
+
+test("an agy pane on OpenRouter: a stopped request whose record never comes stays at its bound, an estimate, beside a later answer at OpenRouter's stated charge: the run's cost is an estimate", { timeout: 120_000 }, async (t) => {
+  const { server, turns, askAgain, said } = await escPane(t, { generation: () => notYet(), generationWaitMs: 1_500 });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.equal(first.tableUsd, undefined, "no figure of OpenRouter's for the stop");
+  assert.match(await askAgain(), /ASKED AGAIN 200 two/);
+  const second = await until(async () => (await turns()).find((d) => d.turn !== 1), `the second turn booked: ${said()}`);
+  assert.deepEqual([second.usd, second.tableUsd, second.estimated], [0.0061, 0.0075, undefined], JSON.stringify(second));
+  const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.equal(cost.basis, "estimate", `the stop's bound is an estimate: ${JSON.stringify(cost)}`);
 });
 
 test("an agy pane on OpenRouter: a stopped request OpenRouter says cost nothing (a GPT request stopped in its reasoning was charged $0) is booked at $0, not at its bound", { timeout: 120_000 }, async (t) => {

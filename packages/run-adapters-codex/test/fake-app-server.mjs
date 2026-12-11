@@ -28,7 +28,7 @@
  * `commandExecution`, an approval request that blocks, then a login shell,
  * `item/completed` with its output);
  * `patch <path> <content>` is a built-in `apply_patch` (a `fileChange` item
- * and its approval); a `[Recovery]` message is acknowledged; anything else
+ * and its approval); `silent` ends the turn with nothing said; a `[Recovery]` message is acknowledged; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
  * without it. `FAKE_CODEX_TYPE_MS` slows its typing, `FAKE_CODEX_THINK_MS` its
  * model call after a tool returns and before an echo; `FAKE_CODEX_LOG`
@@ -542,6 +542,10 @@ async function runTurn(turnId, clientId, text) {
       last = `Searched for ${second ?? first}.`;
       await say(turnId, last);
     }
+  } else if (trimmed === 'silent') {
+    // A turn whose model answers nothing: its one request (with a remote model) is made, and nothing it says is shown.
+    if (process.env.FAKE_CODEX_MODEL === 'remote') await stream(trimmed, () => {});
+    last = '';
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);

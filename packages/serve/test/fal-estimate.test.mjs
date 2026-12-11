@@ -176,9 +176,12 @@ test("a price of $0, a model fal bills by its tokens and a bounded model's refus
   const tokens = await worstQuote("fal-ai/some/llm", { prompt: "x" }, { unit: "units", unitPrice: 0.000002 });
   assert.ok("unpriceable" in tokens, JSON.stringify(tokens));
   // A model with a bound of its own (BOUNDED) is held at that bound or refused by it, never at a schema's worst case.
-  const seedance = await worstQuote("bytedance/seedance-2.0/fast/text-to-video", { prompt: "x" }, { unit: "1000 tokens", unitPrice: 0.0112 });
+  const seedance = await worstQuote("bytedance/seedance-2.0/fast/text-to-video", { prompt: "x", duration: "3" }, { unit: "1000 tokens", unitPrice: 0.0112 });
   assert.ok("unpriceable" in seedance, JSON.stringify(seedance));
   assert.doesNotMatch(seedance.unpriceable, /worst case/);
+  const auto = await worstQuote("bytedance/seedance-2.0/fast/text-to-video", { prompt: "x" }, { unit: "1000 tokens", unitPrice: 0.0112 });
+  assert.ok("usd" in auto, JSON.stringify(auto));
+  assert.doesNotMatch(auto.words, /estimated/);
   const hailuo = await worstQuote("fal-ai/minimax/hailuo-02/pro/text-to-video", { prompt: "x" }, { unit: "videos", unitPrice: 0.48 });
   assert.ok("unpriceable" in hailuo, JSON.stringify(hailuo));
   assert.doesNotMatch(hailuo.unpriceable, /worst case/);

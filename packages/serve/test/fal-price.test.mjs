@@ -72,10 +72,12 @@ test("megapixels are each image's width by height, rounded up to a whole megapix
   assert.ok("unknown" in mp({ image_size: { width: -1, height: 100 } }));
 });
 
-test("1000 characters are the characters of the input's text, a dialogue's lines summed", async () => {
+test("1000 characters are the characters of the input's text, a dialogue's lines summed, in whole thousands begun", async () => {
   const { unitsBefore } = await load();
-  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(250), voice: "Aria" }).units, 0.25, "250 characters");
-  near(unitsBefore("fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "1000 characters", { inputs: [{ text: "a".repeat(100), voice: "Aria" }, { text: "b".repeat(400), voice: "Bill" }] }).units, 0.5, "100 and 400");
+  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(250), voice: "Aria" }).units, 1, "250 characters");
+  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(1000), voice: "Aria" }).units, 1, "1000 characters");
+  near(unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { text: "a".repeat(1001), voice: "Aria" }).units, 2, "1001 characters");
+  near(unitsBefore("fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "1000 characters", { inputs: [{ text: "a".repeat(100), voice: "Aria" }, { text: "b".repeat(1400), voice: "Bill" }] }).units, 2, "100 and 1400");
   assert.ok("unknown" in unitsBefore("fal-ai/elevenlabs/tts/eleven-v3", "1000 characters", { voice: "Aria" }), "no text");
   assert.ok("unknown" in unitsBefore("fal-ai/elevenlabs/text-to-dialogue/eleven-v3", "1000 characters", { inputs: [{ voice: "Aria" }] }), "a line with no text");
 });
@@ -136,7 +138,7 @@ test("a length the input names is never read on an endpoint fal bills by its med
   }
   // Billed by an output no input sets (a talking head not on the list, a lip-sync, a merge, an endpoint not known):
   // unknown, whatever length the input names.
-  for (const endpoint of ["fal-ai/infinitalk", "fal-ai/latentsync", "fal-ai/ffmpeg-api/merge-audio-video", "veed/fabric-1.0/fast", "fal-ai/bytedance/omnihuman", "fal-ai/some/new-video-model"]) {
+  for (const endpoint of ["fal-ai/infinitalk", "fal-ai/latentsync", "fal-ai/ffmpeg-api/merge-audio-video", "veed/fabric-1.0/fast", "fal-ai/kling-video/v1/pro/ai-avatar", "fal-ai/some/new-video-model"]) {
     for (const named of tiny) {
       const units = unitsBefore(endpoint, "seconds", { image_url: "https://v3.fal.media/files/i.png", video_url: v, audio_url: a, resolution: "480p", ...named });
       assert.equal(units.unknown, `fal bills ${endpoint} per second, and no input of this endpoint is known to set the length fal bills, so a length it names is not read`, `${endpoint} ${JSON.stringify(named)}`);
@@ -209,6 +211,8 @@ test("a media read is capped at web_save's 200 MiB, or the lower cap its caller 
   assert.equal((await read("https://m.example/a.mp3", signal)).length, 100);
   assert.equal((await read("https://m.example/a.mp3", signal, { maxBytes: 100 })).length, 100, "exactly the cap");
   await assert.rejects(read("https://m.example/a.mp3", signal, { maxBytes: 99 }), /over 99 bytes/);
+  // A read of a file's start (cut, as an image's header is read) takes its first bytes; any other read refuses a file over its cap.
+  assert.equal((await read("https://m.example/a.mp3", signal, { maxBytes: 16, cut: true })).length, 16, "a header read takes the file's start");
   await assert.rejects(read("https://m.example/big", signal, { maxBytes: SAVE_MAX_BYTES * 2 }), /over 200 MiB/, "never above web_save's cap");
   dialled.length = 0;
   await assert.rejects(read("http://m.example/a.mp3", signal, { httpsOnly: true }), /http: is not https/);
@@ -414,11 +418,11 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ...["/4k/image-to-video", "/4k/text-to-video", "/turbo/pro/image-to-video", "/turbo/pro/text-to-video", "/turbo/standard/image-to-video", "/turbo/standard/text-to-video"].map((variant) => `fal-ai/kling-video/v3${variant}`),
   ];
   for (const endpoint of tabled) assert.ok(decided.bounded.includes(endpoint) && falRateDecided(endpoint), `${endpoint} is priced from its rate table`);
-  // Ideogram v4, v4.5 and v4.6 are priced from their pages' rates (fal-ideogram.test.mjs), but v4's tiling, tiling LoRA
-  // and trainer.
-  const ideogram = [...["", "/fast", "/instant", "/lora", "/image-to-image", "/image-to-image/lora"].map((variant) => `ideogram/v4${variant}`), "ideogram/v4.5", "ideogram/v4.5/edit", "ideogram/v4.6", "ideogram/v4.6/edit"];
+  // Ideogram v4, v4.5 and v4.6 are priced from their pages' rates (fal-ideogram.test.mjs, fal-unit-images.test.mjs),
+  // but v4's trainer.
+  const ideogram = [...["", "/fast", "/instant", "/lora", "/image-to-image", "/image-to-image/lora", "/tiling", "/tiling/lora"].map((variant) => `ideogram/v4${variant}`), "ideogram/v4.5", "ideogram/v4.5/edit", "ideogram/v4.6", "ideogram/v4.6/edit"];
   for (const endpoint of ideogram) assert.ok(decided.bounded.includes(endpoint) && falRateDecided(endpoint), `${endpoint} is priced from its page's rates`);
-  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception", "/svg-layering"].map((variant) => `google/nano-banana-3${variant}`), "google/nano-banana-2.1", "google/nano-banana-2.1/edit"], "quoted by their token usage");
+  assert.deepEqual(decided.tokenBilled, ["google/nano-banana-3", ...["/edit", "/upsample", "/segment", "/layer-decomposition", "/dense-perception", "/svg-layering"].map((variant) => `google/nano-banana-3${variant}`), "google/nano-banana-2.1", "google/nano-banana-2.1/edit", "google/nano-banana-lite", "google/nano-banana-lite/edit"], "quoted by their token usage");
   for (const endpoint of [...bySettings, ...oneRate]) {
     assert.ok(families.some((family) => endpoint === family || endpoint.startsWith(`${family}/`)), `${endpoint} is in a family`);
   }
@@ -433,7 +437,8 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["fal-ai/ideogram/character/reframe", "fal-ai/ideogram/character"], ["fal-ai/ideogram/v3/upscale", "fal-ai/ideogram/v3"],
     ["fal-ai/nano-banana-pro/fast", "fal-ai/nano-banana-pro"], ["fal-ai/sync-lipsync/v2/turbo", "fal-ai/sync-lipsync/v2"], ["veed/fabric-1.0/hd", "veed/fabric-1.0"],
     ["fal-ai/gemini-3-pro-image-preview/fast", "fal-ai/gemini-3-pro-image-preview"], ["fal-ai/nano-banana-2/pro", "fal-ai/nano-banana-2"], ["fal-ai/gemini-3.1-flash-image-preview/fast", "fal-ai/gemini-3.1-flash-image-preview"],
-    // Ideogram v4's endpoints fal's catalog lists whose rate is not decided here.
+    // Ideogram v4's endpoints fal's catalog lists with no rate of their own here: the trainer, and tiling and its LoRA,
+    // which are held at their bounds (BOUNDED) and take no ratio.
     ...["/tiling", "/tiling/lora", "/trainer"].map((variant) => [`ideogram/v4${variant}`, "ideogram/v4"]),
     // Nano Banana 3's endpoint no input bounds (fal's catalog, 2026-12-09): a video's input of any length.
     ["google/nano-banana-3/video-to-image", "google/nano-banana-3"],
@@ -444,13 +449,14 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
       assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);
     }
   }
-  // Nano Banana 2.1 and its edit are quoted by their token usage, only in units (fal-google.test.mjs): a relabel to images
-  // can't hold one flat rate. Ideogram v4.5 and v4.6 are held at their pages' rates (BOUNDED, fal-ideogram.test.mjs).
-  for (const endpoint of ["google/nano-banana-2.1", "google/nano-banana-2.1/edit"]) {
+  // Nano Banana 2.1, Lite and their edits are quoted by their token usage, only in units (fal-google.test.mjs,
+  // fal-unit-images.test.mjs): a relabel to images can't hold one flat rate. Ideogram v4.5 and v4.6 are held at their
+  // pages' rates (BOUNDED, fal-ideogram.test.mjs).
+  for (const endpoint of ["google/nano-banana-2.1", "google/nano-banana-2.1/edit", "google/nano-banana-lite", "google/nano-banana-lite/edit"]) {
     assert.ok("unknown" in rateOf(endpoint, "images", { prompt: "x", resolution: "4K" }), endpoint);
   }
   // Outside every family: get_pricing's one rate.
-  for (const endpoint of ["fal-ai/veo3.10", "fal-ai/veo2", "fal-ai/kling-video/v3.5/pro/image-to-video", "fal-ai/sync-lipsync/v3", "fal-ai/sync-lipsync", "fal-ai/ideogram/v2", "fal-ai/nano-banana", "veed/fabric-1.5", "ideogram/v40", "google/nano-banana-2.10", "google/nano-banana-lite"]) {
+  for (const endpoint of ["fal-ai/veo3.10", "fal-ai/veo2", "fal-ai/kling-video/v3.5/pro/image-to-video", "fal-ai/sync-lipsync/v3", "fal-ai/sync-lipsync", "fal-ai/ideogram/v2", "fal-ai/nano-banana", "veed/fabric-1.5", "ideogram/v40", "google/nano-banana-2.10", "google/nano-banana-mini"]) {
     assert.deepEqual(rateOf(endpoint, "seconds", { prompt: "x", resolution: "4k" }), { ratio: 1, perUnitUsd: 0, words: [] }, endpoint);
   }
 });
@@ -511,7 +517,7 @@ test("fal's unit is read with the whitespace around it taken off: \"1000 charact
   // The quote route takes the unit as its caller read it from fal, untrimmed.
   const quote = await falQuote(endpoint, { text: "x".repeat(2500) }, { unit: "1000 characters ", unitPrice: 0.06 });
   assert.equal(quote.unit, "1000 characters");
-  near(quote.usd, 0.15, "2500 characters at $0.06 per 1000");
+  near(quote.usd, 0.18, "2500 characters, 3 thousands begun at $0.06");
 });
 
 test("a media read sends AgentRun's User-Agent", async () => {

@@ -44,9 +44,9 @@ const ANTHROPIC = normalizeUsage("anthropic", { input_tokens: 100, output_tokens
 const OPENAI = normalizeUsage("openai", { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 400, reasoning_output_tokens: 250 });
 const portUsage = ({ input, output, cacheRead, cacheWrite }, usd, extra = {}) => ({ input, output, cacheRead, cacheWrite, usd, ...extra });
 
-/** A CLI stand-in whose one turn: says `said.words`, asks the model (`requests[0]`), calls `write` with `said.arg`, asks
- *  again (`requests[1]`), says `extra` (more events of the turn), ends. Each request is `{ model, usage, ended }`,
- *  through the session's model port as its proxy would. */
+/** A CLI stand-in whose one turn: asks the model (`requests[0]`), calls `write` with `said.arg`, asks again
+ *  (`requests[1]`), answers `said.words` (after its last call, so the turn answered), says `extra` (more events of the
+ *  turn), ends. Each request is `{ model, usage, ended }`, through the session's model port as its proxy would. */
 function standIn(requests, extra = [], said = {}) {
   return {
     id: "stand-in-cli",
@@ -63,7 +63,6 @@ function standIn(requests, extra = [], said = {}) {
         async send() {
           state = "idle";
           turn = (async () => {
-            io.onEvent({ type: "text", delta: said.words ?? SECRET_WORDS });
             if (requests[0]) await ask(requests[0]);
             const host = spec.tools.find((each) => each.name === "write");
             const call = { callId: "call-1", tool: "write", args: { line: said.arg ?? SECRET_ARG } };
@@ -73,6 +72,7 @@ function standIn(requests, extra = [], said = {}) {
             const result = await host.call(call.args, { callId: call.callId, signal: io.signal });
             io.onEvent({ type: "tool_end", callId: call.callId, name: "write", isError: Boolean(result.isError), result: result.text });
             if (requests[1]) await ask(requests[1]);
+            io.onEvent({ type: "text", delta: said.words ?? SECRET_WORDS });
             for (const event of extra) io.onEvent(event);
             io.onEvent({ type: "turn_end", status: "completed" });
             return { status: "completed" };
