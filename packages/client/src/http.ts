@@ -40,7 +40,7 @@ const MAX_BACKOFF_MS = 30_000;
  *  to RESTART_BUDGET_MS from the first such answer, each wait restartWait's, and none of those tries counted against
  *  maxRetries. */
 export const RESTART_BUDGET_MS = restartBudgetMs;
-/** The wait before restart try `tries + 1`: the backoff capped at RESTART_STEP_MS, and never under the server's
+/** The wait before restart try `tries + 1`: the backoff capped at 5 s, and never under the server's
  *  Retry-After (`retryAfterMs`). */
 export const restartWait = (tries: number, retryAfterMs: number) => Math.max(retryAfterMs, restartDelayMs(tries));
 /** Whether a refusal's error object says the server is restarting. */
