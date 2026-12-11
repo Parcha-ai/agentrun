@@ -18,6 +18,24 @@ test("every shipped migration passes startup policy including the breaking heade
   assert.deepEqual(migrationFindings(migrationsIn()), []);
 });
 
+// From 0045 on, a migration works with the release before it, server and runner alike: a server of that release opens the
+// schema it leaves (its rollback) and runs the same statements as its runners. So no file after the newest one that may
+// carry the header (LAST_BREAKING) raises the runner floor: a change an earlier release cannot run beside is split across
+// releases, the additive half first. A shipped file is never edited, so 0001-0044 keep theirs.
+const LAST_BREAKING = 44;
+
+/** The files of `migrations` after LAST_BREAKING that carry the header. */
+const markedAfter = (migrations) => migrations.filter((m) => m.version > LAST_BREAKING && (m.breaking || marksBreaking(m.sql))).map(name);
+
+test("no migration after 0044 carries the runners: breaking header: each one works with the release before it", () => {
+  const shipped = migrationsIn();
+  assert.ok(shipped.some((m) => m.version === LAST_BREAKING), "0044 ships");
+  // The check finds such a file: one more, marked, after the shipped ones.
+  assert.deepEqual(markedAfter([...shipped, { version: shipped.length + 1, name: "cleanup", sql: `-- A cleanup.\n${RUNNERS_BREAKING}\nDROP TABLE old_rows;\n` }]), [`${String(shipped.length + 1).padStart(4, "0")}_cleanup.sql`]);
+  const marked = markedAfter(shipped);
+  assert.deepEqual(marked, [], `${marked.join(", ")} carries "${RUNNERS_BREAKING}": from 0045 on every migration works with the release before it (no drop, rename, type change, NOT NULL without a default, or data rewrite), so an earlier server can open the schema it leaves. Make it additive, and leave the cleanup for a later design that says when the earlier release is gone.`);
+});
+
 test("0023, the first migration past LAST_UNMARKED, is additive: a nullable column, and a NOT NULL one with a default and a CHECK", () => {
   const m = migrationsIn().find((each) => each.version === 23);
   assert.ok(m && m.version === LAST_UNMARKED + 1, "0023 is the first the lint reads");

@@ -81,6 +81,7 @@ services:
       - agentrun-data:/data
     environment:
       <<: *agentrun-env
+      AGENTRUN_MIGRATE:
       AGENTRUN_STORE_MIGRATION_LOCK_MS:
       AGENTRUN_STORE_MIGRATION_STATEMENT_MS:
       AGENTRUN_STORE_MIGRATION_VALIDATION_MS:

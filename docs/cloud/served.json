@@ -1,0 +1,259 @@
+{
+  "read_from": "https://api.agentrun.ai/v2",
+  "read_on": "2026-12-11",
+  "served": [
+    "applyTemplate",
+    "archiveAgent",
+    "archiveRun",
+    "callHeldComputer",
+    "callMcp",
+    "cancelRun",
+    "createAgent",
+    "createApiKey",
+    "createConnectionLink",
+    "createFile",
+    "createRun",
+    "createSuggestedAgent",
+    "createTrigger",
+    "deleteAgent",
+    "deleteAgentArchil",
+    "deleteComputerVolume",
+    "deleteFile",
+    "deleteHomeFile",
+    "deleteMcpServer",
+    "deleteRun",
+    "deleteTemplate",
+    "deleteTrigger",
+    "deleteWebhook",
+    "discardSuggestion",
+    "execHeldComputer",
+    "fireTrigger",
+    "getAgent",
+    "getAgentArchil",
+    "getAgentLearning",
+    "getAgentPackage",
+    "getAuthSession",
+    "getCaller",
+    "getCapabilities",
+    "getFile",
+    "getGitHubConnection",
+    "getHealth",
+    "getHeldComputer",
+    "getHeldComputerExec",
+    "getMcpServer",
+    "getOpenapi",
+    "getRevisionSkills",
+    "getRun",
+    "getRunExport",
+    "getRunGraph",
+    "getRunLearning",
+    "getRunTrace",
+    "getRunUsage",
+    "getSuggestion",
+    "getTemplate",
+    "getTemplateSample",
+    "getTimeline",
+    "getTrigger",
+    "getTriggerConversation",
+    "getTriggerFiring",
+    "getUsage",
+    "getWebhook",
+    "gradeRun",
+    "importTemplate",
+    "listAgents",
+    "listAllRuns",
+    "listApiKeys",
+    "listComposioToolkits",
+    "listComposioTools",
+    "listComposioTriggers",
+    "listComputerProviders",
+    "listComputerVolumes",
+    "listComputers",
+    "listConnections",
+    "listFalModels",
+    "listFiles",
+    "listGitHubRepositories",
+    "listHeldComputers",
+    "listHomeFiles",
+    "listLearningLog",
+    "listMarketplaceTemplates",
+    "listMcpServerNames",
+    "listMcpServers",
+    "listRevisions",
+    "listRunFiles",
+    "listRunningComputers",
+    "listRuns",
+    "listSuggestions",
+    "listTemplates",
+    "listToolCatalog",
+    "listTriggerFirings",
+    "listTriggers",
+    "listWebhookDeliveries",
+    "openHeldComputerPort",
+    "pauseRun",
+    "pushHeldComputer",
+    "raiseRunCap",
+    "readHomeFile",
+    "readLearningFile",
+    "readRunFile",
+    "receiveHook",
+    "redeliverWebhook",
+    "releaseHeldComputer",
+    "reloadBalance",
+    "reloadBalanceX402",
+    "restoreSuggestion",
+    "resumeRun",
+    "revokeApiKey",
+    "rotateTriggerSecret",
+    "rotateWebhookSecret",
+    "saveMcpServer",
+    "saveWebhook",
+    "scanForSuggestions",
+    "sendMessage",
+    "setCurrent",
+    "startHeldComputer",
+    "stopRun",
+    "testWebhook",
+    "unarchiveAgent",
+    "unarchiveRun",
+    "updateDefinition",
+    "updateTrigger",
+    "uploadFile",
+    "validateWorkflow"
+  ],
+  "own_server": null,
+  "harnesses": [
+    {
+      "id": "pi",
+      "label": "Pi",
+      "default_model": "agent-model/claude-sonnet-5-5"
+    },
+    {
+      "id": "claude-agent",
+      "label": "Claude",
+      "default_model": "agent-model/claude-sonnet-5-5"
+    },
+    {
+      "id": "codex",
+      "label": "Codex",
+      "default_model": "agent-model/gpt-6-sol"
+    },
+    {
+      "id": "agy",
+      "label": "Antigravity",
+      "default_model": "agent-model/gemini-4-neon"
+    }
+  ],
+  "tools": [
+    {
+      "name": "read",
+      "blurb": "Read files in the run's folder"
+    },
+    {
+      "name": "write",
+      "blurb": "Write files in the run's folder"
+    },
+    {
+      "name": "edit",
+      "blurb": "Edit files in the run's folder"
+    },
+    {
+      "name": "ask_person",
+      "blurb": "Lets the agent stop and ask you a question"
+    },
+    {
+      "name": "web_fetch",
+      "blurb": "Read a public web page"
+    },
+    {
+      "name": "web_search",
+      "blurb": "Search the web"
+    },
+    {
+      "name": "web_save",
+      "blurb": "Save a public file into the run's folder"
+    },
+    {
+      "name": "fal",
+      "blurb": "Make images, video and audio with fal"
+    },
+    {
+      "name": "email_search",
+      "blurb": "Search the email account's mail"
+    },
+    {
+      "name": "email_read",
+      "blurb": "Read an email or its thread"
+    },
+    {
+      "name": "email_draft",
+      "blurb": "Save an email draft"
+    },
+    {
+      "name": "email_send",
+      "blurb": "Send an email"
+    },
+    {
+      "name": "email_file",
+      "blurb": "File an email under a folder or label"
+    },
+    {
+      "name": "calendar_events",
+      "blurb": "Read the calendar's events"
+    },
+    {
+      "name": "browser",
+      "blurb": "Browse websites in a hosted browser"
+    },
+    {
+      "name": "subagent",
+      "blurb": "Run a task in a fresh helper conversation"
+    },
+    {
+      "name": "pdf_pages",
+      "blurb": "Turn a PDF's pages into images",
+      "call_only": true
+    },
+    {
+      "name": "llm",
+      "blurb": "Ask the model once, with no tools",
+      "call_only": true
+    },
+    {
+      "name": "tools_search",
+      "blurb": "Find a tool by what it does, in a long list",
+      "meta": true
+    },
+    {
+      "name": "tools_call",
+      "blurb": "Call a tool the run does not list",
+      "meta": true
+    },
+    {
+      "name": "codemode",
+      "blurb": "Run a script that calls the run's tools",
+      "meta": true
+    }
+  ],
+  "limits": {
+    "max_body_bytes": 1048576,
+    "max_upload_bytes": 52428800,
+    "max_files_per_run": 20,
+    "max_message_chars": 20000,
+    "max_concurrent_runs": 29,
+    "timeline_max_wait_ms": 25000,
+    "timeline_page_rows": 500,
+    "idempotency_ttl_s": 86400,
+    "input_wait_s": 3600,
+    "max_cost_usd": null,
+    "free_model_requests": 60
+  },
+  "catalog_sources": [
+    "builtin",
+    "fal",
+    "monid",
+    "composio",
+    "contextforge",
+    "custom"
+  ]
+}

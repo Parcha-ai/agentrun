@@ -109,6 +109,7 @@ import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutco
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
+import { providerStatus } from "../key-refusal.js";
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, writesEntry, writesSubmission } from "./loop.js";
@@ -4271,11 +4272,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the loop's own words.
             const said = outcome.error?.trim();
             turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
-            // Its class: a CLI's turn ended on its harness's own error, or on a limit of its own where its harness reads
-            // those words as its refusal of an input over its window (its facts' refusedForItsWindow); pi's, on its model's
-            // provider's (its last answer's error, the run's error row), or on a limit of its own where that answer is a
-            // request its model's window kept from being sent (port-models.ts refusedForItsWindow). Neither asked a provider.
-            const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
+            // Its class: a CLI's turn ended on a limit of its own where its harness reads those words as its refusal of an
+            // input over its window (its facts' refusedForItsWindow); on its model's provider's error where the words start
+            // with the HTTP status the model request failed with, in the CLI's envelope (key-refusal.ts providerStatus: the
+            // Claude CLI's `API Error: 404`, Codex's `unexpected status 404`), as pi's does; else on its harness's own
+            // error. pi's, on its model's provider's (its last answer's error, the run's error row), or on a limit of its
+            // own where that answer is a request its model's window kept from being sent (port-models.ts
+            // refusedForItsWindow). Neither limit asked a provider.
+            const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : providerStatus(said) !== undefined ? "model_error" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : noAnswerEnd(outcome.status), cause };
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.

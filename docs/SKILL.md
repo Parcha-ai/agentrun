@@ -201,6 +201,12 @@ Do not send the person straight to Credits or keep generating replacement device
 cannot be verified, give the person that server's Console link to finish setup in their own browser. Cloud supplies
 model access; never request a provider key or transfer a local model sign-in.
 
+To choose an agent's tools on Cloud, read `~/.agentrun/bin/agentrun tools catalog --base-url "$BASE"`. Each entry's `grant`
+goes in the agent's `tools` as it is. `--source fal --all` lists the fal models, and `--connected false` lists the app
+toolkits whose account the person still has to connect (each entry's `connect` route, or the Console's Connections).
+What Cloud serves, and how to fan one agent out over many inputs and combine the results, is on the
+[Cloud page](https://github.com/Parcha-ai/agentrun/blob/main/docs/cloud.md).
+
 Once connected, choose whether to create an agent or deploy one. Reuse an explicit choice already made: naming a
 local agent and project selects deployment. Otherwise, before reading any local agent files:
 
