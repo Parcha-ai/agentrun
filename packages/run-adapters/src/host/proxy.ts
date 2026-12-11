@@ -1018,13 +1018,22 @@ export function modelRefusalOf(status: number, body: string, models: readonly st
   const top = parsed as Record<string, unknown>;
   const error = (top.error && typeof top.error === "object" ? top.error : top) as Record<string, unknown>;
   if (error.param === "model" || error.code === "model_not_found" || error.type === "model_not_found") return true;
-  // A refusal of another parameter (OpenAI's "'none' is not supported with the '<id>' model", param reasoning.effort) or
-  // another problem by its code names the model too, and is the provider's own answer to keep.
-  if (typeof error.param === "string" && error.param) return false;
-  if (typeof error.code === "string" && !/^\d+$/.test(error.code)) return false;
   const message = typeof error.message === "string" ? error.message : "";
-  return MODEL_REFUSAL_WORDS.test(message) && models.some((model) => namesId(message, model));
+  // Anthropic's 404 for a model: not_found_error, its message `model: <id>` (its 404 for a route says "Not Found").
+  if (status === 404 && error.type === "not_found_error" && /^model: \S/.test(message)) return true;
+  // A refusal of another parameter (OpenAI's "'none' is not supported with the '<id>' model", param reasoning.effort) or
+  // another problem by its code names the model too, and is the provider's own answer to keep. A 404's code that says
+  // only "not found" (Fireworks' NOT_FOUND) names no other problem: its words say what was not.
+  if (typeof error.param === "string" && error.param) return false;
+  if (typeof error.code === "string" && !/^\d+$/.test(error.code) && !(status === 404 && /^not_found$/i.test(error.code))) return false;
+  if (MODEL_REFUSAL_WORDS.test(message) && models.some((model) => namesId(message, model))) return true;
+  // A 404 whose words say the model itself is not served, whether or not they name its id: Fireworks' "Model not found,
+  // inaccessible, and/or not deployed", OpenAI's "The model `<id>` has been deprecated", as LiteLLM passes either on.
+  return status === 404 && MODEL_NOT_SERVED.test(message);
 }
+/** Words whose subject is the model and that say it is not served: "model" (or "model <id>"), then the refusal. A 404 for
+ *  anything else (a route, a page, an agent, a file) says it of that, and "the model's route" is no refusal of it. */
+const MODEL_NOT_SERVED = /\bmodel(?:\s+[`'"]?[\w./:@+-]+[`'"]?)?\s+(?:(?:is\s+|was\s+)?not\s+found|does\s+not\s+exist|(?:is\s+)?not\s+deployed|has\s+been\s+(?:deprecated|retired|removed)|is\s+(?:deprecated|retired)|is\s+no\s+longer\s+(?:available|served|supported))\b/i;
 /** Words that refuse a model itself, for an answer that says so only in its message (OpenRouter's "<id> is not a valid
  *  model ID"); words that only name the model ("not supported with the <id> model") are not among them. */
 const MODEL_REFUSAL_WORDS = /not a valid model|invalid model|unknown model|no such model|does not exist|not found|no endpoints found|is not available|not served/i;
