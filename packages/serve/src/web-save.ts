@@ -72,8 +72,8 @@ export { type Slots as SaveSlots, slots as saveSlots } from "./slots.js";
  *  own process takes it here; a run in a process of its own takes it over its channel (runner/save-slots.ts). */
 export const SERVER_SLOTS = saveSlots(SAVE_CONCURRENCY);
 
-/** A media type the server plays, by its signature: `types`, the types those bytes may be declared or named as, the first
- *  the one they are answered as. */
+/** A type the server saves by its signature (media it plays, and binary glTF, a 3D model served as a download): `types`,
+ *  the types those bytes may be declared or named as, the first the one they are answered as. */
 type Kind = { types: readonly string[]; test: (b: Uint8Array) => boolean };
 const ascii = (b: Uint8Array, at: number, text: string) => b.length >= at + text.length && [...text].every((c, i) => b[at + i] === c.charCodeAt(0));
 const MEDIA: readonly Kind[] = [
@@ -90,6 +90,8 @@ const MEDIA: readonly Kind[] = [
   { types: ["audio/mp4", "video/mp4"], test: (b) => ascii(b, 4, "ftyp") },
   // EBML: WebM (and Matroska).
   { types: ["video/webm", "audio/webm"], test: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 },
+  // Binary glTF (a .glb 3D model): its header's magic, "glTF", first.
+  { types: ["model/gltf-binary"], test: (b) => ascii(b, 0, "glTF") },
 ];
 /** Every type MEDIA checks: one of these declared must carry its signature. */
 const MEDIA_TYPES = new Set(MEDIA.flatMap((kind) => kind.types));

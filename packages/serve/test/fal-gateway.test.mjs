@@ -267,17 +267,32 @@ test("an output the guard refuses is named, never fetched another way; the other
   assert.ok(!net.dialled.some((d) => d.url.includes(PRIVATE_IP)), "the private address is never dialled");
 });
 
-test("only images, audio and video are saved: any other output is answered with its URL, never written", async () => {
+/** A binary glTF file's bytes: its 12-byte header (magic "glTF", version 2, length) and some of its body. */
+const GLB = Uint8Array.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0, 0, 0, 0x4c, 0, 0, 0, ...Array.from({ length: 64 }, (_, i) => (i * 29) & 0xff)]);
+
+test("images, audio, video and .glb 3D models are saved: any other output is answered with its URL, never written", async () => {
   const mesh = "https://v3.fal.media/files/zebra/model.glb";
   const data = "https://v3.fal.media/files/zebra/meta.json";
   const gw = gateway(completes({ images: [{ url: CDN, content_type: "image/png" }], model_mesh: { url: mesh, content_type: "model/gltf-binary" }, meta: { url: data, content_type: "application/json" } }));
-  const net = png();
+  const net = network({ [CDN]: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }), [mesh]: () => new Response(GLB, { status: 200, headers: { "content-type": "model/gltf-binary" } }) });
+  const answer = await run(ledger(), { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: net.guard }));
+  assert.equal(answer.ok, true);
+  assert.deepEqual(answer.files.map((f) => f.content_type).sort(), ["image/png", "model/gltf-binary"]);
+  assert.ok(answer.files.some((f) => f.path.endsWith(".glb") && f.bytes === GLB.length), "the mesh saved whole, as .glb");
+  assert.deepEqual(answer.unsaved.map((u) => u.url), [data]);
+  assert.match(answer.unsaved[0].refused, /\.glb 3D models alone/);
+  assert.deepEqual(net.dialled.map((d) => d.url).sort(), [CDN, mesh].sort(), "the JSON is never downloaded");
+});
+
+test("an output fal calls a .glb whose bytes are not binary glTF is refused unsaved, and the rest still save", async () => {
+  const mesh = "https://v3.fal.media/files/zebra/model.glb";
+  const gw = gateway(completes({ images: [{ url: CDN, content_type: "image/png" }], model_mesh: { url: mesh, content_type: "model/gltf-binary" } }));
+  const net = network({ [CDN]: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }), [mesh]: () => new Response("<html>not a mesh</html>", { status: 200, headers: { "content-type": "model/gltf-binary" } }) });
   const answer = await run(ledger(), { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: net.guard }));
   assert.equal(answer.ok, true);
   assert.deepEqual(answer.files.map((f) => f.content_type), ["image/png"]);
-  assert.deepEqual(answer.unsaved.map((u) => u.url).sort(), [data, mesh].sort());
-  for (const u of answer.unsaved) assert.match(u.refused, /web_save/);
-  assert.deepEqual(net.dialled.map((d) => d.url), [CDN], "nothing else is downloaded");
+  assert.equal(answer.unsaved.length, 1);
+  assert.match(answer.unsaved[0].refused, /bytes are not model\/gltf-binary/);
 });
 
 test("an output whose URL does not parse is named unsaved: the answer keeps its request_id and the outputs saved before it", async () => {
