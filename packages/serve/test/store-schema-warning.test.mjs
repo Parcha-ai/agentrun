@@ -8,20 +8,24 @@ import { SCHEMA_STATE_MS } from "../dist/store/postgres/store.js";
 import { fauxLoops } from "./runner-support.mjs";
 import { call, FAUX, scratch, startServe, withEnv } from "./support.mjs";
 
-const password = "fake-schema-password";
-const url = `postgresql://fake_reader:${password}@db.invalid/fake_database`;
+const target = new URL("postgresql://db.invalid/fake_database");
+target.username = "fake_reader";
+target.password = randomBytes(16).toString("hex");
+const url = target.href;
 const refused = (code) => new Error(`store at ${url}`, { cause: Object.assign(new Error(url), { code }) });
 const timeout = () => new Unanswered("a read of the schema's version", SCHEMA_STATE_MS);
 
 function warnings(lines) {
-  const found = lines.filter((line) => line.includes("event=store_schema_unread"));
-  for (const line of found) {
-    assert.match(line, /^at=\S+ event=store_schema_unread level=warn /);
-    for (const part of [url, password, "postgresql:", "fake_reader", "db.invalid", "fake_database", "\n"]) {
-      assert.ok(!line.includes(part), "the warning contains no connection details or line breaks");
+  for (const line of lines) {
+    for (const part of [url, target.password, target.password.slice(0, 8), "postgresql:", "fake_reader", "db.invalid", "fake_database"]) {
+      assert.ok(!line.includes(part), "the log contains no connection details");
     }
   }
-  return found.map((line) => line.slice(line.indexOf("site=")));
+  return lines.filter((line) => line.includes("event=store_schema_unread")).map((line) => {
+    assert.match(line, /^at=\S+ event=store_schema_unread level=warn /);
+    assert.ok(!line.includes("\n"));
+    return line.slice(line.indexOf("site="));
+  });
 }
 
 for (const [cause, failure, fields] of [
