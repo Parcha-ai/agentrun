@@ -115,11 +115,9 @@ export async function auditLoopOfAgent(store: Pick<Store, "agents" | "runs" | "s
   }
 }
 
-/** The answer paths an audit of run `run` compares on, as its check does (learning-setting.ts agreeOnOf: its agree_on,
- *  read from the settings its start asked to learn with, else its revision's definition: runLearningOf); undefined, the
- *  whole answer. A read that fails throws: settleAudits leaves the row to a later claim, never comparing on the whole
- *  answer an agent that named its fields (#3182 review). A run with no launch (one made before launches, or purged) reads
- *  its revision's. */
+/** An audit uses the same answer paths as the run's check. Read `agree_on` from the launch's learning settings,
+ *  or from the revision's definition when the launch specifies no settings. An unset value means the whole answer.
+ *  A read failure leaves the audit to a later claim, so a temporary failure cannot broaden the comparison. */
 export async function agreeOnOfRun(store: Pick<Store, "agents" | "runs">, run: Pick<RunRow, "id" | "revisionId">): Promise<readonly string[] | undefined> {
   const launch = await store.runs.launch(run.id).then((one) => readLaunchBody(one.body), (error: unknown) => {
     if (error instanceof StoreLaunchMissing) return undefined;

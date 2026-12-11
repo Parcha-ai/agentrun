@@ -411,8 +411,7 @@ if (process.argv[2] === "sentry-check") {
   const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      // --data, which the agentrun bin passes every server command (its lib/start.mjs), is taken and read by nothing:
-      // the check reads the environment alone.
+      // Accept the common --data option passed by packages/agentrun/lib/start.mjs. The check reads the environment alone.
       return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" }, data: { type: "string" } } });
     } catch (error) {
       return usage((error as Error).message);

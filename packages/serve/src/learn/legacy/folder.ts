@@ -430,9 +430,9 @@ const withMain = (snapshot: Snapshot, main: string): Snapshot => JSON.parse(JSON
 // The first write makes the folder. A read before then returns NOT_FOUND, and a symlink along the path returns ESCAPE.
 // Tests can supply the workspace through folderTestHooks.workspace.
 
-/** Where an agent's learning folder is: the local folder under the data directory, or the claim's Archil disk. */
+/** An agent's local learning folder under the data directory. */
 export type LearningPlace = OneLearningPlace;
-/** The folder's Workspace, and its end: called in a finally after every use (on Archil it sweeps the exec spill). */
+/** The local workspace and its cleanup callback, called in `finally` after each use. */
 export type LearningFolder = OneLearningWorkspace;
 
 /** Agent `place.agentId`'s learning folder as a Workspace: the one learningWorkspace, or the test's stand-in. */

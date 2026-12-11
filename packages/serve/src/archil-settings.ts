@@ -40,8 +40,8 @@ export interface ArchilSettings {
   readonly image?: string;
 }
 
-/** The S3 endpoint of each region serve knows: its control plane's host (ARCHIL_CONTROL_URLS, Archil's SDK's own table)
- *  with its leading `control.` made `s3.`, as the SDK derives it (`disk` 1.12.0, src/regions.ts deriveS3BaseUrl). */
+/** The S3 endpoint of each region Serve knows. As in the Archil SDK (`disk` 1.12.0), replace the control-plane host's leading
+ *  `control.` with `s3.`. */
 export const ARCHIL_S3_URLS: Readonly<Record<string, string>> = Object.freeze(Object.fromEntries(
   Object.entries(ARCHIL_CONTROL_URLS).map(([region, control]) => [region, control.replace(/^https:\/\/control\./, "https://s3.")])));
 

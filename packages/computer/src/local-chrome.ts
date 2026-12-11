@@ -5,9 +5,8 @@
 // egress proxy and ends the browser at its deadline, at its release, or when Chrome exits, so a run that crashes leaves
 // no Chrome behind.
 //
-// Its fence and its sandbox rule are PR #1718's: Chrome's own sandbox is always on (a start as root, or on a machine
-// where Chrome cannot start its sandbox, is refused in words, never retried without it), and every request Chrome makes
-// goes through the egress proxy, which reaches public addresses only, checked after its lookup: this machine's loopback
+// Chrome's own sandbox is always on. A start as root or without a working Chrome sandbox is refused. Every request
+// goes through the egress proxy, which checks the resolved address before connecting and reaches only public addresses: this machine's loopback
 // and its other services, private networks, link-local and a cloud's metadata address are each refused (chrome.ts
 // chromeFence). Chrome resolves no name itself, speaks no QUIC and sends WebRTC over no UDP. A spec's network is "open"
 // (every public host) or { allow: [...] }: then the proxy reaches only the listed names and CIDRs, on ports 80 and 443,

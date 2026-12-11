@@ -57,67 +57,38 @@ import {
 } from './rollout.js';
 
 /**
- * Codex on harness-world: a kernel `Harness` that drives `codex app-server
- * (docs/workspaces.md §1 decision 2, §5.6). Every drive acquires the
- * session's VM through the sandbox tier (`attachInDrive` with the session
- * factory's acquire, `machine.acquire`), and refuses a machine the factory
- * didn't brand: `Unavailable('sandbox_required')`.
+ * Drive Codex app-server through a branded session machine. The standard
+ * adapter uses a local machine with Codex's command and patch built-ins
+ * disabled. A hosted machine runs app-server in its workspace and carries
+ * its stdio and rollout tail across the relay. Each drive acquires the
+ * machine through the sandbox tier and refuses an unbranded attachment.
  *
- * - **Where it runs.** app-server runs as the VM's unprivileged user, its
- *   stdio over the relay (`RemoteProcess`, a `LineChannel`), its working
- *   directory `/workspace` (the session's Drive, the same on every VM), its
- *   `HOME` and `CODEX_HOME` under `/var/lib/dh/s`, wiped before every spawn.
- *   `CODEX_HOME` is outside every writable root of Codex's own sandbox, so a
- *   command can't rewrite the rollout or `config.toml`.
- * - **Tools.** Tool-less by default: the app's `HostTool`s (`tools`) are
- *   app-server dynamic tools, run in the Function, each call the kernel's
- *   effect sandwich keyed by Codex's own `call_id` (`tool:<call_id>`), and
- *   they are its only tools (shell, `apply_patch` and images off, a
- *   `read-only` sandbox). With `builtins: true`, Codex's own shell and
- *   `apply_patch` are on, on `/workspace`, under Codex's own sandbox
- *   (`sandboxMode`: by default `workspace-write` when bubblewrap's self-test
- *   passes in the VM, else `danger-full-access`, the VM being the boundary;
- *   the first verdict is recorded in the log, `codex.sandbox`, and every
- *   later drive keeps it).
- *   Every command and patch asks the drive first (`approvalPolicy:
- *   'untrusted'`): its intent is committed once the rollout line that made
- *   the call is in the log, and only then approved, once. Anything else is
- *   declined: a second approval for the same call (Codex's "retry without
- *   sandbox?"), input to a running command, a sub-command, more
- *   permissions, network access. Its outcome is committed when Codex
- *   reports the item completed, after the Drive is flushed. Nothing reruns
- *   one after a crash: the Drive is durable, not transactional.
- * - **The rollout is mirrored into the log.** Codex keeps its thread as an
- *   append-only JSONL file; the relay tails it (`TAIL`, inode and size
- *   checked: a replaced or shrunk file stops the drive, and the third time
- *   in a turn ends the turn) and every line
- *   becomes a record of the session's native journal (`rollout:<threadId>`).
- *   Before every `replay: 'never'` call the drive drains the tail (`SYNC`)
- *   and checks the call's own line is there (a bounded number of times):
- *   without it, the call is declined, never run, and the model is told to
- *   try again.
- * - **Every drive restores from the log.** `CODEX_HOME` is wiped and gets a
- *   fresh `config.toml` and the mirrored rollout, byte for byte (`FILES`);
- *   app-server resumes the thread by id.
- * - **Recovery.** A turn a crash cut off is resumed natively: calls the
- *   rollout left without an output get one injected from the log
- *   (`thread/inject_items`), then a recovery note built from the log starts
- *   a turn. A link to the VM lost mid-drive is re-attached in the same
- *   invocation (a bounded number of times, and only while there is work
- *   left), once the app's tools still running have settled, and the drive
- *   resumes from the log.
- * - **The inbox.** Each submission is placed, then sent with its id as
- *   Codex's `clientUserMessageId`: `turn/start`, or `turn/steer` for a
- *   steer that arrives while a turn runs.
+ * App tools are app-server dynamic tools backed by the host. The kernel
+ * keys their effects by Codex's call ID. Hosted built-ins can enable shell
+ * commands and patches on the workspace. The command sandbox verdict is
+ * checked in the machine and recorded once for the session. Built-in tool
+ * approvals require the intent to be durable first; the journal records
+ * outcomes after mutating calls flush the drive. Recovery never replays a
+ * built-in effect whose intent was already recorded.
  *
- * Model traffic goes from the VM's loopback model port through the relay to
- * this drive's `gatewayHandler` (`CODEX_ROUTES`: the fixed path table, the
- * body policy, the model), which adds the credential: the VM
- * never holds it. Codex's provider key is the attach's model key
- * (`SessionMachine.modelKey`, which the relay checks with the caller's pid),
- * hidden from the model's commands
- * (`shell_environment_policy`). app-server runs no git of the Drive's: `GIT_DIR`
- * points nowhere and no git config is read.
+ * Each drive rebuilds the session's Codex home, writes its configuration
+ * and restores the thread rollout from the durable log. The harness mirrors
+ * the append-only JSONL tail to the native journal, checks the file identity
+ * and size, and waits for a non-replayable call's rollout entry before it
+ * permits the effect. The child gets its own home and starts without using
+ * the workspace's Git metadata as its process context.
+ *
+ * New submissions go through turn/start and mid-turn steers through
+ * turn/steer, using each submission's ID. When a turn is interrupted, the
+ * resumed thread receives any recorded tool results missing from the rollout
+ * and a recovery note. A lost hosted link can reattach within the same
+ * invocation while work remains, after the host's in-flight tools settle.
+ *
+ * Model traffic uses the machine's model port and the session key. The host
+ * gateway applies the Responses route table, model and body policy and
+ * provides the upstream credential. Its receipts record the model's spend.
+ * The session key is scoped to the machine's app-server and kept out of
+ * command environments.
  */
 
 /** The run's log line when a resume starts a new Codex thread because instructions its thread started with were withdrawn. */
@@ -151,13 +122,9 @@ export interface CodexHarnessOptions {
    */
   builtins?: boolean;
   /**
-   * Codex's sandbox for its commands, in the VM (the Codex SDK's word; this
-   * option was `sandbox`). Needs `builtins: true`. Default: `workspace-write`
-   * (writes to `/workspace` and its home, network on) when bubblewrap's
-   * self-test passes in the VM at attach, else `danger-full-access` (the VM
-   * is the boundary, and holds no credential; the provider key's
-   * placeholder is then readable by the model's commands, docs/workspaces.md
-   * §5.5).
+   * Codex's command sandbox mode, available with `builtins: true`. The
+   * default is `workspace-write` if the machine passes the bubblewrap check,
+   * otherwise `danger-full-access` inside the hosted machine boundary.
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model?: string;

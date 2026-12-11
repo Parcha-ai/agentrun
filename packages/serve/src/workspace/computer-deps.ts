@@ -344,7 +344,7 @@ export const computerFilesNote = ({ kind, screenshot, writes, outlives }: { read
 /** What the run's model is told, once in its run, when its computer reaches less than the internet (ClaimComputer.reach),
  *  labelled as the server's (SERVER_NOTE_LABEL), so it never spends its steps retrying what is refused there: with
  *  "none", that nothing on it reaches the internet; with a list, the hosts it reaches, on ports 80 and 443 alone (the
- *  egress proxy's rule, hosted/network.ts), and that anything else is refused. Tools that run outside the computer (the
+ *  egress proxy's rule in packages/computer/src/hosted/network.ts), and that anything else is refused. Tools that run outside the computer (the
  *  server's own) are not held to it. */
 export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | "desktop" | "phone"; readonly reach: Reach }): string => {
   const after = `Don't retry what fails for that; say in your answer what needed it. Tools of yours that don't run on the ${kind} aren't affected.`;
