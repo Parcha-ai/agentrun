@@ -53,6 +53,7 @@ for (const gateway of [502, 504]) {
     said.length = 0;
     const first = await redeployed(t, gateway);
     assert.equal(await runLocal(wait(false), ["wait", "--base-url", first.base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 1);
-    assert.match(said.join(""), new RegExp(`GET /runs/run-9: http_${gateway}`));
+    // A gateway's 5xx with no AgentRun error is the CLI's `unavailable`, naming the status it answered.
+    assert.match(said.join(""), new RegExp(`GET /runs/run-9: unavailable: The server's gateway answered ${gateway}`));
   });
 }

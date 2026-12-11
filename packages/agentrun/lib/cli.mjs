@@ -12,10 +12,10 @@
 // New race form starts one) are race.mjs's, and slack bridge (the Slack bridge, agentrun-slack, run against this
 // AgentRun) is slack.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir, constants as osConstants } from "node:os";
-import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
 import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
@@ -99,6 +99,8 @@ const helpOf = (entry, flags) => {
   const width = Math.max(0, ...flags.map(([name]) => name.length));
   return [`Usage: ${usageOf(entry)}${flags.length ? " [flags]" : ""}`, "", `${entry.summary}${entry.method ? ` (${entry.method} ${entry.path})` : ""}`, ...(flags.length ? ["", ...flags.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`.trimEnd())] : [])].join("\n");
 };
+/** A route that takes bytes (application/octet-stream, or any type): its body goes with any --body-type but JSON's as given. */
+const takesBytes = (types) => types.includes("application/octet-stream") || types.includes("*/*");
 const defaultType = (types) => (types.includes("application/json") ? "application/json" : types.includes("*/*") ? "application/octet-stream" : types[0]);
 /** The body's type when --body-type is not given. A rawBody operation (a file's write, which also takes JSON for a
  *  browser) sends --body as its bytes, and JSON only when a field flag builds the body; any other, defaultType. */
@@ -115,7 +117,7 @@ function commandHelp(entry) {
   if (ALL.listing(entry)) flags.push(ALL.help);
   if (entry.hasBody) {
     flags.push([BODY, entry.secretBody ? "the body, from stdin or a file only: it holds a secret" : "the body, inline, from a file or from stdin; flags win over a JSON body's fields"]);
-    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
+    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${takesBytes(entry.bodyTypes) ? "; any other than JSON is sent as given" : ""}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
   const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
@@ -383,9 +385,13 @@ async function request(client, { method, path, headers, body, type, signal, retr
   for (let since, restarts = 0; ; ) {
     try {
       const response = await client.fetch(path, { method, signal, headers: sent, body });
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (response.ok) return { response, bytes };
-      if (restartable && response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") {
+      const answered = Buffer.from(await response.arrayBuffer());
+      if (response.ok) return { response, bytes: answered };
+      // A gateway's 5xx in front of the server (a CDN's 520 page) is this CLI's `unavailable`, never its page.
+      const edge = edgeError(response, answered);
+      const bytes = edge ?? answered;
+      // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
+      if (restartable && ((response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
         const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
         if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
@@ -402,6 +408,19 @@ async function request(client, { method, path, headers, body, type, signal, retr
       throw client.unreachable(error);
     }
   }
+}
+
+/** The error this CLI gives for a 5xx that carries no AgentRun error (a 501 always does): what a gateway or CDN in front
+ *  of the server answers when it cannot get the server's answer (Cloudflare's 520 to 526, a proxy's 502), as its own
+ *  page. It is `unavailable` and retryable, as the server's own is, with the edge's request id (x-request-id, else
+ *  cf-ray) to quote; the page itself is never printed. Undefined for any other answer. */
+function edgeError(response, bytes) {
+  if (response.status < 500 || response.status === 501) return undefined;
+  const error = jsonOf(bytes)?.value?.error;
+  if (error !== null && typeof error === "object" && typeof error.code === "string") return undefined;
+  const id = [response.headers.get("x-request-id"), response.headers.get("cf-ray")].find((value) => typeof value === "string" && /^[\w.:-]{1,128}$/.test(value));
+  const message = `The server's gateway answered ${response.status} with no AgentRun error: the server may not have answered, or may not have been reached. Send it again; a start with the same Idempotency-Key starts no second run.`;
+  return Buffer.from(JSON.stringify({ error: { code: "unavailable", message, retryable: true, details: { reason: "gateway_error", status: response.status }, ...(id ? { request_id: id } : {}) } }));
 }
 
 /** A refusal's own `retry_after_ms`, 0 when it names none. */
@@ -637,7 +656,7 @@ async function command(entry, argv, env, io) {
   if (entry.secretBody) refuseInline(entry.command.join(" "), values.body);
   const fieldsGiven = entry.bodyFlags.some((f) => values[flag(f.name)] !== undefined);
   const type = values["body-type"] ?? (entry.hasBody ? defaultTypeOf(entry, fieldsGiven) : undefined);
-  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !entry.bodyTypes.includes("*/*")) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
+  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !(takesBytes(entry.bodyTypes) && !JSON_TYPE.test(type))) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
   let body = values.body === undefined ? undefined : await readBody(values.body, io.stdin);
   const fields = entry.bodyFlags.filter((f) => values[flag(f.name)] !== undefined).map((f) => [f.name, coerce(f, values[flag(f.name)])]);
   if (fields.length && !JSON_TYPE.test(type)) throw usageError(`--${flag(fields[0][0])} is a field of the JSON body, and this body is ${type}.`);
@@ -674,11 +693,21 @@ async function command(entry, argv, env, io) {
     if (!listed.length) io.stderr.write("--grant-all: the package lists no MCP tools, so none is granted.\n");
     body = withGrants(body, listed);
   }
+  // runs start: a key made for this command when none is given, so a start sent again (by --wait, or by the person with
+  // the key a failure prints) starts one run. A trigger firing's start takes none, the firing being its key.
+  const starting = entry.operationId === "createRun";
+  if (starting && headers[IDEMPOTENCY_KEY] === undefined && (body === undefined || jsonOf(body)?.value?.trigger_firing === undefined)) headers[IDEMPOTENCY_KEY] = randomUUID();
+  if (values.attach !== undefined) {
+    const files = await attached(client, body, type, values.attach, headers[IDEMPOTENCY_KEY]);
+    if (files.code !== undefined) return files.code;
+    body = files.body;
+  }
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
+  if (!waits && starting) return keyedStart(client, req);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -691,6 +720,57 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
+const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
+
+/** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
+ *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. */
+async function keyedStart(client, req) {
+  const key = req.headers[IDEMPOTENCY_KEY];
+  try {
+    const code = await send(client, req);
+    if (code !== 0 && key !== undefined) client.io.stderr.write(`${keyLine(key)}\n`);
+    return code;
+  } catch (error) {
+    if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
+    throw error;
+  }
+}
+
+/** `runs start --attach PATH`: each file uploaded in one request (POST /files?path=NAME&sha256=HASH, its bytes the
+ *  body), named by its last part (a run's files land at inputs/NAME), its file_id added to the JSON body's file_ids
+ *  after any the body names. Each upload's Idempotency-Key is the start's with the file's place, so the same command
+ *  sent again with the same --idempotency-key uploads each file once. `{ body }`, or `{ code }` once an upload was
+ *  refused (its error on stderr), no run started. */
+async function attached(client, body, type, files, key) {
+  if (!JSON_TYPE.test(type)) throw usageError(`--attach adds to the JSON body's file_ids, and this body is ${type}.`);
+  const object = body === undefined ? {} : jsonOf(body).value;
+  if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so --attach cannot add to its file_ids.");
+  if (object.file_ids !== undefined && !Array.isArray(object.file_ids)) throw usageError("--body's file_ids is not a list, so --attach cannot add to it.");
+  const names = new Set();
+  const read = files.map((file) => {
+    const name = basename(file);
+    if (names.has(name)) throw usageError(`--attach: two files are named ${name}, and a run's files land at inputs/NAME.`);
+    names.add(name);
+    try {
+      return { file, name, bytes: readFileSync(file) };
+    } catch (error) {
+      throw usageError(`--attach ${file} cannot be read (${error.code}).`);
+    }
+  });
+  const ids = [...(object.file_ids ?? [])];
+  for (const [i, { file, name, bytes }] of read.entries()) {
+    const query = new URLSearchParams({ path: name, sha256: createHash("sha256").update(bytes).digest("hex") });
+    const up = await request(client, { method: "POST", path: `/files?${query}`, headers: key === undefined ? {} : { [IDEMPOTENCY_KEY]: `${key}.attach.${i}` }, body: bytes, type: "application/octet-stream" });
+    if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
+    // The answer is the file as reserved and where its bytes go ({file, upload}); one-step, its bytes already arrived.
+    const id = jsonOf(up.bytes)?.value?.file?.file_id;
+    if (typeof id !== "string" || !id) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
+    ids.push(id);
+  }
+  return { body: JSON.stringify({ ...object, file_ids: ids }) };
+}
 
 /** `fs ls`: the answer as `send` prints it; and when the server's list stopped short (`truncated`: past 2,000 files, or
  *  16 folders deep), a line on stderr that says so and how to list one folder, since a cut list shows no sign of it. */
@@ -760,11 +840,13 @@ async function startAndWait(client, req, agentId, timeout) {
   const same = key !== undefined ? "Idempotency-Key" : "trigger firing";
   const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again ${key !== undefined ? `with --idempotency-key ${key}` : `with the same trigger_firing${firingId ? ` (firing ${firingId})` : ""}`} to get that run rather than a second one.`;
   let reached = false;
+  // Waiting for a slot with no --timeout: each start's answer is waited for as the first one's was, not to a bound.
+  let slotted = false;
   for (let tries = 1; ; tries++) {
-    const left = Math.max(1, answered - Date.now());
+    const left = slotted ? START_ANSWER_MS : Math.max(1, answered - Date.now());
     const started = await request(client, { ...req, headers, retryable: true, signal: AbortSignal.timeout(timerMs(left)) });
     if (started.late) {
-      const said = `The server did not answer the start within ${(answered - began) / 1000} s; it may have started the run: ${again}`;
+      const said = `The server did not answer the start within ${(slotted ? left : answered - began) / 1000} s; it may have started the run: ${again}`;
       if (timeout === undefined) throw new Exit(3, said);
       return io.stderr.write(`${said}\n`), 1;
     }
@@ -788,8 +870,14 @@ async function startAndWait(client, req, agentId, timeout) {
     reached = true;
     if (started.retryAfterMs !== undefined) {
       const wait = backoff(tries, started.retryAfterMs);
-      if (Date.now() + wait < deadline) {
-        io.stderr.write(`The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+      // At the concurrency limit the start waits for a free slot until --timeout, with none for as long as it takes, as
+      // the run's own wait does: each wait the one the 429 asks for (Retry-After), backing off to 30 s at most.
+      const slot = started.response.status === 429 && jsonOf(started.bytes)?.value?.error?.details?.reason === CONCURRENCY_LIMIT;
+      if (Date.now() + wait < (slot && timeout === undefined ? Infinity : deadline)) {
+        io.stderr.write(slot
+          ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
+          : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+        slotted = slot && timeout === undefined;
         await pause(wait);
         continue;
       }
@@ -799,12 +887,24 @@ async function startAndWait(client, req, agentId, timeout) {
       io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
       return code;
     }
-    if (started.code !== undefined) return started.code;
+    if (started.code !== undefined) {
+      if (key !== undefined) io.stderr.write(`${keyLine(key)}\n`);
+      return started.code;
+    }
     const run = jsonOf(started.bytes)?.value;
     if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
     const named = () => io.stderr.write(`Run ${run.run_id} was started and goes on: wait for it with \`agentrun runs wait ${run.run_id}\`.\n`);
     return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named);
   }
+}
+
+/** The reason a 429 names when the start is over the account's concurrency limit (hosted's), which a run's end frees. */
+const CONCURRENCY_LIMIT = "concurrency_limit_exceeded";
+
+/** The runs in flight and the limit a concurrency 429 names (`details.in_flight`, `details.limit`), as words. */
+function limitOf(bytes) {
+  const { in_flight: count, limit } = jsonOf(bytes)?.value?.error?.details ?? {};
+  return Number.isInteger(count) && Number.isInteger(limit) ? `${count} of ${limit} runs in flight` : "every slot in use";
 }
 
 /** A refusal's reason for these words: its `details.reason`, else its code; a plain word or "retryable". */

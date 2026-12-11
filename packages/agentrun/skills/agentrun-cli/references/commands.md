@@ -21,7 +21,7 @@ Route: `POST /agents/{agent_id}/source/tools`.
 - `--tool STRING` (string, required)
 - `--server STRING` (string, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents connect-native`
 
@@ -32,7 +32,7 @@ Route: `POST /native/connect`.
 - `--project STRING` (string, required)
 - `--runtime claude-code|codex` (string, one of these, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents create`
 
@@ -43,7 +43,7 @@ Route: `POST /agents`.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--note STRING` (string): What the revision changes, kept with it (GET /agents/{agent_id}/revisions).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents delete-agent AGENT_ID`
 
@@ -72,7 +72,7 @@ Route: `POST /native/discover`.
 - `--project STRING` (string, required)
 - `--runtime claude-code|codex` (string, one of these)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents forget-sign-in AGENT_ID KEY`
 
@@ -140,7 +140,7 @@ Move the same agent to server-managed execution from its complete synchronized s
 Route: `POST /agents/{agent_id}/source/move`.
 
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents package AGENT_ID`
 
@@ -157,7 +157,7 @@ Route: `POST /agents/{agent_id}/source/resolve`.
 - `--revision STRING` (string, required)
 - `--snapshot STRING` (string, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents review-source-project AGENT_ID`
 
@@ -166,7 +166,7 @@ Acknowledge exact unresolved run receipts and allow later runs to use the saved 
 Route: `POST /agents/{agent_id}/source/project-review`.
 
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents runs AGENT_ID`
 
@@ -189,7 +189,7 @@ Route: `PATCH /agents/{agent_id}/source`.
 
 - `--enabled` (boolean, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents unarchive AGENT_ID`
 
@@ -205,7 +205,7 @@ Route: `PUT /agents/{agent_id}/definition`.
 
 - `--if-match STRING` (string): The home's current ETag (`homeRevision`), as `GET /agents/{agent_id}` returned it. Required with the contract's body; this server's own body (`{definition, skills?, note?}`) may leave it out.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun agents verify-native AGENT_ID`
 
@@ -287,7 +287,7 @@ Route: `POST /cli-learning/runs/{run_id}/complete`.
 - `--seed-observed` (boolean)
 - `--seed-revision STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun cli-learning enroll`
 
@@ -299,7 +299,7 @@ Route: `POST /cli-learning/connections`.
 - `--project STRING` (string, required)
 - `--name STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun cli-learning events RUN_ID`
 
@@ -310,7 +310,7 @@ Route: `POST /cli-learning/runs/{run_id}/events`.
 - `--idempotency-key STRING` (string)
 - `--sequence INTEGER` (integer, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun cli-learning get RUN_ID`
 
@@ -344,7 +344,7 @@ Route: `POST /cli-learning/connections/{connection_id}/runs`.
 - `--policy-complete` (boolean, required)
 - `--model STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ## codex
 
@@ -373,7 +373,7 @@ Route: `POST /computers/held/{id}/call`.
 
 - `--method apps.install|apps.launch|apps.list|apps.terminate|deadline.extend|exec.run|files.list|files.mkdir|files.move|files.read|files.remove|files.stat|files.write|hello|input.actions|mount.sync|ping|process.list|process.read|process.resize|process.signal|process.start|process.wait|process.write|screen.read|screen.shot|screen.watch|tar.pull.begin|tar.pull.end|tar.pull.read|tar.push.begin|tar.push.end|tar.push.write|ui.act|ui.observe` (string, one of these, required): The protocol method.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun computers delete-volume NAME`
 
@@ -389,7 +389,7 @@ Route: `POST /computers/held/{id}/exec`.
 
 - `--cwd STRING` (string): Where it runs, absolute or from the user's home. Absent: the computer's own.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun computers get ID`
 
@@ -419,7 +419,7 @@ Route: `POST /computers/held/{id}/ports`.
 
 - `--port INTEGER` (integer, required): The port a program on the computer listens on.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun computers providers`
 
@@ -472,7 +472,7 @@ Route: `POST /computers/held`.
 - `--wait` (boolean): True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}.
 - `--name STRING` (string): A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun computers volumes`
 
@@ -491,7 +491,7 @@ Route: `POST /connectors/{connector_id}/commands/{command_id}/complete`.
 - `--lease-token STRING` (string, required)
 - `--error STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors enroll-remote-connector`
 
@@ -502,7 +502,7 @@ Route: `POST /connectors/enrollment`.
 - `--label STRING` (string)
 - `--connector-id STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors grant-source-sync CONNECTOR_ID TARGET_ID`
 
@@ -511,7 +511,7 @@ Read or establish this explicitly authorized source sync grant without re-enabli
 Route: `POST /connectors/{connector_id}/targets/{target_id}/sync/grant`.
 
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors import-remote-history CONNECTOR_ID TARGET_ID`
 
@@ -520,7 +520,7 @@ Import explicitly selected, redacted past sessions without running or learning f
 Route: `POST /connectors/{connector_id}/targets/{target_id}/history`.
 
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors import-remote-target CONNECTOR_ID`
 
@@ -532,7 +532,7 @@ Route: `POST /connectors/{connector_id}/import`.
 - `--name STRING` (string)
 - `--history-only` (boolean)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors list-remote-connectors`
 
@@ -548,7 +548,7 @@ Route: `POST /connectors/{connector_id}/poll`.
 
 - `--worker-id STRING` (string, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors publish-source-sync CONNECTOR_ID TARGET_ID`
 
@@ -559,7 +559,7 @@ Route: `POST /connectors/{connector_id}/targets/{target_id}/sync`.
 - `--generation STRING` (string, required)
 - `--sequence INTEGER` (integer, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors register-remote-connector`
 
@@ -571,7 +571,7 @@ Route: `POST /connectors`.
 - `--operation-id STRING` (string, required)
 - `--label STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors remote-command-events CONNECTOR_ID COMMAND_ID`
 
@@ -582,7 +582,7 @@ Route: `POST /connectors/{connector_id}/commands/{command_id}/events`.
 - `--lease-token STRING` (string, required)
 - `--sequence INTEGER` (integer, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun connectors revoke-remote-connector CONNECTOR_ID`
 
@@ -600,7 +600,7 @@ Route: `POST /connectors/{connector_id}/targets/{target_id}/sync/status`.
 - `--sequence INTEGER` (integer, required)
 - `--code unsupported_platform|source_changed|source_unavailable|snapshot_too_large` (string, one of these, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ## deploy
 
@@ -905,7 +905,7 @@ Route: `PUT /agents/{agent_id}/learning/corrections`.
 - `--if-match STRING` (string, required): The file's ETag, as a GET answered it: the write lands only on that version, else 412.
 - `--text STRING` (string, required): corrections.md's whole text.
 - `--body JSON|@FILE|-` (text/markdown, text/plain, application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of text/markdown, text/plain, application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of text/markdown, text/plain, application/json.
 
 ## local
 
@@ -923,7 +923,7 @@ Route: `POST /suggestions/{suggestion_id}/create`.
 
 - `--name STRING` (string): The agent's name, in place of the suggestion's.
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun local delete-composio-subscription NAME`
 
@@ -1116,7 +1116,7 @@ Route: `POST /suggestions/scans`.
 - `--run-id STRING` (string): The run the host started for a reserved scan, sent with that reservation's `scan`.
 - `--scan STRING` (string): The reservation a host-started run is bound to (the reserve's `scan`); sent alone, the reservation released.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun local test-computer PROVIDER`
 
@@ -1273,7 +1273,7 @@ Route: `POST /agents/{agent_id}/current`.
 
 - `--revision STRING` (string, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun revisions skills AGENT_ID REVISION`
 
@@ -1316,7 +1316,7 @@ Route: `POST /runs/{run_id}/computer/call`.
 
 - `--method apps.install|apps.launch|apps.list|apps.terminate|deadline.extend|exec.run|files.list|files.mkdir|files.move|files.read|files.remove|files.stat|files.write|hello|input.actions|mount.sync|ping|process.list|process.read|process.resize|process.signal|process.start|process.wait|process.write|screen.read|screen.shot|screen.watch|tar.pull.begin|tar.pull.end|tar.pull.read|tar.push.begin|tar.push.end|tar.push.write|ui.act|ui.observe` (string, one of these, required): The protocol method.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs computer-release RUN_ID`
 
@@ -1325,7 +1325,7 @@ Let a held run's computer go.
 Route: `POST /runs/{run_id}/computer/release`.
 
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs create-inline-run`
 
@@ -1354,7 +1354,7 @@ Route: `POST /runs`.
 - `--run-id STRING` (string): The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it.
 - `--pane codex|pi|claude|agy` (string, one of these): EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs create-run-computer-viewer RUN_ID`
 
@@ -1363,7 +1363,7 @@ Mint a link to the run's live view for the backend's user.
 Route: `POST /runs/{run_id}/computer/viewer`.
 
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs delete RUN_ID`
 
@@ -1403,7 +1403,7 @@ Route: `PUT /runs/{run_id}/grade`.
 - `--source feedback|eval` (string, one of these)
 - `--label STRING` (string): The grade's words (a teacher's label, a reviewer's note): what the run's look-back reads.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs graph RUN_ID`
 
@@ -1419,7 +1419,7 @@ Route: `POST /runs/{run_id}/computer/hand-back`.
 
 - `--outcome done|cancelled` (string, one of these): The answer to the agent's ask: `done` when the person did what it asked, `cancelled` when they will not. Absent: done.
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs learning RUN_ID`
 
@@ -1468,7 +1468,7 @@ Route: `POST /runs/{run_id}/messages`.
 - `--learn` (boolean): `false`: the run's learning keeps nothing of this message: no line in the agent's corrections.md, and no follow-up in its compile turn's traces. For a host whose `content` wraps the person's words in its own text (a preamble, an earlier report, turn instructions) and that cannot send them as `said` (past 4000 characters, or not told apart): without it, learning would keep the host's whole text as the person's correction. The model gets `content` as with any message; the run is otherwise the same. `true` or absent: learning keeps `said`, else `content`, as before. 422 `input_invalid` at `learn`, nothing written: reason `wrong_type` when it is not a boolean, `not_allowed` when `false` comes with `said` (`said` is what learning keeps; `false` keeps nothing: send one). 503 `unavailable`, retryable, with `retry_after_ms`, nothing written, while a runner that does not know `learn` is there (a deploy that rolls the server before its runners): any runner but a release of 0.1.0-beta.70 or later or a canary of this server's own build (a release before it even when its version is this server's, a canary of another build, another pre-release tag, build metadata, no build). A server built between two releases refuses it, its own runners included, until the release of 0.1.0-beta.70. That runner could apply the message and end its run, and would keep its content in the run's learning. Send it again once every runner runs such a build. Offered where `features.messages.learn` is true.
 - `--model-key STRING` (string): The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 - `--wait` (boolean, this CLI's own): then wait for this message's turn to end or wait on a person, and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on)
 
@@ -1489,7 +1489,7 @@ Route: `PATCH /runs/{run_id}`.
 - `--ceiling-usd NUMBER` (number): The ceiling the run stands under from this raise (RunCreate `ceiling_usd`), at or above the raised cap (422 `invalid` below it); it may be lower than the last one. Left out: none, the raised cap alone. Sent with a raise only: a ceiling alone raises nothing (422).
 - `--max-cost-usd NUMBER` (number): The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs read-file RUN_ID PATH`
 
@@ -1545,8 +1545,9 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--run-id STRING` (string): The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it.
 - `--pane codex|pi|claude|agy` (string, one of these): EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
-- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one
+- `--body-type TYPE` (string): The body's type, one of application/json.
+- `--attach PATH` (string, this CLI's own): upload a local file (POST /files, its bytes in one request) and add its file_id to the body's file_ids: the run finds it at inputs/<its name>. Repeat it for each file. A refusal of an upload starts no run
+- `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for until 45 s after the command began when --timeout is shorter, so the run it made is named
 
 ### `agentrun runs start-held RUN_ID`
@@ -1556,7 +1557,7 @@ Start a held run's agent.
 Route: `POST /runs/{run_id}/start`.
 
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs stop RUN_ID`
 
@@ -1571,7 +1572,7 @@ Take over the run's desktop or phone.
 Route: `POST /runs/{run_id}/computer/take-over`.
 
 - `--body JSON|@FILE|-` (application/json): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs timeline RUN_ID`
 
@@ -1629,7 +1630,7 @@ Route: `POST /sdk-runs/{run_id}/complete`.
 - `--session-id STRING` (string)
 - `--evidence-complete` (boolean)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun sdk-runs events RUN_ID`
 
@@ -1640,7 +1641,7 @@ Route: `POST /sdk-runs/{run_id}/events`.
 - `--idempotency-key STRING` (string)
 - `--sequence INTEGER` (integer, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun sdk-runs get RUN_ID`
 
@@ -1663,7 +1664,7 @@ Route: `POST /agents/{agent_id}/sdk-runs`.
 - `--title STRING` (string): The run's title, trimmed and with whitespace collapsed. Absent: the first 80 characters of input.
 - `--platform STRING` (string): External source's display label, such as openclaw or capy. Preserved exactly; no surrounding whitespace, controls or lone surrogates. Never selects a managed harness or workflow capability.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ## server
 
@@ -1687,7 +1688,7 @@ Route: `POST /mcp`.
 
 - `--method STRING` (string)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 Built from flags alone, the body also has: `jsonrpc` `"2.0"`, `id` `1`.
 
@@ -1870,7 +1871,7 @@ Route: `POST /templates/{template}/apply`.
 - `--revision STRING` (string): With `agent_id`: the agent's revision as you read it (GET /agents/{agent_id} `revision`, or a plan's `current_revision_id`). The apply, or its plan, writes only while it is the agent's current one: another is 412 precondition_failed, nothing changed. Without `agent_id` it is 422.
 - `--sha STRING` (string): The package's sha as you read it (GET /templates `sha`, or an import's answer): the apply, or its plan, is 412 precondition_failed when the package stored under this id is another (an upload of the same name replaced it), nothing changed.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 - `--grant mcp:<toolkit>/<tool>` (string, this CLI's own): grant one MCP tool the package lists (template get: template.mcp[].tools[].tool); repeat it for each. Added to a --body's grants. A tool not granted is not the agent's: the dry run's plan lists each under mcp_tools, granted or not, and warns of a required one left out
 - `--grant-all` (boolean, this CLI's own): grant every MCP tool the package lists, read first with GET /templates/{template}
 
@@ -1911,7 +1912,7 @@ Route: `POST /templates/import`.
 - `--dry-run` (boolean): True: read and check the package and answer it, storing nothing (the install preview). Absent or false: store it, listed by GET /templates.
 - `--trust-publisher` (boolean): The owner's "I trust <publisher>": needed (true) for the first import this server stores from a GitHub account, and remembered for that account. Never needed for a dry run.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun template install SOURCE`
 
@@ -1957,7 +1958,7 @@ Set the providers of web_search, web_fetch and browser, and each tool's permissi
 Route: `PUT /settings/tools`.
 
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ## triggers
 
@@ -1973,7 +1974,7 @@ Route: `POST /triggers`.
 - `--catchup-window-s INTEGER` (integer)
 - `--max-active-runs INTEGER` (integer): For a `start_run` trigger of a pushed source (a webhook, with or without `accept`): each event starts its own run, never skipped behind the last, and this is the most of its runs active at once. A firing past it waits due and is tried again; past 20 due an event is 429 `rate_limited`. Null: a trigger with `accept` takes every run this server has room for, and one without keeps the overlap skip. A schedule or a `message_run` target is 422 with it set. A PATCH with null clears it.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun triggers delete TRIGGER_ID`
 
@@ -2015,7 +2016,7 @@ Route: `POST /triggers/{trigger_id}/firings/{firing_id}/release`.
 
 - `--error STRING` (string, required): Why the host starts no run for the firing, in plain words: a failure's code or reason, never a person's data or a key.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun triggers update TRIGGER_ID`
 
@@ -2028,7 +2029,7 @@ Route: `PATCH /triggers/{trigger_id}`.
 - `--catchup-window-s INTEGER` (integer)
 - `--max-active-runs INTEGER` (integer): For a `start_run` trigger of a pushed source (a webhook, with or without `accept`): each event starts its own run, never skipped behind the last, and this is the most of its runs active at once. A firing past it waits due and is tried again; past 20 due an event is 429 `rate_limited`. Null: a trigger with `accept` takes every run this server has room for, and one without keeps the overlap skip. A schedule or a `message_run` target is 422 with it set. A PATCH with null clears it.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ## usage
 
@@ -2076,7 +2077,7 @@ Route: `PUT /settings/webhook`.
 
 - `--url STRING` (string, required)
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun webhook test`
 
@@ -2101,7 +2102,7 @@ Check a workflow definition without saving it.
 Route: `POST /workflows/validate`.
 
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ## wrapped
 

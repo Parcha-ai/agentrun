@@ -49,6 +49,7 @@
       "/agents/{agent_id}/runs",
       "/capabilities",
       "/computers",
+      "/files",
       "/health",
       "/runs",
       "/runs/{run_id}",
