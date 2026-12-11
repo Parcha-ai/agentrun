@@ -463,7 +463,7 @@
   "packages/run-adapters-codex/test/cap-hold-billed-after.test.mjs": 0.8,
   "packages/run-adapters-codex/test/code-mode-cut-read.test.mjs": 1.1,
   "packages/run-adapters-codex/test/code-mode-cycle.test.mjs": 1.1,
-  "packages/run-adapters-codex/test/code-mode-host-down.test.mjs": 131.1,
+  "packages/run-adapters-codex/test/code-mode-host-down.test.mjs": 70,
   "packages/run-adapters-codex/test/code-mode-host-pin.test.mjs": 0.6,
   "packages/run-adapters-codex/test/code-mode-host-reach.test.mjs": 0.8,
   "packages/run-adapters-codex/test/code-mode-images-taken.test.mjs": 0,
