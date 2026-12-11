@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { waitEndedWriter } from "../dist/browser-wait-ended.js";
@@ -19,7 +20,7 @@ async function screenWorld(t, options = {}) {
   withEnv(t, { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" });
   const { api, data, port, store } = await serve(t, { runner: false, accounts: true, openSetup: true, console: await builtConsole(t), ...options });
   const origin = `http://127.0.0.1:${port}`;
-  const made = await call(port, { method: "POST", path: "/v2/setup", headers: { "content-type": "application/json", origin }, body: { password: "test-owner-password" } });
+  const made = await call(port, { method: "POST", path: "/v2/setup", headers: { "content-type": "application/json", origin }, body: { password: randomBytes(18).toString("base64url") } });
   assert.equal(made.status, 201, made.text);
   const cookie = cookieOf(made);
   assert.equal((await api("POST", "/agents", agent("watch", { tools: ["browser"] }))).status, 201);
