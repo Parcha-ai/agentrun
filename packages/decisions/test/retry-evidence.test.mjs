@@ -53,10 +53,9 @@ const advance = async (ms) => {
 const limited = (header) => ({ status: 429, headers: header === undefined ? {} : { "retry-after": header }, body: refusal });
 const success = { status: 200 };
 
-function fixture(provider, replies, options = {}, budget = 5_000) {
+function fixture(provider, replies, options = {}, budget = 5_000, events = []) {
   mock.timers.setTime(START);
   const { build, answer } = providers[provider];
-  const events = [];
   const sends = [];
   const abort = new AbortController();
   const fetch = async (input, init) => {
@@ -69,17 +68,34 @@ function fixture(provider, replies, options = {}, budget = 5_000) {
     const reply = replies[i];
     assert.ok(reply, `unexpected send ${i + 1}`);
     if ("error" in reply) throw reply.error;
+    if (reply.holdSend) {
+      return new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => {
+          events.push(["send interrupted", at()]);
+          reject(init.signal.reason);
+        }, { once: true });
+      });
+    }
     const response = Response.json(reply.body ?? answer, { status: reply.status, headers: reply.headers });
     const cancel = response.body.cancel.bind(response.body);
     const text = response.text.bind(response);
     const json = response.json.bind(response);
     response.body.cancel = (...args) => {
       events.push(["cancel body", at()]);
-      return cancel(...args);
+      const cancelled = cancel(...args);
+      return reply.cancelled ? cancelled.then(() => reply.cancelled) : cancelled;
     };
     response.text = async () => {
       events.push(["read text", at()]);
       if (reply.cut) throw new Error("answer body ended early");
+      if (reply.holdRead) {
+        return new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => {
+            events.push(["read interrupted", at()]);
+            reject(init.signal.reason);
+          }, { once: true });
+        });
+      }
       return text();
     };
     response.json = () => {
@@ -302,5 +318,195 @@ test("the providers share one owner for retry evidence", () => {
     assert.doesNotMatch(source, /\bBEFORE_SENDING\b|function retryAfterMs\(|headers.get\("retry-after"\)/,
       `${provider} still defines the transport evidence`);
     assert.match(source, /import \{ isConnectFailure, retryAfterMs \} from "\.\/retry-evidence\.js"/);
+  }
+});
+
+test("clock sampling and response cancellation stay in provider order", async (t) => {
+  for (const provider of Object.keys(providers)) {
+    const events = [];
+    const clock = t.mock.method(Date, "now", () => {
+      events.push(["clock", at()]);
+      return START + at();
+    });
+    try {
+      const run = fixture(provider, [limited("0.025"), success], {}, 100, events);
+      const result = await onlyAt(run, 25);
+      const first = [["clock", 0], ["send", 0]];
+      const beforeRetry = provider === "anthropic" ? [["cancel body", 0], ["clock", 0]] : [["clock", 0], ["cancel body", 0]];
+      assert.deepEqual(events, [...first, ...beforeRetry, ["send", 25], ["read text", 25]], provider);
+      assert.deepEqual(result.outcome?.answers, answers);
+      record(t, `${provider} cancel and clock order`, run, result);
+    } finally {
+      clock.mock.restore();
+    }
+  }
+});
+
+test("only Parallel waits for response cancellation before starting its retry wait", async (t) => {
+  for (const provider of Object.keys(providers)) {
+    const cancel = Promise.withResolvers();
+    const run = fixture(provider, [{ ...limited("0.025"), cancelled: cancel.promise }, success]);
+    try {
+      await flush();
+      assert.deepEqual(run.events, [["send", 0], ["cancel body", 0]]);
+      await advance(25);
+      assert.deepEqual(run.sends.map(({ at }) => at), provider === "parallel" ? [0] : [0, 25], provider);
+    } finally {
+      cancel.resolve();
+    }
+    await flush();
+    if (provider === "parallel") {
+      await advance(24);
+      assert.equal(run.sends.length, 1);
+      await advance(1);
+    }
+    assert.deepEqual(run.sends.map(({ at }) => at), [0, provider === "parallel" ? 50 : 25]);
+    const result = await run.done;
+    assert.deepEqual(result.outcome?.answers, answers);
+    record(t, `${provider} response cancellation blocked`, run, result);
+  }
+});
+
+test("a cancelled response read finishes without retry", async (t) => {
+  for (const provider of Object.keys(providers)) {
+    const run = fixture(provider, [{ status: 200, holdRead: true }, success]);
+    await flush();
+    assert.deepEqual(run.events, [["send", 0], ["read text", 0]]);
+    run.abort.abort();
+    await flush();
+    assert.equal(run.sends.length, 1);
+    const result = await run.done;
+    assert.equal(result.error?.code, "aborted");
+    assert.equal(result.error.attempts, 1);
+    assert.deepEqual(run.events, [["send", 0], ["read text", 0], ["read interrupted", 0]]);
+    record(t, `${provider} abort while reading`, run, result);
+  }
+});
+
+test("an invalid completed reply stays terminal with its existing cost evidence", async (t) => {
+  for (const provider of Object.keys(providers)) {
+    const bad = fixture(provider, [{ status: 200, body: { missing: "the answer" } }, success]);
+    const result = await onlyAt(bad);
+    assert.equal(result.error?.code, "invalid_response");
+    assert.equal(result.error.attempts, 1);
+    assertCost(provider, result.error);
+    record(t, `${provider} invalid completed reply`, bad, result);
+  }
+});
+
+test("unsent backoff and a later refusal share the same attempt ceiling", async (t) => {
+  for (const provider of Object.keys(providers)) {
+    const events = [];
+    const clock = t.mock.method(Date, "now", () => {
+      events.push(["clock", at()]);
+      return START + at();
+    });
+    try {
+      const run = fixture(provider, [{ error: caused(1) }, limited("0.025"), limited("0.025")], {}, 100, events);
+      const result = await onlyAt(run, 10, 35);
+      assert.equal(result.error?.code, "rate_limited");
+      assert.equal(result.error.attempts, 3);
+      assert.equal(result.error.status, 429);
+      assert.equal(result.error.refId, provider === "parallel" ? "retry-fixture" : undefined);
+      assert.deepEqual(events.filter(([kind]) => kind === "clock"), [["clock", 0], ["clock", 10]]);
+      record(t, `${provider} mixed exhaustion`, run, result);
+    } finally {
+      clock.mock.restore();
+    }
+  }
+});
+
+test("the same deadline distinguishes an unsent wait from a sent request or body read", async (t) => {
+  const cases = [
+    {
+      phase: "backoff",
+      reply: { error: caused(1) },
+      before: [],
+      after: [],
+      code: "timeout",
+    },
+    {
+      phase: "send",
+      reply: { holdSend: true },
+      before: [],
+      after: [["send interrupted", 5]],
+      code: "outcome_unknown",
+    },
+    {
+      phase: "body",
+      reply: { status: 200, holdRead: true },
+      before: [["read text", 0]],
+      after: [["read interrupted", 5]],
+      code: "outcome_unknown",
+    },
+  ];
+  for (const provider of Object.keys(providers)) {
+    for (const { phase, reply, before, after, code } of cases) {
+      const run = fixture(provider, [reply, success], {}, 5);
+      await flush();
+      assert.deepEqual(run.events, [["send", 0], ...before], `${provider} ${phase}`);
+      await advance(4);
+      assert.equal(run.finished(), undefined, `${provider} ${phase} is still pending`);
+      await advance(1);
+      assert.deepEqual(run.events, [["send", 0], ...before, ...after]);
+      assert.equal(run.sends.length, 1);
+      assert.ok(run.finished());
+      const result = await run.done;
+      assert.equal(result.error?.code, code, `${provider} ${phase}`);
+      assert.equal(result.error.attempts, 1);
+      if (code === "outcome_unknown") assertCost(provider, result.error);
+      else assert.equal(result.error.costUsd, undefined);
+      record(t, `${provider} deadline during ${phase}`, run, result);
+    }
+  }
+});
+
+test("Parallel may finish cancellation after the deadline and still refuses to resend", async (t) => {
+  const cancel = Promise.withResolvers();
+  const run = fixture("parallel", [{ ...limited("0.025"), cancelled: cancel.promise }, success], {}, 30);
+  try {
+    await flush();
+    assert.deepEqual(run.events, [["send", 0], ["cancel body", 0]]);
+    await advance(30);
+    assert.equal(run.sends.length, 1);
+    assert.equal(run.finished(), undefined, "Parallel still awaits cancellation");
+  } finally {
+    cancel.resolve();
+  }
+  await flush();
+  assert.ok(run.finished(), "the aborted wait finishes when cancellation settles");
+  const result = await run.done;
+  assert.equal(result.error?.code, "timeout");
+  assert.equal(result.error.attempts, 1);
+  assert.equal(result.error.costUsd, undefined);
+  assert.deepEqual(run.sends.map((send) => send.at), [0]);
+  record(t, "parallel deadline during cancellation", run, result);
+});
+
+test("terminal refusals preserve the clock, cancellation and reference-ID read order", async (t) => {
+  const order = {
+    parallel: { missing: ["read JSON"], equal: ["clock", "read JSON"] },
+    anthropic: { missing: ["cancel body"], equal: ["cancel body", "clock"] },
+    openrouter: { missing: ["cancel body"], equal: ["clock", "cancel body"] },
+  };
+  for (const provider of Object.keys(providers)) {
+    for (const [name, header] of [["missing", undefined], ["equal", "0.1"]]) {
+      const events = [];
+      const clock = t.mock.method(Date, "now", () => {
+        events.push(["clock", at()]);
+        return START + at();
+      });
+      try {
+        const run = fixture(provider, [limited(header), success], {}, 100, events);
+        const result = await onlyAt(run);
+        assert.deepEqual(events.map(([event]) => event), ["clock", "send", ...order[provider][name]]);
+        assert.equal(result.error?.code, "rate_limited");
+        assert.equal(result.error.attempts, 1);
+        assert.equal(result.error.refId, provider === "parallel" ? "retry-fixture" : undefined);
+        record(t, `${provider} terminal refusal ${name}`, run, result);
+      } finally {
+        clock.mock.restore();
+      }
+    }
   }
 });
