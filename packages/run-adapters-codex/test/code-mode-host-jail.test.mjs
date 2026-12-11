@@ -494,7 +494,10 @@ test('heldReadOnly: a file system mounted only read-only, in a process with no c
   }
   assert.equal(heldReadOnly(devOf(0, 45), WALL_MOUNTS, WALL_STATUS.replace(/^NoNewPrivs:.*\n/m, '')), false, 'a status that says nothing of no_new_privs');
   assert.equal(heldReadOnly(devOf(0, 45), WALL_MOUNTS, ''), false, 'no status');
-  // This process's own / is in its mountinfo under the number lstat gives it, whatever its major and minor.
+});
+
+test("heldReadOnly reads a device number as lstat gives it: this process's / is in its own mountinfo", { skip: process.platform !== 'linux' && 'mountinfo is Linux\'s' }, () => {
+  // Every mount made read-only in the copy, so a match is the device number's alone, whatever its major and minor.
   const own = readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map((line) => line.split(' ').map((field, i) => (i === 5 ? field.replace(/^rw\b/, 'ro') : field)).join(' ')).join('\n');
   assert.equal(heldReadOnly(lstatSync('/', { bigint: true }).dev, own, WALL_STATUS), true, "/'s device number names its mount");
 });
@@ -507,9 +510,10 @@ const skipWall = !existsSync(`${WALL}/opt`) && process.env.AGENTRUN_CODEX_REQUIR
 
 test("walkBeyond in a walled run's layout: its own read-only / and folders pass under no_new_privs; without it, or read-write, they're refused", { skip: skipWall }, () => {
   const walked = (path, noNewPrivs) => {
-    const script = `import { walkBeyond } from ${JSON.stringify(new URL('../dist/host-jail.js', import.meta.url).href)}; console.log(JSON.stringify(walkBeyond(process.argv[1])))`;
-    const argv = ['--input-type=module', '-e', script, path];
-    const child = noNewPrivs ? spawnSync('setpriv', ['--no-new-privs', process.execPath, ...argv], { encoding: 'utf8' }) : spawnSync(process.execPath, argv, { encoding: 'utf8' });
+    const script = `import { walkBeyond } from ${JSON.stringify(new URL('../dist/host-jail.js', import.meta.url).href)}; console.log(JSON.stringify(walkBeyond(process.env.AGENTRUN_WALKED)))`;
+    const argv = ['--input-type=module', '-e', script];
+    const options = { encoding: 'utf8', env: { ...process.env, AGENTRUN_WALKED: path } };
+    const child = noNewPrivs ? spawnSync('setpriv', ['--no-new-privs', process.execPath, ...argv], options) : spawnSync(process.execPath, argv, options);
     assert.equal(child.status, 0, child.stderr);
     return JSON.parse(child.stdout);
   };
