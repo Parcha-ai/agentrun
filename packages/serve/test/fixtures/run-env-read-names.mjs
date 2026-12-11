@@ -9,24 +9,41 @@ function unwrap(node) {
   return node;
 }
 
+function outerExpression(node) {
+  let outer = node;
+  while (outer.parent && unwrap(outer.parent) === node) outer = outer.parent;
+  return outer;
+}
+
 function writeOnly(node) {
   // Assignment targets may be parenthesized or asserted. Compound assignments also read their operand.
-  let target = node;
-  while (target.parent && unwrap(target.parent) === node) target = target.parent;
+  const target = outerExpression(node);
   const parent = target.parent;
   return ts.isDeleteExpression(parent) || ts.isBinaryExpression(parent) && parent.left === target
     && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
     || (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === target;
 }
 
+function bindingName(node) {
+  const value = outerExpression(node);
+  const parent = value.parent;
+  if ((ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent))
+    && parent.initializer === value) return parent.name.getText();
+}
+
 function ownerOf(node) {
   const names = [];
   for (let parent = node.parent; parent; parent = parent.parent) {
-    if (!ts.isFunctionLike(parent)) continue;
-    const declaration = parent.parent;
-    const name = parent.name ?? (ts.isVariableDeclaration(declaration) || ts.isPropertyAssignment(declaration)
-      ? declaration.name : undefined);
-    if (name) names.unshift(name.getText());
+    if (ts.isFunctionLike(parent)) {
+      const name = parent.name?.getText() ?? bindingName(parent);
+      if (!name) continue;
+      const placement = parent.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) ? "static " : "";
+      const accessor = ts.isGetAccessor(parent) ? "get " : ts.isSetAccessor(parent) ? "set " : "";
+      names.unshift(placement + accessor + name);
+    } else if (ts.isClassLike(parent) || ts.isObjectLiteralExpression(parent)) {
+      const name = parent.name?.getText() ?? bindingName(parent);
+      if (name) names.unshift(name);
+    }
   }
   return names.join(".") || "<module>";
 }
@@ -201,12 +218,12 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   // Tool catalog needs and stored key rows name the keys, rather than adding child settings.
   ["serve/src/tools.ts missingEnv env[name]", 2],
   ["serve/src/tools.ts toolsView env[name]", 1],
-  ["serve/src/tool-keys-store.ts view this.env[name]", 1],
-  ["serve/src/tool-keys-store.ts checkServer this.env[name]", 2],
-  ["serve/src/tool-keys-store.ts remove this.env[name]", 1],
-  ["serve/src/tool-keys-store.ts notServers this.env[name]", 1],
+  ["serve/src/tool-keys-store.ts ToolKeysOverStore.view this.env[name]", 1],
+  ["serve/src/tool-keys-store.ts ToolKeysOverStore.checkServer this.env[name]", 2],
+  ["serve/src/tool-keys-store.ts ToolKeysOverStore.remove this.env[name]", 1],
+  ["serve/src/tool-keys-store.ts ToolKeysOverStore.notServers this.env[name]", 1],
   // The kept-answer redactor walks the values already held.
-  ["serve/src/kept-answers.ts environment.all env[key]", 1],
+  ["serve/src/kept-answers.ts Recorder.environment.all env[key]", 1],
   // Claim and run key custody reads names from revision metadata, the key registry and carried or saved rows.
   ["serve/src/run-keys.ts withCarried env[name]", 1],
   ["serve/src/run-keys.ts keysOwed env[name]", 1],

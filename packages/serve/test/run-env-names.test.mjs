@@ -276,6 +276,10 @@ test("a runtime read disposition cannot move between same-named methods", (t) =>
       "unused disposition: entry.ts First.read env[name]",
     ]);
   }
+  assert.deepEqual(lintFixture(t, `class First { static ${method} }`, {}, dispositions), [
+    "unresolved env[name] (entry.ts:1, First.static read)",
+    "unused disposition: entry.ts First.read env[name]",
+  ]);
 });
 
 test("the env lint reports an unlisted read through a plain constant", (t) => {
