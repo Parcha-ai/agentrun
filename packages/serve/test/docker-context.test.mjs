@@ -17,12 +17,13 @@ const buildx = spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).s
 test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const context = join(dir, "context");
-  const kept = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
+  const kept = ["connector/LICENSE", "connector/NOTICE", "connector/PROVENANCE.md", "connector/src/agentrun_connector/remote.py", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
     // The console's own test files: its build type-checks them and Tailwind reads class names from them.
     "apps/console/src/App.test.tsx", "apps/console/src/components/ui/tokens.test.ts", "apps/console/credential-gate.test.mjs",
     // A file named like a test outside a test folder stays, as the published package holds it: only the test folders' go.
     "packages/serve/templates/starter/workflow.test.mjs", "packages/dsl/skills/author/example.test.ts", "packages/serve/src/thing.test.ts", "packages/computer/src/view.test.tsx"];
   const dropped = [
+    "connector/.venv/pyvenv.cfg", "connector/tests/test_remote.py", "connector/src/agentrun_connector/__pycache__/remote.pyc",
     ".env", ".env.local", ".env.production", ".npmrc",
     "packages/serve/.env", "packages/serve/.env.test", "packages/serve/.npmrc", "packages/serve/src/.env",
     "scripts/.env", "examples/.env", "apps/console/.env",
@@ -350,9 +351,8 @@ test("the build stage builds the workspace from the checkout without the console
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   assert.match(dockerfile, /^FROM deps AS build$/m, "on the installed workspace");
   const build = stageOf(dockerfile, "build");
-  // The context's allowlist, the console aside. The deps stage holds the three manifests; this stage copies the rest. An
-  // entry added to the allowlist has to be given to a stage here, and to the runtime below.
-  assert.deepEqual(await allowlist(), ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages", "scripts"], "the allowlist, less apps/console");
+  // The deps stage holds the manifests. The build takes the workspace sources, then the pack stage adds the connector.
+  assert.deepEqual(await allowlist(), ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages", "scripts", "connector/LICENSE", "connector/NOTICE", "connector/PROVENANCE.md", "connector/src/agentrun_connector/*.py"], "the allowlist, less apps/console, including the pack stage's connector sources");
   assert.deepEqual(contextCopies(build), ["tsconfig.base.json ./", "scripts scripts", "packages packages"], "the stage copies the allowlist's entries the deps stage does not hold, and not the console");
   // The root's build script, less the console's step: the console's stage ran that.
   assert.equal(JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")).scripts.build, "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console", "the root's build: when it changes, change the build stage with it");
@@ -375,7 +375,7 @@ test("the image's packages are laid from the archives the release packs: packed 
   assert.match(dockerfile, /^FROM build AS pack$/m);
   const pack = stageOf(dockerfile, "pack");
   assert.deepEqual(runs(pack), ["RUN node scripts/pack-packages.mjs /packed"], "packed as the release packs, by its list");
-  assert.deepEqual(pack.match(/^COPY .*$/gm), ["COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/"], "the computer package packs with the daemon for both architectures, as the release's build:daemon leaves it");
+  assert.deepEqual(pack.match(/^COPY .*$/gm), ["COPY connector connector", "COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/"], "the CLI packs its connector sources and the computer package packs its daemon for both architectures");
   // The stage the release replaces (--build-context packed=...): the archives alone, at its root.
   assert.match(dockerfile, /^FROM scratch AS packed\nCOPY --from=pack \/packed\/ \/\n\n/m, "the archives alone, so a build context of the release's archives stands in for it");
   // The layout: over the runtime's dependencies (each package's own node_modules from the lock), each package laid from

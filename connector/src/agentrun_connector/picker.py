@@ -54,7 +54,7 @@ def choose_sessions(candidates):
             checked = Counter(c.harness for c in scope if c.id in selected)
             items = [
                 ("harness", name, f"{names[name]} · {counts[name]} sessions · {checked[name]} selected")
-                for name in sorted(counts)
+                for name in sorted(counts if candidates else (name for name in names if query.text.casefold() in names[name].casefold()))
             ]
         elif page == "projects":
             projects = {c.project_id: c.project_label for c in scope}

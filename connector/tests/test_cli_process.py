@@ -211,7 +211,7 @@ class Peer:
     def respond(self, method, path, body, headers=None):
         if self.truncated_response and path.endswith(self.truncated_response[0]) and self.truncated_response[1] != 200:
             return self.truncated_response[1], {"detail": {"code": "test_refusal"}}
-        if path.endswith("/connectors/capabilities"):
+        if path.partition("?")[0].endswith("/connectors/capabilities"):
             return (200, self.telemetry_capabilities) if self.telemetry_available else (404, {})
         if self.malformed_response and path.endswith(self.malformed_response[0]):
             return 200, self.malformed_response[1]

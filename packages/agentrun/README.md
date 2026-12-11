@@ -8,6 +8,12 @@ tokens with every run. Start it on your machine with one command:
 npx @parcha/agentrun
 ```
 
+To report existing Codex and Claude Code sessions to a workspace, run `agentrun connect`.
+Choose the workspace and the sessions or future projects and harnesses to observe. The CLI
+starts its bundled observer and sends newly reported input and output tokens when the server
+supports them. Use `--origin URL` for another server and `agentrun connect status` to check
+delivery. The first connection prepares a private Python runtime on macOS or Linux (including WSL).
+
 It starts [AgentRun Server](https://github.com/Parcha-ai/agentrun/tree/main/packages/serve) on the first free port from
 7340 on this machine's loopback, keeps its data in `~/.agentrun`, prints the address the server says to open and opens
 it in your browser (`--no-open`, a CI run or a machine with no display skips that). The server,

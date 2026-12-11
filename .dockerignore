@@ -8,6 +8,10 @@
 !packages/
 !apps/console/
 !scripts/
+!connector/LICENSE
+!connector/NOTICE
+!connector/PROVENANCE.md
+!connector/src/agentrun_connector/*.py
 # Out wherever they are, even inside the allowed folders: secrets, installed dependencies and build output.
 **/.env
 **/.env.*
