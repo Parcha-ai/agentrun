@@ -141,6 +141,7 @@ import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
+import { warnSchemaUnread } from "./store-schema-warning.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -1769,7 +1770,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     replacedTold = true;
     sayReplaced(`another server holds this data root: waiting up to ${Math.max(1, Math.ceil((until - Date.now()) / 1000))} s for the previous server to stop`);
   };
-  const onSqlite = storeTarget(data).kind === "sqlite";
+  const target = storeTarget(data);
+  const onSqlite = target.kind === "sqlite";
+  const schemaName = onSqlite ? "main" : target.schema;
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
@@ -6453,7 +6456,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
       // store_schema: the store's version and runner floor now, beside this build's (Store.schemaState), for a deploy's
       // skew check; left out when the store cannot say (a read that failed).
-      const state = await store.schemaState?.().catch(() => undefined);
+      const state = await store.schemaState?.().catch((error) => {
+        warnSchemaUnread("capabilities", schemaName, error, log ?? ((line) => void process.stderr.write(`agentrun-serve: ${line}\n`)));
+      });
       const storeSchema = state ? { store_schema: { version: state.version, runner_floor: state.runnerFloor, known: state.known } } : {};
       // This route answers before any bearer check, the same to every caller. A bearer this server does not take still
       // gets the answer, and the auth_failed line any other route writes for it.
