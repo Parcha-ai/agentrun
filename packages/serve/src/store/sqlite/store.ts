@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
-import { pollCommand, pollMove } from "../../native/remote-command-state.js";
+import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
@@ -2900,16 +2900,16 @@ class SqliteStore implements Store {
           return added === 1 ? "admitted" : "collision";
         });
       },
-      movePoll: async (connectorId, commandId, event) => {
-        if (!validConnectorId(connectorId) || !validConnectorId(commandId)) return { kind: "none" };
+      move: async (connectorId, commandId, event) => {
+        if (!validConnectorId(connectorId) || !validConnectorId(commandId)) return { kind: "missing" };
         const key = NATIVE_COMMAND_PREFIX + commandId;
         return db.transaction(async (tx) => {
           const row = await tx.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?${d.claimOneLock}`, key);
-          if (!row) return { kind: "none" };
-          const command = pollCommand(JSON.parse(row.value), connectorId, commandId);
-          if (!command) return { kind: "none" };
+          if (!row) return { kind: "missing" };
+          const command = remoteCommandOf(JSON.parse(row.value), connectorId, commandId);
+          if (!command) return { kind: "missing" };
           const at = now();
-          const move = pollMove(command, event, at);
+          const move = commandMove(command, event, at);
           if (move.kind === "delete") {
             await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, row.value);
             return { kind: "none" };
@@ -2919,7 +2919,7 @@ class SqliteStore implements Store {
             "UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?",
             json(move.next), connectorId, at, key, row.value,
           );
-          return count === 1 ? move.reply : { kind: "none" };
+          return count === 1 ? move.reply : { kind: "busy" };
         });
       },
     };
