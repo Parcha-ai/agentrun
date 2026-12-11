@@ -4,6 +4,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { test } from 'node:test';
 import { EffectFailure, EffectOutcomeUnknownError, runWorkflow } from '../dist/index.js';
 import { memoryStore, openRecovery, recoveryBound, withRecovery } from '../dist/recovery/index.js';
+import { interruptionOf, moveEffectAttempt } from '../dist/workflow-effect-attempt.js';
 
 const workflow = (extra = {}) => ({
   v: 2, name: 'attempts', schemas: { Any: { type: 'object' } }, output: { schemaId: 'Any' },
@@ -75,7 +76,9 @@ for (const [name, interruption, read, cooperative, rejected] of [
     }
     await turn();
     time.tick(1);
-    const { value, error } = await running;
+    const delivered = await Promise.race([running, turn()]);
+    assert.ok(delivered, 'the caller outcome arrives before the late packet');
+    const { value, error } = delivered;
     assert.equal(seen.length, cooperative || read ? 2 : 1, 'effect dispatch count');
     assert.equal(new Set(seen).size, 1, 'a retry keeps the idempotency key');
     assert.deepEqual(trace.filter(Array.isArray).slice(0, 3).map(row => row[0]),
@@ -238,3 +241,32 @@ for (const retracts of [true, false]) {
     capture(name, trace);
   });
 }
+
+test('effect attempt state by event', () => {
+  const settlement = { status: 'fulfilled', value: { saved: true } };
+  const pending = { status: 'pending' };
+  const settled = { status: 'settled', settlement };
+  const unknown = { status: 'unknown', error: new Error('unknown') };
+  const abandoned = { status: 'abandoned', interruption: 'deadline', error: new Error('read cut') };
+  const late = cut => ({ status: 'late-settled', cut, settlement });
+  const moved = state => ({ status: 'moved', state });
+  const ignored = { status: 'ignored' };
+  const invalid = { status: 'invalid' };
+  for (const [state, onSettle, onDrain, cut] of [
+    [pending, moved(settled), moved(unknown), undefined],
+    [settled, invalid, ignored, undefined],
+    [unknown, moved(late(unknown)), ignored, unknown],
+    [abandoned, moved(late(abandoned)), ignored, abandoned],
+    [late(unknown), invalid, ignored, unknown],
+    [late(abandoned), invalid, ignored, abandoned],
+  ]) {
+    assert.deepEqual(moveEffectAttempt(state, { type: 'settle', settlement }), onSettle, `${state.status} × settle`);
+    const interrupted = () => {
+      assert.equal(state, pending, 'only a pending attempt creates the cut');
+      return unknown;
+    };
+    assert.deepEqual(moveEffectAttempt(state, { type: 'drain', interrupted }), onDrain, `${state.status} × drain`);
+    assert.equal(interruptionOf(state), cut, `${state.status} keeps the original cut`);
+  }
+  assert.deepEqual(moveEffectAttempt(pending, { type: 'drain', interrupted: () => abandoned }), moved(abandoned));
+});
