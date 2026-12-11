@@ -107,8 +107,11 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.ok(!verifies(secret, { ...ended, headers: stale }));
 
     await settled(data);
-    now += 3_250;
-    loopWatch.tick();
+    // The loop behind: holds one after another (six of 600 ms), so the next read is shed once.
+    for (let i = 0; i < 6; i++) {
+      now += 250 + 600;
+      loopWatch.tick();
+    }
     const waits = [];
     const log = await webhookDeliveryLog(api, async (ms) => {
       waits.push(ms);
