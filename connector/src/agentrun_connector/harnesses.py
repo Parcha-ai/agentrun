@@ -615,9 +615,18 @@ def _discover_goose(root, since):
                     cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
                     cwd_col = "working_dir" if "working_dir" in cols else ("cwd" if "cwd" in cols else "''")
                     desc_col = "description" if "description" in cols else ("name" if "name" in cols else "''")
-                    upd_col = "updated_at" if "updated_at" in cols else ("created_at" if "created_at" in cols else "''")
+                    if "updated_at" in cols and "created_at" in cols:
+                        upd_expr = "COALESCE(updated_at, created_at)"
+                    elif "updated_at" in cols:
+                        upd_expr = "updated_at"
+                    elif "created_at" in cols:
+                        upd_expr = "created_at"
+                    else:
+                        upd_expr = None
+                    upd_select = upd_expr if upd_expr else "''"
+                    order_clause = f" ORDER BY {upd_expr} DESC" if upd_expr else ""
                     for r in conn.execute(
-                        f"SELECT id, {cwd_col} AS cwd, {desc_col} AS title, {upd_col} AS updated FROM sessions LIMIT 256"
+                        f"SELECT id, {cwd_col} AS cwd, {desc_col} AS title, {upd_select} AS updated FROM sessions{order_clause} LIMIT 256"
                     ):
                         sid = str(r["id"])
                         dt = _parse_iso(r["updated"])

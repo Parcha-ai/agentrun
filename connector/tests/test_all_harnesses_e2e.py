@@ -744,3 +744,141 @@ class AllHarnessesE2ETest(TestCase):
             self.assertEqual(usage_events[0]["output_tokens"], 80)
             self.assertAlmostEqual(usage_events[0]["cost_usd"], 0.02, places=5)
 
+    def test_claude_cost_delta_and_cost_only_updates(self):
+        from agentrun_connector.native_usage import claude_usage
+
+        now = time.time()
+        before_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
+        after_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        since = now - 60
+
+        claude_file = self.root / "claude" / "projects" / "demo-cost" / "claude-cost-1.jsonl"
+        claude_file.parent.mkdir(parents=True, exist_ok=True)
+        claude_file.write_text("\n".join([
+            # Request 1: pre-pairing baseline cost 0.002 -> post-pairing update to 0.005 (net 0.003).
+            json.dumps({
+                "type": "assistant", "sessionId": "claude-cost-1", "cwd": str(self.project), "timestamp": before_iso, "costUSD": 0.002,
+                "message": {"id": "msg_straddle", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 100, "output_tokens": 10}},
+            }),
+            json.dumps({
+                "type": "assistant", "sessionId": "claude-cost-1", "cwd": str(self.project), "timestamp": after_iso, "costUSD": 0.005,
+                "message": {"id": "msg_straddle", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 100, "output_tokens": 40}},
+            }),
+            # Request 2: initial post-pairing report 0.001, then token+cost update to 0.0035, then cost-only update to 0.0045.
+            json.dumps({
+                "type": "assistant", "sessionId": "claude-cost-1", "cwd": str(self.project), "timestamp": after_iso, "costUSD": 0.001,
+                "message": {"id": "msg_growing", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 10}},
+            }),
+            json.dumps({
+                "type": "assistant", "sessionId": "claude-cost-1", "cwd": str(self.project), "timestamp": after_iso, "costUSD": 0.0035,
+                "message": {"id": "msg_growing", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 25}},
+            }),
+            json.dumps({
+                "type": "assistant", "sessionId": "claude-cost-1", "cwd": str(self.project), "timestamp": after_iso, "costUSD": 0.0045,
+                "message": {"id": "msg_growing", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 25}},
+            }),
+            # Duplicate identical line must produce no event.
+            json.dumps({
+                "type": "assistant", "sessionId": "claude-cost-1", "cwd": str(self.project), "timestamp": after_iso, "costUSD": 0.0045,
+                "message": {"id": "msg_growing", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 25}},
+            }),
+        ]) + "\n")
+
+        st_dir = self.root / "state-claude-cost"
+        st_dir.mkdir()
+        queue = Queue(st_dir)
+        self.addCleanup(queue.close)
+        cand = SimpleNamespace(
+            id="ext-claude-cost", harness="claude", native_id="claude-cost-1",
+            project_path=str(self.project), usage_path=str(claude_file), activity="idle", model=None,
+        )
+        events = claude_usage(queue.db, cand, since)
+        # Expect 4 events: 1 post-pairing straddle + 3 updates for msg_growing (initial, token+cost, cost-only).
+        self.assertEqual(len(events), 4)
+        self.assertAlmostEqual(events[0]["request_usage"]["cost_usd"], 0.003, places=6)
+        self.assertAlmostEqual(events[0]["usage"]["cost_usd"], 0.003, places=6)
+        growing = events[1:]
+        self.assertAlmostEqual(growing[0]["usage"]["cost_usd"], 0.001, places=6)
+        self.assertAlmostEqual(growing[1]["usage"]["cost_usd"], 0.0025, places=6)
+        self.assertAlmostEqual(growing[2]["usage"]["cost_usd"], 0.001, places=6)
+        self.assertEqual(growing[2]["usage"]["input_tokens"], 0)
+        self.assertEqual(growing[2]["usage"]["output_tokens"], 0)
+        self.assertAlmostEqual(growing[2]["request_usage"]["cost_usd"], 0.0045, places=6)
+        self.assertAlmostEqual(sum(e["usage"]["cost_usd"] for e in growing), 0.0045, places=6)
+
+    def test_opencode_late_tool_result_before_anchor_is_emitted(self):
+        oc_dir = self.root / "opencode-late-tool"
+        oc_dir.mkdir()
+        db_path = oc_dir / "opencode.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+          CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+          CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+          CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, data TEXT, time_created INTEGER);
+        """)
+        conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?)", ("oc-late", str(self.project), "Late tool", NOW_MS, 0, NOW_MS))
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?)", ("m1", "oc-late", json.dumps({"role": "assistant"}), NOW_MS))
+        # Poll 1: tool part p1 is still running (no output yet), while later assistant text p2 already exists.
+        conn.execute("INSERT INTO session_part VALUES (?,?,?,?,?)", (
+            "p1", "oc-late", "m1",
+            json.dumps({"type": "tool", "callID": "tc-late-1", "tool": "bash", "state": {"status": "running", "input": {"cmd": "sleep 1"}}}),
+            NOW_MS + 1,
+        ))
+        conn.execute("INSERT INTO session_part VALUES (?,?,?,?,?)", (
+            "p2", "oc-late", "m1",
+            json.dumps({"type": "text", "text": "Waiting for tool..."}),
+            NOW_MS + 5,
+        ))
+        conn.commit()
+        conn.close()
+
+        cand = SimpleNamespace(
+            id="ext-oc-late", harness="opencode", native_id="oc-late",
+            project_path=str(self.project), usage_path=str(db_path), activity="working", model=None,
+        )
+        with mock.patch.dict(os.environ, {"OPENCODE_DATA_DIR": str(oc_dir)}):
+            page1, cursor1 = read_page(cand, {}, ())
+            self.assertEqual([d["type"] for _, d in page1], ["tool_call", "assistant"])
+
+            # Poll 2: p1 updates in place with output (inserted BEFORE anchor p2!).
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "UPDATE session_part SET data = ? WHERE id = ?",
+                (json.dumps({"type": "tool", "callID": "tc-late-1", "tool": "bash",
+                             "state": {"status": "completed", "input": {"cmd": "sleep 1"}, "output": "finished ok"}}), "p1"),
+            )
+            conn.commit()
+            conn.close()
+
+            page2, cursor2 = read_page(cand, cursor1, ())
+            self.assertEqual([d["type"] for _, d in page2], ["tool_result"])
+            self.assertEqual(page2[0][1]["text"], "finished ok")
+
+            # Poll 3: no duplicate emitted.
+            page3, _ = read_page(cand, cursor2, ())
+            self.assertEqual(page3, [])
+
+    def test_discover_goose_orders_by_updated_at_before_limit_256(self):
+        goose_dir = self.root / "goose-many"
+        (goose_dir / "sessions").mkdir(parents=True)
+        db_path = goose_dir / "sessions" / "sessions.db"
+        now = time.time()
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+          CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, description TEXT, created_at TEXT, updated_at TEXT);
+        """)
+        # Insert 270 older rows first, then 1 newest row after row 256.
+        for i in range(270):
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600 + i))
+            conn.execute("INSERT INTO sessions VALUES (?,?,?,?,?)", (f"goose-old-{i:03d}", str(self.project), f"Old {i}", ts, ts))
+        newest_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        conn.execute("INSERT INTO sessions VALUES (?,?,?,?,?)", ("goose-newest", str(self.project), "Newest", newest_ts, newest_ts))
+        conn.commit()
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_dir)}):
+            rows = discover_extra_rows("goose", now - 7200)
+        ids = [r["id"] for r in rows]
+        self.assertEqual(len(ids), 256)
+        self.assertIn("goose-newest", ids)
+

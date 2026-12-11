@@ -4021,6 +4021,7 @@ export interface operations {
           total_tokens: number;
           cache_hit_rate: number | null;
           overflow: boolean;
+          cost_usd?: number;
           status: "reported" | "unavailable";
         };
         observation_only: true;
@@ -4040,6 +4041,7 @@ export interface operations {
         total_tokens: number | null;
         cache_hit_rate: number | null;
         overflow: boolean;
+        cost_usd?: number;
         status: "partial" | "unavailable";
         models: {
           input_tokens: number | null;
@@ -4049,6 +4051,7 @@ export interface operations {
           total_tokens: number | null;
           cache_hit_rate: number | null;
           overflow: boolean;
+          cost_usd?: number;
           model: string;
         }[];
         daily: {

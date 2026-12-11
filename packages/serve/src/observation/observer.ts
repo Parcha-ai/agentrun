@@ -189,7 +189,16 @@ const timestamp = (v: unknown): v is string =>
   /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(v) &&
   Number.isFinite(Date.parse(v));
 const key = (connectorId: string) => PREFIX + connectorId;
-const empty = () => ({
+const empty = (): {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  overflow: boolean;
+  cost_usd?: number;
+} => ({
   input_tokens: 0,
   output_tokens: 0,
   cache_read_tokens: 0 as number | null,
@@ -206,6 +215,9 @@ function plus(total: ReturnType<typeof empty>, usage: Usage, exact = true) {
   for (const k of ["cache_read_tokens", "cache_write_tokens"] as const)
     total[k] =
       total[k] === null || usage[k] === undefined ? null : total[k] + usage[k]!;
+  if (usage.cost_usd !== undefined) {
+    total.cost_usd = Math.round(((total.cost_usd ?? 0) + usage.cost_usd) * 1e8) / 1e8;
+  }
   total.cache_hit_rate =
     total.input_tokens > 0 && total.cache_read_tokens !== null
       ? total.cache_read_tokens / total.input_tokens
@@ -827,6 +839,7 @@ export class Observations {
               ...(next.cache_write_tokens === null
                 ? {}
                 : { cache_write_tokens: next.cache_write_tokens }),
+              ...(next.cost_usd === undefined ? {} : { cost_usd: next.cost_usd }),
             };
           }
         }
@@ -1171,17 +1184,17 @@ function nativeUsage(
 }
 
 function readableTotals(total: ReturnType<typeof empty>) {
-  return total.overflow
-    ? {
-        ...total,
-        input_tokens: null,
-        output_tokens: null,
-        cache_read_tokens: null,
-        cache_write_tokens: null,
-        total_tokens: null,
-        cache_hit_rate: null,
-      }
-    : total;
+  if (!total.overflow) return total;
+  const { cost_usd: _cost, ...rest } = total;
+  return {
+    ...rest,
+    input_tokens: null,
+    output_tokens: null,
+    cache_read_tokens: null,
+    cache_write_tokens: null,
+    total_tokens: null,
+    cache_hit_rate: null,
+  };
 }
 
 /** The floor advances whenever metadata is removed, even if the wall clock subsequently moves backwards.

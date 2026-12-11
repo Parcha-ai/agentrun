@@ -156,6 +156,8 @@ def _read_extra_page(candidate, previous, secrets):
     if not extracted:
         return [], previous
     sent_ids = set(previous.get('sent_ids', []))
+    pending_calls = list(previous.get('pending_calls', []))
+    pending_set = set(pending_calls)
     max_position = int(previous.get('max_position', -1))
     start_idx = 0
     if previous.get('mode') == 'extra' and isinstance(previous.get('next_index'), int) and previous['next_index'] > 0:
@@ -177,27 +179,61 @@ def _read_extra_page(candidate, previous, secrets):
     new_sent = list(previous.get('sent_ids', []))
     last_idx = start_idx - 1
     last_eid = previous.get('anchor_id')
-    for idx in range(start_idx, len(extracted)):
-        stamp, ident, bidx, raw_detail = extracted[idx]
+    full = False
+
+    def try_emit(stamp, ident, bidx, raw_detail):
+        nonlocal size, max_position, full
         eid, detail = _prepare_extra_entry(candidate, ident, bidx, raw_detail, secrets)
         if eid in sent_ids:
-            last_idx = idx
-            last_eid = eid
-            continue
+            return eid, False
         position = max_position + 1
         if position > (1 << 53) - 1:
-            break
+            full = True
+            return eid, False
         detail.update(entry_id=eid, position=position)
         item_size = len(json.dumps(detail)) + 1200
         if len(batch) >= MAX_ENTRIES or (batch and size + item_size > MAX_PAGE_WIRE):
-            break
+            full = True
+            return eid, False
         size += item_size
         batch.append((stamp, detail))
         sent_ids.add(eid)
         new_sent.append(eid)
         max_position = position
-        last_idx = idx
-        last_eid = eid
+        tcid = detail.get('tool_call_id')
+        if detail.get('type') == 'tool_call' and isinstance(tcid, str) and tcid and tcid not in pending_set:
+            pending_calls.append(tcid)
+            pending_set.add(tcid)
+        elif detail.get('type') == 'tool_result' and isinstance(tcid, str) and tcid in pending_set:
+            pending_set.discard(tcid)
+            pending_calls[:] = [c for c in pending_calls if c != tcid]
+        return eid, True
+
+    # Mutable stores (e.g. OpenCode updating an existing tool part in place when a call completes)
+    # can insert a tool_result before the anchor. Emit any matching results for pending tool calls first.
+    if start_idx > 0 and pending_set:
+        for idx in range(start_idx):
+            stamp, ident, bidx, raw_detail = extracted[idx]
+            if raw_detail.get('type') != 'tool_result':
+                continue
+            tcid = raw_detail.get('tool_call_id')
+            if not isinstance(tcid, str) or tcid not in pending_set:
+                continue
+            try_emit(stamp, ident, bidx, raw_detail)
+            if full:
+                break
+
+    if not full:
+        for idx in range(start_idx, len(extracted)):
+            stamp, ident, bidx, raw_detail = extracted[idx]
+            eid, emitted = try_emit(stamp, ident, bidx, raw_detail)
+            if full:
+                break
+            last_idx = idx
+            last_eid = eid
+            if not emitted:
+                continue
+
     if not batch:
         return [], previous
     # Keep monotonic index + anchor ID alongside bounded dedup IDs so sessions past 4,096 entries never loop.
@@ -206,6 +242,7 @@ def _read_extra_page(candidate, previous, secrets):
         'next_index': last_idx + 1,
         'anchor_id': last_eid,
         'sent_ids': new_sent[-4096:],
+        'pending_calls': pending_calls[-256:],
         'max_position': max_position,
     }
     return batch, state

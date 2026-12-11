@@ -249,4 +249,27 @@ test("polling connectors register all 8 harnesses and report cumulative usage fo
   }, registered.body.credential);
   assert.equal(ingest.status, 200);
   assert.deepEqual(ingest.body.accepted_event_ids, [ev.event_id]);
+
+  // Cumulative correction replaces prior cost_usd in adjust(), and a second request sums in plus().
+  const corrected = pollingEvent(2, { model: "anthropic/claude-sonnet-5-5", input_tokens: 150, output_tokens: 40, cost_usd: 0.0045 }, {
+    usage_id: "e".repeat(64), usage_mode: "cumulative_request", source_id: "src-pi",
+    metadata: { harness: "pi", activity: "working" },
+  });
+  const second = pollingEvent(3, { model: "anthropic/claude-sonnet-5-5", input_tokens: 80, output_tokens: 20, cost_usd: 0.0015 }, {
+    usage_id: "f".repeat(64), usage_mode: "cumulative_request", source_id: "src-pi",
+    metadata: { harness: "pi", activity: "working" },
+  });
+  const legacy = pollingEvent(4, { model: "anthropic/claude-sonnet-5-5", input_tokens: 20, output_tokens: 5, cost_usd: 0.0005 }, {
+    source_id: "src-pi", metadata: { harness: "pi", activity: "working" },
+  });
+  assert.equal((await s.request("POST", `/connectors/${registered.body.connector.id}/events`, {
+    selections_revision: 1, events: [corrected, second, legacy],
+  }, registered.body.credential)).status, 200);
+
+  const view = await s.view();
+  const piSession = view.sessions.find(item => item.harness === "pi");
+  assert.ok(piSession);
+  assert.equal(piSession.usage.cost_usd, 0.0065);
+  assert.equal(view.usage.cost_usd, 0.0065);
+  assert.equal(view.usage.models.find(m => m.model === "anthropic/claude-sonnet-5-5")?.cost_usd, 0.0065);
 });

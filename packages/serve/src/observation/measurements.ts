@@ -15,8 +15,10 @@ const cacheFields = ["cache_read_tokens", "cache_write_tokens"] as const;
 type CacheField = typeof cacheFields[number];
 type Bucket = Usage & {
   requests: number;
+  cost_reports?: number;
   incomplete?: Partial<Record<CacheField, { known: number; missing: number }>>;
 };
+const roundCost = (value: number) => Math.round(Math.max(0, value) * 1e8) / 1e8;
 export type MeasuredDayUsage = Record<string, Record<string, Bucket>>;
 
 export function checkMeasuredFields(event: Record<string, unknown>, harness: NativeObservationHarness) {
@@ -59,6 +61,16 @@ function adjust(days: MeasuredDayUsage, day: string, usage: Usage, sign: 1 | -1)
   bucket.input_tokens += sign * usage.input_tokens;
   bucket.output_tokens += sign * usage.output_tokens;
   if (!Number.isSafeInteger(bucket.input_tokens + bucket.output_tokens)) refuse(409, "connector_token_total_limit");
+  if (usage.cost_usd !== undefined) {
+    const nextReports = (bucket.cost_reports ?? 0) + sign;
+    if (nextReports > 0) {
+      bucket.cost_reports = nextReports;
+      bucket.cost_usd = roundCost((bucket.cost_usd ?? 0) + sign * usage.cost_usd);
+    } else {
+      delete bucket.cost_reports;
+      delete bucket.cost_usd;
+    }
+  }
   for (const field of cacheFields) {
     const parts = bucket.incomplete?.[field];
     const known = (parts?.known ?? bucket[field] ?? 0) + sign * (usage[field] ?? 0);

@@ -180,7 +180,7 @@ class Queue:
                                       labels, cli_learning, connector_id, digest, 'cumulative_request' if cumulative else None)
                         continue
                     usage = strip_cost(event['usage'])
-                    if usage['input_tokens'] + usage['output_tokens'] == 0:
+                    if usage['input_tokens'] + usage['output_tokens'] == 0 and not (usage.get('cost_usd') or 0) > 0:
                         continue
                     day = datetime.fromisoformat(event['occurred_at'].replace('Z', '+00:00')).astimezone(timezone.utc).date().isoformat()
                     key = (day, usage['model'], tuple(sorted(usage)))
