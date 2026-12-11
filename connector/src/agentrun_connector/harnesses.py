@@ -366,49 +366,156 @@ def _safe_storage_child(base_dir, name):
     return child
 
 
-def _read_opencode_legacy_messages(session_path, root):
-    """Read legacy OpenCode JSON storage message/part directories safely under root."""
+OPENCODE_LEGACY_MESSAGE_LIMIT = 2000
+OPENCODE_LEGACY_PART_LIMIT = 256
+
+
+def _is_opencode_message_complete(msg, parts, has_newer_message):
+    if has_newer_message:
+        return True
+    if msg.get("role") != "assistant":
+        return True
+    mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+    if mtime.get("completed") is None:
+        return False
+    for part in parts:
+        if part.get("type") == "tool" and isinstance(part.get("state"), dict):
+            if part["state"].get("status") in ("pending", "running"):
+                return False
+    return True
+
+
+def _read_opencode_legacy_page(session_path, root, checkpoint=None, *, message_limit=None, part_limit=None):
+    """Read a bounded page of legacy OpenCode JSON messages/parts safely under root with persistent resume cursor."""
+    prev = checkpoint if isinstance(checkpoint, dict) else {}
+    msg_lim = OPENCODE_LEGACY_MESSAGE_LIMIT if message_limit is None else message_limit
+    part_lim = OPENCODE_LEGACY_PART_LIMIT if part_limit is None else part_limit
     session_data = _read_json_safe(session_path, root)
     if not isinstance(session_data, dict):
-        return None, []
+        return None, [], dict(prev)
     session_version = session_data.get("version") if isinstance(session_data.get("version"), str) else None
     storage_dir = root / "storage"
     if not storage_dir.is_dir() or storage_dir.is_symlink():
-        return session_version, []
+        return session_version, [], dict(prev)
     msg_dir = _safe_storage_child(storage_dir / "message", session_path.stem)
     if msg_dir is None:
-        return session_version, []
+        return session_version, [], dict(prev)
     part_root = storage_dir / "part"
-    messages = []
     try:
-        msg_files = sorted(p for p in msg_dir.iterdir() if p.suffix == ".json" and not p.is_symlink())[:2000]
+        all_msg_files = sorted(
+            (p for p in msg_dir.iterdir() if p.suffix == ".json" and not p.is_symlink()),
+            key=lambda p: p.name,
+        )
     except OSError:
-        return session_version, []
-    for msg_file in msg_files:
+        return session_version, [], dict(prev)
+
+    after_msg = prev.get("after_msg") if isinstance(prev.get("after_msg"), str) else None
+    after_part = prev.get("after_part") if isinstance(prev.get("after_part"), dict) else None
+    resume_msg_name = after_part.get("msg") if isinstance(after_part, dict) and isinstance(after_part.get("msg"), str) else None
+    resume_part_name = after_part.get("part") if isinstance(after_part, dict) and isinstance(after_part.get("part"), str) else None
+
+    if resume_msg_name:
+        eligible = [p for p in all_msg_files if p.name >= resume_msg_name]
+    elif after_msg:
+        eligible = [p for p in all_msg_files if p.name > after_msg]
+    else:
+        eligible = all_msg_files
+
+    has_more_msgs = len(eligible) > msg_lim
+    page_files = eligible[:msg_lim]
+    messages = []
+    next_after_msg = after_msg
+    next_after_part = None
+    can_advance_msg = True
+
+    for idx, msg_file in enumerate(page_files):
         msg = _read_json_safe(msg_file, root)
         if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
+            if can_advance_msg:
+                next_after_msg = msg_file.name
             continue
         parts = []
+        more_parts = False
+        last_part_name = None
         part_dir = _safe_storage_child(part_root, msg_file.stem)
         if part_dir is not None:
             try:
-                part_files = sorted(p for p in part_dir.iterdir() if p.suffix == ".json" and not p.is_symlink())[:256]
+                all_part_files = sorted(
+                    (p for p in part_dir.iterdir() if p.suffix == ".json" and not p.is_symlink()),
+                    key=lambda p: p.name,
+                )
             except OSError:
-                part_files = []
-            for part_file in part_files:
+                all_part_files = []
+            if resume_msg_name == msg_file.name and resume_part_name:
+                part_eligible = [p for p in all_part_files if p.name > resume_part_name]
+            else:
+                part_eligible = all_part_files
+            more_parts = len(part_eligible) > part_lim
+            part_slice = part_eligible[:part_lim]
+            for part_file in part_slice:
                 part = _read_json_safe(part_file, root)
                 if isinstance(part, dict):
                     parts.append(part)
+                last_part_name = part_file.name
         parts.sort(key=lambda p: (
             (p.get("time", {}).get("start") if isinstance(p.get("time"), dict) else None) or 0,
             str(p.get("id") or ""),
         ))
         messages.append((msg, parts))
+        if more_parts and last_part_name:
+            next_after_part = {"msg": msg_file.name, "part": last_part_name}
+            break
+        has_newer = has_more_msgs or idx + 1 < len(page_files)
+        if can_advance_msg and _is_opencode_message_complete(msg, parts, has_newer):
+            next_after_msg = msg_file.name
+        else:
+            can_advance_msg = False
+
     messages.sort(key=lambda item: (
         (item[0].get("time", {}).get("created") if isinstance(item[0].get("time"), dict) else None) or 0,
         str(item[0].get("id") or ""),
     ))
+    next_state = {}
+    if next_after_msg:
+        next_state["after_msg"] = next_after_msg
+    if next_after_part:
+        next_state["after_part"] = next_after_part
+    return session_version, messages, next_state
+
+
+def _read_opencode_legacy_messages(session_path, root):
+    """Read legacy OpenCode JSON storage message/part directories safely under root."""
+    session_version, messages, _ = _read_opencode_legacy_page(session_path, root)
     return session_version, messages
+
+
+def _opencode_legacy_entries_from_messages(messages):
+    out = []
+    for msg, parts in messages:
+        role = msg.get("role", "assistant")
+        mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+        mts = mtime.get("created")
+        for pidx, pdata in enumerate(parts):
+            pid = str(pdata.get("id") or f"{msg.get('id')}:p{pidx}")
+            ptime = pdata.get("time") if isinstance(pdata.get("time"), dict) else {}
+            stamp = _iso_utc(_parse_iso(ptime.get("start") or mts) or datetime.now(timezone.utc))
+            ptype = pdata.get("type")
+            if ptype == "text" and isinstance(pdata.get("text"), str) and pdata["text"].strip():
+                if pdata.get("synthetic") is True or pdata.get("ignored") is True:
+                    continue
+                out.append((stamp, pid, 0, {"type": "user" if role == "user" else "assistant", "text": pdata["text"]}))
+            elif ptype == "tool":
+                state = pdata.get("state") if isinstance(pdata.get("state"), dict) else {}
+                cid = pdata.get("callID") or pid
+                tname = pdata.get("tool")
+                inp = state.get("input", pdata.get("input", {}))
+                inp_txt = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False, separators=(",", ":"))
+                out.append((stamp, pid, 0, _make_tool("tool_call", cid, inp_txt, tname)))
+                if "output" in state or "error" in state:
+                    err = state.get("status") == "error" or bool(state.get("error"))
+                    res_txt = str(state.get("error") if err else state.get("output", ""))
+                    out.append((stamp, pid, 1, _make_tool("tool_result", cid, res_txt, tname, err)))
+    return out
 
 
 def _cursor_root_ids(blob_bytes):
@@ -965,16 +1072,17 @@ def _pi_usage(db, candidate, since, checkpoint=None):
     return events, next_state
 
 
-def _opencode_usage(db, candidate, since):
+def _opencode_usage(db, candidate, since, checkpoint=None):
+    prev = checkpoint if isinstance(checkpoint, dict) else {}
     if not candidate.usage_path:
-        return []
+        return [], prev
     path = Path(candidate.usage_path)
     root = harness_root("opencode")
     events = []
     if path.suffix == ".db":
         conn = _open_sqlite_ro(path, root)
         if conn is None:
-            return []
+            return [], prev
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             session_version = _opencode_db_version(conn, tables, candidate.native_id)
@@ -1032,7 +1140,7 @@ def _opencode_usage(db, candidate, since):
         finally:
             conn.close()
     elif path.suffix == ".json":
-        session_version, messages = _read_opencode_legacy_messages(path, root)
+        session_version, messages, next_state = _read_opencode_legacy_page(path, root, prev)
         for msg, parts in messages:
             if msg.get("role") != "assistant":
                 continue
@@ -1068,7 +1176,8 @@ def _opencode_usage(db, candidate, since):
                     )
                     if ev:
                         events.append(ev)
-    return events
+        return events, next_state
+    return events, prev
 
 
 def _goose_usage(db, candidate, since, checkpoint=None):
@@ -1328,7 +1437,7 @@ def extra_harness_usage_with_state(db, candidate, since, checkpoint=None):
         if h == "pi":
             return _pi_usage(db, candidate, since, prev)
         if h == "opencode":
-            return _opencode_usage(db, candidate, since), prev
+            return _opencode_usage(db, candidate, since, prev)
         if h == "goose":
             return _goose_usage(db, candidate, since, prev)
         if h == "cursor":
@@ -1411,31 +1520,7 @@ def _extract_opencode_entries(candidate):
     out = []
     if path.suffix == ".json":
         _, messages = _read_opencode_legacy_messages(path, root)
-        for msg, parts in messages:
-            role = msg.get("role", "assistant")
-            mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
-            mts = mtime.get("created")
-            for pidx, pdata in enumerate(parts):
-                pid = str(pdata.get("id") or f"{msg.get('id')}:p{pidx}")
-                ptime = pdata.get("time") if isinstance(pdata.get("time"), dict) else {}
-                stamp = _iso_utc(_parse_iso(ptime.get("start") or mts) or datetime.now(timezone.utc))
-                ptype = pdata.get("type")
-                if ptype == "text" and isinstance(pdata.get("text"), str) and pdata["text"].strip():
-                    if pdata.get("synthetic") is True or pdata.get("ignored") is True:
-                        continue
-                    out.append((stamp, pid, 0, {"type": "user" if role == "user" else "assistant", "text": pdata["text"]}))
-                elif ptype == "tool":
-                    state = pdata.get("state") if isinstance(pdata.get("state"), dict) else {}
-                    cid = pdata.get("callID") or pid
-                    tname = pdata.get("tool")
-                    inp = state.get("input", pdata.get("input", {}))
-                    inp_txt = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False, separators=(",", ":"))
-                    out.append((stamp, pid, 0, _make_tool("tool_call", cid, inp_txt, tname)))
-                    if "output" in state or "error" in state:
-                        err = state.get("status") == "error" or bool(state.get("error"))
-                        res_txt = str(state.get("error") if err else state.get("output", ""))
-                        out.append((stamp, pid, 1, _make_tool("tool_result", cid, res_txt, tname, err)))
-        return out
+        return _opencode_legacy_entries_from_messages(messages)
     if path.suffix != ".db":
         return out
     conn = _open_sqlite_ro(path, root)

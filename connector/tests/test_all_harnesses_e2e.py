@@ -882,3 +882,106 @@ class AllHarnessesE2ETest(TestCase):
         self.assertEqual(len(ids), 256)
         self.assertIn("goose-newest", ids)
 
+    def test_legacy_opencode_json_advances_past_per_poll_message_and_part_limits(self):
+        from agentrun_connector import harnesses
+
+        legacy_root = self.root / "opencode-legacy-paged"
+        sess_dir = legacy_root / "storage" / "session" / "proj-p"
+        msg_dir = legacy_root / "storage" / "message" / "oc-paged-1"
+        sess_dir.mkdir(parents=True)
+        msg_dir.mkdir(parents=True)
+        sess_file = sess_dir / "oc-paged-1.json"
+        sess_file.write_text(json.dumps({
+            "id": "oc-paged-1", "version": "1.3.20", "directory": str(self.project),
+            "title": "Long legacy session", "time": {"created": NOW_MS, "updated": NOW_MS},
+        }))
+
+        # Create 7 completed messages (limit will be patched to 3) where msg_002 has 5 parts (limit patched to 2).
+        for i in range(1, 8):
+            mid = f"msg_{i:03d}"
+            (msg_dir / f"{mid}.json").write_text(json.dumps({
+                "id": mid, "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+                "time": {"created": NOW_MS + i * 10, "completed": NOW_MS + i * 10 + 5},
+            }))
+            pdir = legacy_root / "storage" / "part" / mid
+            pdir.mkdir(parents=True)
+            if i == 2:
+                for p in range(1, 5):
+                    (pdir / f"prt_{p:02d}.json").write_text(json.dumps({
+                        "id": f"{mid}_p{p}", "type": "text", "text": f"Msg2 part {p}", "time": {"start": NOW_MS + i * 10 + p},
+                    }))
+                (pdir / "prt_05.json").write_text(json.dumps({
+                    "id": f"{mid}_sf", "type": "step-finish", "cost": 0.002,
+                    "tokens": {"input": 20, "output": 10, "cache": {"read": 0, "write": 0}},
+                    "time": {"start": NOW_MS + i * 10 + 5},
+                }))
+            else:
+                (pdir / "prt_01.json").write_text(json.dumps({
+                    "id": f"{mid}_p1", "type": "text", "text": f"Turn {i} text", "time": {"start": NOW_MS + i * 10 + 1},
+                }))
+                (pdir / "prt_02.json").write_text(json.dumps({
+                    "id": f"{mid}_sf", "type": "step-finish", "cost": 0.001,
+                    "tokens": {"input": 10 + i, "output": 5, "cache": {"read": 0, "write": 0}},
+                    "time": {"start": NOW_MS + i * 10 + 2},
+                }))
+
+        cand = SimpleNamespace(
+            id="ext-oc-paged", harness="opencode", native_id="oc-paged-1",
+            project_path=str(self.project), usage_path=str(sess_file), activity="idle", model=None,
+        )
+        st_dir = self.root / "state-oc-paged"
+        st_dir.mkdir()
+        queue = Queue(st_dir)
+        self.addCleanup(queue.close)
+
+        with (
+            mock.patch.dict(os.environ, {"OPENCODE_DATA_DIR": str(legacy_root)}),
+            mock.patch.object(harnesses, "OPENCODE_LEGACY_MESSAGE_LIMIT", 3),
+            mock.patch.object(harnesses, "OPENCODE_LEGACY_PART_LIMIT", 2),
+        ):
+            usage_events = []
+            for _ in range(10):
+                queue.observe("src-oc", cand, collect_usage=True, collect_cost=True, since=time.time() - 3600, usage_workspace="9" * 64)
+                while True:
+                    batch = queue.batch()
+                    if not batch:
+                        break
+                    usage_events.extend(e for e in batch if e.get("usage"))
+                    queue.acknowledge({e["event_id"] for e in batch})
+            # All 7 messages (including msg_002's 5th part and msg_007 past the 3-message limit) emitted once.
+            self.assertEqual(len(usage_events), 7)
+
+            # Append msg_008 after catching up and confirm the next poll picks it up.
+            (msg_dir / "msg_008.json").write_text(json.dumps({
+                "id": "msg_008", "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+                "time": {"created": NOW_MS + 100, "completed": NOW_MS + 105},
+            }))
+            p8 = legacy_root / "storage" / "part" / "msg_008"
+            p8.mkdir(parents=True)
+            (p8 / "prt_01.json").write_text(json.dumps({
+                "id": "msg_008_p1", "type": "text", "text": "Turn 8 tail", "time": {"start": NOW_MS + 101},
+            }))
+            (p8 / "prt_02.json").write_text(json.dumps({
+                "id": "msg_008_sf", "type": "step-finish", "cost": 0.003,
+                "tokens": {"input": 88, "output": 12, "cache": {"read": 0, "write": 0}},
+                "time": {"start": NOW_MS + 102},
+            }))
+            queue.observe("src-oc", cand, collect_usage=True, collect_cost=True, since=time.time() - 3600, usage_workspace="9" * 64)
+            tail_usage = [e for e in queue.batch() if e.get("usage")]
+            self.assertEqual(len(tail_usage), 1)
+            self.assertEqual(tail_usage[0]["usage"]["input_tokens"], 88)
+
+            # Detail pagination also reaches msg_002 part 4 and msg_008 without duplicates.
+            cursor = {}
+            texts = []
+            for _ in range(20):
+                page, next_cursor = read_page(cand, cursor, ())
+                texts.extend(d["text"] for _, d in page)
+                if next_cursor == cursor:
+                    break
+                cursor = next_cursor
+            self.assertIn("Msg2 part 4", texts)
+            self.assertIn("Turn 7 text", texts)
+            self.assertIn("Turn 8 tail", texts)
+            self.assertEqual(len(texts), len(set(texts)))
+
