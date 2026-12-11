@@ -10,7 +10,7 @@
 import { closeSync, existsSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { keyShaped } from "./secret-cut.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { secretValues } from "./api-token.js";
 import { serveFile } from "./serve-file.js";
 

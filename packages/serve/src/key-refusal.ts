@@ -5,7 +5,7 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
+import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
 import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";

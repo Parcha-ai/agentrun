@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { redacted } from "../dist/key-refusal.js";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 
 const PEM_BODY = randomBytes(1190).toString("base64");
 // Spelled from parts: the source export refuses a line that writes a private key's header out.

@@ -9,7 +9,7 @@
 // percent-encoded is redacted whole too.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactSecrets, valueMatcher } from "../dist/learn/secrets.js";
+import { redactSecrets, valueMatcher } from "../dist/redact/secrets.js";
 
 /** Test values, never real ones: a Browserbase context and a Kernel profile, as a sign-in holds them. */
 const CONTEXT = "ctx/c2e85e3f-ae11-4df6-aae7-2930a7ba4f19";

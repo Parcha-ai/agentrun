@@ -11,7 +11,7 @@
 // the second test's pieces never can ("aba" in them is only "a" or "AIza" before "bank ").
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { learnedSecretShapes, redactLearned, redactSecrets, secretShapes, valueMatcher } from "../dist/learn/secrets.js";
+import { learnedSecretShapes, redactLearned, redactSecrets, secretShapes, valueMatcher } from "../dist/redact/secrets.js";
 import * as before from "./fixtures/secrets-before.mjs";
 
 const random = (seed) => () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);

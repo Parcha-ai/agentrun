@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { redactedAnswer, redactedCall } from "../dist/key-refusal.js";
 import { scanned } from "../dist/redact/match.js";
 import { unstorable } from "../dist/learn/check.js";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { scrub } from "../dist/secret-cut.js";
 
 const word = (length) => "a7P3k1wQ9gY8u6V0".repeat(Math.ceil(length / 16)).slice(0, length);

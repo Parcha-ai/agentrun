@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { redactSecrets, redactLearned, secretShapes, learnedSecretShapes } from '../dist/learn/secrets.js';
+import { redactSecrets, redactLearned, secretShapes, learnedSecretShapes } from '../dist/redact/secrets.js';
 const scheme = 'https';
 const extraction = String.raw`export GH_TOKEN=$(sed -n 's|${scheme}://x-access-token:\([^@]*\)@github.com|\1|p' ~/.git-credentials | head -1)`;
 const url = password => `${scheme}://fixture-user:${password}@example.test/`;

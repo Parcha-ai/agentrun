@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { parse as toml } from "smol-toml";
 import { parseDocument } from "yaml";
 import { secretsIn, keyShaped } from "../secret-cut.js";
-import { secretShapes, valueMatcher } from "../learn/secrets.js";
+import { secretShapes, valueMatcher } from "../redact/secrets.js";
 import type { SourceSnapshot, SourceSnapshotOptions, SourceSnapshotEntry } from "./source-snapshot-types.js";
 import { removeOwnedCaptureHooks } from "./source-capture-hooks.js";
 import { NATIVE_RUNTIME_FACTS } from "./runtimes.js";

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactWords } from "@parcha/agentrun-computer";
 import { credentialKind } from "../../../apps/console/credential-gate.mjs";
-import { redactSecrets, secretShapes } from "../dist/learn/secrets.js";
+import { redactSecrets, secretShapes } from "../dist/redact/secrets.js";
 
 const header = ["ey", "JhbGciOiJIUzI1NiJ9"].join("");
 const payload = ["ey", "JzdWIiOiJzeW50aGV0aWMifQ"].join("");

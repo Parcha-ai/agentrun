@@ -9,7 +9,7 @@
 // three times, an escape a boundary in each; the engine takes the union of what every view finds. Every pattern is a
 // named module-level constant (RULE_PATTERNS) and every run it reads is bounded, so each rule reads a text in time linear
 // in its length (secret-scrub.test.mjs walks them).
-import { heldNeedles, MIN_SECRET } from "./learn/secrets.js";
+import { heldNeedles, MIN_SECRET } from "./redact/secrets.js";
 import { credentialSpans, cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
 import { CREDENTIAL_FORMATS, DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
 import { argWords, commandLimit, lex, lexCount, type Misses, type Word, wordFrom, wordText } from "./shell-lex.js";

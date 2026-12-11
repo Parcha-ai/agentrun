@@ -6,7 +6,7 @@
 // launch or with a message (its MCP credentials, its own model key and tool keys: store/seal.ts RunLaunchSecrets), opened
 // from the launch's sealed part while the run holds it (launchValuesOf), and once its end erased that, where in its files
 // they sat (the launch's census, run-census.ts).
-import { heldSpans, MIN_SECRET } from "./learn/secrets.js";
+import { heldSpans, MIN_SECRET } from "./redact/secrets.js";
 import { launchSecrets } from "./runner/store-secrets.js";
 import { ServerSecrets } from "./server-secrets.js";
 import { sealedAt, unsealColumn } from "./store/seal.js";

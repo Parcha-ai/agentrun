@@ -51,7 +51,7 @@ import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, audit
 import { STEP_DOWN_AUDITED, STEP_DOWN_BACK } from "../learn/step-down.js";
 import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
-import { excerptShown } from "../learn/secrets.js";
+import { excerptShown } from "../redact/secrets.js";
 import type { Shown } from "../learning.js";
 import { auditRoomOf } from "./learning-end.js";
 import { rateOfLimits } from "../run-limits.js";

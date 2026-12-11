@@ -7,7 +7,7 @@ import type * as SecretlintCore from "@secretlint/core";
 import type * as SecretlintBuiltin from "@secretlint/core/builtin";
 import { keyShaped } from "./secret-name.js";
 import { secretValues } from "./api-token.js";
-import { MIN_SECRET, valueMatcher } from "./learn/secrets.js";
+import { MIN_SECRET, valueMatcher } from "./redact/secrets.js";
 import { SEPARATOR } from "./redact/match.js";
 import { userInfo } from "node:os";
 import { type CommandFacts, commandFacts, type Cut, type CutKind, decodedTimes, type Hit, inputSpan, isPlaceholder, KEY_RUN_MAX, lineBounds, lineCount, type LintFind, RESTORABLE, SCRUB_RULES, type ScrubContext, type ScrubRule, shapeOf, type View, viewsOf } from "./secret-rules.js";
