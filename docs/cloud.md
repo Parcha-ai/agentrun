@@ -207,19 +207,29 @@ others still finish. The workflow language reference (`agentrun skill read`) has
 results as a file:
 
 ```sh
-# Map: one run per line of inputs.txt, 4 at a time. --wait prints each run once it ends. A start
-# retried with the same --idempotency-key replays the first answer instead of starting a second run.
+#!/bin/sh
+# map-reduce.sh: one MAPPER run per line of inputs.txt, 4 at a time, then one REDUCER run over their results.
+# Run it in a directory of its own for each batch: out/ keeps each input's run.
+set -eu
 export MAPPER
-: > results.jsonl   # a new batch starts from an empty file
+mkdir -p out
+
+# Map. --wait prints the run once it ends: exit 0 completed, 1 failed (a failed run is kept: the reducer sees it).
+# An input with no run printed (a refused start, no server) or one waiting on a person (exit 8) fails its sh, so
+# xargs and this script stop before the reduce. Running the script again sends each start with the same
+# --idempotency-key, which replays a run that already started instead of starting a second one.
 tr '\n' '\0' < inputs.txt | xargs -0 -n 1 -P 4 sh -c '
   key="map-$(printf %s "$1" | shasum -a 256 | cut -c1-32)"
-  agentrun runs start "$MAPPER" --idempotency-key "$key" --wait \
-    --body "$(jq -n --arg c "$1" "{input: {content: \$c}}")" | jq -c "{run_id, status, result}"
-' _ >> results.jsonl
+  run=$(agentrun runs start "$MAPPER" --idempotency-key "$key" --wait \
+    --body "$(jq -n --arg c "$1" "{input: {content: \$c}}")") && code=0 || code=$?
+  [ "$code" -le 1 ] || exit 1
+  printf "%s\n" "$run" | jq -ce "select(.run_id) | {run_id, status, result}" > "out/$key.json"
+' _
 
-# Reduce: upload the results in one step, then start the combining run with the file.
+# Reduce: every input has its run. Upload them as one file, then start the combining run with it.
+cat out/*.json > results.jsonl
 FILE_ID=$(agentrun files create --path results.jsonl --body @results.jsonl --body-type application/octet-stream \
-  | jq -r .file.file_id)
+  | jq -er .file.file_id)
 agentrun runs start "$REDUCER" --wait \
   --body "$(jq -n --arg f "$FILE_ID" '{input: {content: "Combine the results in results.jsonl."}, file_ids: [$f]}')"
 ```
