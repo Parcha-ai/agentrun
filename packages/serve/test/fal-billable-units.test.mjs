@@ -100,6 +100,25 @@ test("gateway: a result fal answered with an error keeps the units its answer st
   assert.deepEqual([failed.request_id, failed.billable_units], [REQ, 2]);
 });
 
+test("gateway: a result whose body fails after its header keeps the units the header stated; one with no answer says null", async () => {
+  // The head arrives with the units, then the connection drops mid-body.
+  const cutBody = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"images": ['));
+      controller.error(new Error("socket hang up"));
+    },
+  }), { status: 200, headers: { "content-type": "application/json", [FAL_BILLABLE_UNITS_HEADER]: "3" } });
+  const cut = await gatewayJob({ ...onGateway(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: cutBody });
+  assert.equal(cut.ok, false);
+  assert.match(cut.error, /its result could not be read \(socket hang up\)/);
+  assert.deepEqual([cut.request_id, cut.billable_units], [REQ, 3]);
+  // No answer at all (the request itself failed): no header was read, so none.
+  const lost = await gatewayJob({ ...onGateway(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: () => { throw new TypeError("fetch failed"); } });
+  assert.equal(lost.ok, false);
+  assert.match(lost.error, /its result could not be read \(fetch failed\)/);
+  assert.deepEqual([lost.request_id, lost.billable_units], [REQ, null]);
+});
+
 test("direct: fal's billed units on its own queue's result are on the answer; none is null; garbage is null", async () => {
   const units = await directJob({ [FAL_BILLABLE_UNITS_HEADER]: "4" });
   assert.equal(units.ok, true, JSON.stringify(units));

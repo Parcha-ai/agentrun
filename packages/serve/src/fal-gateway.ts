@@ -414,15 +414,16 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   } catch (error) {
     // The answer's head arrived (its status and any charge it states) and its body was cut: both are kept, so a submit
     // the gateway took and charged is booked at that charge, never at a guess.
-    throw new AnswerCut(error, response.status, cost);
+    throw new AnswerCut(error, response.status, cost, billableUnits);
   }
   return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits };
 }
 
 /** An answer whose status and headers arrived and whose body was cut (a dropped connection, a timeout mid-body): its
- *  `status` and the charge it states (`cost`, FAL_COST_HEADER). */
+ *  `status`, the charge it states (`cost`, FAL_COST_HEADER) and the units fal says it billed (`billableUnits`,
+ *  FAL_BILLABLE_UNITS_HEADER), as a whole answer's are read. */
 class AnswerCut extends Error {
-  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined) {
+  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null) {
     super(String((cause as Error)?.message ?? cause));
   }
 }
@@ -683,7 +684,9 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
-    return { ok: false, model, request_id: id, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+    // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
+    const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
+    return { ok: false, model, request_id: id, billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
