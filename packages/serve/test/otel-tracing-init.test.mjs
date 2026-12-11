@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-const fixture = fileURLToPath(new URL("./fixtures/otel-tracing-init.mjs", import.meta.url));
+const fixture = new URL("./fixtures/otel-tracing-init.mjs", import.meta.url).href;
 const cases = [
   ["run-first", "a request waits for tracing already opening for a run"],
   ["request-first", "a run joins the request's first tracing initialization"],
@@ -20,7 +19,9 @@ const cases = [
 for (const [scenario, name] of cases) {
   test(name, async () => {
     const { stdout } = await run(process.execPath, ["--import", fixture, "--input-type=module", "--eval",
-      "await (await import(process.argv[1])).characterize(process.argv[2]);", fixture, scenario], { env: {}, timeout: 10_000 });
+      "await (await import(process.env.TRACING_INIT_FIXTURE)).characterize(process.env.TRACING_INIT_SCENARIO);"], {
+      env: { TRACING_INIT_FIXTURE: fixture, TRACING_INIT_SCENARIO: scenario }, timeout: 10_000,
+    });
     if (process.env.TRACING_INIT_CAPTURE) appendFileSync(process.env.TRACING_INIT_CAPTURE, stdout);
   });
 }
