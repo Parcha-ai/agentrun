@@ -11,6 +11,7 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
+import { missingOutputFields, predicatePathMiss } from "./workflow-probe-results.js";
 import { branchKnowledge, type BranchKnowledge } from "./workflow-branch-knowledge.js";
 import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing, unusedImageTokens } from "./workflow-predicate-diagnostics.js";
 import { checkTerminalRendering, containsReportNode, workflowWarnings } from "./workflow-validation.js";
@@ -848,27 +849,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     const head = String(when.path).split(".")[0];
     const subtrees = probedSubtrees.get(head);
     if (!subtrees?.length) return; // head not from a probed code node — stand down
-    // Resolve the full dotted path inside the probed subtree; a missing segment = a predicate
-    // that can never fire against the shape the gate returns.
-    const segments = String(when.path).split(".").slice(1);
-    let missingAt: unknown;
-    for (const subtree of subtrees) {
-      let cursor: any = subtree;
-      let missing = false;
-      for (const segment of segments) {
-        if (typeof cursor === "function") return;
-        // A computed key evaluated against the tolerant probe collapses to "" — the shape at this
-        // level is state-dependent, so the check stands down rather than false-positive.
-        if (cursor && typeof cursor === "object" && (Object.prototype.hasOwnProperty.call(cursor, "") || Object.prototype.hasOwnProperty.call(cursor, "undefined"))) return;
-        if (!isRecord(cursor) || !(segment in cursor)) {
-          missingAt = cursor;
-          missing = true;
-          break;
-        }
-        cursor = cursor[segment];
-      }
-      if (!missing) return;
-    }
+    const miss = predicatePathMiss(subtrees, String(when.path).split(".").slice(1));
+    if (!miss) return;
+    const { missingAt } = miss;
     unreached("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): predicate path "${when.path}" is not produced by the code node that writes "${head}" (its shape has: ${missingAt && typeof missingAt === "object" ? Object.keys(missingAt).join(", ") : typeof missingAt}); the guard can never fire`, false);
   };
   // A mechanical predicate reads one state key; when no input key or earlier node writes it, the guard can never fire.
@@ -1436,22 +1419,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     const segments = String(workflow.output.path).split(".");
     const subtrees = probedSubtrees.get(segments[0]);
     if (required.length && subtrees?.length && !spreadTaintedKeys.has(segments[0])) {
-      let bestMissing: string[] | null = null;
-      for (const subtree of subtrees) {
-        let cursor: any = subtree;
-        let standDown = false;
-        for (const segment of segments.slice(1)) {
-          if (!isRecord(cursor)) { standDown = true; break; }
-          if (Object.prototype.hasOwnProperty.call(cursor, "") || Object.prototype.hasOwnProperty.call(cursor, "undefined")) { standDown = true; break; }
-          if (!(segment in cursor)) { standDown = true; break; }
-          cursor = cursor[segment];
-        }
-        if (standDown || !isRecord(cursor)) continue;
-        if (Object.prototype.hasOwnProperty.call(cursor, "") || Object.prototype.hasOwnProperty.call(cursor, "undefined")) continue;
-        const missing = required.filter((key) => !(key in cursor));
-        if (!missing.length) { bestMissing = null; break; }
-        if (!bestMissing || missing.length < bestMissing.length) bestMissing = missing;
-      }
+      const bestMissing = missingOutputFields(subtrees, segments.slice(1), required);
       if (bestMissing?.length) {
         unreached("STATE_PATH_EXCLUDED", "", `output: the code node writing "${workflow.output.path}" never emits required field(s) ${bestMissing.join(", ")} of schema "${workflow.output.schemaId}" — every run would fail output validation`, false);
       }
