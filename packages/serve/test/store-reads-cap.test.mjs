@@ -125,10 +125,12 @@ test("an older crash-cut request followed by an unmarked refusal stays unknown l
 const oldSpendOpening = "spend_cap_reached: the next model request was not sent. This is the provider's message.";
 const pricedProviderErrors = [
   { name: "old proxy body", errorMessage: '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"Not sent: fixture message"}}', liveUsd: 0.02 },
-  { name: "old spend opening and settled hold", errorMessage: oldSpendOpening, liveUsd: 0.02, booked: true },
+  { name: "old spend opening and settled hold", errorMessage: oldSpendOpening, liveUsd: 0.02, evidence: "settled" },
   { name: "old spend opening and unproven hold", errorMessage: oldSpendOpening, liveUsd: 0.05 },
+  { name: "old spend opening and another request's same-turn booking", errorMessage: oldSpendOpening, liveUsd: 0.05, evidence: "other" },
+  { name: "old spend opening and a matched zero booking still pending", errorMessage: oldSpendOpening, liveUsd: 0.05, evidence: "pending" },
 ];
-for (const { name, errorMessage, liveUsd, booked } of pricedProviderErrors) {
+for (const { name, errorMessage, liveUsd, evidence } of pricedProviderErrors) {
   test(`a current priced provider error with ${name} keeps its Timeline failure and the evidenced spend`, async (t) => {
     const { store, file } = await storeOn(t);
     await agentWithRevision(store);
@@ -137,8 +139,12 @@ for (const { name, errorMessage, liveUsd, booked } of pricedProviderErrors) {
     const claim = await store.claim(runId, "runner-a", { leaseMs: 60_000 });
     const journal = store.journal(claim);
     const booking = 2;
+    const otherBooking = 3;
     const turn = 1;
-    const terminal = answer(7, 0.02);
+    const providerIds = { "request-id": "first-request" };
+    const otherIds = { "request-id": "different-request" };
+    const pending = evidence === "pending";
+    const terminal = answer(15, 0.02);
     Object.assign(terminal.model[0], {
       stopReason: "error",
       errorMessage,
@@ -146,22 +152,35 @@ for (const { name, errorMessage, liveUsd, booked } of pricedProviderErrors) {
     });
     await commitWrites(journal, [
       { type: "conversation", value: { id: ROOT } },
-      ...(booked ? [
+      ...(evidence ? [
         { type: "conversation", value: { id: booking } },
-        { type: "entry", value: { id: 3, conversationId: ROOT, kind: "agentrun.session.key", data: { key: "root", conversation: booking } } },
-        { type: "entry", value: { id: 4, conversationId: booking, kind: "runner.request", data: { turn, heldUsd: 0.05 } } },
+        { type: "entry", value: { id: 4, conversationId: ROOT, kind: "agentrun.session.key", data: { key: "root", conversation: booking } } },
+        { type: "entry", value: { id: 5, conversationId: booking, kind: "runner.request", data: { turn, heldUsd: 0.05, ...(pending ? { pending: true } : {}) } } },
       ] : []),
-      { type: "entry", value: { id: 5, conversationId: ROOT, kind: REQUEST_STARTED, data: { heldUsd: 0.05 } } },
-      ...(booked ? [
-        { type: "entry", value: { id: 6, conversationId: booking, kind: "runner.turn", data: { turn, usd: 0.02, bookedUsd: 0.02 } } },
+      { type: "entry", value: { id: 6, conversationId: ROOT, kind: REQUEST_STARTED, data: { heldUsd: 0.05 } } },
+      ...(evidence ? [
+        { type: "entry", value: { id: 7, conversationId: booking, kind: "runner.response", data: { turn, providerIds } } },
+      ] : []),
+      ...(evidence === "settled" || pending ? [
+        { type: "entry", value: { id: 8, conversationId: booking, kind: "runner.turn", data: pending
+          ? { turn, providerIds, usd: 0, bookedUsd: 0, rule: "pending" }
+          : { turn, providerIds, usd: 0.02, bookedUsd: 0.02 } } },
+      ] : []),
+      ...(evidence === "other" ? [
+        { type: "conversation", value: { id: otherBooking } },
+        { type: "entry", value: { id: 9, conversationId: ROOT, kind: "agentrun.session.key", data: { key: "child", conversation: otherBooking } } },
+        { type: "entry", value: { id: 10, conversationId: otherBooking, kind: "runner.request", data: { turn, heldUsd: 0.03 } } },
+        { type: "entry", value: { id: 11, conversationId: otherBooking, kind: "runner.response", data: { turn, providerIds: otherIds } } },
+        { type: "entry", value: { id: 12, conversationId: otherBooking, kind: "runner.turn", data: { turn, providerIds: otherIds, usd: 0.02, bookedUsd: 0.02 } } },
       ] : []),
       { type: "entry", value: terminal },
     ], context);
 
     const { store: reader } = await storeOn(t, { file, role: "runner" });
-    if (booked) {
-      const entries = await runEntries(reader, runId, context);
-      const settlement = sessionSpendOf(entries.filter((entry) => entry.conversationId === booking));
+    const entries = evidence ? await runEntries(reader, runId, context) : [];
+    const rootRecords = entries.filter((entry) => entry.conversationId === booking);
+    if (evidence === "settled") {
+      const settlement = sessionSpendOf(rootRecords);
       assert.deepEqual({
         hold: settlement.held.get(turn),
         open: settlement.turns.filter((id) => !settlement.answered.has(id)),
@@ -169,6 +188,19 @@ for (const { name, errorMessage, liveUsd, booked } of pricedProviderErrors) {
         chargedUsd: settlement.chargedUsd,
         spentUsd: settlement.spentUsd,
       }, { hold: 0.05, open: [], charges: [{ turn, usd: 0.02 }], chargedUsd: 0.02, spentUsd: 0.02 });
+    }
+    if (evidence === "other") {
+      const other = entries.find((entry) => entry.conversationId === otherBooking && entry.kind === "runner.turn")?.data;
+      assert.deepEqual(other, { turn, providerIds: otherIds, usd: 0.02, bookedUsd: 0.02 });
+      const root = sessionSpendOf(rootRecords);
+      assert.deepEqual([root.answered.size, root.spentUsd], [0, 0.05]);
+    }
+    if (pending) {
+      assert.deepEqual(rootRecords.map((entry) => entry.data), [
+        { turn, heldUsd: 0.05, pending: true },
+        { turn, providerIds },
+        { turn, providerIds, usd: 0, bookedUsd: 0, rule: "pending" },
+      ]);
     }
     const timeline = await runTimeline(reader, runId, context, { settled: true });
     const usage = timeline.find((row) => row.kind === "usage")?.usage;
