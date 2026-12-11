@@ -35,7 +35,7 @@ async function viewerRun(t, { fail = null, onStatus } = {}) {
     },
     async status(ref, signal) {
       calls.push("status");
-      return onStatus ? onStatus(ref) : backend.provider.status(ref, signal);
+      return onStatus ? onStatus(ref, signal) : backend.provider.status(ref, signal);
     },
     async release(ref, signal) {
       calls.push(["release", view.known(ref.tag)]);
@@ -101,7 +101,7 @@ async function viewerRun(t, { fail = null, onStatus } = {}) {
     await handovers.reopened(tag, fullscreen);
     return link();
   };
-  return { browserProvider, calls, changes, link, release, reopen, turn, view };
+  return { backend, browserProvider, calls, changes, link, release, reopen, turn, view };
 }
 
 for (const fail of ["barrier", 401, 403]) {
@@ -169,24 +169,45 @@ test("terminal status read after replacement closes the replacement", { timeout:
   assert.equal(await run.link(), undefined, "the replacement was the viewer when this status check started");
 });
 
-test("a delayed terminal release leaves a replacement viewer for the same durable resource", { timeout: 30_000 }, async (t) => {
-  const entered = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  const run = await viewerRun(t, {
-    onStatus: () => { entered.resolve(); return finish.promise; },
+for (const newResource of [false, true]) {
+  const name = newResource
+    ? "a delayed terminal status leaves a same-tag viewer for a different resource readable"
+    : "a delayed terminal status drops the replacement viewer on the same resource";
+  test(name, { timeout: 30_000 }, async (t) => {
+    const entered = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const run = await viewerRun(t, {
+      onStatus: async (ref, signal) => {
+        entered.resolve(ref);
+        await finish.promise;
+        return run.backend.provider.status(ref, signal);
+      },
+    });
+    await run.turn();
+    const [opened] = run.changes;
+    const first = await run.link();
+    assert.ok(first);
+    const ending = run.turn(true);
+    let replacement;
+    try {
+      const original = await Promise.race([entered.promise, ending.then(() => assert.fail("the status check was never called"))]);
+      assert.deepEqual(original, { id: opened.resourceId, tag: opened.tag });
+      await run.view.release(original.tag);
+      const next = newResource ? await run.browserProvider.create({ tag: original.tag }) : original;
+      assert.equal(next.tag, original.tag);
+      assert.equal(next.id === original.id, !newResource);
+      const reopened = await run.browserProvider.liveView(next);
+      assert.ok(reopened);
+      replacement = await run.reopen(next.tag, reopened.fullscreen);
+      assert.ok(replacement);
+      assert.notDeepEqual(replacement, first);
+      await run.backend.provider.release(original);
+      assert.equal(await run.backend.provider.status(next), newResource ? "running" : "stopped");
+    } finally {
+      finish.resolve();
+      await ending;
+    }
+    assert.deepEqual(run.changes.at(-1), { change: "released", tag: opened.tag, resourceId: opened.resourceId, liveView: null, reason: "ended" });
+    assert.equal(await run.link(), newResource ? replacement : undefined, name);
   });
-  await run.turn();
-  const [opened] = run.changes;
-  const ending = run.turn(true);
-  let replacement;
-  try {
-    await Promise.race([entered.promise, ending.then(() => assert.fail("the status check was never called"))]);
-    replacement = await replaceView(run, opened);
-  } finally {
-    finish.resolve("gone");
-    await ending;
-  }
-  assert.deepEqual(run.changes.at(-1), { change: "released", tag: opened.tag, resourceId: opened.resourceId, liveView: null, reason: "ended" });
-  assert.ok(run.view.known(opened.tag));
-  assert.deepEqual(await run.link(), replacement, "the older release must leave the replacement viewer readable");
-});
+}
