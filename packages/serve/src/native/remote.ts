@@ -15,10 +15,10 @@ import { updateNative } from './connection.js';
 import type { NativeBinding, NativeEvent, NativeResult, NativeSession } from './types.js';
 import type { NativeInstructionSnapshot } from './instructions.js';
 import { NATIVE_RUNTIME_FACTS } from './runtimes.js';
+import { LEASE_MS, leaseEnded, receiptEnded, type RemoteCommand as Command, type RemoteCommandType } from './remote-command-state.js';
 import { importRemoteHistory, remoteHistorySessions, redactRemoteHistory } from './history.js';
 
 const PREFIX = 'native.remote.';
-const LEASE_MS = 30_000;
 const ONLINE_MS = 45_000;
 const MAX_COMMAND_BYTES = 2_000_000;
 // Match the source worker's full UTF-8 HTTP envelope, including its lease token.
@@ -34,9 +34,7 @@ const bounded = (v: unknown, max = MAX_COMMAND_BYTES) => { if (Buffer.byteLength
 type Connector = { id: string; installation_id: string; label: string; created_at: string; last_seen: number; credential_hash: string; expires: number; revoked: boolean; native_execution: boolean; history_import?: boolean; config_sync?: boolean };
 type Enrollment = { expires: number; label: string; capabilities?: {native_execution:boolean;history_import:boolean;config_sync?:boolean}; replace_id?:string; replace_credential_hash?:string; replace_revoked?:boolean; connector_id?: string; request_hash?: string };
 type Target = { target_id: string; agent_id: string; name: string; target: NativeBinding; history_only?: boolean; sync_only?:boolean; cli_connection_id?:string; owner_disconnected?: boolean };
-export type RemoteCommandType = 'prepare' | 'open' | 'send' | 'close';
-type EventBatch = { sequence: number; events: NativeEvent[]; hash: string };
-type Command = { command_id: string; connector_id: string; target_id: string; type: RemoteCommandType; session_key?: string; payload: unknown; deadline_at: number; created_at: number; state: 'queued'|'leased'|'complete'|'cancelled'|'unknown'; lease_token?: string; lease_expires_at?: number; worker_id?: string; result?: unknown; error?: string; completion_hash?: string; batches: EventBatch[] };
+export type { RemoteCommandType } from './remote-command-state.js';
 
 export class RemoteConnectors {
   /** One HTTP request's authenticated epoch. Reading its body can await a concurrent owner rotation. */
@@ -277,31 +275,27 @@ export class RemoteConnectors {
     await this.touch(id);
     const cancelled: string[] = [];
     for (const active of b.active ?? []) {
-      const key = keyOf('command', String(active.command_id));
-      let renewed = false;
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const c = await this.store.settings.get(key) as Command | undefined;
-        if (!c || c.connector_id !== id || c.worker_id !== b.worker_id || c.lease_token !== active.lease_token) break;
-        // The result may be committed while its HTTP acknowledgement was lost. Keep the source's identical
-        // completion retry valid; calling it cancelled would overwrite its durable result with a different error.
-        if (c.state === 'complete') { renewed = true; break; }
-        if (c.state !== 'leased' || (c.lease_expires_at ?? 0) < this.now() || c.deadline_at < this.now()) break;
-        if (await this.store.settings.replaceIf(key, c, { ...c, lease_expires_at: Math.min(this.now() + LEASE_MS, c.deadline_at) })) { renewed = true; break; }
-      }
-      if (!renewed) cancelled.push(String(active.command_id));
+      const commandId = String(active.command_id);
+      const result = await this.store.nativeCommands.movePoll(id, commandId, { kind: 'heartbeat', worker: b.worker_id, token: active.lease_token });
+      if (result.kind !== 'renewed' && result.kind !== 'acknowledged') cancelled.push(commandId);
     }
     const commands: Command[] = [];
-    for (const setting of await this.store.settings.all({prefix:keyOf('command',''),connectorId:id})) {
-      if (!setting.key.startsWith(keyOf('command', ''))) continue;
-      const c = setting.value as Command; if (c.connector_id !== id) continue;
-      if (['complete','cancelled','unknown'].includes(c.state) && c.created_at + 24*60*60_000 < this.now()) { await this.store.settings.removeIf(setting.key,c); continue; }
-      if (c.state === 'leased' && ((c.lease_expires_at ?? 0) < this.now() || c.deadline_at < this.now())) {
-        await this.store.settings.replaceIf(setting.key, c, { ...c, state: 'unknown', error: 'The remote command lease expired; its outcome is unknown. It was not dispatched again.' }); cancelled.push(c.command_id); continue;
+    const prefix = keyOf('command', '');
+    for (const setting of await this.store.settings.all({ prefix, connectorId: id })) {
+      if (!setting.key.startsWith(prefix)) continue;
+      const c = setting.value as Command;
+      if (c.connector_id !== id) continue;
+      const commandId = setting.key.slice(prefix.length);
+      const at = this.now();
+      if (receiptEnded(c, at)) {
+        await this.store.nativeCommands.movePoll(id, commandId, { kind: 'reap' });
+      } else if (c.state === 'leased' && leaseEnded(c, at)) {
+        const result = await this.store.nativeCommands.movePoll(id, commandId, { kind: 'expire' });
+        if (result.kind === 'expired') cancelled.push(commandId);
+      } else if (c.state === 'queued' && commands.length === 0) {
+        const result = await this.store.nativeCommands.movePoll(id, commandId, { kind: 'dispatch', worker: b.worker_id, token: opaque('lease') });
+        if (result.kind === 'dispatched') commands.push(result.command);
       }
-      if (c.state !== 'queued' || commands.length) continue;
-      if (c.deadline_at < this.now()) { await this.store.settings.replaceIf(setting.key, c, { ...c, state: 'cancelled', error: 'Command expired before dispatch.' }); continue; }
-      const claimed = { ...c, state: 'leased' as const, worker_id: b.worker_id, lease_token: opaque('lease'), lease_expires_at: Math.min(this.now() + LEASE_MS, c.deadline_at) };
-      if (await this.store.settings.replaceIf(setting.key, c, claimed)) commands.push(claimed);
     }
     return { commands: commands.map(({ connector_id: _c, batches: _b, state: _s, created_at: _a, worker_id: _w, ...c }) => c), cancelled, server_time: this.now(), lease_ttl_ms: LEASE_MS };
   }
