@@ -205,6 +205,55 @@ test("owner disable compares the raw corrupt grant and leaves it off", async t =
   });
 });
 
+test("turning off a flag-only malformed grant requires the normal fresh proof to re-enable", async t => {
+  const { store, sync, connector, agentId, key, grant, publish, snapshotOf } = await registryFixture(t);
+  const { settings } = store;
+  const connectorKey = `native.remote.connector.${connector.id}`;
+  const connectorRow = await settings.get(connectorKey);
+  const get = settings.get.bind(settings);
+  const reads = t.mock.method(settings, "get").mock;
+  const writes = t.mock.method(settings, "replaceIf").mock;
+  const snapshot = snapshotOf("Fresh scope required.");
+
+  async function turnOffAndReenable(enabled) {
+    const initial = { ...grant, enabled };
+    await settings.put(key, initial);
+    if (enabled !== true) {
+      await assert.rejects(publish(0, snapshot), wrongOwner);
+      await assert.rejects(sync.move(agentId), wrongOwner);
+      await assert.rejects(sync.setEnabled(agentId, true), wrongOwner);
+      await assert.rejects(sync.grant(agentId), { code: "forbidden", message: "This agent already has a different authorized source." });
+      assert.deepEqual(await get(key), initial);
+    }
+    writes.resetCalls();
+    const off = await sync.setEnabled(agentId, false);
+    const expected = { ...initial, enabled: false, generation: off.generation, sequence: -1 };
+    assert.deepEqual(writes.calls.map(call => call.arguments), [[key, initial, expected, undefined, undefined]]);
+    assert.equal(JSON.stringify(await get(key)), JSON.stringify(expected));
+
+    const restart = new SourceSync(store, sync.options);
+    await settings.put(connectorKey, { ...connectorRow, revoked: true });
+    try {
+      await assert.rejects(restart.setEnabled(agentId, true), { code: "unauthenticated" });
+      assert.equal(writes.callCount(), 1, "a revoked connector cannot enable the grant");
+      assert.equal(JSON.stringify(await get(key)), JSON.stringify(off));
+    } finally { await settings.put(connectorKey, connectorRow); }
+
+    reads.resetCalls();
+    writes.resetCalls();
+    const result = await restart.setEnabled(agentId, true);
+    const row = await get(key);
+    assert.equal(result.enabled, true);
+    assert.equal(writes.callCount(), 1);
+    assert.equal(writes.calls[0].arguments[4].length, 2, "both connector and target guards protect re-enable");
+    const generations = new Map([[off.generation, "off"], [result.generation, "on"]]);
+    return JSON.stringify({ off, reads: reads.calls.map(call => call.arguments), writes: writes.calls.map(call => call.arguments), result, row },
+      (field, value) => field === "generation" ? generations.get(value) ?? value : value);
+  }
+
+  assert.equal(await turnOffAndReenable("yes"), await turnOffAndReenable(true));
+});
+
 const agentId = "checkpoint-agent";
 const prior = "prior";
 const project = {

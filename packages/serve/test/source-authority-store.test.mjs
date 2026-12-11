@@ -119,6 +119,51 @@ test("source authority keeps its setting bytes, guards and conditional writes", 
     }
   });
 
+  await t.test("revoking flag-only malformed consent requires the normal fresh proof to re-grant", async leg => {
+    const get = leg.mock.method(settings, "get").mock;
+    const restarted = new LocalSources(store, local.options);
+    async function revokeAndRegrant(active) {
+      const initial = { ...first, active };
+      await settings.put(localKey, initial);
+      if (active !== true) {
+        await assert.rejects(local.authorize(id), { code: "forbidden" });
+        await assert.rejects(local.grant(id, consent), { code: "forbidden" });
+        await sameRow(localKey, initial);
+      }
+      writes.resetCalls();
+      await local.revoke(id);
+      const off = await settings.get(localKey);
+      const expected = { ...initial, active: false, generation: off.generation };
+      assert.deepEqual(calls(), [[localKey, initial, expected]]);
+      await sameRow(localKey, expected);
+
+      await settings.put(connection, { ...cli, active: false });
+      try {
+        await assert.rejects(restarted.grant(id, consent), { code: "forbidden" });
+      } finally { await settings.put(connection, cli); }
+      await assert.rejects(restarted.grant(id, { ...consent, scope: "0".repeat(64) }), { code: "forbidden" });
+      assert.equal(writes.callCount(), 1, "neither stale CLI authority nor a wrong scope can re-grant");
+      await sameRow(localKey, off);
+
+      get.resetCalls();
+      writes.resetCalls();
+      const fresh = await sourceLocalConsent(source, env);
+      const result = await restarted.grant(id, fresh);
+      const readArgs = get.calls.map(call => call.arguments);
+      const row = await settings.get(localKey);
+      assert.equal(row.active, true);
+      assert.deepEqual(calls().map(args => args.slice(3)), [[undefined, [cliGuard]]]);
+      const generations = new Map([[off.generation, "off"], [row.generation, "on"]]);
+      return JSON.stringify({ off, reads: readArgs, writes: calls(), result, row },
+        (field, value) => field === "generation" ? generations.get(value) ?? value : value);
+    }
+    try { assert.equal(await revokeAndRegrant("yes"), await revokeAndRegrant(true)); }
+    finally {
+      writes.resetCalls();
+      await settings.put(localKey, first);
+    }
+  });
+
   const rival = { ...first, generation: "concurrent", extra: "opaque witness" };
   beforeReplace = () => settings.put(localKey, rival);
   await local.revoke(id);
@@ -400,8 +445,8 @@ test("moved capture and both connector reads keep their order, results and guard
   }
   dumpAuthority("capture and connector", { binding, row, refresh, refreshCalls, authorizationCalls, allowed, refused });
 
-  await t.test("an unsupported registry version cannot keep a moved connector association", async () => {
-    const malformed = { ...row, version: 0 };
+  for (const [field, value] of [["version", 0], ["enabled", "yes"]]) await t.test(`an invalid ${field} cannot keep a moved connector association`, async () => {
+    const malformed = { ...row, [field]: value };
     await store.settings.put(key, malformed);
     calls.length = 0;
     const outcome = async (promise) => promise.then(() => ({ kind: "authorized" }),
