@@ -1096,6 +1096,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     let faulted = false;
     let results = 0;
     let ending = false;
+    let sideStarted = false;
     let side;
     let sideBooking;
     if (oldWriter) {
@@ -1209,7 +1210,9 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
                       retryAdmissions.push({ turn: ticket?.turn, kind: request.unanswered ? "compaction" : "generation" });
                       if (retryAdmissions.length === 2) overlap.resolve();
                     }
-                    if (eligible && !side) {
+                    if (eligible && !sideStarted) {
+                      // The retry's generation and compaction can both enter this wrapper. Claim the fixture's side request once.
+                      sideStarted = true;
                       if (overlap && retryAdmissions.length === 1)
                         await withinAdmissionTest(overlap.promise, "both real requests in the retry to reach the side branch");
                       side = await io.models.beforeRequest({ model: MODEL, side: true, inputTokensMax: 100, outputTokensAsked: 1024 });
@@ -1308,9 +1311,8 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     const [turn] = part.turns;
     if (mode === "cut") {
       const kinds = rows => rows.map(({ kind }) => kind).sort();
-      t.diagnostic(JSON.stringify({ retryAdmissions, retrySends, fixtureSideTurns }));
-      assert.deepEqual(kinds(retryAdmissions), ["compaction", "generation"]);
-      assert.deepEqual(kinds(retrySends), ["compaction", "generation"]);
+      assert.deepEqual(kinds(retryAdmissions), ["compaction", "generation"], JSON.stringify(retryAdmissions));
+      assert.deepEqual(kinds(retrySends), ["compaction", "generation"], JSON.stringify(retrySends));
       assert.equal(new Set(retrySends.map(({ fingerprint }) => fingerprint)).size, 2);
       for (const { turn } of retryAdmissions) {
         assert.ok(Number.isSafeInteger(turn));
@@ -1322,6 +1324,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
       assert.equal(turn.bookedUsd, part.request.heldUsd);
       assert.equal(turn.atMost, true);
       assert.deepEqual(order, ["side sent", "old booking finished", "end waited", "end cut"]);
+      assert.deepEqual(fixtureSideTurns, [side.turn]);
     } else {
       assert.equal(turn.usd, sideUsd, `the retry's side request used its price: ${JSON.stringify(order)}`);
       assert.equal(turn.cut, undefined);
