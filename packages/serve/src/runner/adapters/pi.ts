@@ -142,8 +142,9 @@ export interface PiAdapterOptions {
   /** The provider the session's proxy forwards to: the API it speaks (a wire main's pi speaks, provider.ts: Anthropic's
    *  Messages or OpenAI's Responses) at `origin`, its credential, sent as `auth` says (Messages' default x-api-key;
    *  Responses' is always a bearer token). `api` is the one source of the session's wire: its policy, pi-ai's client and
-   *  its port all read it. */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch };
+   *  its port all read it. `maxOutputTokens`: the most output its policy lets a request ask on Responses (a gateway
+   *  model's ceiling: model-route.ts); absent, the policy's own. */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   /** The model pi asks for. */
   readonly model: string;
   /** The catalog's entry for the model: whether it reasons, its window and its output ceiling, as pi-ai's model of it. */
@@ -329,15 +330,16 @@ function searchesAllowed(body: Record<string, unknown>, isSearch: (tool: Record<
  *  Messages as claude-agent's (piPolicy), OpenAI's Responses as codex's, which takes pi's tools as the session's own by
  *  name. Either way every other tool definition is dropped and the request that offers them is the turn's answer
  *  request. `webSearch`: the run's web_search is the provider's hosted search, whose one tool each wire's policy admits
- *  as its CLI's own search (claude-agent's on Messages, codex's live search on Responses). */
+ *  as its CLI's own search (claude-agent's on Messages, codex's live search on Responses). On Responses, a request asks
+ *  at most the provider's `maxOutputTokens` (a gateway model's ceiling), else codex's own 32,000. */
 export async function policyFor(provider: PiAdapterOptions["provider"], model: string, tools: readonly string[], webSearch = false): Promise<ProviderPolicy> {
   if (provider.api === "anthropic-messages") return piPolicy(model, tools, provider.auth, webSearch);
   // Loaded when a session of its wire opens, as the runner loads the codex harness.
-  const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
-  // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`).
-  const plan = provider.plan ? { plan: true } : {};
-  if (!webSearch) return codexPolicy({ model, tools, ...plan });
-  return searchOnce(codexPolicy({ model, tools, webSearch: "live", ...plan }), codexPolicy({ model, tools, ...plan }), webSearchUsd(model));
+  const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean; maxOutputTokens?: number }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
+  // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`); a gateway model's asks up to its ceiling.
+  const own = { ...(provider.plan ? { plan: true } : {}), ...(provider.maxOutputTokens ? { maxOutputTokens: provider.maxOutputTokens } : {}) };
+  if (!webSearch) return codexPolicy({ model, tools, ...own });
+  return searchOnce(codexPolicy({ model, tools, webSearch: "live", ...own }), codexPolicy({ model, tools, ...own }), webSearchUsd(model));
 }
 
 /** Codex's live-search policy (`live`) as pi's session takes it. The Codex CLI offers its search on every request; pi
