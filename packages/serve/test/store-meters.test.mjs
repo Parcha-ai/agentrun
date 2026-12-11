@@ -89,3 +89,12 @@ test("a purged run whose tombstone kept its meters before computer time had one 
   await store.runs.purge("gone", { meters, spend: { usd: 0.1 }, learning: null });
   assert.deepEqual(await metersOverStore(store, "gone", context), { ...meters, compute: 0, known: { ...meters.known, compute: 0 } });
 });
+
+test("a purged run whose tombstone kept an unknown computer time reads it unknown, with its known dollars: never 0", async (t) => {
+  const { store } = await storeOn(t);
+  const claim = await claimed(store, { runId: "gone-unknown" });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: null, endedAt: T0 + 9 });
+  const meters = { tools: null, tokens: 0.02, browser: { usd: 0, seconds: 0 }, compute: null, others: 0, known: { tokens: 0.02, browser: 0, compute: 0.004, others: 0 } };
+  await store.runs.purge("gone-unknown", { meters, spend: { usd: null }, learning: null });
+  assert.deepEqual(await metersOverStore(store, "gone-unknown", context), meters);
+});
