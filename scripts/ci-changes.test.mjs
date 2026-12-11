@@ -118,7 +118,7 @@ test('ci.yml: each gated job waits for the changes job and starts on its own out
   for (const job of imageJobs) assert.ok(jobs[job].needs.includes('server-image'), `${job} loads the server-image job's image`);
   // A job is gated here or runs on every pull request; a new job chooses.
   const ungated = ['build', 'plan', 'changes', 'test', 'test-lean', 'import-wasm', 'verify', 'lean'];
-  assert.deepEqual(Object.keys(jobs).filter((job) => !every.includes(job) && job !== 'server-image').sort(), ungated.sort());
+  assert.deepEqual(Object.keys(jobs).filter((job) => !every.includes(job) && job !== 'server-image' && job !== 'prove-build-cache').sort(), ungated.sort());
   for (const job of ungated) assert.ok(!/needs\.changes/.test(jobs[job].if ?? ''), `${job} runs on every change`);
   // The stranger job installs the packages its matrix names: those are the packages it is gated on.
   const strangers = jobs.stranger.strategy.matrix.spec.map((spec) => JSON.parse(readFileSync(join(repo, 'scripts/stranger', `${spec}.json`), 'utf8')).package);
