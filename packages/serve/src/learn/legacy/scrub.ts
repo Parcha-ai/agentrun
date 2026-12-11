@@ -1,5 +1,5 @@
 // Deleting a run also scrubs its text from the legacy learning data. Purge handles two places:
-//   - the agent's learning folder under the data directory (legacy/folder.ts, the git folder and its script): the run's
+//   - the agent's learning folder under the data directory (packages/serve/src/learn/legacy/folder.ts, the git folder and its script): the run's
 //     learned workflows put back as they stood before it, its corrections.md lines dropped, its diff files deleted
 //     (forgetRunText). Its merges stay in the folder's git history until the agent's purge deletes the
 //     folder whole.

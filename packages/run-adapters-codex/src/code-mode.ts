@@ -294,6 +294,26 @@ export function codeMode(deps: CodeModeDeps) {
     else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);
   });
 
+  /** Each `exec` an answer of the model's carried (the proxy's announcement, before Codex has it), with its script, until
+   *  Codex answers it. */
+  const unanswered = new Map<string, string | undefined>();
+  machine.onAnswer?.((exec) => {
+    if (exec !== undefined && deps.ownCalls) unanswered.set(exec, machine.announcedInput?.(exec));
+  });
+  // Codex answered an `exec` (the model's next request carries its output): its row is written now, when no line or
+  // nested call of it wrote one yet, before the answer after it can say anything. A script that calls no host tool has no
+  // nested call to write it, and its line is read from the rollout on a timer and at the turn's end, after the words the
+  // model said past it: written then, the row would follow those words on the host's record, and the turn would read as one
+  // that said nothing after its last call.
+  machine.onAnswered?.((callIds) => {
+    for (const exec of callIds) {
+      if (!unanswered.has(exec)) continue;
+      const input = unanswered.get(exec);
+      unanswered.delete(exec);
+      void openRow(exec, scripts.inputOf(exec) ?? input).catch((error) => deps.log("codex: an exec's row was not written", { exec, error: String(error) }));
+    }
+  });
+
   /** The script a nested call is tied to now, as the log and the proxy's latest answer have it. */
   const tieNow = () => scripts.tie(machine.announcedExec?.(), (id) => logged.has(id));
 
@@ -618,6 +638,7 @@ export function codeMode(deps: CodeModeDeps) {
     /** A turn ended: the calls answered from the log were for it alone. */
     turnEnded(): void {
       recovered.clear();
+      unanswered.clear();
       awaited = undefined;
       watch();
     },

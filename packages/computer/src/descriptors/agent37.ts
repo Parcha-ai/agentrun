@@ -7,14 +7,16 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 /** Agent37's plain Linux template, a spec's image for a caller of the provider that names its own. */
 export const AGENT37_BASE_TEMPLATE = "agent37-base";
 
-const AGENT37_SIZES = {
-	types: [
-		{ name: "cpu-2x4", cpus: 2, memoryGb: 4 },
-		{ name: "cpu-4x8", cpus: 4, memoryGb: 8 },
-		{ name: "cpu-4x16", cpus: 4, memoryGb: 16 },
-		{ name: "cpu-4x32", cpus: 4, memoryGb: 32 },
-	],
-};
+// Preset disk capacities from Agent37's VM sizing docs. The create sends them explicitly because a template can
+// otherwise choose a different disk size.
+export const AGENT37_SIZE_TYPES = [
+	{ name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4 },
+	{ name: "cpu-4x8", cpus: 4, memoryGb: 8, diskGb: 6 },
+	{ name: "cpu-4x16", cpus: 4, memoryGb: 16, diskGb: 12 },
+	{ name: "cpu-4x32", cpus: 4, memoryGb: 32, diskGb: 24 },
+] as const;
+
+const AGENT37_SIZES = { types: AGENT37_SIZE_TYPES };
 
 export const AGENT37 = defineProvider({
 	id: "agent37",
@@ -28,8 +30,8 @@ export const AGENT37 = defineProvider({
 	// The SSH key the provider makes for itself, kept in the server's sealed store: one per server.
 	secrets: { option: "secrets" },
 	metered: true,
-	// Its documented CPU/RAM shapes, which its create sends as resources (agent37.ts create: shapeOf), a sandbox's and a
-	// desktop's alike; an untyped create inherits its template's. Source: www.agent37.com/benchmarks (size catalog 12-07).
+	// The same sizes for sandboxes and desktops, including the disk capacity a sized create sends.
+	// Source: https://www.agent37.com/docs/agents-api/vm-instances
 	sizes: { sandbox: AGENT37_SIZES, desktop: AGENT37_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,

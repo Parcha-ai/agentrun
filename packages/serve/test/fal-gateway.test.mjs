@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { FAL_ANSWER_MAX_BYTES, FAL_PRICING, FAL_QUEUE_DIRECT, FAL_TOOL, falJob, falNoServerKey, falRouteOf, falToolOf } from "../dist/fal-gateway.js";
+import { FAL_ANSWER_MAX_BYTES, FAL_PRICING, FAL_QUEUE_DIRECT, FAL_TOOL, FAL_UNPRICED_HOLD_USD, falJob, falNoServerKey, falRouteOf, falToolOf } from "../dist/fal-gateway.js";
 import { missingEnv, needsWords, toolOf } from "../dist/tools.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
@@ -440,7 +440,8 @@ test("direct: fal's price not read (an error, or no USD price) refuses the job u
 });
 
 test("direct: a job fal bills by its input media's length is priced from that media on fal's own storage, read through the job's download guard; media elsewhere or unreadable refuses the job unsent", async () => {
-  // speech-to-text at $0.03 a minute of its audio (fal-meter.test.mjs prices the same job the same): the 2 s WAV, $0.001.
+  // speech-to-text at $0.03 a minute of its audio (fal-meter.test.mjs prices the same job the same). Its page states no
+  // fractional or per-second billing, so the 2 s WAV is held as a whole minute: $0.03.
   const STT = "fal-ai/elevenlabs/speech-to-text";
   const VOICE = "https://v3.fal.media/files/voice.wav";
   const routes = {
@@ -456,8 +457,8 @@ test("direct: a job fal bills by its input media's length is priced from that me
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(net.dialled.map((d) => d.url), [VOICE], "the audio read through the public guard, before the job");
   assert.ok(!JSON.stringify(net.dialled).includes(FAL_KEY), "the server's fal key never goes to the media's host");
-  assert.ok(near(book.admits[0]?.holdUsd, (2 / 60) * 0.03), `held at 2 s of audio: ${book.admits[0]?.holdUsd}`);
-  assert.ok(near(book.settles[0]?.[1], (2 / 60) * 0.03), "booked at it");
+  assert.ok(near(book.admits[0]?.holdUsd, 0.03), `held at 2 s of audio, a whole minute: ${book.admits[0]?.holdUsd}`);
+  assert.ok(near(book.settles[0]?.[1], 0.03), "booked at it");
 
   // An MP3 whose Info header states 1 frame, uploaded to fal.media: whoever sends the job made the file, so its length
   // is the 86 frames of 36 ms it plays, never the count its header states.
@@ -468,7 +469,8 @@ test("direct: a job fal bills by its input media's length is priced from that me
   const played = ledger();
   const short = await run(played, { model: STT, input: { audio_url: FORGED } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: gateway(routes).fetch, work: work().ws, guard: network({ [FORGED]: () => new Response(forged, { status: 200, headers: { "content-type": "audio/mpeg" } }) }).guard }));
   assert.equal(short.ok, true, JSON.stringify(short));
-  assert.ok(near(played.admits[0]?.holdUsd, ((86 * 0.036) / 60) * 0.03), `held at the 3.096 s it plays: ${played.admits[0]?.holdUsd}`);
+  assert.ok(near(played.admits[0]?.holdUsd, 0.03), `held at the 3.096 s it plays, a whole minute: ${played.admits[0]?.holdUsd}`);
+  assert.match(played.admits[0]?.basis ?? "", /its input media's length, 3\.096 s read before the call/, "the frames it plays, not the 1 its header states");
 
   // A file whose length only its header states (an mp4's movie header): unpriceable, refused unsent.
   const CLIP = "https://v3.fal.media/files/clip.mp4";
@@ -574,16 +576,15 @@ test("gateway: an operator price list that does not read refuses every job unsen
   assert.equal(book.admits.length, 0, "nothing booked");
 });
 
-test("gateway: a model the operator prices no job of (none set, or a list without it) is priced at fal's price, read through the gateway; one it can't price is refused unsent", async () => {
+test("gateway: a model the operator prices no job of (none set, or a list without it) is priced at fal's price, read through the gateway; one it can't price is sent at the unpriced hold, never refused", async () => {
   for (const prices of [undefined, { "fal-ai/flux/dev": 0.025 }]) {
-    // This gateway serves no price for the model: the read fails, and the job is refused, never sent at a guess.
-    const { answer, book, gw } = await boundJob([MODEL], prices);
-    assert.equal(answer.ok, false, JSON.stringify(answer));
-    assert.match(answer.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: .* Nothing was sent\.$/);
-    // Price reads through the gateway, and (the job names no image_size) one read of the model's OpenAPI for its default
-    // size, which this fetch answers 404: nothing else, nothing submitted.
-    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && (call.url.startsWith(`${BASE}/fal-pricing?`) || call.url.startsWith("https://fal.ai/api/openapi/"))), JSON.stringify(gw.calls));
-    assert.equal(book.admits.length, 0, "nothing booked");
+    // This gateway serves no price for the model: the read fails, and the job is sent all the same, held at the unpriced
+    // hold and booked at the gateway's stated charge (none here: its submit answers 404, which makes no job).
+    const { book, gw } = await boundJob([MODEL], prices);
+    assert.ok(gw.calls.some((call) => call.method === "POST" && call.url.includes("/fal-submit/")), JSON.stringify(gw.calls));
+    assert.equal(book.admits.length, 1, "held once");
+    assert.equal(book.admits[0].holdUsd, FAL_UNPRICED_HOLD_USD);
+    assert.match(book.admits[0].basis, /^fal's price for this fal-ai\/flux\/schnell job could not be worked out here/);
   }
 });
 

@@ -1,7 +1,7 @@
 // Backend SDK calls remain in their application. This inbox only records their evidence and immutable completion;
 // the ordinary fenced runner owns journals, reflection, checking and learning commits.
 import { cliCaptureOf } from "../source-sync/capture.js";
-import { sourceKey } from "../source-sync/registry.js";
+import { captureRevisionGuard } from "../source-sync/store.js";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { inspectWorkflow, resolveSchemaForWorkflow } from "@parcha/agentrun-dsl";
 import { ApiError, invalid } from "../errors.js";
@@ -371,7 +371,7 @@ export class SdkRuns {
     const sourceGuards: SettingsGuard[] = cli ? [{ key: `cli-learning-connection:${cli.connection_id}`, fields: { active: true, generation: cli.connection_generation, agent_id: entry.agent.id } }] : [];
     if (capture) {
       entry = { ...entry, revision: capture.revision };
-      if (capture.source) sourceGuards.push({ key: sourceKey(entry.agent.id), fields: { id: capture.source.id, capture_revision: capture.source.capture_revision } });
+      if (capture.source) sourceGuards.push(captureRevisionGuard(entry.agent.id, capture.source));
     }
     const binding = sdkOf(entry.revision?.body);
     if (cli) {

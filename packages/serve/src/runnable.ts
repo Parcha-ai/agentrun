@@ -12,7 +12,7 @@ import { capShortOf } from "./cap-short.js";
 import { chooseModel } from "./model.js";
 import { llmTiers, MODEL_NODES, type ModelNeeds, type ModelRef, nodeTiers, type Tier, unpricedModels, workflowNodes } from "./model.js";
 import type { BoxOffer } from "./place-offers.js";
-import { noExecWords } from "./archil-settings.js";
+import { NO_SHELL_WORDS } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
 import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
@@ -113,7 +113,7 @@ export async function deniedComputer(revision: RevisionShape, settings: ToolSett
  *  which can't mount Archil; `asker`, whose shape that refusal is in (a template package's apply names agent.md's
  *  `computer`). `capUsd`: a save's cap (with `capped`), whose shortfall for one more step and an answer is a warning of
  *  its own (`short`, cap-short.ts); a run's check never names one. */
-export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition" }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
+export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
   const out: Blocker[] = [];
   /** A web tool its run would resolve unavailable (tool-plane.ts): a warning at save, a 409 at a run, never another
    *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
@@ -127,7 +127,8 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     if (vars.length) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${needsWords(toolOf(tool), vars)}.`, host: true, missing: { tool, vars } });
   };
   const harness = revision.harness ?? DEFAULT_HARNESS;
-  const offer = (offers ?? (await harnessOffers(env))).find((h) => h.id === harness);
+  const allOffers = offers ?? (await harnessOffers(env));
+  const offer = allOffers.find((h) => h.id === harness);
   // One the table hides (HarnessEntry.hidden: Goose before its owner installs it) has no offer: its entry says why. One
   // that lacks only a model key (its offer's `keys`: harness.ts harnessOffers keeps them on no other) is its model's
   // blocker, which a held create defers.
@@ -162,7 +163,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     // On a Mode 2 region with no exec the runner has no shell and Docker's box can't mount Archil: a sandbox computer is
     // the one way to run the tool. With no place named, in the words its save is refused in (noExecIssue).
     if (noExec !== undefined && !named) return { ...noExecIssue(noExec, asker), host: false, tool };
-    if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} runs only in a box, and this agent's place is the runner, which has no shell here: ${noExecWords(noExec)}, and the docker box can't mount Archil. Give it a sandbox computer (a box), or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
+    if (noExec !== undefined) return { field, reason: "not_an_option", message: `${tool} needs a computer, and this agent runs without one: ${NO_SHELL_WORDS}. Give it a sandbox computer to use ${tool}, or remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
     const fresh = newAgentPlace(boxes);
     if (!named && !runnerShell.size && "reason" in fresh) return { ...noPlaceIssue(boxes), host: false, tool };
     const where = named ? "this agent's place is the runner" : "this agent names no place, so it runs on the runner";
@@ -252,19 +253,23 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
         if (!(tool === "browser" && browserComputer)) unavailable(`definition.tools[${index}]`, revision.tools ?? [], tool);
       }
     });
-    const resolved = await harnessModel(env, harness, revision.model, offer?.available === true);
+    // The model is chosen for `modelHarness` where the run's model is another harness's (a Codex pane on an agent of
+    // another harness: attach-clis.ts paneModelRevision), checked as the one its launch pins; its tools stay the agent's.
+    const modelOn = modelHarness ?? harness;
+    const modelOffer = modelOn === harness ? offer : allOffers.find((h) => h.id === modelOn);
+    const resolved = await harnessModel(env, modelOn, revision.model, modelOffer?.available === true);
     if (!resolved) return out;
     if ("why" in resolved) out.push({ field: "definition.model", reason: resolved.host ? NOT_SET_UP : "not_an_option", message: resolved.why, host: resolved.host, model: true });
-    else if ("refused" in resolved) out.push({ field: revision.model ? "definition.model" : "definition.harness", reason: NOT_SET_UP, message: resolved.refused, host: true, harness, model: true });
+    else if ("refused" in resolved) out.push({ field: revision.model ? "definition.model" : "definition.harness", reason: NOT_SET_UP, message: resolved.refused, host: true, harness: modelOn, model: true });
     // Under a cap, a model serve has no price for (unpricedModels: a gateway id no price names and the catalog does not
     // list) cannot be kept to it: the run is refused now, never started and refused at its first request.
     else if (capped) {
-      const unpriced = await unpricedModels(env, revision.model, ["default"], harness);
+      const unpriced = await unpricedModels(env, revision.model, ["default"], modelOn);
       for (const id of unpriced) out.push({ field: "definition.model", reason: NOT_SET_UP, message: `The model ${id} has no price here, so a run's spend cap cannot be kept on it.`, fix: PRICE_FIX, host: true, unpriced: true, model: true });
       // A save's cap (`capUsd`) below what the model needs for one more step and an answer: a warning, never a refusal
       // (cap-short.ts). Asked of a save alone: a run under such a cap starts, and its wrap-up says the same.
       if (capUsd !== undefined && unpriced.length === 0) {
-        const words = await capShortOf(env, harness, revision, capUsd);
+        const words = await capShortOf(env, modelOn, revision, capUsd);
         if (words) out.push({ field: "definition.max_cost_usd", reason: "invalid", message: words, host: true, short: true });
       }
     }

@@ -221,6 +221,12 @@ const TABLE = {
   getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
   ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
+  // The held computers: a workspace's own alone, another's read as one no computer has (api-only-held.test.mjs).
+  ...Object.fromEntries(
+    ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "callHeldComputer", "execHeldComputer", "getHeldComputerExec", "pushHeldComputer", "openHeldComputerPort", "listComputerVolumes", "deleteComputerVolume"].map((name) => [name, { apart: "api-only-held.test.mjs" }]),
+  ),
+  // A backend's scripts: a workspace's own alone, another's id read as one no script has (remote-script.test.mjs).
+  ...Object.fromEntries(["startScript", "answerScript", "stopScript"].map((name) => [name, { apart: "remote-script.test.mjs" }])),
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
   listComposioToolkits: { catalog: true },
   listComposioTools: { catalog: true },

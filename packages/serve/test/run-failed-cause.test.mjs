@@ -15,7 +15,7 @@ const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pat
 const MODEL = "faux/faux-1";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A logfmt line's fields: a quoted value holds no quote (print.ts value), so it ends at the next one.
-const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** The fields of run `runId`'s run_ended line, once the runner has said it. */
 async function endedLine(lines, runId) {
@@ -38,6 +38,30 @@ async function failed(server, lines, id, content, extra = {}) {
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
   return { line, error: view.error };
 }
+
+test("a scoped run logs start and terminal outcome labels without workspace or failure text", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { apiOnly: true, harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const workspace = "org:outcome-fixture";
+  const scoped = (method, path, body) => server.api(method, path, body, { "agentrun-workspace": workspace });
+  const created = await scoped("POST", "/agents", agent("outcome-fixture", {
+    harness: "codex", instructions: "Fail with: fixture error words",
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+
+  const queued = await scoped("POST", `/agents/${created.body.agent_id}/runs`, { input: { content: "hi" } });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  const id = queued.body.run_id;
+  await follow(scoped, id, ["failed"], { deadlineMs: 55_000 });
+  const end = await endedLine(lines, id);
+  const start = lines.find((line) => line.includes(" event=run_started ") && line.includes(` run=${id} `));
+  assert.ok(start);
+  assert.equal(fields(start).run_outcomes_v1, "1");
+  assert.deepEqual([fields(start).analytics, fields(start).harness, fields(start).model], ["hosted", "codex", "unknown"]);
+  assert.deepEqual([end.analytics, end.harness, end.model, end.failure_code, end.cause],
+    ["hosted", "codex", "unknown", "run_failed", "harness_error"]);
+  assert.ok(!start.includes(workspace) && !end.whole.includes(workspace) && !end.whole.includes("fixture error words"));
+});
 
 test("a run whose model's provider refused it: run_ended says model_error, and its error says it beside the provider's words", { timeout: 90_000 }, async (t) => {
   const lines = [];
@@ -63,6 +87,16 @@ test("a run whose CLI harness's turn ended on its own error: run_ended says harn
   assert.equal(line.said, undefined, "the line says no words of the run's");
   assert.match(error.message, /the harness could not reach its door/, JSON.stringify(error));
   assert.deepEqual(error.details, { reason: "harness_error", model: MODEL }, JSON.stringify(error));
+});
+
+test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  // The CLI's own result text for such an input, as its turn ends before any request.
+  const { line, error } = await failed(server, lines, "too-long", "hi", { harness: "claude-agent", instructions: "Fail with: Prompt is too long" });
+  assert.equal(line.cause, "limit", JSON.stringify(line));
+  assert.match(error.message, /Prompt is too long/, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
 });
 
 test("a run whose provider answered a failure's status: its error carries that status and its model as data, beside the words it is served in", { timeout: 90_000 }, async (t) => {
@@ -106,6 +140,9 @@ test("a failure's class is read off its type or its setup code, never its words;
   const { ChannelClosed, FrameTooLarge } = await import("../dist/runner/run-channel.js");
   assert.equal(failureOf(Object.assign(new Error("Claude Agent SDK not installed"), { code: "CLAUDE_AGENT_NOT_INSTALLED" })), "harness_install");
   assert.equal(failureOf(Object.assign(new Error("not the pinned build"), { code: "CODEX_PIN_MISMATCH" })), "harness_install");
+  // A code-mode Codex session a runner refused because it can't jail its host: the runner's install is the fix.
+  const { CodexHostJailNotInstalled } = await import("@parcha/agentrun-harness-codex");
+  assert.equal(failureOf(new CodexHostJailNotInstalled("the run user could change Codex: / is the run user's (uid 1001)")), "harness_install");
   assert.equal(failureOf(new ClaimRefused("a handed sign-in will not read back", { failure: "harness_signin" })), "harness_signin");
   assert.equal(failureOf(new ClaimRefused("an MCP pin was refused")), "refused");
   // One made again across the channel (run-channel.ts) has only the fields it was sent: an unknown one reads refused.

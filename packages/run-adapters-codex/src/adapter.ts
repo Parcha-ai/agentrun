@@ -24,7 +24,7 @@ import { verifyCodex } from "./verify.js";
 import { type CodeModeHostJail, codeModeHostJailOf, heldBackEnv, hostJailFor, replaceableCodexWords, unjailedHostWords, walkBeyond } from "./host-jail.js";
 import { codexTarget, findCodex } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
-import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
+import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
@@ -226,11 +226,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     // A Codex the run user could change (reachable): a code-mode model's session refused, in words, before anything
     // starts; a classic model's opens, its wrapper (if there) told no jail, so it runs no host if Codex ever started one.
     if (reachable !== undefined) {
-      if (codexRunsCodeMode(model)) throw new Error(`agentrun-harness-codex: ${unjailedHostWords(`the run user could change Codex: ${reachable}`)}`);
+      if (codexRunsCodeMode(model)) throw new CodexHostJailNotInstalled(unjailedHostWords(`the run user could change Codex: ${reachable}`));
       return heldBackEnv(checked);
     }
     const verdict = hostJailFor(checked, hostJail, codexRunsCodeMode(model));
-    if ("refused" in verdict) throw new Error(`agentrun-harness-codex: ${verdict.refused}`);
+    if ("refused" in verdict) throw new CodexHostJailNotInstalled(verdict.refused);
     if (verdict.unjailed && !saidUnjailed) {
       saidUnjailed = true;
       options.log?.("codex: the code-mode host runs unjailed: AGENTRUN_SCRIPT_JAIL is off", { model });

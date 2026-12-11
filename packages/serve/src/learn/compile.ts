@@ -466,7 +466,7 @@ const clean = (text: string, max: number): string => {
   const flat = String(text).replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, (char) => (char === "\n" ? "\n" : " "));
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
-/** A fence token the fenced text does not hold, so it can neither close its fence nor open another (reflect.ts retryToken). */
+/** Choose a fence token absent from the text so the text cannot escape its fence. */
 function fenceToken(seed: string, text: string): string {
   for (let i = 0; ; i++) {
     const token = createHash("sha256").update(`agentrun-compile ${seed} ${i}`).digest("hex").slice(0, 16);
@@ -653,7 +653,7 @@ function heldLine(workflow: string, held: HeldAsk): string {
   return `Your learned workflow \`${workflow}\` does not run first: ${why} It stays held until a new revision of it.`;
 }
 
-/** What each tool a call node may run takes and gives, one line each (reflect.ts said this under a draft ask). */
+/** Describe the input and output of each tool the call node may use, one line per tool. */
 const DESCRIBED_MAX = 600;
 const describedLines = (described: readonly { readonly name: string; readonly does: string }[], tools: readonly string[]): string[] => {
   const lines = tools.flatMap((name) => {

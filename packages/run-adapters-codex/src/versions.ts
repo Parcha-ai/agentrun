@@ -89,6 +89,17 @@ export class CodexPinMismatch extends Error {
   }
 }
 
+/** A code-mode model's session refused before anything ran, because this runner can't jail the code-mode host: no
+ *  jail or wrapper, AGENTRUN_SCRIPT_JAIL misset, or a Codex the run user could change. Its words say which. The code
+ *  ends in _NOT_INSTALLED, like CodexNotInstalled's, because the fix is the runner's install, not the run. */
+export class CodexHostJailNotInstalled extends Error {
+  readonly code = "CODEX_HOST_JAIL_NOT_INSTALLED";
+  constructor(readonly why: string) {
+    super(`agentrun-harness-codex: ${why}`);
+    this.name = "CodexHostJailNotInstalled";
+  }
+}
+
 /** No Codex binary to run: the host has not installed `@openai/codex` (or this platform's package), or the binary named
  *  could not be run. */
 export class CodexNotInstalled extends Error {

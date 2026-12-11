@@ -7,9 +7,10 @@ import { ApiError } from "../errors.js";
 import type { SourceSnapshot, SourceSnapshotBlocker } from "../native/source-snapshot-types.js";
 import { canonical, isObject, type AgenticBody } from "../store/agent-body.js";
 import { ActiveRuns, RevisionMoved, type McpGuard, type NewRevision, type SettingsGuard, type Store } from "../store/store.js";
+import { insertSource, readSource, replaceSource, sourceGuard } from "./store.js";
 import { sourceSyncOf } from "./types.js";
 
-export const sourceKey = (agentId: string): string => `source-sync.agent.${agentId}`;
+export { sourceKey } from "./store.js";
 export type SourceIdentity = SourceSnapshot["source"];
 export interface SourceRecord {
   readonly version: 1;
@@ -72,7 +73,7 @@ export class SourceSync {
   constructor(readonly store: Store, readonly options: SourceSyncOptions) {}
 
   async get(agentId: string): Promise<SourceRecord | undefined> {
-    return await this.store.settings.get(sourceKey(agentId)) as SourceRecord | undefined;
+    return await readSource(this.store.settings, agentId);
   }
 
   private async entry(agentId: string): Promise<AgentEntry> {
@@ -83,7 +84,7 @@ export class SourceSync {
 
   private async authorized(agentId: string, operation: "grant" | "push" | "move", record?: SourceRecord): Promise<SourceAuthority> {
     const authority = await this.options.authorize(agentId, operation);
-    if (record && !matches(record.source, authority.source)) throw new ApiError("forbidden", "This source does not own the agent's sync connection.");
+    if (record && (record.agent_id !== agentId || !matches(record.source, authority.source))) throw new ApiError("forbidden", "This source does not own the agent's sync connection.");
     if (record && canonical(record.connection ?? null) !== canonical(authority.connection ?? null)) throw new ApiError("forbidden", "A different connector owns this agent's sync connection.");
     if (!authority.guards.length) throw new TypeError("source authority requires a durable revocation guard");
     const capture = await this.store.agents.revision(authority.captureRevision);
@@ -97,8 +98,8 @@ export class SourceSync {
     const authority = await this.authorized(agentId, "grant");
     const candidate: SourceRecord = { version: 1, id: hash({ agentId, source: authority.source }), agent_id: agentId,
       source: authority.source, ...(authority.connection ? { connection: authority.connection } : {}), capture_revision: authority.captureRevision, generation: generation(), enabled: true, sequence: -1 };
-    const record = await this.store.settings.putIfAbsent(sourceKey(agentId), candidate) as SourceRecord;
-    if (!matches(record.source, authority.source) || canonical(record.connection ?? null) !== canonical(authority.connection ?? null)) throw new ApiError("forbidden", "This agent already has a different authorized source.");
+    const record = await insertSource(this.store.settings, agentId, candidate);
+    if (record.agent_id !== agentId || !matches(record.source, authority.source) || canonical(record.connection ?? null) !== canonical(authority.connection ?? null)) throw new ApiError("forbidden", "This agent already has a different authorized source.");
     // Merely inserting an unpublished grant cannot move execution. Every publish and cutover rechecks authority in
     // its write transaction, including a revocation which raced this first registration.
     return record;
@@ -114,7 +115,7 @@ export class SourceSync {
       // Re-enabling needs a fresh source grant. Owner disable is always available, including while its source is offline.
       const authority = enabled ? await this.authorized(agentId, "grant", record) : undefined;
       const next = { ...record, enabled, generation: generation(), sequence: -1 };
-      if (await this.store.settings.replaceIf(sourceKey(agentId), record, next, undefined, authority?.guards)) return next;
+      if (await replaceSource(this.store.settings, agentId, record, next, authority?.guards)) return next;
     }
     throw busy();
   }
@@ -126,7 +127,7 @@ export class SourceSync {
     const authority = await this.authorized(agentId, "push", record);
     const check = (row: SourceRecord): void => {
       if (!row.enabled || row.generation !== input.generation) throw new ApiError("forbidden", "Source sync is off or its grant changed.");
-      if (!matches(row.source, input.snapshot.source)) throw new ApiError("forbidden", "The snapshot belongs to a different source target.");
+      if (row.agent_id !== agentId || !matches(row.source, input.snapshot.source)) throw new ApiError("forbidden", "The snapshot belongs to a different source target.");
       if (input.sequence < row.sequence) throw busy();
       if (input.sequence === row.sequence && row.attempt?.digest !== input.snapshot.digest) throw busy();
     };
@@ -140,15 +141,10 @@ export class SourceSync {
       const next: SourceRecord = { ...record, sequence: input.sequence,
         ...(input.snapshot.complete && !input.snapshot.blockers.length ? { snapshot: input.snapshot.digest } : {}),
         attempt: { digest: input.snapshot.digest, blockers: input.snapshot.blockers } };
-      if (await this.store.settings.replaceIf(sourceKey(agentId), record, next, undefined, authority.guards)) return next;
+      if (await replaceSource(this.store.settings, agentId, record, next, authority.guards)) return next;
       record = await this.get(agentId) ?? (() => { throw busy(); })();
     }
     throw busy();
-  }
-
-  private guard(record: SourceRecord): SettingsGuard {
-    return { key: sourceKey(record.agent_id), fields: { id: record.id, generation: record.generation,
-      enabled: true, snapshot: record.snapshot, sequence: record.sequence } };
   }
 
   /** A source failure is a fixed server-owned message, never a path, exception dump or credential-bearing text. */
@@ -162,7 +158,7 @@ export class SourceSync {
       if (input.sequence === record.sequence) return record;
       const next: SourceRecord = { ...record, sequence: input.sequence, attempt: { digest: hash(input), code: input.code,
         blockers: [{ code: input.code, message: SOURCE_FAILURES[input.code] }] } };
-      if (await this.store.settings.replaceIf(sourceKey(agentId), record, next, undefined, authority.guards)) return next;
+      if (await replaceSource(this.store.settings, agentId, record, next, authority.guards)) return next;
     }
     throw busy();
   }
@@ -225,7 +221,7 @@ export class SourceSync {
     } } };
     try {
       await this.store.agents.addRevision({ ...next, agentId: entry.agent.id, ifCurrent: entry.revision!.id,
-        ...(moving ? { ifNoActiveRuns: true as const } : {}), settingsGuards: [this.guard(record), ...authority.guards, ...(prepared.guards ?? [])], mcpGuards: prepared.mcpGuards });
+        ...(moving ? { ifNoActiveRuns: true as const } : {}), settingsGuards: [sourceGuard(record), ...authority.guards, ...(prepared.guards ?? [])], mcpGuards: prepared.mcpGuards });
     } catch (error) {
       if (error instanceof ActiveRuns) throw new ApiError("agent_not_runnable", "Finish this agent's active runs before moving it to AgentRun.");
       if (error instanceof RevisionMoved) throw busy();

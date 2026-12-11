@@ -18,7 +18,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
 import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
-import { KEEP_MS, readKept, writeKept } from "../dist/workspace/computer-kept.js";
+import { KEEP_MS, keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -120,7 +120,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
-    await writeKept(store.settings, "run-1", { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, folder: "archil", started: STARTED });
+    await store.settings.put(keptKeyOf("run-1"), { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, started: STARTED, folder: "archil" });
   }
   const provider = {
     id: "fake",
@@ -760,7 +760,7 @@ const NO_ANSWER = { code: "gone", message: "the daemon's stream failed: the conn
 
 test("a first synced sandbox that stops answering while the folder is pushed into it, its stream lost or its call past its bound, is let go and a second made under a request of its own, which serves the call", async () => {
   for (const error of [NO_ANSWER, { code: "timeout", message: "tar.push.write did not answer within 60 s" }]) {
-    const { record, answer, stat, paused, store } = await firstPush(error, { runs: { get: async () => ({ epoch: 3 }) } });
+    const { record, answer, stat, paused, store } = await firstPush(error, { runs: { get: async () => ({ epoch: 3 }), workspace: async () => null } });
     assert.equal(stat.ok, true, JSON.stringify(stat));
     assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#push-2`], error.code);
     assert.deepEqual(record.released, [["c1", "delete"]]);
@@ -774,8 +774,8 @@ test("no second sandbox is made for a first one not proven let go, a claim that 
   const stopped = new AbortController();
   for (const [what, error, options] of [
     ["the delete failed", NO_ANSWER, { releaseFails: true }],
-    ["another claim has the run", NO_ANSWER, { runs: { get: async () => ({ epoch: 4 }) } }],
-    ["the run's row can't be read", NO_ANSWER, { runs: { get: async () => { throw new Error("the store is down"); } } }],
+    ["another claim has the run", NO_ANSWER, { runs: { get: async () => ({ epoch: 4 }), workspace: async () => null } }],
+    ["the run's row can't be read", NO_ANSWER, { runs: { get: async () => { throw new Error("the store is down"); }, workspace: async () => { throw new Error("the store is down"); } } }],
     ["the claim's signal fired", NO_ANSWER, { signal: stopped.signal, before: () => stopped.abort() }],
     ["the push was refused", { code: "refused", message: "the tripwire failed" }, {}],
     ["the push was cut", { code: "aborted", message: "aborted" }, {}],

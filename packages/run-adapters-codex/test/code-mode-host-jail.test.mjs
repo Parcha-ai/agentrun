@@ -17,9 +17,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { CodexHostJailNotInstalled, codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, heldBackEnv, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostJailFor, hostWrapperOf, installHostWrapper, replaceableBy, walkBeyond } from '../dist/host-jail.js';
+import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, heldBackEnv, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostJailFor, heldReadOnly, hostWrapperOf, installHostWrapper, replaceableBy, walkBeyond } from '../dist/host-jail.js';
 import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary, verifyCodexBinaryAsync } from '../dist/verify.js';
 import { CODE_MODE_HOST_WRAPPER_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
@@ -200,7 +200,7 @@ function realPackage({ wrapper = true } = {}) {
 }
 
 /** Makes the adapter and opens a session on `model` (and closes it), with the jail `jail`: the refusal's words (the
- *  adapter's or the session's), or undefined; what was logged; and whether the provider was asked anything. */
+ *  adapter's or the session's) and the error, or undefined; what was logged; and whether the provider was asked anything. */
 async function openWith(codex, jail, model = 'gpt-6-sol') {
   const logged = [];
   let asked = 0;
@@ -212,9 +212,13 @@ async function openWith(codex, jail, model = 'gpt-6-sol') {
     await session.close();
     return { refused: undefined, logged, asked };
   } catch (error) {
-    return { refused: String(error?.message ?? error), logged, asked };
+    return { refused: String(error?.message ?? error), logged, asked, error };
   }
 }
+
+/** A refused code-mode session's error is typed and coded, so a run that ends on it reads as a harness install a
+ *  runner has to fix (serve's failureOf: any *_NOT_INSTALLED code), not as an internal error. */
+const typed = (r) => r.error instanceof CodexHostJailNotInstalled && r.error.code === 'CODEX_HOST_JAIL_NOT_INSTALLED' && r.error.name === 'CodexHostJailNotInstalled';
 
 const words = (why) => `agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
 
@@ -228,6 +232,7 @@ test('required, a Codex the run user could change: made, said once; a code-mode 
   const code = await openWith(wrapped, { mode: 'required', binary: fakeJail() }, 'gpt-6-sol');
   assert.ok(code.refused?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex: "), code.refused);
   assert.ok(code.refused.includes(`is the run user's (uid ${uid})`) && code.refused.endsWith("and a code-mode model's scripts run jailed or not at all. Nothing was run."), code.refused);
+  assert.ok(typed(code), `typed: ${code.error?.name} ${code.error?.code}`);
   assert.equal(code.asked, 0);
   assert.equal(code.logged.filter((line) => line.startsWith(replaceable(wrapped))).length, 1, JSON.stringify(code.logged));
   const classic = await openWith(wrapped, { mode: 'required', binary: fakeJail() }, 'gpt-5.5');
@@ -238,6 +243,7 @@ test('required, a Codex the run user could change: made, said once; a code-mode 
   assert.deepEqual(heldBackEnv(wrapped), { [HOST_JAIL_ENV]: 'unset' });
   const misset = await openWith(wrapped, { mode: 'misset', value: 'on' });
   assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
+  assert.ok(typed(misset), `typed: ${misset.error?.name} ${misset.error?.code}`);
 });
 
 /** Every process this test's process starts, by child_process, while `during` runs (given the list as it grows): the adapter's Codex (app-server, its
@@ -339,6 +345,7 @@ test('required, with Codex beyond the run user\'s reach, a code-mode model\'s se
     const { result: r, started } = await startedDuring(() => openWith(codex, { mode: 'required', binary }));
     assert.ok(r.refused?.startsWith(`agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}`), `${why}: ${r.refused}`);
     assert.ok(r.refused.endsWith('and a code-mode model\'s scripts run jailed or not at all. Nothing was run.'), r.refused);
+    assert.ok(typed(r), `${why}: typed: ${r.error?.name} ${r.error?.code}`);
     assert.equal(r.asked, 0);
     assert.deepEqual(started.filter((line) => !line.endsWith(' --version')), [], `${why}: only the pin check's --version ran`);
   }
@@ -466,4 +473,61 @@ test('the adapter reads the setting from its process\'s environment when it is g
     delete process.env.AGENTRUN_SCRIPT_JAIL;
     delete process.env.AGENTRUN_SCRIPT_JAIL_PATH;
   }
+});
+
+// A run walled in a namespace of its own (a runner's wall: a tmpfs root of the run's uid, the folders it made on the
+// way to what it binds in, root's files bound read-only beneath, the tmpfs remounted read-only, every capability dropped
+// and no_new_privs) owns its / and those folders, and can change none of them.
+const WALL_STATUS = 'Name:\tnode\nUid:\t1001\t1001\t1001\t1001\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n';
+const WALL_MOUNTS = [
+  '812 811 0:45 / / ro,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=755,uid=1001,gid=1001',
+  '813 812 0:23 /opt/harnesses /opt/harnesses ro,nosuid,nodev,relatime master:9 - overlay overlay rw,lowerdir=/l',
+  '814 812 0:46 / /tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=1777',
+  '',
+].join('\n');
+/** glibc's makedev, as Node's bigint lstat gives st_dev. */
+const devOf = (major, minor) => ((BigInt(major) & 0xfffff000n) << 32n) | ((BigInt(major) & 0xfffn) << 8n) | ((BigInt(minor) & 0xffffff00n) << 12n) | (BigInt(minor) & 0xffn);
+
+test('heldReadOnly: a file system mounted only read-only, in a process with no capability and no_new_privs, is beyond its reach; any rw mount of it, a capability or new privileges, and it is not', () => {
+  assert.equal(heldReadOnly(devOf(0, 45), WALL_MOUNTS, WALL_STATUS), true, "the wall's read-only root");
+  assert.equal(heldReadOnly(devOf(0, 23), WALL_MOUNTS, WALL_STATUS), true, 'a read-only bind');
+  assert.equal(heldReadOnly(devOf(0, 46), WALL_MOUNTS, WALL_STATUS), false, "the wall's /tmp, read-write");
+  assert.equal(heldReadOnly(devOf(0, 99), WALL_MOUNTS, WALL_STATUS), false, 'a file system no mount names');
+  assert.equal(heldReadOnly(devOf(0, 45), `${WALL_MOUNTS}900 812 0:45 / /again rw,relatime - tmpfs tmpfs rw\n`, WALL_STATUS), false, 'the same file system read-write at another path');
+  for (const [name, value] of [['CapPrm', '0000000000200000'], ['CapEff', '0000000000200000'], ['CapAmb', '0000000000000001'], ['NoNewPrivs', '0']]) {
+    const status = WALL_STATUS.replace(new RegExp(`^${name}:\\t\\S+$`, 'm'), `${name}:\t${value}`);
+    assert.notEqual(status, WALL_STATUS);
+    assert.equal(heldReadOnly(devOf(0, 45), WALL_MOUNTS, status), false, `${name} ${value}`);
+  }
+  assert.equal(heldReadOnly(devOf(0, 45), WALL_MOUNTS, WALL_STATUS.replace(/^NoNewPrivs:.*\n/m, '')), false, 'a status that says nothing of no_new_privs');
+  assert.equal(heldReadOnly(devOf(0, 45), WALL_MOUNTS, ''), false, 'no status');
+});
+
+test("heldReadOnly reads a device number as lstat gives it: this process's / is in its own mountinfo", { skip: process.platform !== 'linux' && 'mountinfo is Linux\'s' }, () => {
+  // Every mount made read-only in the copy, so a match is the device number's alone, whatever its major and minor.
+  const own = readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map((line) => line.split(' ').map((field, i) => (i === 5 ? field.replace(/^rw\b/, 'ro') : field)).join(' ')).join('\n');
+  assert.equal(heldReadOnly(lstatSync('/', { bigint: true }).dev, own, WALL_STATUS), true, "/'s device number names its mount");
+});
+
+// CI lays a walled run's layout out as root (.github/workflows/ci.yml): /agentrun-wall, a tmpfs of the run user's with a
+// folder of its own on the way to root's Codex package bound read-only, the tmpfs remounted read-only; /agentrun-wall-rw,
+// the same left read-write.
+const WALL = '/agentrun-wall';
+const skipWall = !existsSync(`${WALL}/opt`) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${WALL}: CI lays it out as root` : false;
+
+test("walkBeyond in a walled run's layout: its own read-only / and folders pass under no_new_privs; without it, or read-write, they're refused", { skip: skipWall }, () => {
+  const walked = (path, noNewPrivs) => {
+    const script = `import { walkBeyond } from ${JSON.stringify(new URL('../dist/host-jail.js', import.meta.url).href)}; console.log(JSON.stringify(walkBeyond(process.env.AGENTRUN_WALKED)))`;
+    const argv = ['--input-type=module', '-e', script];
+    const options = { encoding: 'utf8', env: { ...process.env, AGENTRUN_WALKED: path } };
+    const child = noNewPrivs ? spawnSync('setpriv', ['--no-new-privs', process.execPath, ...argv], options) : spawnSync(process.execPath, argv, options);
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  const uid = process.getuid();
+  const codex = `${WALL}/opt/pkg/bin/codex`;
+  assert.equal(lstatSync(WALL).uid, uid, "the wall's root is the run user's");
+  assert.deepEqual(walked(codex, true).why, undefined, JSON.stringify(walked(codex, true)));
+  assert.equal(walked(codex, false).why, `${WALL} is the run user's (uid ${uid})`, 'new privileges could remount it');
+  assert.equal(walked(`${WALL}-rw/opt/pkg/bin/codex`, true).why, `${WALL}-rw is the run user's (uid ${uid})`, 'read-write');
 });

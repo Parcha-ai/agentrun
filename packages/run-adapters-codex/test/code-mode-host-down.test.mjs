@@ -43,7 +43,7 @@ const hooks = registerHooks({
 });
 const { codexAdapter } = await import('@parcha/agentrun-harness-codex').finally(() => hooks.deregister());
 const { HOST_SILENCE_MS, observeCodeMode } = await import(spyUrl);
-const { NESTED_SLOTS } = await import(harnessUrl);
+const { CODEX_LOG_FILTER, NESTED_SLOTS, hostSaid, stderrSince } = await import(harnessUrl);
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -640,6 +640,8 @@ describe('live', { concurrency: true }, () => {
   const SPOOF = 'text("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");';
   const standIn = (mode) => ({ sh: `exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}` });
   const NO_STATUS = /Codex answered it with no script status: \S/;
+  /** The host's words first, as it said them on its stderr, then Codex's answer. */
+  const saidFirst = (words) => new RegExp(`^codex-code-mode-host did not run the model's script: the host said ${JSON.stringify(words).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; Codex answered it with no script status: \\S`);
   /** Codex's own answer to a host that went quiet with the script in it (0.174.0): no script status, and its timeout. Its
    *  timeout (about 60 s) and the adapter's silence check (HOST_SILENCE_MS past the script's yield, 61 s here) end the
    *  same turn a second apart, so on a loaded machine the adapter's may come first: either fails the turn, naming the
@@ -649,7 +651,10 @@ describe('live', { concurrency: true }, () => {
     // The host does not start.
     ['no host binary beside Codex', undefined, NO_STATUS],
     // Codex either sees the exit first or writes its hello into the closed pipe first: both are a failed start.
-    ['a host that exits 1 at start', sh('echo "stand-in host: refusing to start" >&2\nexit 1'), NO_STATUS],
+    // What the host said on its stderr as it went (Codex logs it at debug, CODEX_LOG_FILTER) is the turn's error's too.
+    ['a host that exits 1 at start', sh('echo "stand-in host: refusing to start" >&2\nexit 1'), saidFirst('stand-in host: refusing to start')],
+    // A jail that refuses to start the host (agentrun-jail's words, exit 126): its words name the cause.
+    ['a jail that refuses the host at start', sh('echo "agentrun-jail: threads: the hard RLIMIT_NPROC 63 leaves no room above the uid\'s 70 tasks; nothing ran" >&2\nexit 126'), saidFirst("agentrun-jail: threads: the hard RLIMIT_NPROC 63 leaves no room above the uid's 70 tasks; nothing ran")],
     // Codex sees one of two answers first, the exit or its hello's write into the closed pipe: each is a failed start, at any delay.
     ...[10, 20, 30, 40, 50].map((ms) => [`a host that exits 1 ${ms} ms after its start`, sh(`sleep 0.0${ms / 10}\nexit 1`), NO_STATUS]),
     ['a host that exits 0 at start', sh('exit 0'), NO_STATUS],
@@ -759,4 +764,32 @@ describe('live', { concurrency: true }, () => {
 test('the binary these tests need is here', { skip: env.AGENTRUN_CODEX_REQUIRE_BINARY === '1' ? false : 'only under AGENTRUN_CODEX_REQUIRE_BINARY=1' }, () => {
   assert.equal(problem, undefined);
   assert.ok(existsSync(binary.path));
+});
+
+// Pure: what the host said, read off app-server's stderr as Codex logs it (CODEX_LOG_FILTER): its last distinct lines, capped.
+test("hostSaid reads the host's stderr lines off Codex's log, its last distinct ones, capped; nothing when it said nothing", () => {
+  assert.equal(CODEX_LOG_FILTER, 'error,codex_core::code_mode_host=debug', "Codex's own default (errors), and the host's stderr");
+  const line = (words) => `2026-12-11T14:13:29.582182Z DEBUG codex_core::code_mode_host: code-mode host stderr: ${words}`;
+  const err = '2026-12-11T14:13:29.597948Z ERROR codex_core::tools::router: error=gRPC code-mode session opening failed';
+  assert.equal(hostSaid(''), undefined);
+  assert.equal(hostSaid(`${err}\n`), undefined, 'no line of the host');
+  assert.equal(hostSaid(`${line('agentrun-jail: limits: RLIMIT_AS: operation not permitted; nothing ran')}\n${err}\n`), 'agentrun-jail: limits: RLIMIT_AS: operation not permitted; nothing ran');
+  // Codex starts the host again on each try: the same words, once.
+  assert.equal(hostSaid([line('refusing'), line('refusing'), err, line('refusing')].join('\n')), 'refusing');
+  assert.equal(hostSaid([line('a'), line('b'), line('c'), line('d'), line('  ')].join('\n')), 'b | c | d', 'the last three distinct, none blank');
+  assert.equal(hostSaid(line('x'.repeat(1000))).length, 240, 'capped');
+});
+
+// Pure: a turn reads only what app-server wrote to its stderr since the turn began, so an earlier turn's host words never
+// explain a later turn's failure. The stderr is a tail (machine.ts STDERR_TAIL): when it has moved past the turn's start,
+// all of it is the turn's.
+test("stderrSince keeps only what came after the turn's start, all of it once the tail moved past that", () => {
+  const line = (n, words) => `2026-12-11T14:13:${String(n).padStart(2, '0')}.000000Z DEBUG codex_core::code_mode_host: code-mode host stderr: ${words}\n`;
+  const before = line(1, 'an earlier turn\'s refusal');
+  assert.equal(stderrSince(before, before), '', 'nothing new');
+  assert.equal(hostSaid(stderrSince(before, before)), undefined, "the earlier turn's words are not this turn's");
+  assert.equal(stderrSince(before, before + line(2, 'this turn')), line(2, 'this turn'));
+  assert.equal(stderrSince('', line(3, 'x')), line(3, 'x'), 'nothing before: all of it');
+  const moved = line(4, 'y').repeat(3);
+  assert.equal(stderrSince(before, moved), moved, 'the tail moved past the start: all of it');
 });

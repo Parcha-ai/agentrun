@@ -79,9 +79,6 @@ export function takeLeft(claim: ClaimIdentity, holder: KeptHolder | undefined, m
   return entry;
 }
 
-/** The computer left for a run of id `runId`, if one is: what a test reads. */
-export const leftOf = (runId: string): Left | undefined => [...left.values()].find((held) => held.entry.runId === runId)?.entry;
-
 async function drop(entry: Left, log: (line: string) => void): Promise<void> {
   await entry.drop().catch((error: unknown) => log(`the ${entry.kind} run ${entry.runId}'s lost claim left could not be deleted: ${error instanceof Error ? error.message : String(error)} (the next claim's release of the run's older computers, the run's end or the janitor deletes it)`));
 }

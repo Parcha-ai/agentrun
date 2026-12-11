@@ -1,7 +1,7 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
-// The workflow views keep a reduced copy of this field (src/workflow-ui/ui/field.tsx), so they import nothing of the
+// The workflow views keep a reduced copy of this field (packages/workflow-ui/src/ui/field.tsx), so they import nothing of the
 // console's: a change here that their text field should share goes there too.
 
 /** What a Field tells the control inside it: its id (the label points at it), what describes it, and whether it is

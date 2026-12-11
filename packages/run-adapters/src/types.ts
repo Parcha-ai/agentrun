@@ -622,6 +622,10 @@ export interface AdapterFacts {
    *  only that fetch reaches (one the host's route translates onto its wire: an Ollama model on Messages or Responses) is
    *  its to run. Absent: the host offers it no such model, names none as its default, and refuses one a run names. */
   readonly forwardsRoute?: true;
+  /** Whether `error`, the words a turn of it failed in (a host may name the harness before them), are its own refusal of an input too long for the context window
+   *  it allows the run's model, before any request is sent: the host ends such a run at a limit of its own, never at
+   *  its harness's error. Absent: no failure of it is read as one. */
+  readonly refusedForItsWindow?: (error: string) => boolean;
   /** The model as the harness names it (Anthropic's id has no dot). */
   normalizeModel(model: { provider: string; modelId: string }): { provider: string; modelId: string };
   /** How it is installed and pinned: the line that installs it into a project, the package it pins, and the codes its

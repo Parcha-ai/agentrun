@@ -37,6 +37,24 @@ export async function clearWaitEnded(settings: WaitEndedSettings, runId: string,
   await settings.remove(keyOf(runId));
 }
 
+/** One browser binding's writes, in callback order. A launch waits for its clear after any mark the wait already queued. */
+export function waitEndedWriter(settings: WaitEndedSettings, runId: string, epoch: number): {
+  mark(ended: WaitEnded): Promise<void>;
+  clear(): Promise<void>;
+} {
+  let tail = Promise.resolve();
+  const enqueue = (write: () => Promise<void>): Promise<void> => {
+    const written = tail.then(write);
+    // The caller handles its write's error. The next write still gets to run.
+    tail = written.catch(() => undefined);
+    return written;
+  };
+  return {
+    mark: (ended) => enqueue(() => markWaitEnded(settings, runId, ended, epoch)),
+    clear: () => enqueue(() => clearWaitEnded(settings, runId, epoch)),
+  };
+}
+
 /** The server's Screen read: for a run that has ended, nothing, and its row goes (a run that ended with no browser after
  *  the wait leaves none behind: the runner removes it at the end too, this catches any end that didn't); for a going
  *  run, the ended state. */

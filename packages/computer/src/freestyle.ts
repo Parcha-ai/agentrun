@@ -3,8 +3,8 @@
 // (https://www.freestyle.sh/docs), S = the freestyle npm package 0.2.24 (its src/). A VM is made, read by id, listed by
 // metadata and deleted over REST. Freestyle runs a command in a VM through exec-await, answered once the command has ended
 // with its whole output (O ExecRequest, ExecResponse), whose stdin is given whole: no live stream, so no stdio bridge.
-// Its SSH gateway takes a token in the username and publishes no host key, so a login there can't be pinned (D vms/ssh,
-// S cli/ssh.ts). So this host has no exec: its VMs dial the server (facts.connect "dial"). A VM boots a snapshot of the
+// Freestyle's SSH guide and SDK document username-token authentication. The gateway publishes no host key.
+// This host has no live exec bridge. Its VMs dial the server (facts.connect "dial"). A VM boots a snapshot of the
 // box image in the key's account, which holds agentrun-dial and which prepareImage() finds by the box recipe's digest or
 // builds once (FreestyleHost.boxSnapshot); Freestyle's API names no env and no command a VM runs at its start (O
 // CreateVmRequest), so create waits for the VM to run and starts agentrun-dial itself, in one exec-await as root that
@@ -30,7 +30,7 @@ import { boxRecipeHash } from "./box-image.js";
 import { FREESTYLE } from "./descriptors/freestyle.js";
 import { show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "./host.js";
-import { codeOfError, orThrow, pause, seconds } from "./hosted/process.js";
+import { codeOfError, orThrow, pause, seconds, statusOfError, withStatusOf } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, mayHaveMade, timeoutsOf } from "./hosted/provider.js";
 import { allPages, httpsBase, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
@@ -210,7 +210,6 @@ class FreestyleHost implements MachineHost {
 	readonly facts: HostFacts = {
 		// agentrun-dial starts init as its child; nothing is started through exec.
 		daemon: "child",
-		// A guest kernel of its own per VM, on Freestyle's own VMM (S vms/types.ts experimentalGpu); unverified until the live run.
 		isolation: "vm",
 		lifetime: "janitor",
 		maxLifetimeMs: MAX_LIFETIME_MS,
@@ -336,7 +335,7 @@ class FreestyleHost implements MachineHost {
 		} catch (failed) {
 			outcome = `the VM ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)}); Freestyle deletes it at its ttlSeconds`;
 		}
-		return new HostError(mayHaveMade(code) ? code : "vendor", hidden(`${error instanceof Error ? error.message : String(error)}; ${outcome}`, env));
+		return new HostError(mayHaveMade(code) ? code : "vendor", hidden(`${error instanceof Error ? error.message : String(error)}; ${outcome}`, env), statusOfError(error));
 	}
 
 	/**
@@ -561,7 +560,7 @@ export class FreestyleProvider extends HostedProvider {
 		try {
 			return ok(await (this.host as FreestyleHost).boxSnapshot(name, () => context.onWait?.("build", name), context.signal));
 		} catch (error) {
-			return fail(codeOfError(this.host, error), `the box image ${name} as a Freestyle snapshot: ${error instanceof Error ? error.message : String(error)}`);
+			return withStatusOf(fail(codeOfError(this.host, error), `the box image ${name} as a Freestyle snapshot: ${error instanceof Error ? error.message : String(error)}`), error);
 		}
 	}
 

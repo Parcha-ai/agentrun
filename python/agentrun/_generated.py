@@ -847,6 +847,7 @@ __all__ = [
     "ListComputersResponseKindsItemProvidersItem",
     "ListComputersResponseKindsItemProvidersItemGpu",
     "ListComputersResponseKindsItemProvidersItemGpuPerGpu",
+    "ListComputersResponseKindsItemProvidersItemLastStart",
     "ListComputersResponseKindsItemProvidersItemPersistent",
     "ListComputersResponseKindsItemProvidersItemSecretsItem",
     "ListComputersResponseKindsItemRecord1",
@@ -1359,6 +1360,7 @@ __all__ = [
     "SaveComputerKeysResponse",
     "SaveComputerKeysResponseGpu",
     "SaveComputerKeysResponseGpuPerGpu",
+    "SaveComputerKeysResponseLastStart",
     "SaveComputerKeysResponsePersistent",
     "SaveComputerKeysResponseSecretsItem",
     "SaveEmailAccountBody",
@@ -7124,6 +7126,7 @@ class _ListComputersResponseKindsItemProvidersItemRequired(TypedDict):
     secrets: list[ListComputersResponseKindsItemProvidersItemSecretsItem]
     required: list[str]
     ready: bool
+    last_start: ListComputersResponseKindsItemProvidersItemLastStart | None
     runs_refused: str | None
     folder: Literal["bind", "archil", "sync"] | None
     shell: Literal["computer", "local", "none"]
@@ -7145,6 +7148,12 @@ class ListComputersResponseKindsItemProvidersItemSecretsItem(TypedDict):
     set: bool
     source: Literal["env", "console", "sign-in"] | None
     changed_at: str | None
+
+
+class ListComputersResponseKindsItemProvidersItemLastStart(TypedDict):
+    at: str
+    ok: bool
+    words: str | None
 
 
 class _ListComputersResponseKindsItemProvidersItemGpuRequired(TypedDict):
@@ -8404,6 +8413,7 @@ class _SaveComputerKeysResponseRequired(TypedDict):
     secrets: list[SaveComputerKeysResponseSecretsItem]
     required: list[str]
     ready: bool
+    last_start: SaveComputerKeysResponseLastStart | None
     runs_refused: str | None
     folder: Literal["bind", "archil", "sync"] | None
     shell: Literal["computer", "local", "none"]
@@ -8425,6 +8435,12 @@ class SaveComputerKeysResponseSecretsItem(TypedDict):
     set: bool
     source: Literal["env", "console", "sign-in"] | None
     changed_at: str | None
+
+
+class SaveComputerKeysResponseLastStart(TypedDict):
+    at: str
+    ok: bool
+    words: str | None
 
 
 class _SaveComputerKeysResponseGpuRequired(TypedDict):
@@ -10517,6 +10533,7 @@ class _GetRunTraceResponseSpansItemRequired(TypedDict):
 
 class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
     tier: str
+    billable_units: float | None
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -10543,7 +10560,7 @@ class _GetRunUsageResponseRequired(TypedDict):
     browser_sends: GetRunUsageResponseBrowserSends | None
     computer_intervals: list[GetRunUsageResponseComputerIntervalsItem] | None
     infra_usd: float | None
-    reason: Literal["running", "not_booked", "credits"] | None
+    reason: Literal["running", "settling", "not_booked", "credits"] | None
 
 
 class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
@@ -10980,7 +10997,7 @@ class FeaturesUsage(TypedDict):
     meters: list[Meter]
 
 
-Meter: TypeAlias = "Literal[\"tokens\", \"agent_time\", \"browser_time\", \"disk\", \"tools\", \"learning\"]"
+Meter: TypeAlias = "Literal[\"tokens\", \"agent_time\", \"browser_time\", \"disk\", \"tools\", \"learning\", \"compute_time\"]"
 
 
 class FeaturesArchive(TypedDict):

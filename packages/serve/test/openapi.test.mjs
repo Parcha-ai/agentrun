@@ -698,7 +698,7 @@ test("learning is this server's own addition, learning/1: the definition's switc
   const caps = (await api("GET", "/capabilities")).body;
   assert.equal(caps.features.learning, "on", "the server's switch is on by default");
   assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
-  assert.deepEqual(caps.features.usage.meters, ["tokens", "tools", "browser_time", "learning"]);
+  assert.deepEqual(caps.features.usage.meters, ["tokens", "tools", "browser_time", "compute_time", "learning"]);
   assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, caps), []);
   // A run with nothing to keep (no correction, its compile not due), one whose learning cannot be read (a row of it is
   // damaged), and one of an agent that does not learn.
@@ -887,6 +887,18 @@ test("the not-metered counts are this server's own fields: TimelineUsage.not_met
   assert.equal(doc.components.schemas.UsageLine.properties.unpriced_runs?.type, "integer");
 });
 
+test("GET /usage's compute_time meter is this server's own addition, computemeter/1: in the served Meter enum after tools and learning, the schema marked with it as the newest addition that widened it, and listed in info; a compute_time line meets UsageLine with dollars alone", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const meter = doc.components.schemas.Meter;
+  assert.deepEqual(meter.enum, [...VENDORED.components.schemas.Meter.enum, "tools", "learning", "compute_time"]);
+  assert.equal(meter["x-agentrun-serve"], "computemeter/1");
+  for (const value of ["tools", "learning", "compute_time"]) assert.ok(doc.info["x-agentrun-serve"].fields.includes(`Meter.${value}`), `info lists Meter.${value}`);
+  const line = { group: "compute_time", meter: "compute_time", usd: 0.24, unpriced_runs: 0 };
+  assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/UsageLine" }, line), []);
+  assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/UsageLine" }, { ...line, meter: "compute" }), [], "a meter outside the enum is refused");
+});
+
 test("a run billed in credits is in the document as credits/1, for a host that bills that way: optional on Cost and the run's usage, beside a `credits` reason, and a dollar answer meets it as before", async (t) => {
   const { baseUrl } = await serve(t);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
@@ -901,13 +913,24 @@ test("a run billed in credits is in the document as credits/1, for a host that b
   }
   assert.deepEqual(usage.properties.charge_state.enum, ["held", "settled", "released", null]);
   assert.ok(!usage.required.includes("charge_state"));
-  assert.deepEqual(usage.properties.reason.enum, ["running", "not_booked", "credits", null]);
-  const credit = { usd: null, basis: "charge", charge_state: "held", cap_usd: null, credits_charged: 43, credits_held: 3 };
+  assert.deepEqual(usage.properties.reason.enum, ["running", "settling", "not_booked", "credits", null]);
+  const credit ={ usd: null, basis: "charge", charge_state: "held", cap_usd: null, credits_charged: 43, credits_held: 3 };
   const dollar = { usd: 0.25, basis: "charge", charge_state: "settled", cap_usd: 1 };
   for (const answer of [credit, dollar]) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, answer), [], JSON.stringify(answer));
   assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, { ...credit, credits_held: -1 }), [], "a negative figure is refused");
   const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
   for (const answer of [unbooked, { ...unbooked, reason: "credits", credits_charged: 43, credits_held: 3, charge_state: "held" }]) assert.deepEqual(schemaProblems(doc, usage, answer), [], JSON.stringify(answer));
+});
+
+test("an ended run whose booking a host has not settled yet reads `settling` (runusage/10): no lines, `total.usd` null beside what is known so far; this server never answers it", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const usage = doc.paths["/runs/{run_id}/usage"].get.responses["200"].content["application/json"].schema;
+  assert.equal(usage.properties.reason["x-agentrun-serve"], "runusage/10");
+  assert.match(usage.properties.reason.description, /This server never answers `settling`/);
+  for (const field of ["total", "ended_at"]) assert.match(usage.properties[field].description, /`settling`/, `${field} says how it reads while settling`);
+  const settling = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: { usd: null, so_far_usd: 0, unpriced: 1 }, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "settling" };
+  assert.deepEqual(schemaProblems(doc, usage, settling), []);
 });
 
 test("what /usage and an agentic run's pause answer is in the document: the report's unpriced_runs, and 501 on pause and resume", async (t) => {
@@ -1029,7 +1052,7 @@ test("every operation says who it is for, from one table that names no other; on
   const ids = ops.map(({ op }) => op.operationId);
   assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
   assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
-  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["quoteFalJob"], "the operator's alone: a fal job's price");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["quoteFalJob", "startScript", "answerScript", "stopScript"], "the operator's alone: a fal job's price, and a script whose calls its backend answers");
   for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
     const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
     assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);

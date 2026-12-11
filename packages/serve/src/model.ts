@@ -5,7 +5,7 @@
 // on Anthropic's Messages API and any other on OpenAI's Responses API (gatewayWire); otherwise pi-ai's providers serve
 // it, each with its keys from the server's secrets (PROVIDER_KEYS): the
 // launcher hands the server every one, and a run's process those of its model's provider, never in an environment.
-import { isRouter, withLocalModels } from "./local-models.js";
+import { GATEWAY_PRICE_IDS, isRouter, withLocalModels } from "./local-models.js";
 import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
@@ -14,7 +14,7 @@ import type { InputIssue } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESS_CATALOG_VENDOR, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
 import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV, type HarnessEntry, harnessIds, harnessOf } from "./harness-table.js";
 import type { Revision } from "./agent-rows.js";
-import { gatewayBase, modelGatewayBase, priceModelFor } from "./provider.js";
+import { gatewayBase, modelGatewayBase, openRouterOnly, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
@@ -690,7 +690,21 @@ export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, re
   // The gateway's Claude model (claude-agent's default behind it: gatewayClaudeModel) is priced and keyed as runModels
   // prices the gateway's models, pinned to the id chosen here.
   if (choice.model.provider === MODEL_PROVIDER) return runModels(env, { pinned: choice.model as ModelRef }, ["default"], entry.id);
-  return { models: await providerModels(env, { ollama: ollamaTagsOf([choice.model as ModelRef]) }), model: choice.model as ModelRef | undefined, byTier: new Map([["default", choice.model]]), unpriced: routersOf([choice.model as ModelRef]) };
+  const models = await providerModels(env, { ollama: ollamaTagsOf([choice.model as ModelRef]) });
+  const model = paidModelOf(entry, env, choice.model as ModelRef, models);
+  return { models, model: model as ModelRef | undefined, byTier: new Map([["default", model]]), unpriced: routersOf([model]) };
+}
+
+/** The model a run of `model` on `entry`'s wire is pinned as: on a server that reaches OpenAI's Responses API only
+ *  through OpenRouter (provider.ts openRouterOnly), OpenAI's bare id is OpenRouter's own (`openrouter/openai/<id>`),
+ *  which providerFor sends as the same request, so the run's usage names OpenRouter, which is paid for it (run-usage.ts
+ *  upstreamOf), and its cap keys its rate and allowance on it. Only where the catalog lists OpenRouter's entry for it
+ *  (it prices the run then); any other model is pinned as chosen. */
+function paidModelOf(entry: HarnessEntry, env: NodeJS.ProcessEnv, model: ModelRef, models: { getModel(provider: string, id: string): unknown }): ModelRef {
+  const wire = entry.facts?.wire;
+  if (wire !== "openai-responses" || model.provider !== WIRES[wire].vendor || !openRouterOnly(wire, env)) return model;
+  const viaOpenRouter = { provider: "openrouter", modelId: `${model.provider}/${model.modelId}` };
+  return models.getModel(viaOpenRouter.provider, viaOpenRouter.modelId) ? viaOpenRouter : model;
 }
 
 /** The ids of `models` that are OpenRouter's routers (local-models.ts isRouter): pi-ai's catalog lists each at $0, the
@@ -950,7 +964,18 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
     const window = (model as { contextWindow?: unknown }).contextWindow;
     listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(typeof window === "number" && Number.isSafeInteger(window) && window > 0 ? { contextWindow: window } : {}) });
   }
-  return out;
+  return withGatewayPriceIds(out);
+}
+
+/** `catalog` with each GATEWAY_PRICE_IDS entry's provider entry (its `of`, PRICE_OVERRIDES applied) listed under its
+ *  `id` too, unless that provider already lists one there. */
+export function withGatewayPriceIds<C extends Map<string, Listed[]>>(catalog: C): C {
+  for (const { provider, id, of } of GATEWAY_PRICE_IDS) {
+    const entry = catalog.get(of)?.find((listed) => listed.provider === provider);
+    const under = catalog.get(id) ?? [];
+    if (entry && !under.some((listed) => listed.provider === provider)) catalog.set(id, [...under, entry]);
+  }
+  return catalog;
 }
 
 /** The providers pi-ai's `catalog` (catalogPrices') lists `id` under (each tail of it, the whole id to its last segment,

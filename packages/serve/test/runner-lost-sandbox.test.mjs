@@ -209,6 +209,20 @@ test("a new sandbox its provider refuses for capacity: the call that needed it f
   assert.ok(logged.some((line) => line.includes(RUN) && line.includes(vendor)), `the server's log keeps the vendor's words with the run: ${JSON.stringify(logged)}`);
 });
 
+// The provider list's last start (provider-last-start.ts): a lost sandbox made again is a start of its provider's, so one
+// it refuses is the provider's last start, though the claim's first sandbox started.
+test("a lost sandbox's new one its provider refuses is kept as the provider's last start, failed in the server's words", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t);
+  run.docker.lose = (one, method) => one.ref.id === "c1" && method === "files.read";
+  run.docker.createAnswer = (made) => (made >= 1 ? { ok: false, error: { code: "limit", message: "Total memory limit exceeded" } } : undefined);
+  const requests = [];
+  await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }], requests));
+  await run.settled(["ended"]);
+  assert.deepEqual(toolResults(requests).map((one) => one.error), [false, true, true], "the read the loss cut, the read whose new sandbox was refused");
+  const kept = await run.server.settings.get("computer.last_start.docker");
+  assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: false, words: "Docker could not start a sandbox computer: the computer provider is at capacity; try again shortly or choose another computer.", class: "capacity" }, JSON.stringify(kept));
+});
+
 /** A hosted provider's answer once its vendor deleted the machine (the computer package's deletedSaid), as Daytona's was. */
 const DELETED = () => ({ ok: false, error: { code: "gone", goneReason: "provider_deleted", message: "The instance has been withdrawn." } });
 const LOOP = "for i in $(seq 60); do echo tick >> ticks.txt; sleep 3; done";

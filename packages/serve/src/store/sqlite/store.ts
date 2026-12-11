@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
+import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
@@ -1882,6 +1883,7 @@ class SqliteStore implements Store {
           // The run, its origin and its launch, in the same transaction as the agent and the revision.
           const row = await tx.get<RunRecord>(insert, run.id, mapped.id, revisionId, labelsColumn(run.labels), launchDiskOf(launch), at);
           if (run.fetchGroup !== undefined) await tx.run("UPDATE runs SET fetch_group = ? WHERE id = ?", run.fetchGroup, run.id);
+          if (run.workspace !== undefined) await tx.run("UPDATE runs SET workspace = ? WHERE id = ?", run.workspace, run.id);
           if (run.origin) await tx.run("INSERT INTO run_origins (key, run_id, fingerprint, created_at) VALUES (?, ?, ?, ?)", run.origin.key, run.id, run.origin.fingerprint ?? null, at);
           await writeLaunch(tx, run.id, launch, at);
           return runOf(row!);
@@ -2896,6 +2898,28 @@ class SqliteStore implements Store {
             NATIVE_COMMAND_PREFIX + command.command_id, json(command), owner, now(),
           );
           return added === 1 ? "admitted" : "collision";
+        });
+      },
+      move: async (connectorId, commandId, event) => {
+        if (!validConnectorId(connectorId) || !validConnectorId(commandId)) return { kind: "missing" };
+        const key = NATIVE_COMMAND_PREFIX + commandId;
+        return db.transaction(async (tx) => {
+          const row = await tx.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?${d.claimOneLock}`, key);
+          if (!row) return { kind: "missing" };
+          const command = remoteCommandOf(JSON.parse(row.value), connectorId, commandId);
+          if (!command) return { kind: "missing" };
+          const at = now();
+          const move = commandMove(command, event, at);
+          if (move.kind === "delete") {
+            await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, row.value);
+            return { kind: "none" };
+          }
+          if (move.kind !== "save") return move;
+          const count = await tx.runCounted(
+            "UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?",
+            json(move.next), connectorId, at, key, row.value,
+          );
+          return count === 1 ? move.reply : { kind: "busy" };
         });
       },
     };

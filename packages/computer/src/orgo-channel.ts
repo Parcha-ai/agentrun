@@ -14,7 +14,7 @@
 // memory for the call. Neither is in a word this module returns.
 import { randomBytes } from "node:crypto";
 import { PassThrough, type Readable, Writable } from "node:stream";
-import { type ComputerErrorCode, errorOf, failFor, ok, type Result, vendorFail } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, errorOf, failFor, ok, type Result, vendorFail } from "./result.js";
 
 /** This module's failures: one with code vendor names Orgo. */
 const fail = failFor("orgo");
@@ -84,7 +84,7 @@ export function orgoRest({ apiKey, apiUrl: base = ORGO_API_URL, fetch: fetcher =
 			const { error, code } = (parsed ?? {}) as { error?: unknown; code?: unknown };
 			const words = typeof error === "string" ? error : text || response.statusText;
 			const orgoCode = typeof code === "string" ? code : undefined;
-			const error_ = errorOf(codeOfStatus(response.status), `${what} answered ${response.status}: ${scrub(words)}${orgoCode ? ` (${orgoCode})` : ""}`, "orgo");
+			const error_: ComputerError = { ...errorOf(codeOfStatus(response.status), `${what} answered ${response.status}: ${scrub(words)}${orgoCode ? ` (${orgoCode})` : ""}`, "orgo"), status: response.status };
 			return { ok: false as const, error: error_, status: response.status, ...(orgoCode ? { orgoCode } : {}) };
 		},
 	};

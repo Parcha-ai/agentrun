@@ -1109,8 +1109,9 @@ Where a new agent with no place goes, by mode:
   still runs in a box alone, so naming one with no place is refused at the tool.
 - **Mode 2 on an Archil region with no serverless exec (`gcp-us-central1`), Docker or not: bash needs a box.** The
   runner has no shell there and Docker's box can't mount Archil, so a new agent with a shell tool and no computer is
-  refused at `definition.computer`, "bash needs a box (a sandbox computer): …", and `default_place` is `null` with
-  those words in `default_reason` ([where `bash` runs](#computers)).
+  refused at `definition.computer`, "Agents without a computer have no shell on this server. Give the agent a sandbox
+  computer to use bash: …", and `default_place` is `null` with those words in `default_reason` ([where `bash`
+  runs](#computers)). What an agent's owner or its run is told never names the region; the start banner does.
 
 A definition that names its place, the runner included, a workflow, and one whose tools need no shell save as before in
 every mode, and so does a package that names its tools (`tools: []` included) or its computer list. An agent saved
@@ -2079,9 +2080,9 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
   exec above; `gcp-us-central1` has none, so in Mode 2 there a run with no computer that mounts its folder has no shell,
   as in Mode 1, and Docker's box can't mount Archil. Give the agent a sandbox computer, or leave `bash` out of its
   tools. A new agent with `bash` (or another shell tool) and no computer is refused at its save or its `agentrun
-  deploy`, `422 input_invalid` at `definition.computer`: "bash needs a box (a sandbox computer): this server's Archil
-  region gcp-us-central1 has no serverless exec, …". One that names the runner (or computer kind `none`) is refused at
-  the tool: "bash runs only in a box, …". An agent saved with `bash` and no computer before is refused at each run,
+  deploy`, `422 input_invalid` at `definition.computer`: "Agents without a computer have no shell on this server. Give
+  the agent a sandbox computer to use bash: …". One that names the runner (or computer kind `none`) is refused at the
+  tool: "bash needs a computer, and this agent runs without one: …". An agent saved with `bash` and no computer before is refused at each run,
   `409 agent_not_runnable`, in the first words, and no run starts. `capabilities.places.default_place` is `null` there, with
   those words in `default_reason`, and `bash` shows unavailable.
 
@@ -2848,7 +2849,17 @@ is used in its place.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
   run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read or worked out is refused unsent, never sent at a guess. A model fal bills by its token usage (its pricing API
+  read is refused unsent. A job whose units can't be worked out from its input is held and booked at its worst case:
+  fal's unit price for the model times the most its own input schema (fal's OpenAPI for it) lets one job make. Billed by
+  a length of output (seconds, minutes, hours, "5 seconds"), the longest its `duration` takes (its enum's largest, or its
+  maximum; with shots, as Kling v3's `multi_prompt`, their sum where it is longer), in whole units; per image, video,
+  audio, generation or request, the most outputs its count fields allow (`num_images`, `num_samples`, `max_images`, ...,
+  multiplied; 1 where it has none); per megapixel, that many images at the largest `image_size` it takes. Each times
+  the most outputs. Its words start `estimated:` and name that worst case. Never one unit or a fixed length: a job is
+  still refused unsent where fal bills it in a unit no schema bounds ("units", tokens, compute or input seconds,
+  characters), where its schema states no most for what it is billed by (a lip-sync's length is its input video's),
+  where a setting such as audio or resolution may change its rate and no rate here names it, and with
+  `AGENT_FAL_ESTIMATE=off`. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
   for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on
@@ -4921,7 +4932,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /templates`, `POST /templates/{name}/apply` | [Templates](#templates), this server's own routes (`x-agentrun-serve: "templates/1"`): the template packages it ships, and an apply that makes one's agent and triggers, all or nothing. |
 | `GET /marketplace/templates` | [Templates](#templates), this server's own route (`x-agentrun-serve: "marketplace/1"`): marketplace.agentrun.ai's templates as this server read them, each with the package here that it is. |
 | `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its twenty-two tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
-| `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
+| `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does; `browser_time` their browser sessions' time; and `compute_time` (`computemeter/1`) the time of the computers they made, what each run's ledger booked for it (the sum of its `GET /runs/{id}/usage` `compute_time` lines), in dollars alone. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
 
 Quotes answer `501 unsupported_here` naming the feature. Home export and import (`GET` and `PUT /agents/{id}/home`) and
 `POST /runs/{id}/kill` are not served here either: they answer `501 unsupported_here` naming `home.export`,
@@ -5055,6 +5066,22 @@ serves these routes alone:
   (`DELETE /agents/{id}/learning`, the agent and its runs kept), its one learning write served here;
 - a run's hosted machine fetching this server's computerd build (`GET /computers/daemon`), with the token its create
   minted;
+- the [held computers](#a-computer-held-for-you), for a backend that holds computers for its users' code: the providers'
+  ranking (`GET /computers/providers`), a computer's start, list, read and release (`/computers/held`), its `call`,
+  `exec` (and a command's end, `GET /computers/held/{id}/exec/{process_id}`), `push` and `ports`, and the named volumes
+  its starts kept (`GET` and `DELETE /computers/volumes`). Each runs on the operator's provider keys, whose save, test
+  and choices stay refused here. In a workspace each is the workspace's own: another workspace's computer or volume
+  is the `404` a missing one gets, and a held computer's named volumes are the workspace's own at the provider;
+- a script whose calls the backend answers (`POST /scripts`), for a backend that gives its users code mode over its own
+  API: the script runs here in the jailed child (`AGENTRUN_SCRIPT_JAIL=required`, else `503 script_jail_off` and
+  nothing runs), and the answer is its stream of JSON lines (`application/x-ndjson`): its id, each call as the script
+  makes it, a tick every 10 s, and its end. The backend makes each call as its user's own request and posts the answer
+  (`POST /scripts/{id}/answers`, `{n, ok, value}` or `{n, ok: false, message}`); this server answers none of the calls
+  and holds nothing of the backend's. `DELETE /scripts/{id}`, or the stream's close, kills the script. 8 scripts run
+  at once (computers_code's among them) and 2 of one workspace's (`429 too_many_scripts`); in a workspace a script is
+  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: a deployment of more
+  than one server routes a script's requests to the one that holds it. The server's own token alone, sent for no
+  person;
 - `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
   a backend that builds runs from saved servers holds back a job whose server isn't saved, before its launch is refused;
@@ -5240,7 +5267,10 @@ bounds a home's size on a disk the workspaces share), a run started on one, and 
 read and removed); what an agent learned (`GET /agents/{id}/learning`, its log `/learning/log` and a workflow draft's
 file `/learning/files/{file}`) and a run's learning (`GET /runs/{id}/learning`), each answered as a server that is not
 API-only answers them (with no header, an API-only server serves only the run's learning of the four); the computers this server offers (`GET /computers`, never a paired computer of the operator's) and the
-runs of the workspace's own going on one (`GET /computers/running`); a workflow's check (`POST /workflows/validate`); the
+runs of the workspace's own going on one (`GET /computers/running`); its own held computers (`GET /computers/providers`,
+`/computers/held` and each one's read, release, `call`, `exec`, `push` and `ports`, and `/computers/volumes`: another
+workspace's computer or volume is the `404` a missing one gets, and a held computer's named volumes are the workspace's
+own at the provider); a workflow's check (`POST /workflows/validate`); the
 templates' list, read, import, apply and delete (a bundled package stays `403`); the marketplace's list
 (`/marketplace/templates`, each entry's `here` naming only a package the workspace sees); the uploaded files' create,
 upload, list, read and delete (`/files`); the triggers' list, read, firings, create, edit, delete, run now and a
@@ -7051,7 +7081,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   booking's (`not_booked`: an imported, native or SDK run, or a CLI run whose model requests went past its proxy). A
   host that bills in credits answers `credits` (`credits/1`) for a run it billed that way, with `credits_charged`,
   `credits_held` and `charge_state` beside it, as on the run's `cost`; this server bills in dollars and never does. A
-  learning run a follow-up opened again has lines (`runusage/6`; before, `reopened` and none): its job's and every
+  host whose booking settles after the run ends answers `settling` (`runusage/10`) for an ended run until it does, with
+  no lines and `total.usd` null beside what is known so far; this server's booking is final at the end, so it never
+  does. A learning run a follow-up opened again has lines (`runusage/6`; before, `reopened` and none): its job's and every
   follow-up turn's up to its latest end, each round's end-of-run turn left out. Each end's lines hold the last end's and
   what the follow-up added, so a reader that bills each end bills the difference.
 - `compute_time` (`runusage/4`): one line per computer provider and resource (`resource`: `vcpu`, `memory`, `gpu` with

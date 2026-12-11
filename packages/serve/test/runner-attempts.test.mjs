@@ -13,7 +13,7 @@ import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunne
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { Fenced } from "../dist/store/store.js";
-import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 import { PG_URL } from "./store-target.mjs";
 
 const ROOT = 1;
@@ -329,11 +329,33 @@ test("a turn that lost its runner three times in a row is not resumed a fourth t
   // runner-d holds its claim on a lease far longer than the wait below: the run is let go by its release, not a lapse.
   const ended = [];
   const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000, runEnded: async (claim) => void ended.push(claim.runId) };
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held);
-  const row = await failedRun(server);
-  await until(() => ended.length === 1, "its end was said");
+  const readingRevision = Promise.withResolvers();
+  const releaseRevision = Promise.withResolvers();
+  t.after(releaseRevision.resolve);
+  const delayEndRevision = (store) => new Proxy(store, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (key !== "agents") return typeof value === "function" ? value.bind(target) : value;
+      return {
+        ...value,
+        async revision(...args) {
+          if (ended.length > 0) {
+            readingRevision.resolve();
+            await releaseRevision.promise;
+          }
+          return value.revision(...args);
+        },
+      };
+    },
+  });
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held, delayEndRevision);
+  await within(readingRevision.promise, "the end announcement started reading its revision");
+  // The callback has run, and the event can follow once the revision read resumes.
+  queueMicrotask(releaseRevision.resolve);
   assert.deepEqual(ended, [RUN], "what earlier claims left is ended with the run (runEnded)");
+  await until(() => events.some((event) => event.type === "ended" && event.runId === RUN), "the runner emitted the run's ended event");
   assert.deepEqual(events.filter((event) => event.type === "ended").map((event) => [event.runId, event.status]), [[RUN, "failed"]]);
+  const row = await failedRun(server);
   assert.deepEqual(loops.claims.map((claim) => claim.runner), ["runner-a", "runner-b", "runner-c"], "runner-d started no loop");
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.match(row.summary, /lost its runner 3 times in a row/);

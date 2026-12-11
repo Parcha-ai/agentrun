@@ -6,7 +6,7 @@
 // reads to its file.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -15,6 +15,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { recordingsFolder, runFolder } from "../dist/workspace/paths.js";
+import { memoryIntervals } from "./memory-intervals.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -31,7 +32,7 @@ function memoryStore() {
   const keys = new Map();
   const rows = new Map();
   return {
-    runs: { get: async (id) => ({ id, state: "parked" }), heldAt: async () => undefined, list: async () => [] },
+    runs: { get: async (id) => ({ id, state: "parked" }), workspace: async () => null, heldAt: async () => undefined, list: async () => [] },
     agents: { revision: async () => undefined },
     settings: {
       get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
@@ -110,7 +111,7 @@ async function server({ setting, groups = DESKTOP_GROUPS, machine = "linux", key
   const providers = Object.fromEntries(["e2b", "phone-harness"].map((id) => [id, () => account.provider]));
   const deps = { mode: 1, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), revokeMount: async () => {}, inheritMount: () => {}, recordings: { folder, say: (words) => void lines.push(words), ffmpeg } };
   const claim = (epoch, extra = {}) => computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: setting }, store, { ...deps, check: { readBackOf, epoch }, ...extra });
-  return { data, root, folder, lines, account, claim };
+  return { data, root, folder, lines, account, claim, store };
 }
 
 let seq = 0;
@@ -294,3 +295,212 @@ test("Mode 2: a park returns only once its recording's file is on the run's disk
   assert.deepEqual(runDisk.kept, ["c1.mp4"]);
   await first.release();
 });
+
+const START = Date.parse("2026-12-10T10:00:00Z");
+const BOOKED_MS = 45_000;
+const HOLD_USD = 0.0084;
+const SETTLED_USD = 0.00126;
+
+/** A priced claim and the calls that cross the recorder, vendor and ledger boundaries. */
+async function pricedRecording({ switching = false, holdClose = false } = {}) {
+  const one = await server({ setting: { ...DESKTOP, record: true } });
+  const intervals = memoryIntervals();
+  one.store.computerIntervals = intervals;
+  const { provider } = one.account;
+  const { create, release, watch } = provider;
+  const events = [];
+  const admits = [];
+  const settles = [];
+  const uploads = [];
+  const openNext = Promise.withResolvers();
+  const closeWatch = Promise.withResolvers();
+  const land = Promise.withResolvers();
+  let now = START;
+  let listings = 0;
+  provider.create = async (spec) => {
+    const made = await create(spec);
+    events.push(["create", made.value.id]);
+    return made;
+  };
+  provider.watch = async (...args) => {
+    const opened = await watch(...args);
+    events.push(["watch", args[0].id]);
+    return { ...opened, value: { ...opened.value, close: async () => {
+      events.push(["close-watch"]);
+      if (holdClose) await closeWatch.promise;
+      await opened.value.close();
+      events.push(["watch-closed"]);
+    } } };
+  };
+  provider.release = async (ref, how) => {
+    events.push(["release", ref.id, how, claimed.held.hold.state(), one.account.watches[0].closed]);
+    return release(ref, how);
+  };
+  const ledger = { paid: {
+    admit: async (request) => {
+      admits.push(request);
+      events.push(["admit", request.id]);
+      return {};
+    },
+    settle: async (id, usd, options) => {
+      settles.push([id, usd, options?.givenBack === true]);
+      events.push(["settle", id]);
+      return usd;
+    },
+  } };
+  const keep = {
+    listed: async () => {
+      if (++listings === 2) {
+        events.push(["second-listing"]);
+        await openNext.promise;
+        events.push(["second-listed"]);
+      }
+      return [];
+    },
+    bytes: () => 0,
+    keep: async (name, path) => {
+      uploads.push([name, [...readFileSync(path)]]);
+      // Hold the upload in the switch cases so the release and booking can be observed before it lands.
+      if (switching) await land.promise;
+    },
+  };
+  const claimed = await one.claim(1, {
+    now: () => now,
+    spec: () => ({ image: "test", cpus: 2, memoryMb: 4096, lifetimeMs: 60_000, network: "none" }),
+    compute: { ledger, env: {
+      AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.00001",
+      AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_E2B: "0.000002",
+    }, every: () => () => {} },
+    recordings: {
+      folder: one.folder, ffmpeg: join(one.data, "ffmpeg"), keep,
+      say: (words) => {
+        one.lines.push(words);
+        events.push(["notice", words]);
+      },
+    },
+  });
+  return {
+    ...one, claimed, events, openNext, closeWatch, land, uploads,
+    timeToStop: () => { now += BOOKED_MS; },
+    booked: () => intervals.forRun("run-1"),
+    trace: async () => ({
+      events, admits, settles, uploads,
+      intervals: await intervals.forRun("run-1"),
+      hold: claimed.held.hold.state(),
+      files: readdirSync(one.folder).sort(),
+    }),
+  };
+}
+
+function assertPricedStop({ admits, settles, intervals, hold, uploads }, parked) {
+  const held = admits.filter((request) => request.hold);
+  assert.deepEqual(held.map(({ id, holdUsd }) => [id, holdUsd]), [
+    ["compute:e2b#hold-1", HOLD_USD], ["compute:e2b#hold-2", HOLD_USD],
+  ]);
+  const returned = settles.filter(([, , givenBack]) => givenBack);
+  assert.deepEqual(returned, [["compute:e2b#hold-1", 0, true], ["compute:e2b#hold-2", 0, true]]);
+  assert.equal(settles.reduce((sum, [, usd]) => sum + usd, 0), SETTLED_USD);
+  assert.equal(intervals.length, 1);
+  assert.equal(intervals[0].bookedMs, BOOKED_MS);
+  assert.equal(intervals[0].startedAt, START);
+  assert.equal(intervals[0].endedAt, parked ? null : START + BOOKED_MS);
+  assert.equal(intervals[0].kept, parked);
+  assert.equal(hold, "agent");
+  assert.deepEqual(uploads, [["c1.mp4", [3, 3, 3, 3]]], "only the first part contains frames to keep");
+}
+
+for (const stop of ["released", "ended", "parked", "gone"]) {
+  test(`a priced recording keeps its custody and booking on ${stop}`, async () => {
+    const one = await pricedRecording();
+    const { claimed, events } = one;
+    await until(() => one.account.watches.length === 1, "the recorder's watch");
+    assert.equal(claimed.held.hold.take(), true);
+    const [watch] = one.account.watches;
+    show(watch, 3);
+    await until(() => statSync(join(one.folder, "c1.mp4"), { throwIfNoEntry: false })?.size === 2, "the first frame encoded");
+    one.timeToStop();
+    if (stop === "parked") {
+      assert.equal(await claimed.park(), true);
+      assert.equal(watch.closed, true);
+    } else {
+      if (stop === "gone") watch.handlers.ended({ code: "gone", message: "gone" });
+      await claimed.release(stop === "gone" ? "released" : stop);
+    }
+    const trace = await one.trace();
+    assertPricedStop(trace, stop === "parked");
+    assert.deepEqual(events.filter(([event]) => event === "release"), stop === "parked" ? [] : [
+      ["release", "c1", "delete", "agent", stop !== "gone"],
+    ]);
+    assert.deepEqual(trace.files, ["c1.mp4"]);
+    assert.deepEqual(one.lines, [
+      "Recording the desktop's screen into recordings/c1.mp4.",
+      ...(stop === "parked" ? ["The recording of the desktop pauses while the run is parked: it goes on in a new file when the run resumes."] : []),
+      ...(stop === "gone" ? ["The recording of the desktop stopped: the computer is gone. recordings/c1.mp4 keeps what was recorded until then."] : []),
+    ]);
+  });
+}
+
+for (const [stop, watchFirst] of [["release", false], ["release", true], ["gone", false]]) {
+  const order = stop === "gone" ? "" : watchFirst ? " with the watch closing first" : " with the switch finishing first";
+  test(`a priced recording drains a pending switch on ${stop} before release and books before upload${order}`, async (t) => {
+    const one = await pricedRecording({ switching: true, holdClose: stop === "release" });
+    const { claimed, events, openNext, closeWatch, land, uploads } = one;
+    // A failed assertion must also let the recorder, the watch and the upload finish.
+    t.after(async () => {
+      openNext.resolve();
+      closeWatch.resolve();
+      land.resolve();
+      await claimed.release();
+    });
+    const seen = (event) => events.some(([name]) => name === event);
+    await until(() => one.account.watches.length === 1, "the recorder's watch");
+    assert.equal(claimed.held.hold.take(), true);
+    const [watch] = one.account.watches;
+    show(watch, 3, "png");
+    await until(() => statSync(join(one.folder, "c1.mp4"), { throwIfNoEntry: false })?.size === 2, "the first frame encoded");
+    show(watch, 4);
+    await until(() => seen("second-listing"), "the second listing to block");
+    await until(() => uploads.length === 1, "the first upload to block");
+    one.timeToStop();
+    if (stop === "gone") watch.handlers.ended({ code: "gone", message: "gone" });
+    let returned = false;
+    const releasing = claimed.release().then(() => { returned = true; });
+    try {
+      if (stop === "release") await until(() => seen("close-watch"), "the watch close to block");
+      assert.equal(claimed.held.hold.state(), "person");
+      assert.equal(seen("release"), false, "provider release waits for the pending switch");
+      if (watchFirst) {
+        closeWatch.resolve();
+        await until(() => seen("watch-closed"), "the watch to close while the switch is held");
+        assert.equal(claimed.held.hold.state(), "person", "closing the watch alone leaves the hold in place");
+        assert.equal(seen("release"), false, "closing the watch alone does not release the provider");
+      }
+      openNext.resolve();
+      await until(() => one.lines.some((line) => line.includes("the recording goes on in recordings/c1-2.mp4")), "the next file opened");
+      if (stop === "release" && !watchFirst) {
+        assert.equal(claimed.held.hold.state(), "person");
+        assert.equal(seen("release"), false, "provider release waits for the watch");
+      }
+      closeWatch.resolve();
+      await until(() => events.filter(([event]) => event === "settle").length === 4, "booking while upload is held");
+      assert.deepEqual((await one.booked()).map(({ bookedMs }) => bookedMs), [BOOKED_MS], "the booked interval lands while the upload is held");
+      assert.equal(claimed.held.hold.state(), "agent");
+      assert.equal(returned, false, "the release waits for the upload");
+    } finally {
+      openNext.resolve();
+      closeWatch.resolve();
+      land.resolve();
+      await releasing;
+    }
+    const trace = await one.trace();
+    assertPricedStop(trace, false);
+    assert.deepEqual(events.filter(([event]) => event === "release"), [["release", "c1", "delete", "agent", stop === "release"]]);
+    assert.deepEqual(trace.files, ["c1-2.mp4", "c1.mp4"]);
+    const lines = [
+      "Recording the desktop's screen into recordings/c1.mp4.",
+      "The desktop's frames changed from PNG to JPEG: the recording goes on in recordings/c1-2.mp4.",
+    ];
+    if (stop === "gone") lines.push("The recording of the desktop stopped: the computer is gone. recordings/c1.mp4, recordings/c1-2.mp4 keep what was recorded until then.");
+    assert.deepEqual(one.lines, lines);
+  });
+}

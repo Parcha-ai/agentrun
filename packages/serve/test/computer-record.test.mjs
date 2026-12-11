@@ -7,11 +7,14 @@
 // PATH, the image's slim one included, and reads the file back with ffprobe.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, test } from "node:test";
 import { RECORDING_LIMITS, recorderMissing, startRecording } from "../dist/computer-record.js";
@@ -412,29 +415,6 @@ test("a stop from the abort listener joins the same watch close", async () => {
   assert.deepEqual(done.sort(), ["first", "joined"]);
 });
 
-test("a watch opened after stop is closed and late frames are still acked", async () => {
-  const opening = Promise.withResolvers();
-  let closed = false;
-  let handlers;
-  const recorder = startRecording({
-    folder: join(scratch(), "recordings"),
-    tag: "c1",
-    kind: "desktop",
-    say: () => {},
-    watch: (into) => { handlers = into; return opening.promise; },
-  });
-  recorders.push(recorder);
-  await recorder.stop("released");
-
-  let acked = false;
-  handlers.frame(frame("jpeg", [1]), () => { acked = true; });
-  opening.resolve({ ok: true, value: { close: async () => { closed = true; } } });
-  await new Promise(setImmediate);
-  assert.equal(acked, true);
-  assert.deepEqual(recorder.facts().files, []);
-  assert.equal(closed, true);
-});
-
 test("playback: real frames through this machine's ffmpeg make an H.264 file ffprobe reads, frames and a duration, one per image format", async (t) => {
   if (!commandOnPath("ffprobe", process.env.PATH) || !commandOnPath("ffmpeg", process.env.PATH)) return t.skip("ffmpeg or ffprobe isn't on this machine's PATH: the playback check is skipped");
   // A phone's frames: PNG first, then JPEG, 1920x1080 (fitted to 1280x720).
@@ -488,6 +468,77 @@ function disk(there = {}) {
   };
   return one;
 }
+
+for (const nextPart of ["opens", "fails to open"]) {
+  test(`the gone notice lists the parts present when a pending switch ${nextPart}`, async () => {
+    const dir = scratch();
+    const runDisk = disk();
+    const { listed } = runDisk;
+    const continueOpening = Promise.withResolvers();
+    let listings = 0;
+    let opening = false;
+    runDisk.listed = async () => {
+      if (++listings === 2) {
+        opening = true;
+        await continueOpening.promise;
+        if (nextPart === "fails to open") throw new Error("the second listing failed");
+      }
+      return listed();
+    };
+    const notices = [];
+    const { tv, recorder } = recording({
+      ffmpeg: program(dir, COPY(join(dir, "args.json"))),
+      kind: "phone",
+      keep: runDisk,
+      onSay: (words) => {
+        if (words.startsWith("The recording of the phone stopped:")) {
+          notices.push({ words, files: recorder.facts().files });
+        }
+      },
+    });
+    try {
+      await until(() => tv.watches.length === 1, "the recorder's watch");
+      tv.show(frame("png", [1]));
+      await until(() => recorder.facts().written === 1, "the first frame written");
+      tv.show(frame("jpeg", [2]));
+      await until(() => opening, "the second part to wait on its listing");
+      assert.deepEqual(recorder.facts().files, ["recordings/c1.mp4"]);
+      tv.watches[0].handlers.ended({ code: "gone", message: "the phone is gone" });
+      assert.equal(recorder.facts().ended, "the computer is gone", "the first reason is published during the switch");
+    } finally {
+      continueOpening.resolve();
+      await recorder.stop("ended");
+      await recorder.kept();
+    }
+    const { ended, files, written } = recorder.facts();
+    assert.equal(ended, "the computer is gone");
+    assert.deepEqual(files, nextPart === "opens" ? ["recordings/c1.mp4", "recordings/c1-2.mp4"] : ["recordings/c1.mp4"]);
+    assert.equal(written, 1);
+    assert.equal(notices.length, 1);
+    assert.deepEqual(notices[0].files, files, "the notice sees all parts opened before the drain completed");
+    assert.equal(notices[0].words, `The recording of the phone stopped: ${ended}. ${notices[0].files.join(", ")} ${files.length === 1 ? "keeps" : "keep"} what was recorded until then.`);
+    assert.deepEqual(runDisk.kept.map(({ name, bytes }) => [name, [...bytes]]), [["c1.mp4", [1, 1]]]);
+  });
+}
+
+test("the gone notice is synchronous once a format switch has finished", async () => {
+  const dir = scratch();
+  const { tv, recorder, lines } = recording({
+    ffmpeg: program(dir, COPY(join(dir, "args.json"))),
+    kind: "phone",
+  });
+  try {
+    await until(() => tv.watches.length === 1, "the recorder's watch");
+    tv.show(frame("png", [1]));
+    await until(() => recorder.facts().written === 1, "the first frame written");
+    tv.show(frame("jpeg", [2]));
+    await until(() => recorder.facts().written === 2, "the first frame in the new part written");
+    tv.watches[0].handlers.ended({ code: "gone", message: "the phone is gone" });
+    assert.equal(lines.at(-1), "The recording of the phone stopped: the computer is gone. recordings/c1.mp4, recordings/c1-2.mp4 keep what was recorded until then.");
+  } finally {
+    await recorder.stop("ended");
+  }
+});
 
 test("Mode 2: a finished file goes to the run's disk and leaves this machine; kept() resolves once it is there", async () => {
   const dir = scratch();
@@ -547,38 +598,317 @@ test("Mode 2: names already on the run's disk are taken, and their bytes count t
   assert.equal(existsSync(argsAt), false, "no ffmpeg started");
 });
 
-test("Mode 2: a file that can't be put on the run's disk stays on this machine, said on the timeline and in the log", async () => {
+/** Waits at an observable boundary until the case explicitly opens it. */
+function recordingGate() {
+  const entered = Promise.withResolvers();
+  const left = Promise.withResolvers();
+  return {
+    entered: entered.promise,
+    release: left.resolve,
+    wait: left.promise,
+    async hold() {
+      entered.resolve();
+      await left.promise;
+    },
+  };
+}
+
+/** An encoder that copies real pipe bytes and signals EOF before it exits. */
+async function recordingEvents(t, { failUpload = false } = {}) {
   const dir = scratch();
   const runDisk = disk();
-  runDisk.fails = "the disk answered 503";
-  const { tv, recorder, folder, lines, logged } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
-  await until(() => tv.watches.length === 1, "the recorder's watch");
-  tv.show(frame("jpeg", [1]));
-  await until(() => recorder.facts().written === 1, "the frame written");
-  await recorder.stop("ended");
-  await recorder.kept();
-  assert.equal(lines.at(-1), "recordings/c1.mp4 could not be saved to the run's disk, so only this runner has it: the disk answered 503");
-  assert.ok(logged.includes("recordings/c1.mp4 was not put on the run's disk: the disk answered 503"));
-  assert.deepEqual(readdirSync(folder), ["c1.mp4"], "the file stays here");
-});
+  const watchClose = recordingGate();
+  const upload = recordingGate();
+  const firstFrame = Promise.withResolvers();
+  const eof = Promise.withResolvers();
+  const drained = Promise.withResolvers();
+  const keeps = [];
+  let encoder;
+  let exitAllowed = false;
+  let recorder;
+  const control = createServer((socket) => {
+    encoder = socket;
+    socket.on("error", () => {});
+    const messages = createInterface({ input: socket });
+    messages.on("line", (line) => {
+      if (line === "frame") firstFrame.resolve();
+      if (line === "eof") eof.resolve();
+    });
+    if (exitAllowed) socket.end();
+  });
+  const allowExit = () => {
+    exitAllowed = true;
+    encoder?.end();
+  };
+  t.after(async () => {
+    const stopping = recorder?.stop("ended");
+    watchClose.release();
+    allowExit();
+    upload.release();
+    await stopping;
+    await recorder?.kept();
+    if (control.listening) await new Promise((resolve) => control.close(resolve));
+  });
+  const socketPath = join(dir, "encoder.sock");
+  control.listen(socketPath);
+  await once(control, "listening");
 
-test("Mode 2: the stop does not wait for the upload, so the computer goes at once; kept() does", async () => {
-  const dir = scratch();
-  let land;
-  const landed = new Promise((resolve) => (land = resolve));
-  const runDisk = { listed: async () => [], keep: async () => landed, bytes: () => 0 };
-  const { tv, recorder } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
-  await until(() => tv.watches.length === 1, "the recorder's watch");
-  tv.show(frame("jpeg", [1]));
-  await until(() => recorder.facts().written === 1, "the frame written");
-  await recorder.stop("released");
-  let settled = false;
-  const kept = recorder.kept().then(() => void (settled = true));
-  await sleep(50);
-  assert.equal(settled, false, "kept() waits for the upload");
-  land();
-  await kept;
-});
+  const ffmpeg = program(dir, [
+    'const fs = require("node:fs");',
+    'const path = process.argv.at(-1);',
+    'const control = require("node:net").connect(' + JSON.stringify(socketPath) + ');',
+    'fs.writeFileSync(path, "");',
+    'process.stdin.on("data", (chunk) => {',
+    '  fs.appendFileSync(path, chunk);',
+    '  control.write("frame\\n");',
+    '});',
+    'process.stdin.on("end", () => control.write("eof\\n"));',
+    'control.on("end", () => { process.stdin.destroy(); control.end(); });',
+  ].join("\n"));
+  const watched = screen(() => watchClose.hold());
+  const watchStarted = Promise.withResolvers();
+  const lines = [];
+  const logged = [];
+  const folder = join(dir, "recordings");
+  recorder = startRecording({
+    folder, tag: "c1", kind: "desktop", ffmpeg,
+    limits: { settleMs: 10_000 },
+    watch: async (...args) => {
+      const result = await watched.watch(...args);
+      watchStarted.resolve();
+      return result;
+    },
+    say: (words) => lines.push(words),
+    log: (line) => {
+      logged.push(line);
+      if (line.startsWith("recorded the desktop's screen")) drained.resolve();
+    },
+    keep: {
+      ...runDisk,
+      async keep(name, path) {
+        keeps.push(name);
+        await upload.hold();
+        if (failUpload) throw new Error("the disk answered 503");
+        await runDisk.keep(name, path);
+      },
+    },
+  });
+  await watchStarted.promise;
+
+  return {
+    recorder, lines, logged, folder, keeps, kept: runDisk.kept,
+    frames: watched.show, watch: watched.watches[0], watchClose, upload,
+    atEof: eof.promise, allowExit, drained: drained.promise,
+    async writeFirstFrame() {
+      assert.equal(watched.show(frame("jpeg", [1])), 1);
+      await firstFrame.promise;
+      await new Promise(setImmediate);
+      assert.equal(recorder.facts().written, 1);
+    },
+  };
+}
+
+const recordingStateEvents = [
+  {
+    state: "running",
+    name: "writes an acknowledged frame and only waits for already queued keeps",
+    async run(t) {
+      const live = await recordingEvents(t);
+      await live.writeFirstFrame();
+      await live.recorder.kept();
+      assert.deepEqual(live.keeps, []);
+      assert.deepEqual(live.recorder.facts(), { files: ["recordings/c1.mp4"], written: 1, dropped: 0, thinned: 0 });
+      assert.deepEqual(live.lines, ["Recording the desktop's screen into recordings/c1.mp4."]);
+    },
+  },
+  ...["released", "ended", "parked"].map((why) => ({
+    state: "running",
+    name: "drains once on " + why + " and leaves the reason empty",
+    async run(t) {
+      const live = await recordingEvents(t);
+      await live.writeFirstFrame();
+      const stop = live.recorder.stop(why);
+      await live.watchClose.entered;
+      assert.equal(live.watch.signal.aborted, true);
+      assert.equal(live.recorder.facts().ended, undefined);
+      await live.atEof;
+      live.allowExit();
+      live.watchClose.release();
+      await stop;
+      assert.equal(live.watch.closed, true);
+      const start = "Recording the desktop's screen into recordings/c1.mp4.";
+      const park = "The recording of the desktop pauses while the run is parked: it goes on in a new file when the run resumes.";
+      assert.deepEqual(live.lines, why === "parked" ? [start, park] : [start]);
+    },
+  })),
+  {
+    state: "running → stopping",
+    name: "the first automatic reason survives a competing watch error and an external stop",
+    async run(t) {
+      const live = await recordingEvents(t);
+      await live.writeFirstFrame();
+      live.watch.handlers.ended({ code: "gone", message: "the desktop is gone" });
+      await live.atEof;
+      assert.equal(live.recorder.facts().ended, "the computer is gone");
+      live.watch.handlers.ended({ code: "unreachable", message: "a later error" });
+      const repeated = live.recorder.stop("parked");
+      assert.deepEqual(live.lines, [
+        "Recording the desktop's screen into recordings/c1.mp4.",
+        "The recording of the desktop stopped: the computer is gone. recordings/c1.mp4 keeps what was recorded until then.",
+      ]);
+      live.allowExit();
+      await repeated;
+      assert.equal(live.recorder.facts().ended, "the computer is gone");
+    },
+  },
+  {
+    state: "stopping",
+    name: "late frames are acked and all stops join both drain boundaries",
+    async run(t) {
+      const live = await recordingEvents(t);
+      await live.writeFirstFrame();
+      const done = [];
+      const first = live.recorder.stop("released").then(() => done.push("first"));
+      await live.watchClose.entered;
+      const joined = live.recorder.stop("parked").then(() => done.push("joined"));
+      live.watch.handlers.ended({ code: "gone", message: "a late notice" });
+      assert.equal(live.frames(frame("png", [2])), 1);
+      await live.atEof;
+      assert.deepEqual(done, []);
+      live.watchClose.release();
+      await new Promise(setImmediate);
+      assert.deepEqual(done, [], "a closed watch alone does not finish the stop");
+      live.allowExit();
+      await Promise.all([first, joined]);
+      assert.deepEqual(done, ["first", "joined"]);
+      assert.equal(live.recorder.facts().ended, undefined);
+      assert.equal(live.recorder.facts().written, 1);
+      assert.deepEqual(live.lines, ["Recording the desktop's screen into recordings/c1.mp4."]);
+    },
+  },
+  {
+    state: "stopping",
+    name: "kept started during stopping includes the final upload",
+    async run(t) {
+      const live = await recordingEvents(t);
+      await live.writeFirstFrame();
+      const done = [];
+      const stop = live.recorder.stop("released").then(() => done.push("stop"));
+      await live.watchClose.entered;
+      await live.atEof;
+      assert.deepEqual(live.keeps, []);
+      const kept = live.recorder.kept().then(() => done.push("kept"));
+      await new Promise(setImmediate);
+      assert.deepEqual(done, [], "kept cannot finish before the encoder is released and its keep is queued");
+
+      live.allowExit();
+      await live.upload.entered;
+      assert.deepEqual(live.keeps, ["c1.mp4"]);
+      await new Promise(setImmediate);
+      assert.deepEqual(done, [], "the stop still waits for watch close");
+      live.watchClose.release();
+      await stop;
+      assert.deepEqual(done, ["stop"], "the upload still holds kept()");
+      live.upload.release();
+      await kept;
+      assert.deepEqual(done, ["stop", "kept"]);
+      assert.deepEqual(live.kept.map(({ name, bytes }) => [name, [...bytes]]), [["c1.mp4", [1, 1]]]);
+      assert.deepEqual(readdirSync(live.folder), []);
+    },
+  },
+  {
+    state: "stopped",
+    name: "stop completes with upload pending",
+    async run(t) {
+      const live = await recordingEvents(t);
+      await live.writeFirstFrame();
+      let stopDone = false;
+      const stop = live.recorder.stop("released").then(() => { stopDone = true; });
+      await live.atEof;
+      live.allowExit();
+      live.watchClose.release();
+      await live.upload.entered;
+      await live.drained;
+      await new Promise(setImmediate);
+      assert.equal(stopDone, true, "stop finishes independently of the upload");
+      await stop;
+
+      let settled = false;
+      const kept = live.recorder.kept().then(() => { settled = true; });
+      await live.recorder.stop("ended");
+      await live.recorder.stop("parked");
+      assert.equal(live.frames(frame("png", [2])), 1);
+      await new Promise(setImmediate);
+      assert.equal(settled, false, "kept() waits for the upload");
+      assert.deepEqual(live.keeps, ["c1.mp4"]);
+      assert.deepEqual(live.lines, ["Recording the desktop's screen into recordings/c1.mp4."]);
+      live.upload.release();
+      await kept;
+      assert.deepEqual(live.kept.map(({ name, bytes }) => [name, [...bytes]]), [["c1.mp4", [1, 1]]]);
+    },
+  },
+  {
+    state: "stopped",
+    name: "a failed upload reports the error once and keeps the local file",
+    async run(t) {
+      const live = await recordingEvents(t, { failUpload: true });
+      await live.writeFirstFrame();
+      const stop = live.recorder.stop("ended");
+      await live.atEof;
+      live.allowExit();
+      live.watchClose.release();
+      await stop;
+      await live.upload.entered;
+      live.upload.release();
+      await live.recorder.kept();
+      await live.recorder.kept();
+      assert.equal(live.lines.at(-1), "recordings/c1.mp4 could not be saved to the run's disk, so only this runner has it: the disk answered 503");
+      assert.ok(live.logged.includes("recordings/c1.mp4 was not put on the run's disk: the disk answered 503"));
+      assert.deepEqual(readdirSync(live.folder), ["c1.mp4"], "the file stays here");
+      assert.deepEqual(readFileSync(join(live.folder, "c1.mp4")), Buffer.from([1, 1]));
+      assert.deepEqual(live.keeps, ["c1.mp4"]);
+      assert.equal(live.lines.filter((line) => line.includes("could not be saved")).length, 1);
+    },
+  },
+  {
+    state: "stopped",
+    name: "a watch answered after stop is closed once",
+    async run(t) {
+      const opening = recordingGate();
+      let closes = 0;
+      let handlers;
+      const recorder = startRecording({
+        folder: join(scratch(), "recordings"),
+        tag: "c1",
+        kind: "desktop",
+        say: () => {},
+        watch: async (into) => {
+          handlers = into;
+          await opening.hold();
+          return { ok: true, value: { close: async () => { closes += 1; } } };
+        },
+      });
+      t.after(async () => {
+        opening.release();
+        await recorder.stop("ended");
+      });
+      await opening.entered;
+      await recorder.stop("released");
+      let acked = false;
+      handlers.frame(frame("jpeg", [1]), () => { acked = true; });
+      opening.release();
+      await new Promise(setImmediate);
+      assert.equal(acked, true);
+      assert.deepEqual(recorder.facts().files, []);
+      await recorder.stop("ended");
+      assert.equal(closes, 1);
+    },
+  },
+];
+
+for (const { state, name, run } of recordingStateEvents) {
+  test("recording " + state + ": " + name, { timeout: 15_000 }, run);
+}
 
 test("Mode 2: names on the run's disk that can't be read stop the recording, so no file is put over one there", async () => {
   const dir = scratch();

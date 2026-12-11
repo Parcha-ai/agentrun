@@ -3,7 +3,7 @@
 // agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) Firecrawl on its
 // key where the server holds one (env or saved, which then bills it), else Parallel where the server holds its key; (3)
 // the keyless fallback: Firecrawl's public keyless MCP endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts),
-// with Exa's (providers/exa-keyless.ts) behind it for web_search and the guarded direct fetch behind it for web_fetch.
+// with Exa's (packages/web/src/providers/exa-keyless.ts) behind it for web_search and the guarded direct fetch behind it for web_fetch.
 // A keyed provider's web_fetch has the guarded direct fetch behind it. Both tools' `auto` order is one table,
 // DEFAULT_WEB_ORDER. Through Firecrawl web_fetch sends each URL to a third party, and its
 // `why` says so; a URL the public-host guard refuses never goes (web-fetch.ts). The native search, a harness's own

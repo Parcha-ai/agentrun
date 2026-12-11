@@ -2,7 +2,8 @@
  * The ordinary runner owns runs, journals and learning. A leased command is NEVER dispatched again after uncertainty.
  * CAS settings rows keep this contract across API/runner processes and restarts without a second run registry. */
 import type { AdoptionResolver } from "../source-sync/adoption.js";
-import { sourceKey, type SourceAuthority, type SourceRecord } from "../source-sync/registry.js";
+import type { SourceAuthority } from "../source-sync/registry.js";
+import { readSource } from "../source-sync/store.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import { cliCaptureOf } from "../source-sync/capture.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -15,10 +16,10 @@ import { updateNative } from './connection.js';
 import type { NativeBinding, NativeEvent, NativeResult, NativeSession } from './types.js';
 import type { NativeInstructionSnapshot } from './instructions.js';
 import { NATIVE_RUNTIME_FACTS } from './runtimes.js';
+import { LEASE_MS, commandCutoff, leaseEnded, receiptEnded, type CommandReply, type RemoteCommand as Command, type RemoteCommandType } from './remote-command-state.js';
 import { importRemoteHistory, remoteHistorySessions, redactRemoteHistory } from './history.js';
 
 const PREFIX = 'native.remote.';
-const LEASE_MS = 30_000;
 const ONLINE_MS = 45_000;
 const MAX_COMMAND_BYTES = 2_000_000;
 // Match the source worker's full UTF-8 HTTP envelope, including its lease token.
@@ -31,12 +32,24 @@ const text = (v: unknown, max = 160): v is string => typeof v === 'string' && v.
 const validId = (v: unknown): v is string => text(v) && /^[\w.-]+$/.test(v);
 const bounded = (v: unknown, max = MAX_COMMAND_BYTES) => { if (Buffer.byteLength(JSON.stringify(v) ?? '') > max) throw new ApiError('payload_too_large', 'The connector payload is too large.'); };
 
+function acceptedDelivery(reply: CommandReply, delivery: 'event' | 'result') {
+  switch (reply.kind) {
+    case 'accepted': return { accepted: true };
+    case 'missing': throw new ApiError('not_found', 'This command does not belong to the connector.');
+    case 'lease-refused':
+      throw new ApiError('precondition_failed', 'This remote command lease is no longer valid. Stop the source operation.');
+    case 'replay-mismatch':
+      throw new ApiError('idempotency_mismatch', delivery === 'event' ? 'The event batch changed.' : 'The completed command result changed.');
+    case 'batch-gap': throw new ApiError('precondition_failed', 'An earlier event batch is missing.');
+    case 'too-large': throw new ApiError('payload_too_large', 'The connector payload is too large.');
+    default: throw new ApiError('home_busy', delivery === 'event' ? 'Event recording is busy.' : 'Result recording is busy.');
+  }
+}
+
 type Connector = { id: string; installation_id: string; label: string; created_at: string; last_seen: number; credential_hash: string; expires: number; revoked: boolean; native_execution: boolean; history_import?: boolean; config_sync?: boolean };
 type Enrollment = { expires: number; label: string; capabilities?: {native_execution:boolean;history_import:boolean;config_sync?:boolean}; replace_id?:string; replace_credential_hash?:string; replace_revoked?:boolean; connector_id?: string; request_hash?: string };
 type Target = { target_id: string; agent_id: string; name: string; target: NativeBinding; history_only?: boolean; sync_only?:boolean; cli_connection_id?:string; owner_disconnected?: boolean };
-export type RemoteCommandType = 'prepare' | 'open' | 'send' | 'close';
-type EventBatch = { sequence: number; events: NativeEvent[]; hash: string };
-type Command = { command_id: string; connector_id: string; target_id: string; type: RemoteCommandType; session_key?: string; payload: unknown; deadline_at: number; created_at: number; state: 'queued'|'leased'|'complete'|'cancelled'|'unknown'; lease_token?: string; lease_expires_at?: number; worker_id?: string; result?: unknown; error?: string; completion_hash?: string; batches: EventBatch[] };
+export type { RemoteCommandType } from './remote-command-state.js';
 
 export class RemoteConnectors {
   /** One HTTP request's authenticated epoch. Reading its body can await a concurrent owner rotation. */
@@ -139,9 +152,11 @@ export class RemoteConnectors {
       if (await this.store.settings.replaceIf(keyOf('connector', id), row, next)) { revoked = next; break; }
     }
     if (!revoked) throw new ApiError('home_busy', 'The connector changed while it was being revoked; retry.');
-    for (const setting of await this.store.settings.all({prefix:keyOf('command',''),connectorId:id})) {
+    const prefix = keyOf('command', '');
+    for (const setting of await this.store.settings.all({ prefix, connectorId: id })) {
       const command = setting.value as Command;
-      if (setting.key.startsWith(keyOf('command', '')) && command.connector_id === id && ['queued','leased'].includes(command.state)) await this.store.settings.replaceIf(setting.key, command, { ...command, state: 'cancelled', error: 'Connector revoked.' });
+      if (setting.key.startsWith(prefix) && command.connector_id === id && (command.state === 'queued' || command.state === 'leased'))
+        await this.store.nativeCommands.move(id, setting.key.slice(prefix.length), { kind: 'revoke' });
     }
     return { connector: await this.view(revoked) };
   }
@@ -196,7 +211,7 @@ export class RemoteConnectors {
       const moved=sourceSyncOf(entry.revision?.body);
       const captured=await cliCaptureOf(this.store,entry);
       if(moved){
-        const source=await this.store.settings.get(sourceKey(agentId)) as SourceRecord|undefined;
+        const source=await readSource(this.store.settings,agentId);
         if(!source||source.id!==moved.id||source.connection?.connector_id!==id||source.connection.target_id!==b.target_id)throw new ApiError('forbidden','The managed agent no longer has this source association.');
         // Metadata refresh is allowed after Move; execution never becomes native again.
       }else if(prior.cli_connection_id){
@@ -222,7 +237,7 @@ export class RemoteConnectors {
     const entry=await getAgent(this.store,target.agent_id);
     if(!entry?.revision||entry.agent.archivedAt||entry.agent.purgedAt)throw new ApiError('not_found','The connected agent is unavailable.');
     const native=nativeOf(entry.revision.body), moved=sourceSyncOf(entry.revision.body), capture=await cliCaptureOf(this.store,entry);
-    const record=await this.store.settings.get(sourceKey(entry.agent.id)) as SourceRecord|undefined;
+    const record=await readSource(this.store.settings,entry.agent.id);
     if(moved?record?.id!==moved.id||record?.connection?.connector_id!==id||record?.connection?.target_id!==targetId:target.cli_connection_id?capture?.binding.connection_id!==target.cli_connection_id:native?.remote?.connector_id!==id||native.remote.target_id!==targetId)
       throw new ApiError('forbidden','This connector no longer owns the agent’s source association.');
     const guards:SettingsGuard[]=[{key:keyOf('connector',id),fields:{revoked:false,config_sync:true,credential_hash:connector.credential_hash,expires:connector.expires}},
@@ -277,66 +292,48 @@ export class RemoteConnectors {
     await this.touch(id);
     const cancelled: string[] = [];
     for (const active of b.active ?? []) {
-      const key = keyOf('command', String(active.command_id));
-      let renewed = false;
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const c = await this.store.settings.get(key) as Command | undefined;
-        if (!c || c.connector_id !== id || c.worker_id !== b.worker_id || c.lease_token !== active.lease_token) break;
-        // The result may be committed while its HTTP acknowledgement was lost. Keep the source's identical
-        // completion retry valid; calling it cancelled would overwrite its durable result with a different error.
-        if (c.state === 'complete') { renewed = true; break; }
-        if (c.state !== 'leased' || (c.lease_expires_at ?? 0) < this.now() || c.deadline_at < this.now()) break;
-        if (await this.store.settings.replaceIf(key, c, { ...c, lease_expires_at: Math.min(this.now() + LEASE_MS, c.deadline_at) })) { renewed = true; break; }
-      }
-      if (!renewed) cancelled.push(String(active.command_id));
+      const commandId = String(active.command_id);
+      const result = await this.store.nativeCommands.move(id, commandId, { kind: 'heartbeat', worker: b.worker_id, token: active.lease_token });
+      if (result.kind !== 'renewed' && result.kind !== 'acknowledged') cancelled.push(commandId);
     }
     const commands: Command[] = [];
-    for (const setting of await this.store.settings.all({prefix:keyOf('command',''),connectorId:id})) {
-      if (!setting.key.startsWith(keyOf('command', ''))) continue;
-      const c = setting.value as Command; if (c.connector_id !== id) continue;
-      if (['complete','cancelled','unknown'].includes(c.state) && c.created_at + 24*60*60_000 < this.now()) { await this.store.settings.removeIf(setting.key,c); continue; }
-      if (c.state === 'leased' && ((c.lease_expires_at ?? 0) < this.now() || c.deadline_at < this.now())) {
-        await this.store.settings.replaceIf(setting.key, c, { ...c, state: 'unknown', error: 'The remote command lease expired; its outcome is unknown. It was not dispatched again.' }); cancelled.push(c.command_id); continue;
+    const prefix = keyOf('command', '');
+    for (const setting of await this.store.settings.all({ prefix, connectorId: id })) {
+      if (!setting.key.startsWith(prefix)) continue;
+      const c = setting.value as Command;
+      if (c.connector_id !== id) continue;
+      const commandId = setting.key.slice(prefix.length);
+      const at = this.now();
+      if (receiptEnded(c, at)) {
+        await this.store.nativeCommands.move(id, commandId, { kind: 'reap' });
+      } else if (c.state === 'leased' && leaseEnded(c, at)) {
+        const result = await this.store.nativeCommands.move(id, commandId, { kind: 'expire' });
+        if (result.kind === 'expired') cancelled.push(commandId);
+      } else if (c.state === 'queued' && commands.length === 0) {
+        const result = await this.store.nativeCommands.move(id, commandId, { kind: 'dispatch', worker: b.worker_id, token: opaque('lease') });
+        if (result.kind === 'dispatched') commands.push(result.command);
       }
-      if (c.state !== 'queued' || commands.length) continue;
-      if (c.deadline_at < this.now()) { await this.store.settings.replaceIf(setting.key, c, { ...c, state: 'cancelled', error: 'Command expired before dispatch.' }); continue; }
-      const claimed = { ...c, state: 'leased' as const, worker_id: b.worker_id, lease_token: opaque('lease'), lease_expires_at: Math.min(this.now() + LEASE_MS, c.deadline_at) };
-      if (await this.store.settings.replaceIf(setting.key, c, claimed)) commands.push(claimed);
     }
     return { commands: commands.map(({ connector_id: _c, batches: _b, state: _s, created_at: _a, worker_id: _w, ...c }) => c), cancelled, server_time: this.now(), lease_ttl_ms: LEASE_MS };
-  }
-  private async leased(id: string, commandId: string, lease: unknown, allowComplete = false) {
-    const c = await this.store.settings.get(keyOf('command', commandId)) as Command | undefined;
-    if (!c || c.connector_id !== id) throw new ApiError('not_found', 'This command does not belong to the connector.');
-    if (c.lease_token !== lease || (!allowComplete || c.state !== 'complete') && (c.state !== 'leased' || (c.lease_expires_at ?? 0) < this.now() || c.deadline_at < this.now())) throw new ApiError('precondition_failed', 'This remote command lease is no longer valid. Stop the source operation.');
-    return c;
   }
   async events(id: string, commandId: string, input: unknown) {
     const b = object(input); bounded(b, 256_000);
     if (!Number.isSafeInteger(b.sequence) || b.sequence < 0 || !Array.isArray(b.events) || b.events.length > 256) throw new ApiError('input_invalid', 'Events require a monotonic batch sequence.');
     for (const event of b.events) if (!validEvent(event)) throw new ApiError('input_invalid', 'Invalid native event.');
     const digest = hash(JSON.stringify(b.events));
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const c = await this.leased(id, commandId, b.lease_token);
-      const prior = c.batches.find(batch=>batch.sequence === b.sequence);
-      if (prior) { if (prior.hash !== digest) throw new ApiError('idempotency_mismatch', 'The event batch changed.'); return { accepted: true }; }
-      if (b.sequence !== c.batches.length) throw new ApiError('precondition_failed', 'An earlier event batch is missing.');
-      const next = { ...c, batches: [...c.batches, { sequence: b.sequence, events: b.events, hash: digest }] }; bounded(next, 8_000_000);
-      if (await this.store.settings.replaceIf(keyOf('command', commandId), c, next)) return { accepted: true };
-    }
-    throw new ApiError('home_busy', 'Event recording is busy.');
+    const reply = await this.store.nativeCommands.move(id, commandId, {
+      kind: 'append', token: b.lease_token, batch: { sequence: b.sequence, events: b.events, hash: digest },
+    });
+    return acceptedDelivery(reply, 'event');
   }
   async complete(id: string, commandId: string, input: unknown) {
     const b = object(input); bounded(b, REMOTE_COMPLETION_BODY_BYTES);
     if ((b.error !== undefined && !text(b.error,4096)) || (b.error === undefined && b.result === undefined)) throw new ApiError('input_invalid', 'A remote result or bounded error is required.');
     const digest = hash(JSON.stringify({ result: b.result ?? null, error: b.error ?? null }));
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const c = await this.leased(id, commandId, b.lease_token, true);
-      if (c.state === 'complete') { if (c.completion_hash !== digest) throw new ApiError('idempotency_mismatch', 'The completed command result changed.'); return { accepted: true }; }
-      const next = { ...c, state: 'complete' as const, completion_hash: digest, ...(b.error ? { error: b.error } : { result: b.result }) };
-      if (await this.store.settings.replaceIf(keyOf('command', commandId), c, next)) return { accepted: true };
-    }
-    throw new ApiError('home_busy', 'Result recording is busy.');
+    const reply = await this.store.nativeCommands.move(id, commandId, {
+      kind: 'complete', token: b.lease_token, digest, error: b.error, result: b.result,
+    });
+    return acceptedDelivery(reply, 'result');
   }
   async request(binding: NativeBinding, type: RemoteCommandType, payload: unknown, options: { signal?: AbortSignal; sessionKey?: string; timeoutMs?: number; onEvent?: (event: NativeEvent)=>Promise<void>|void } = {}): Promise<any> {
     await this.assertReady(binding); options.signal?.throwIfAborted(); bounded(payload);
@@ -350,22 +347,27 @@ export class RemoteConnectors {
     try {
       while (true) {
         options.signal?.throwIfAborted();
-        const c = await this.store.settings.get(key) as Command;
+        const c = await this.store.settings.get(key) as Command | undefined;
+        if (!c) throw new Error('The remote command ended without a result.');
         for (; seen < c.batches.length; seen++) for (const event of c.batches[seen].events) await options.onEvent?.(event);
         if (c.state === 'complete') { if (c.error) throw new Error(c.error); return c.result; }
         if (['unknown','cancelled'].includes(c.state)) throw new Error(c.error ?? 'The remote command ended without a result.');
         const connector = await this.connector(c.connector_id);
         if (connector.revoked || connector.expires <= this.now()) throw new Error('The source connector was revoked.');
-        if (c.deadline_at <= this.now() || c.state === 'leased' && (c.lease_expires_at ?? 0) <= this.now()) throw new Error('The remote command expired; its outcome may be unknown. Inspect the source before retrying.');
-        await delay(100, undefined, { signal: options.signal });
+        // An observed cutoff is a hint. A heartbeat or completion can win before we lock the row.
+        let until = commandCutoff(c);
+        if (until <= this.now()) {
+          const expiry = await this.store.nativeCommands.move(command.connector_id, id, { kind: 'request-expiry' });
+          if (expiry.kind === 'request-expired')
+            throw new Error('The remote command expired; its outcome may be unknown. Inspect the source before retrying.');
+          if (expiry.kind !== 'waiting') continue;
+          until = expiry.until;
+        }
+        const wait = Math.min(100, until - this.now());
+        if (wait > 0) await delay(wait, undefined, { signal: options.signal });
       }
     } finally {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const current = await this.store.settings.get(key) as Command | undefined;
-        if(current?.state==='complete'){const {result:_r,...receipt}=current;await this.store.settings.replaceIf(key,current,{...receipt,payload:{},batches:[]});break;}
-        if (!current || !['queued','leased'].includes(current.state)) break;
-        if (await this.store.settings.replaceIf(key, current, { ...current, state: 'cancelled', error: 'The requesting run stopped; cancel the source operation.' })) break;
-      }
+      await this.store.nativeCommands.move(command.connector_id, id, { kind: 'finish-request' });
     }
   }
 }

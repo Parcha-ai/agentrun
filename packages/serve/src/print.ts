@@ -1,3 +1,4 @@
+import type { ModelPhase, OutcomeFields } from "./runner/outcome-fields.js";
 // What the server prints on stdout: its banner at start, and one line per request, per run start and end, and per
 // refused credential (logfmt: `at=<time> event=<name> key=value ...`). No line holds a token or any part of one.
 import { join } from "node:path";
@@ -83,9 +84,26 @@ export function warnHoldShort(run: string, harness: string, event: { type: strin
  *  beside an unknown one `cost_usd_at_most` when the run's stored cost is the most it can have cost. A failed run's says
  *  why: `cause`, the failure's class (runner/failure-cause.ts). Any other event has none. Ids, numbers and fixed words
  *  only: none of a run's own words reach a line (its error serves them, under the run's own cut). */
-export function runLine(event: { type: string; runId?: string; agent?: string; kind?: string; status?: string; costUsd?: number | null; costAtMostUsd?: number; cause?: string }): string | undefined {
-  if (event.type === "started") return logLine("run_started", { run: event.runId!, agent: event.agent!, kind: event.kind! });
-  if (event.type === "ended") return logLine("run_ended", { run: event.runId!, agent: event.agent!, status: event.status === "ended" ? "completed" : event.status!, cost_usd: event.costUsd ?? "unknown", ...(event.costAtMostUsd !== undefined ? { cost_usd_at_most: event.costAtMostUsd } : {}), ...(event.cause !== undefined ? { cause: event.cause } : {}) });
+function outcomeLogFields(fields?: OutcomeFields): Record<string, string> {
+  return fields ? { analytics: fields.analytics, harness: fields.harness, model: fields.model } : {};
+}
+
+export function runLine(event: {
+  type: string; runId?: string; agent?: string; kind?: string; status?: string;
+  costUsd?: number | null; costAtMostUsd?: number; cause?: string;
+  hosted?: OutcomeFields; modelPhase?: ModelPhase; failureCode?: string;
+}): string | undefined {
+  if (event.type === "started") return logLine("run_started", { run: event.runId!, agent: event.agent!, kind: event.kind!, run_outcomes_v1: 1, ...outcomeLogFields(event.hosted) });
+  if (event.type === "ended") return logLine("run_ended", {
+    run: event.runId!, agent: event.agent!, status: event.status === "ended" ? "completed" : event.status!,
+    cost_usd: event.costUsd ?? "unknown",
+    run_outcomes_v1: 1,
+    ...(event.costAtMostUsd !== undefined ? { cost_usd_at_most: event.costAtMostUsd } : {}),
+    ...(event.cause !== undefined ? { cause: event.cause } : {}),
+    ...outcomeLogFields(event.hosted),
+    ...(event.hosted && event.modelPhase ? { model_phase: event.modelPhase } : {}),
+    ...(event.hosted && event.failureCode ? { failure_code: event.failureCode } : {}),
+  });
   return undefined;
 }
 

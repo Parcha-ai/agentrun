@@ -11,7 +11,7 @@
 // key is ever in the environment, an argument, a file, a log line or an error: an error carries the status and Archil's
 // own words, scrubbed of both.
 
-/** The control plane of each Archil region, as Archil's SDK (`disk` 1.12.0, src/regions.ts) names them. */
+/** Control-plane origins for the regions published by Archil's disk SDK 1.12.0. */
 export const ARCHIL_CONTROL_URLS: Readonly<Record<string, string>> = Object.freeze({
   "aws-us-east-1": "https://control.green.us-east-1.aws.prod.archil.com",
   "aws-us-west-2": "https://control.green.us-west-2.aws.prod.archil.com",

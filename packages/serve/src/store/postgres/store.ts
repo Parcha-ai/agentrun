@@ -1,4 +1,4 @@
-// The Store on Postgres: the same domain code as SQLite's (sqlite/store.ts storeOver) over a Postgres connection
+// The Store on Postgres: the same domain code as SQLite's (`storeOver` in packages/serve/src/store/sqlite/store.ts) over a Postgres connection
 // (connection.ts) in the store's own schema (default "agentrun"). The server sets the schema up (migrate.ts) and holds the
 // owner lock, one server per schema; runners are many, set nothing up, wait for the server on a schema behind them, and
 // run on one ahead of them while its runner floor is at most what they know (migrate.ts runnerFloorOf).

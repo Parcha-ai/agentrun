@@ -210,17 +210,76 @@ test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's pla
   assert.equal(textOf(await tool("computers_code").run({ code: "return 1;" }, hung.context)), "1", "once their calls ended, one runs");
 });
 
-test("computers_code in Python: a call past the script's deadline is cut there, so it answers in time, naming the start it cut", async () => {
-  // The start's route answers at 2 s, before its own 3.5 s: the script's deadline (900 ms) comes first.
-  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? new Promise((resolve) => setTimeout(() => resolve(answered({ id: "run-8", provider: "modal", kind: "sandbox" }, 201)), 2_000)) : answered({})), { answerMs: 1_000, startMs: 4_000, stepMs: 500 });
-  const began = Date.now();
-  const cut = await tool("computers_code").run({ language: "python", code: "await computers.start(kind='sandbox', idempotency_key='job-py')" }, hung.context);
-  const took = Date.now() - began;
-  assert.equal(cut.isError, true, textOf(cut));
-  assert.match(textOf(cut), /ran past 900 ms/);
-  assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-py"/);
-  assert.ok(took < 1_800, `it answered at the deadline, not when the start did: ${took} ms`);
-  await new Promise((resolve) => setTimeout(resolve, 2_000 - took + 100));
+// This case controls the call cut. The cold-start case above covers time spent getting a child ready.
+async function readyPython(t, signal) {
+  if (JAILED) {
+    const { ScriptChild, keepWarmChild, scriptChild, scriptChildDone } = await import("../dist/runner/script-jail.js");
+    const { CODEMODE_CPU_SECONDS } = await import("../dist/runner/meta-tools.js");
+    const ready = Promise.withResolvers();
+    const keepsAlive = ScriptChild.prototype.keepsAlive;
+    const watch = t.mock.method(ScriptChild.prototype, "keepsAlive", function (on) {
+      keepsAlive.call(this, on);
+      if (!on && this.language === "python") ready.resolve(this.ready);
+    });
+    t.after(() => { keepWarmChild(false); keepWarmChild(true); });
+    try {
+      scriptChildDone(await scriptChild(JAILED, "python", CODEMODE_CPU_SECONDS, signal), JAILED, CODEMODE_CPU_SECONDS);
+      await ready.promise;
+    } finally {
+      watch.mock.restore();
+    }
+    return;
+  }
+  const { Monty } = await import("@pydantic/monty");
+  const pool = await Monty.create({ minProcesses: 1, maxProcesses: 1, maxCheckoutsPerWorker: 1 });
+  const create = Monty.create;
+  let taken = false;
+  t.mock.method(Monty, "create", (options) => {
+    if (taken) return create.call(Monty, options);
+    taken = true;
+    return Promise.resolve(pool);
+  });
+  t.after(() => { if (!taken) return pool.close(); });
+}
+
+test("computers_code in Python: a call past the script's deadline is cut there, so it answers in time, naming the start it cut", { timeout: 15_000 }, async (t) => {
+  const stop = new AbortController(), deadline = new AbortController();
+  t.after(() => stop.abort());
+  await readyPython(t, stop.signal);
+  const route = gated(), entered = Promise.withResolvers();
+  let posts = 0;
+  const hung = recording((request) => {
+    if (request.path !== "/computers/held" || request.method !== "POST") return answered({});
+    posts++;
+    entered.resolve();
+    return route.until(answered({ id: "run-8", provider: "modal", kind: "sandbox" }, 201));
+  }, { answerMs: 1_000, startMs: 4_000, stepMs: 500 });
+  let now = Date.now(), armed = 0;
+  const timeout = AbortSignal.timeout;
+  const clock = t.mock.method(Date, "now", () => now);
+  const timer = t.mock.method(AbortSignal, "timeout", (ms) => {
+    if (ms !== 900) return timeout(ms);
+    armed++;
+    return deadline.signal;
+  });
+  const result = tool("computers_code").run({ language: "python", code: "await computers.start(kind='sandbox', idempotency_key='job-py')" }, { ...hung.context, signal: stop.signal });
+  try {
+    await Promise.race([entered.promise, result.then((cut) => assert.fail(textOf(cut)))]);
+    assert.equal(armed, 1, "the Python script arms its 900 ms deadline");
+    now += 900;
+    deadline.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    const cut = await result;
+    assert.equal(cut.isError, true, textOf(cut));
+    assert.match(textOf(cut), /ran past 900 ms/);
+    assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-py"/);
+    assert.equal(posts, 1, "exactly one start entered the fake route");
+  } finally {
+    route.go();
+    stop.abort();
+    clock.mock.restore();
+    timer.mock.restore();
+    await result.catch(() => undefined);
+  }
 });
 
 test("computers_code: a start that answered starting stays named when a retry under its key fails", async () => {

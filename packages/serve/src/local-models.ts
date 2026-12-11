@@ -32,6 +32,13 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
  *  least to 2026-11-21 and is over (its OpenRouter entry has the current price, with a cache write at 1.25x input). */
 export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 10 }] };
 
+/** Fireworks' price of Qwen4 Max, USD per million tokens: $1.50 input, $0.075 cached input, $4.50 output (pi-ai
+ *  1.8.0's Fireworks entry). Fireworks charges no cache-write premium: a token written to the cache is billed as input,
+ *  and a LiteLLM gateway prices it so. pi-ai lists the cache write at $0, but a gateway's Messages answer for this model
+ *  counts the uncached prompt as cache-creation tokens, which at $0 a run's figure would leave out; at the input price
+ *  the figure equals the gateway's own bill. */
+const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
+
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
  *  tools (`toolsAs`, absent: native). pi-ai 1.8.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
@@ -64,6 +71,19 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "openai", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
+  // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE.
+  { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE },
+];
+
+/** Gateway ids priced as a provider's catalog entry that pi-ai lists under another id, by price only (model.ts
+ *  catalogPrices): `id` is the bare id a gateway id names (`agent-model/fireworks/qwen4-max` is priced as `qwen4-max`
+ *  under `fireworks`, catalogPrice), `of` the provider's own entry. Nothing else reads them: no request, picker or
+ *  capability check finds a model under `id`. pi-ai lists Fireworks' models only as `accounts/fireworks/models/<id>`,
+ *  so a gateway's Fireworks id without one of these is priced at the highest entry another provider lists under the
+ *  bare id (model.ts listedPrice); for qwen4-max that is opencode-go's, with a $1.875 cache write. A Fireworks id the
+ *  catalog lists under no other provider stays unpriced without one, as it is now. */
+export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly id: string; readonly of: string }[] = [
+  { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override

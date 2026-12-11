@@ -95,6 +95,9 @@ export const BODY_FIELDS = {
   applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
   // A fal job's price (fal-quote.ts falQuoteBody).
   quoteFalJob: ["endpoint", "input", "price"],
+  // A backend's script and a call's answer (remote-script.ts).
+  startScript: ["code", "language", "ms", "binding", "calls"],
+  answerScript: ["n", "ok", "value", "message", "images"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** The routes with a closed JSON body whose handler takes its fields by no one list here, each with the reader its

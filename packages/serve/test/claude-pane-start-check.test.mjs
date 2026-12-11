@@ -1,7 +1,8 @@
 // A capped Claude Code pane run whose cap cannot pay for its first prompt is refused at its start (cap-short.ts
 // shareShortOf), as an agy pane's is, instead of starting a pane whose first prompt the cap refuses.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { channel } from "node:diagnostics_channel";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -35,14 +36,54 @@ const scratch = (t, name) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
-async function until(check, what, ms = 60_000) {
-  const end = Date.now() + ms;
+async function until(missing, evidence, ms = 60_000) {
+  const end = performance.now() + ms;
   for (;;) {
-    const value = await check();
-    if (value) return value;
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    const stage = missing();
+    if (!stage) return;
+    if (performance.now() > end) throw new Error(`timed out at ${stage}: ${evidence()}`);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
+}
+
+/** Watch the tool-list responses to this CLI, without reading its credentials or consuming its requests. */
+function watchDiscovery(t, configFile) {
+  const { mcpServers } = JSON.parse(readFileSync(configFile, "utf8"));
+  const servers = Object.entries(mcpServers).map(([name, { url }]) => ({ name, url: new URL(url), statuses: [], tools: undefined }));
+  assert.equal(servers.length, 2);
+  const requests = channel("http.server.request.start");
+  const observe = ({ request, response }) => {
+    if (request.method !== "POST") return;
+    const server = servers.find(({ url }) => Number(url.port) === request.socket.localPort && url.pathname === request.url);
+    if (!server) return;
+    const chunks = [];
+    for (const method of ["write", "end"]) {
+      const send = response[method];
+      response[method] = function (...args) {
+        const [bytes] = args;
+        if (typeof bytes === "string" || bytes instanceof Uint8Array) chunks.push(Buffer.from(bytes));
+        return send.apply(this, args);
+      };
+    }
+    response.once("finish", () => {
+      server.statuses.push(response.statusCode);
+      if (response.statusCode !== 200) return;
+      for (const line of Buffer.concat(chunks).toString("utf8").split("\n")) {
+        try {
+          const { result } = JSON.parse(line.replace(/^data: /, ""));
+          if (Array.isArray(result?.tools)) server.tools = result.tools.length;
+        } catch {}
+      }
+    });
+  };
+  requests.subscribe(observe);
+  const stop = () => requests.unsubscribe(observe);
+  t.after(stop);
+  return {
+    missing: () => servers.find(({ tools }) => !tools)?.name,
+    evidence: () => servers.map(({ name, statuses, tools }) => ({ name, statuses, tools: tools ?? 0 })),
+    stop,
+  };
 }
 
 // Claude Code on Opus 5.5 through OpenRouter, as a dogfood pane ran it: the cap bounds its input by its bytes there.
@@ -51,10 +92,7 @@ const ENV = { OPENROUTER_API_KEY: "not-a-secret" };
 const AGENT = { model: OPUS, instructions: "Answer." };
 const opus = async () => capModelOf(await routeOf(OPUS, ENV, "default", ["anthropic-messages"]));
 
-/** The pinned Claude Code's first prompt in a pane, with both of the pane's MCP servers, through the run's proxy: each
- *  request as the cap was asked to admit it, and the person's words. Claude Code connects its MCP servers beside its
- *  prompt, and nothing here says when they are up: a prompt it sent before both were (fewer than their 5 tools in its turn's request)
- *  is asked again in a fresh pane, up to three times. */
+/** Measure the first prompt's requests. If Claude Code has not added all five tools yet, try a fresh pane. */
 async function firstPrompt(t, words) {
   for (let attempt = 1; ; attempt++) {
     const prompt = await onePrompt(t, words);
@@ -75,12 +113,13 @@ async function onePrompt(t, words) {
   const asked = [];
   const handed = [];
   const cwd = join(base, "pane-workspace");
+  const dir = join(base, "private");
   const session = await startClaudeAttach({
     runId: "01a25f2e-e005-7000-a46a-789aa42c7b6c",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base, "claude-home"),
     cwd,
-    dir: join(base, "private"),
+    dir,
     route: { provider: { api: "anthropic-messages", origin: model.url, credential: () => "provider-key", auth: "x-api-key" }, model: MODEL },
     hooks: { beforeRequest: async (request) => (asked.push(request), {}), afterRequest: async () => undefined },
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
@@ -94,17 +133,34 @@ async function onePrompt(t, words) {
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
   const over = Promise.withResolvers();
   t.after(() => over.resolve("test over"));
-  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
-  await until(() => /accept edits on/.test(term.written), "Claude Code's prompt", 60_000);
-  for (const ch of words) input(Buffer.from(ch));
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  input(Buffer.from("\r"));
-  await until(() => term.written.includes("ALIVE-WORD"), "the answer", 60_000);
-  // Time for a title request that comes after the turn's, were it to.
-  await new Promise((resolve) => setTimeout(resolve, 2000));
-  input(Buffer.from("\x1d"));
-  await attached;
-  return { asked, cwd, sent: model.messages() };
+  const discovery = watchDiscovery(t, join(dir, "mcp.json"));
+  const sent = () => model.messages().filter((request) => request.method === "POST" && request.path === "/v1/messages");
+  const received = (turn) => sent().filter((request) => request.tools.includes("Bash") === turn);
+  const admitted = (turn) => asked.filter((request) => !request.unanswered === turn).length;
+  const evidence = () => JSON.stringify({
+    discovery: discovery.evidence(),
+    title: { admitted: admitted(false), statuses: received(false).map(({ status }) => status) },
+    turn: { admitted: admitted(true), statuses: received(true).map(({ status }) => status) },
+  });
+  const captured = (turn) => admitted(turn) > 0 && received(turn).some(({ status }) => status === 200);
+  try {
+    const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
+    await until(() => {
+      if (!/accept edits on/.test(term.written)) return "prompt-ready";
+      const missing = discovery.missing();
+      return missing ? `discovery ${missing}` : undefined;
+    }, evidence);
+    for (const ch of words) input(Buffer.from(ch));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    input(Buffer.from("\r"));
+    await until(() => !captured(false) ? "title" : !captured(true) ? "turn" : undefined, evidence);
+    const measured = { asked: [...asked], cwd, sent: sent() };
+    input(Buffer.from("\x1d"));
+    await attached;
+    return measured;
+  } finally {
+    discovery.stop();
+  }
 }
 
 // What the start check counts of each request (claude-attach.ts CLAUDE_PANE_BASE_INPUT_BYTES, CLAUDE_PANE_TITLE) is a

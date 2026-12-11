@@ -519,14 +519,6 @@ export const conformance = () => import("./conformance/phone-harness.js");
 
 const show = (value: unknown) => JSON.stringify(value) ?? String(value);
 const decoder = new TextDecoder();
-/** One argument for the phone's sh: single-quoted. */
-const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-/** An Android package id: dotted Java names. */
-const APP_ID = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
-/** An activity component: package/class. */
-const COMPONENT = /^[A-Za-z][A-Za-z0-9_.]*\/[A-Za-z0-9_.$]+$/;
-/** Go's names for the ABIs a phone reports. */
-const ARCH: Record<string, string> = { "arm64-v8a": "arm64", x86_64: "amd64", x86: "386", "armeabi-v7a": "arm" };
 
 interface Session {
 	id: string;

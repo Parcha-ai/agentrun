@@ -1,12 +1,13 @@
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
-import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues } from "./attach-clis.js";
+import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
+import { forgetSourceAuthority } from "./source-sync/store.js";
 import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
 import { SnapshotError, validateSourceSnapshot } from "./source-sync/snapshots.js";
 import { cliAdoptionResolver } from "./source-sync/adoption.js";
@@ -75,8 +76,9 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } 
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
-import { publicMedia } from "./fal-price.js";
+import { falEstimating, publicMedia } from "./fal-price.js";
 import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
+import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopScript } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -109,7 +111,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
+import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -307,7 +309,7 @@ import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, noExecRegionOf, noExecWords, runDiskKept, runDiskKey } from "./archil-settings.js";
+import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, runDiskKey } from "./archil-settings.js";
 import { learningWorkKey } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals, settingsComputerRoute } from "./computers.js";
@@ -993,6 +995,11 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
   // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
   { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
+  // A backend's script, run here jailed, each call it makes answered by the backend (remote-script.ts): its start, whose
+  // answer is its stream, a call's answer, and its stop.
+  { method: "POST", pattern: /^\/scripts$/, name: "startScript" },
+  { method: "POST", pattern: /^\/scripts\/([^/]+)\/answers$/, name: "answerScript" },
+  { method: "DELETE", pattern: /^\/scripts\/([^/]+)$/, name: "stopScript" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -1296,7 +1303,7 @@ export function forCaller<T extends { learning: LearningCaps }>(caps: T, ownerSe
  *  (switchedOnBy reads them from `env`, as the CLI sets them). */
 function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: HarnessCapability[], learning: LearningMode, { needs, priced, learning_model }: ModelState, toolSettings: ToolSettingsMap, boxes: readonly BoxOffer[], refused: Readonly<Record<string, string>> = {}, runner: RunnerShell = false, isolation: "uid" | "process" = "process", switched: SwitchedOn = switchedOnBy(env)) {
   const runnerShell = runner === true ? shellTools("local") : new Set<string>();
-  const noBox = typeof runner === "object" ? `${noExecWords(runner.noExec)}, so a run with no computer has no shell, and the docker box can't mount Archil: give the agent a sandbox computer (a box), or leave bash out of its tools` : noBoxReason(boxes, enabledBoxes(env));
+  const noBox = typeof runner === "object" ? `${NO_SHELL_WORDS}: give the agent a sandbox computer to use bash, or leave bash out of its tools` : noBoxReason(boxes, enabledBoxes(env));
   const models = { ...modelSource(env), ready: needs === null, needs, priced };
   // Both limits apply: the cap on the count, and the memory each run reserves (host.ts).
   const memory = hostMemory();
@@ -1375,7 +1382,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  `header` from a server token, the operator's words in `note_header`. */
       browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
       quotes: false,
-      usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
+      usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "compute_time", "learning"] },
       efforts: [...EFFORTS],
       thinking: [...THINKING_LEVELS],
       /** The browser a run's `browser` tool drives: the vendor it resolves to under the server's settings when the tool is
@@ -2628,7 +2635,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const computer = { kind: "sandbox", provider: entry.id };
         if ((await shellOf(computer)) === "computer" && "ok" in (await computerReady(computer))) return { computer, tools: [...shellTools("computer")], words: `the ${entry.id} sandbox` };
       }
-      return { none: `this server has no shell to give an agent now: ${noExecWords(noExec)}, the docker box can't mount Archil, and no sandbox that mounts it is set up`, fix: "Give the agent a sandbox computer (a box) to run bash, or leave bash out of its tools." };
+      return { none: `this server has no shell to give an agent now: ${NO_SHELL_WORDS}, and no sandbox computer is set up`, fix: "Give the agent a sandbox computer to use bash, or leave bash out of its tools." };
     }
     const fresh = newAgentPlace(boxOffers);
     let why = "why" in fresh ? fresh.why : "it is not set up";
@@ -2923,8 +2930,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // no box relay here — a runner (its own process, sharing only this store) claims and runs every run. The leaves a start
   // needs that live in this request layer are gathered once as StartDeps; the run's model is resolved once, now (the runner
   // reads launch.model alone).
-  const launchModelOf = (revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
-  const modelOf = (_entry: AgentEntry, revision: Revision) => launchModelOf(revision);
+  // A pane's is resolved on its CLI's revision (attach-clis.ts paneModelRevision: a Codex pane takes Codex's own default).
+  const launchModelOf = (revision: Revision, pane?: string) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, paneModelRevision(revision, pane));
+  const modelOf = (_entry: AgentEntry, revision: Revision, pane?: string) => launchModelOf(revision, pane);
   // Why no runner here can take a run, while every runner there refused to claim (runner/presence.ts): read from the
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
@@ -3057,11 +3065,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, offKeyProviders(env))) : capUsd;
       // On a run with rates, its budget and the request's price are both the host's dollars.
       // A pane's driver runs its launch's model (runner/pane-drivers.ts), resolved as the launch resolves it (modelOf): a pi
-      // agent's in an agy pane is its own harness's default, not agy's. One that cannot be resolved is refused by the
-      // run's other checks, in their words.
+      // agent's in an agy pane is its own harness's default, not agy's (a Codex pane's is Codex's: paneModelRevision). One
+      // that cannot be resolved is refused by the run's other checks, in their words.
       let launched: Awaited<ReturnType<typeof launchModelOf>>;
       try {
-        launched = pane === undefined ? undefined : await launchModelOf(revision);
+        launched = pane === undefined ? undefined : await launchModelOf(revision, pane);
       } catch {
         return undefined;
       }
@@ -4157,11 +4165,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
-      // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
-      for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);
-      for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {
-        for (const row of await store.settings.all({ prefix })) if (/^[a-f0-9]{64}$/.test(row.key.slice(prefix.length))) await store.settings.remove(row.key);
-      }
+      await forgetSourceAuthority(store.settings, agentId);
       await forgetKept("agent", agentId);
     },
     // The replay runs of its input, its audit's shadow run and a learning run it names (the store's), and its audit's shadow
@@ -4464,7 +4468,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const owed = options.runKeys ? keysOwed(revision, env, carried) : [];
     if (owed.length) throw keysOwedRefusal(owed);
     // Claude Code's login on this machine is a runner place's alone: a sandbox run is checked for a key, as it runs.
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
+    // A Codex pane's model is Codex's own default where its agent's revision names none (attach-clis.ts
+    // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
+    const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
+    const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -4571,9 +4579,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  still lacks, and its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change.
    *  `toolsUnnamed`, `workspace` and `asker` are saveRefusals'. */
   async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
-    const { unlearned, checked } = await saveRefusals(revision, previous, options);
-    if (!checked) return { warnings: unlearned, stamp: {} };
-    const { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } = checked;
+    const { warnings, checked } = await saveWarnings(revision, previous, options);
+    if (!checked) return { warnings, stamp: {} };
+    const { listing, monid, harnessId } = checked;
     // An agent on a harness that installs on first use starts its install, if it is not in yet: its first run waits for less.
     const install = harnessId !== undefined && Object.hasOwn(installs, harnessId) ? installs[harnessId] : undefined;
     if (install) {
@@ -4581,6 +4589,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       void install.ensure().catch((error: Error) => log?.(logLine("harness_install_failed", { harness: install.entry.id, message: error.message, ...(stopping.signal.aborted ? {} : { level: "error" }) })));
     }
     const mcpPin = listing.pin();
+    return { warnings, stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+  }
+
+  /** A definition being saved: refused (422 by field) when it can never run here (saveRefusals); else what this host
+   *  still lacks for it, the save's warnings, and what the save goes on with (saveRefusals' `checked`). It writes and
+   *  starts nothing, so an apply's plan (planTemplate) warns with it what the apply's save would. */
+  async function saveWarnings(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
+    const { unlearned, checked } = await saveRefusals(revision, previous, options);
+    if (!checked) return { warnings: unlearned, checked };
+    const { blockers, usage, shape, harnessId, workflowWarnings } = checked;
     // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
     const denied = await deniedComputer(shape, settings.get(), shellOf);
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
@@ -4592,7 +4610,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const body = revision.body as { tools?: string[]; workflow?: unknown; toolSettings?: unknown };
     const granted = await grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow });
     const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
-    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], checked };
   }
 
   /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the
@@ -4756,6 +4774,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { entry, warnings };
   }
 
+  /** Whether an edit's revision is checked as one naming no tools (saveRefusals' `toolsUnnamed`): a workflow edit whose
+   *  body names none, or an agentic one its caller says is unnamed (an apply's update of a package that became agentic
+   *  again naming no tools). reviseAgentOf's rule, and an apply's plan's for the update it plans. */
+  const editToolsUnnamed = (body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean =>
+    (isObject(body.definition) && body.definition.tools === undefined && revision.kind === "workflow") || (agenticUnnamed && revision.kind === "agentic");
+
   /** A definition edit's body made into a new revision of agent `entry`, as PUT /agents/{id}/definition makes one
    *  (commitAgent: the definition's checks and what this host refuses of it, saveable), with what this host still lacks for
    *  it; then its computer reconciled. `template`: the package an apply with agent_id wrote it from; `fromPackage`: the
@@ -4768,11 +4792,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed, except an apply's update
     // of a package that became agentic again naming no tools (options.toolsUnnamed), whose place is checked as its fresh
     // apply's is (createAgentOf).
-    const unnamed = isObject(body.definition) && body.definition.tools === undefined;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
       // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
       // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: (unnamed && revision.kind === "workflow") || (options.toolsUnnamed === true && revision.kind === "agentic") });
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: editToolsUnnamed(body, revision, options.toolsUnnamed === true) });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -4869,6 +4892,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A fresh apply's twins: the live agents here made from the package `pkgId` with the parameters `digest` digests. The
    *  apply still makes another and warns of each (applyWith); its plan names them first (planTemplate). None for an
    *  apply onto an agent (`onto`). */
+  /** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
+  const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
+    unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
   /** POST /templates/{id}/apply {dry_run: true}: the apply's plan, from the same reads and checks as the apply
@@ -4894,11 +4920,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // plan lists nothing the apply refuses first: the keys and required MCP servers this server lacks (409, before
     // anything is built) and monid's key (its save's pin, before the place), which the plan lists, as the apply names
     // them first.
+    // What the apply's save would warn of (saveWarnings: a model with no price under the package's cap, a tool this host
+    // lacks a key for, ...), once the plan lists nothing the apply refuses first.
+    let saveWarned: InputIssue[] = [];
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
+      let toolsUnnamed = p.toolsUnnamed;
       if (p.onto) {
-        const edit = checkDefinitionBody({ ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
+        const body = { ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) };
+        const edit = checkDefinitionBody(body, { creating: false, harnesses });
         revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
+        toolsUnnamed = editToolsUnnamed(body, revision, p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json));
       } else {
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
@@ -4906,7 +4938,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
       // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
       const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
-      await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json) : p.toolsUnnamed, workspace, asker: "package" });
+      ({ warnings: saveWarned } = await saveWarnings(revision, p.onto?.revision ?? null, { toolsUnnamed, workspace, asker: "package" }));
     }
     // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
     // connection, a feed's URLs, a launch hook), not_an_option for one it never makes.
@@ -4950,7 +4982,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         mcp_tools: p.mcpTools,
         triggers: planned,
         computer: computer ? { kind: computer.kind, provider: computer.provider ?? null } : null,
-        warnings: p.grantWarnings,
+        // The apply's own warnings about the agent, in its order and words, all but those only its writes or GitHub's App
+        // answer: each trigger's is in `triggers`, a twin's in `twins`, and a GitHub tool's permissions are read by the
+        // apply alone.
+        warnings: [...p.warned, ...unpinnedWarnings(p.made.unpinned), ...saveWarned],
       },
     };
   }
@@ -5280,7 +5315,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw error;
     }
     // A pinned send whose destination parameter was not given is denied, never let go anywhere: said, by its gate name.
-    const unpinned: InputIssue[] = made.unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
+    const unpinned = unpinnedWarnings(made.unpinned);
     // A GitHub tool the owner granted (ticked) that an installation of Connect GitHub's App does not hold the permission
     // for (read from GitHub, never assumed), where the github MCP server runs on the App's tokens: said now, before a run's
     // first call is refused; or that the check could not be made (template-github-permissions.ts). An unticked tool is
@@ -5652,8 +5687,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS).
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req) } : {}) });
+      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS). Made
+      // in a workspace, the run is that workspace's own (StartOptions.workspace): its agent is in none.
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req), ...scopeOf() } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
@@ -6098,8 +6134,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const usd = row.costUsd ?? null;
       bases.push(row.costBasis);
       const key = group === "agent" ? row.agent : group === "day" ? row.startedAt.slice(0, 10) : group === "meter" ? "tokens" : "local";
-      // By meter, what a run's paid tools charged (monid's) is `tools`, its browser session time `browser_time`, the rest
-      // `tokens`, all from the same records: a live run's rows (a call still marked is no charge), else its store as it
+      // By meter, what a run's paid tools charged (monid's) is `tools`, its browser session time `browser_time`, its
+      // computers' time `compute_time`, the rest `tokens`, all from the same records: a live run's rows (a call still marked is no charge), else its store as it
       // ended (a call a crash cut makes `tools` unknown, never `tokens`). An unknown meter counts the run as unpriced on it.
       // An ended run's are its store's figures (metersOf keeps them, never its timeline), read for its lines by meter and,
       // by any group, for what a run of unknown cost is known to have spent. Read once per run (the store read is async): by
@@ -6109,7 +6145,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A run whose cost is unknown still spent what is known of it (so_far: each meter's known dollars): that is in the
       // total and its lines, and the run is counted unpriced, so a total is never below a line of its own and reads as
       // the lower bound unpriced_runs says it is.
-      const soFar = usd !== null || !read ? 0 : read.known.tokens + read.known.browser + read.known.others;
+      const soFar = usd !== null || !read ? 0 : read.known.tokens + read.known.browser + read.known.compute + read.known.others;
       const meters = group === "meter" && usd !== 0 ? read : undefined;
       if (meters && meters.browser.usd !== 0) browserSeconds = browserSeconds === null || meters.browser.seconds === null ? null : browserSeconds + meters.browser.seconds;
       // Its parts of the lines (usage-lines.ts): an unknown one counts the run unpriced there and adds what is known of it.
@@ -7885,7 +7921,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         res.once("close", () => done.abort());
         // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
         const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
-        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal }), { "cache-control": "no-store" });
+        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal, estimate: falEstimating(process.env) }), { "cache-control": "no-store" });
+      }
+      case "startScript":
+      case "answerScript":
+      case "stopScript": {
+        // A backend's alone (remote-script.ts): its own token, sent for no person, in its user's workspace or in none.
+        if (!byHost(req)) throw new ApiError("forbidden", SCRIPT_BACKEND_ONLY);
+        if (found.name === "startScript") return await startScript(await bodyOf(req), res, workspaceNow());
+        if (found.name === "answerScript") {
+          answerScript(id, await bodyOf(req, ANSWER_BODY_MAX), workspaceNow());
+          return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        }
+        stopScript(id, workspaceNow());
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
@@ -8689,7 +8738,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
-    runOwner: (runId) => store.runs.workspace(runId) };
+    runOwner: (runId) => store.runs.workspace(runId),
+    // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
+    runOver: runOverIn(store.runs) };
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {

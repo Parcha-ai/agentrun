@@ -10,7 +10,7 @@ import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
 import type { PlaneBrowsers } from "./plane-browser.js";
-import type { LiveHandover } from "../browser-live.js";
+import type { ViewerPublication, ViewerReceipt } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
@@ -162,8 +162,8 @@ export interface Held {
    *  claim's learned workflows' questions name, as the runner chose them (learnedFirst), alone. */
   decisionKeys(providers: readonly string[]): Promise<Record<string, string>>;
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
-  liveViewerPut(handover: LiveHandover): Promise<boolean>;
-  liveViewerDrop(tag?: string): Promise<void>;
+  liveViewerPut(handover: ViewerPublication): Promise<boolean>;
+  liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;

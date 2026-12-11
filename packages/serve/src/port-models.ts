@@ -16,7 +16,7 @@ import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-option
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import type { SessionPort } from "@parcha/agentrun-kernel";
-import { CONVERSATION_HEADER, conversationLabel } from "@parcha/agentrun-kernel/host";
+import { CONVERSATION_HEADER, conversationLabel, REQUEST_OUTCOME_HEADER } from "@parcha/agentrun-kernel/host";
 import { ANSWER_TOKENS_LEAST } from "@parcha/agentrun-kernel/kernel/cap";
 import { attachingImages } from "./attach-images.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "./uncut-fetch.js";
@@ -87,13 +87,13 @@ export function sessionModel(api: SessionPort["api"], url: string, model: string
  *  (attach-images.ts): one a provider would refuse goes as a text saying why. `wait`: the proxy's own stall bound, when
  *  it was given one (ModelProxyOptions.stallMs; a local model's 30 minutes): the client then waits on the proxy that
  *  long and no less (sessionApi). */
-export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: string; readonly key: string }, model: string, options: { provider: string; keyName: string; like?: SessionLike; reasoning: boolean; wait?: number }): ReturnType<typeof createProvider> {
+export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: string; readonly key: string }, model: string, options: { provider: string; keyName: string; like?: SessionLike; reasoning: boolean; wait?: number; keepOutcome?: true }): ReturnType<typeof createProvider> {
   return createProvider({
     id: options.provider,
     baseUrl: sessionBaseUrl(api, proxy.url),
     auth: { apiKey: { name: options.keyName, resolve: async () => ({ auth: { apiKey: proxy.key }, source: "session" }) } },
     models: [sessionModel(api, proxy.url, model, { provider: options.provider, ...(api === "anthropic-messages" ? { headers: { authorization: `Bearer ${proxy.key}` } } : {}), ...(options.like ? { like: options.like } : {}), reasoning: options.reasoning })],
-    api: sessionApi(api, options.like, options.wait),
+    api: sessionApi(api, options.like, options.wait, options.keepOutcome),
   } as never);
 }
 
@@ -105,7 +105,7 @@ export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: 
  *  fetch with no transport bounds and waits that long and a minute for the proxy's headers: Node's fetch would cut a
  *  request the proxy is still waiting on after 5 minutes, as "terminated", which pi asks again on, so a local model's
  *  30 minutes never ended in the proxy's words. */
-function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number): ProviderStreams {
+function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, keepOutcome?: true): ProviderStreams {
   const own = attachingImages(api === "anthropic-messages" ? anthropicMessagesApi() : openAIResponsesApi());
   const translated = api === "anthropic-messages" && like?.translatedChatCompletions === true;
   const waiting = wait === undefined ? undefined : { fetch: proxyNetwork(), timeoutMs: wait + HEADERS_GRACE_MS };
@@ -121,14 +121,48 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number):
       ...(!translated ? {} : options?.cacheRetention === "none" ? { metadata: { ...options.metadata, user_id: "" } } : options?.sessionId ? { metadata: { ...options.metadata, user_id: options.sessionId } } : {}),
     };
   };
+  const stream: ProviderStreams["stream"] = (model, context, options) =>
+    keepOutcome ? withRequestOutcome(own.stream, model, context, withSession(options)) : own.stream(model, context, withSession(options));
+  const streamSimple: ProviderStreams["streamSimple"] = (model, context, options) =>
+    keepOutcome ? withRequestOutcome(own.streamSimple, model, context, withSession(options)) : own.streamSimple(model, context, withSession(options));
   return {
     ...own,
-    stream: (model, context, options) => own.stream(model, context, withSession(options)),
+    stream,
     streamSimple: (model, context, options) => {
       const refusal = roomRefusal(model, context, options);
-      return refusal === undefined ? own.streamSimple(model, context, withSession(options)) : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
+      return refusal === undefined ? streamSimple(model, context, options) : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
     },
   };
+}
+
+const refusedByCap = new WeakSet<AssistantMessage>();
+
+/** Request provenance for the journal writer, observed on this message's session-proxy response. */
+export const sessionRequestOutcome = (message: AssistantMessage) =>
+  refusedByCap.has(message) ? { kind: "refused", category: "cap" } as const : { kind: "answer" } as const;
+
+function withRequestOutcome<O extends { fetch?: typeof fetch }>(
+  start: (model: Model<Api>, context: TranscriptContext, options?: O) => AssistantMessageEventStream,
+  model: Model<Api>, context: TranscriptContext, options: O,
+): AssistantMessageEventStream {
+  const network = options.fetch ?? globalThis.fetch;
+  let cap = false;
+  const stream = start(model, context, {
+    ...options,
+    fetch: async (...args: Parameters<typeof fetch>) => {
+      cap = false;
+      const response = await network(...args);
+      cap = !response.ok && response.headers.get(REQUEST_OUTCOME_HEADER) === "cap";
+      return response;
+    },
+  });
+  // Pi persists the result after consuming the stream. Keep the verdict on that result before its hook runs.
+  const result = stream.result().then((message) => {
+    if (cap && message.stopReason === "error") refusedByCap.add(message);
+    return message;
+  });
+  stream.result = () => result;
+  return stream;
 }
 
 /**

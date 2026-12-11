@@ -20,14 +20,16 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
+import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
-import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
+import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { EMAIL_SEND } from "../email/names.js";
 import { openCalendar } from "../calendar/address.js";
@@ -933,6 +935,27 @@ async function openRunViewer(deps: Pick<AdapterSpecDeps, "env"> & { readonly sea
   }
 }
 
+/** Match the current browser session of the bound run. The inventory gives its conversation without a journal scan. */
+async function namesBrowserResource(store: Store, claim: Claim, tag: string, resourceId: string): Promise<boolean> {
+  const journal = store.readJournal(claim.runId);
+  const context = BACKGROUND_CONTEXT;
+  const current = async (kind: string, scope: { kind: "session" } | { kind: "conversation"; conversationId: ConversationId }) => {
+    const record = await journal.findDocument({ kind, scope }, "current", context);
+    return record && (await journal.document(record.id, "current", context))?.value;
+  };
+  try {
+    const inventory = await current("browser.inventory", { kind: "session" });
+    const rows = inventory?.rows;
+    const row = isObject(rows) && Object.hasOwn(rows, tag) ? rows[tag] : undefined;
+    if (!isObject(row) || row.resourceId !== resourceId || typeof row.conversationId !== "number") return false;
+    const sessions = await current("browser.sessions", { kind: "conversation", conversationId: row.conversationId as ConversationId });
+    const session = Array.isArray(sessions?.sessions) && sessions.sessions.findLast((candidate) => isObject(candidate) && candidate.tag === tag);
+    return isObject(session) && session.resourceId === resourceId && (session.state === "live" || session.state === "held");
+  } finally {
+    await journal.close(context);
+  }
+}
+
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
@@ -945,6 +968,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
   const store = deps.store;
+  const viewers = viewerPublications({
+    put: (handover) => putLiveViewer(store, sealKey, claim, handover),
+    drop: (receipt) => dropLiveViewer(store, claim, receipt),
+  });
   const granted = ((revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? [];
   const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
@@ -959,7 +986,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     const browserRun = { runId: claim.runId, epoch: claim.epoch, server: await serverIdOf(store), startedAt: run.startedAt };
     return planeBrowsersOn(keys, claimed, browserRun, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) });
   })());
-  const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.()];
+  const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.(), viewers.released];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
   const projectGate = moved ? new ProjectHostGate() : undefined;
@@ -1316,13 +1343,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const recipe = harness === undefined || modelRefused ? undefined : planRecipeOf(deps.env, harness);
       return recipe?.keys.length && typeof digest === "string" ? openHarnessKeys(store, sealKey, { ...recipe, digest }) : {};
     },
-    // The process says only that a session's viewer is ready (its tag, path id and token); where it answers is the
-    // listener this runner made and handed it (reads.viewer), never an address the process names.
+    // The process names the viewer. Its listener and its claim are the parent's.
     liveViewerPut: async (said) => {
       const handover = reads.viewer && handoverAt(said, reads.viewer);
-      return handover ? putLiveViewer(store, sealKey, claim, handover) : false;
+      if (!handover) return false;
+      const { resourceId } = said;
+      if (typeof resourceId !== "string" || !resourceId || !(await namesBrowserResource(store, claim, handover.tag, resourceId))) return false;
+      return viewers.put({ ...handover, resourceId });
     },
-    liveViewerDrop: (tag) => dropLiveViewer(store, claim, tag),
+    liveViewerDrop: async (receipt) => {
+      if (isObject(receipt) && typeof receipt.tag === "string" && typeof receipt.id === "string") await viewers.drop(receipt);
+    },
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {
@@ -1825,15 +1856,29 @@ function withoutRunnerHeld(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+const warnedChildEndpoints = new Set<string>();
+
 /** The environment a run's process starts with: of the runner's run environment's plain values (runEnv: its secrets are
  *  not enumerable, so none is here), the ones run-env.ts names (each a setting the run's code reads; none a secret's or
  *  key-shaped, run-env-names.test.mjs holds that) and, on a faux runner, its test's faux names, and where its keys come
- *  from. */
-function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
+ *  from. Project endpoints after all claim overrides, on the copy that goes to spawn. */
+function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>, log: (line: string) => void): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   const faux = Boolean(base[FAUX_ENV]);
   for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name], faux)) env[name] = base[name];
-  return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
+  const made: NodeJS.ProcessEnv = { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
+  for (const name of Object.keys(RUN_CHILD_ENDPOINTS)) {
+    const value = made[name];
+    if (value === undefined) continue;
+    const projected = projectChildEndpoint(name, value);
+    if (projected === value) continue;
+    made[name] = projected;
+    if (!warnedChildEndpoints.has(name)) {
+      warnedChildEndpoints.add(name);
+      log(`removed URL credentials from child environment setting ${name}`);
+    }
+  }
+  return made;
 }
 
 /** The runner's side of a run's channel over `socket`. Each call of the run's process runs inside the ledger of the tool
@@ -2222,7 +2267,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
           // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
           const score = runScoreOf(options);
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) });
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;

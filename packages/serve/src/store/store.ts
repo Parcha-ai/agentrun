@@ -8,6 +8,7 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
@@ -1356,11 +1357,13 @@ export interface Runs {
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
    *  the run, its origin and its launch. Idempotent — a later run under the same (`ref`, `version`) reuses that revision and
    *  changes nothing; a different body under an existing version is refused (ExternalBodyConflict), nothing written. The
-   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. */
+   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `run.workspace`: the
+   *  run's own workspace (a computer held with no agent, started in one: runs-over-store.ts StartOptions.workspace),
+   *  written with it; absent, none, and the run is its agent's. */
   createInline(input: {
     agent: { id: string; name: string; description?: string | null; ref: string };
     revision: { id: string; version: string; kind: string; body: unknown; skills?: unknown; note?: string; mcpPin?: unknown; monidPin?: MonidPinBody };
-    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string };
+    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string; workspace?: string };
     launch: RunLaunchInput;
   }): Promise<RunRow>;
   get(id: string): Promise<RunRow | undefined>;
@@ -2403,6 +2406,8 @@ export type SecureRewriteOptions = { readonly vacuum?: boolean };
 export interface NativeCommands {
   /** Count this connector's pending commands and insert the queued command in one transaction. */
   admit(command: { readonly command_id: string; readonly connector_id: string; readonly state: "queued" }): Promise<"admitted" | "full" | "collision">;
+  /** Decide a command transition while the command's row is locked. */
+  move(connectorId: string, commandId: string, event: CommandEvent): Promise<CommandReply>;
 }
 
 export interface Store {

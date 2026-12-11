@@ -40,8 +40,8 @@ export interface ArchilSettings {
   readonly image?: string;
 }
 
-/** The S3 endpoint of each region serve knows: its control plane's host (ARCHIL_CONTROL_URLS, Archil's SDK's own table)
- *  with its leading `control.` made `s3.`, as the SDK derives it (`disk` 1.12.0, src/regions.ts deriveS3BaseUrl). */
+/** The S3 endpoint of each region Serve knows. As in the Archil SDK (`disk` 1.12.0), replace the control-plane host's leading
+ *  `control.` with `s3.`. */
 export const ARCHIL_S3_URLS: Readonly<Record<string, string>> = Object.freeze(Object.fromEntries(
   Object.entries(ARCHIL_CONTROL_URLS).map(([region, control]) => [region, control.replace(/^https:\/\/control\./, "https://s3.")])));
 
@@ -171,6 +171,10 @@ export async function providerSettingsNow(given: Readonly<Record<string, string 
 /** Why a run with no computer has no shell on a Mode 2 server whose Archil region `region` has no serverless exec
  *  (noExecRegionOf), in the words each refusal and note of it starts from. */
 export const noExecWords = (region: string): string => `this server's Archil region ${region} has no serverless exec`;
+
+/** What an agent's owner, or its run, is told for the same thing: what it means for the agent, with no word of the
+ *  infrastructure behind it (the region is the operator's, said in the start banner by noExecWords). */
+export const NO_SHELL_WORDS = "agents without a computer have no shell on this server";
 
 /** Whether the server is in Mode 2 (the Archil settings are set, in `env` or saved). */
 export async function inArchilMode(store: { settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<boolean> {

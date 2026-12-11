@@ -4,7 +4,7 @@
 // and its cost stays unknown. retryAfterSend: true restores the retries, which can re-send a paid request.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createJevRunner, JevError } from '../dist/index.js';
+import { createJevRunner, JevError, jevProvider } from '../dist/index.js';
 
 const questions = { urgent: { type: 'noul', instructions: 'Is action urgent?' } };
 const answers = { urgent: { type: 'noul', noul: 0.9 } };
@@ -89,4 +89,36 @@ test('a 5xx after sending that names max_tokens_exceeded keeps that reason and i
     return true;
   });
   assert.equal(t.calls(), 1);
+});
+
+test('the paid provider ignores a caller opt-in that the direct runner accepts', async () => {
+  const cases = [
+    { first: () => response({}, 503), strictStatus: 503, directCode: 'http' },
+    { first: () => Promise.reject(failedConnection('ECONNRESET')), strictStatus: undefined, directCode: 'connection' },
+  ];
+  const refused = () => response({}, 429);
+  for (const { first, strictStatus, directCode } of cases) {
+    const strict = scripted([first, refused]);
+    const options = { ...settings, maxAttempts: 2, retryAfterSend: true };
+    const provider = jevProvider({ ...options, fetch: strict.fetch });
+    await assert.rejects(provider.decide(params, {
+      decisionId: 'retry-override',
+      signal: new AbortController().signal,
+      deadlineMs: 5000,
+    }), (error) => {
+      assert.deepEqual([error.code, error.status, error.attempts], ['outcome_unknown', strictStatus, 1]);
+      assert.equal(error.costUsd, null);
+      assert.equal(error.costBasis, 'unknown');
+      return true;
+    });
+    assert.equal(strict.calls(), 1);
+
+    const direct = scripted([first, refused]);
+    await assert.rejects(createJevRunner({ ...options, fetch: direct.fetch })(params), (error) => {
+      assert.ok(error instanceof JevError);
+      assert.deepEqual([error.code, error.status, error.attempts], [directCode, strictStatus, 2]);
+      return true;
+    });
+    assert.equal(direct.calls(), 2);
+  }
 });

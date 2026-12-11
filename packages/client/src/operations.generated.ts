@@ -1835,7 +1835,7 @@ export type Features = {
   };
 };
 
-export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning";
+export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
 
 export type Region = {
   id: string;
@@ -4951,6 +4951,11 @@ export type ListComputersResponse = {
       }>;
       required: Array<string>;
       ready: boolean;
+      last_start: {
+        at: string;
+        ok: boolean;
+        words: string | null;
+      } | null;
       runs_refused: string | null;
       folder: "bind" | "archil" | "sync" | null;
       shell: "computer" | "local" | "none";
@@ -5462,6 +5467,11 @@ export type SaveComputerKeysResponse = {
   }>;
   required: Array<string>;
   ready: boolean;
+  last_start: {
+    at: string;
+    ok: boolean;
+    words: string | null;
+  } | null;
   runs_refused: string | null;
   folder: "bind" | "archil" | "sync" | null;
   shell: "computer" | "local" | "none";
@@ -6790,6 +6800,7 @@ export type GetRunTraceResponse = {
     input_preview: string | null;
     result_preview: string | null;
     result_size_bytes: number | null;
+    billable_units?: number | null;
   }>;
   dropped: number;
 };
@@ -6882,7 +6893,7 @@ export type GetRunUsageResponse = {
     billable: boolean;
   }> | null;
   infra_usd: number | null;
-  reason: "running" | "not_booked" | "credits" | null;
+  reason: "running" | "settling" | "not_booked" | "credits" | null;
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;

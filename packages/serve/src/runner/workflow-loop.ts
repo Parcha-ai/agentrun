@@ -27,6 +27,7 @@ import { readWorkflowRun, reservedNamesNote, startWorkflowRevision, workflowCarr
 import { HOST_PHASE } from "../timeline/index.js";
 import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
 import { type Claim, type Command, type CommandOutcome, type EndRepair, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
@@ -354,21 +355,11 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     await append(journal, context, HOST_PHASE, { summary: note, at: Date.now() });
   };
 
-  /** The run's raise state, read from its root (the kernel cap's reading): the newest budget entry with no raise after it
-   *  is the pause a raise is checked against; the newest raise entry is its last raise. */
+  /** The run's raise history supplies the cap and pause for the kernel's check. */
   const raiseStateOf = async (journal: Journal, context: Context): Promise<RaiseState> => {
-    let budget: { id: string; data: BudgetData } | undefined;
-    let last: { data: RaiseData; pause?: string } | undefined;
-    for (const entry of await rootEntries(journal, context)) {
-      if (entry.kind === KINDS.budget) budget = { id: String(entry.id), data: entry.data as unknown as BudgetData };
-      if (entry.kind === KINDS.raise) {
-        const data = entry.data as unknown as RaiseData & { pause?: string };
-        last = { data, ...(data.pause ? { pause: data.pause } : {}) };
-        if (budget && data.pause === budget.id) budget = undefined;
-      }
-    }
-    const capUsd = budget ? budget.data.pending.cap_usd : last?.data.capUsd;
-    return { ...(capUsd !== undefined ? { capUsd } : {}), ...(budget ? { pause: budget.id } : {}), ...(last ? { lastRaise: { to: last.data.capUsd, ...(last.pause ? { pause: last.pause } : {}) } } : {}) };
+    const { budget, lastRaise } = foldCapRaiseState(await rootEntries(journal, context));
+    const capUsd = budget ? budget.data.pending.cap_usd : lastRaise?.to;
+    return { ...(capUsd !== undefined ? { capUsd } : {}), ...(budget ? { pause: budget.id } : {}), ...(lastRaise ? { lastRaise } : {}) };
   };
 
   /** Commits the raises this claim recorded (command() checked each against the cap's rule): one `agentrun.raise` entry

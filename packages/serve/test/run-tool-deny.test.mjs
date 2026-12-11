@@ -300,6 +300,14 @@ test("a runner's build knows a run's own denies from RUN_TOOL_DENIES_FLOOR, by a
   await assert.rejects(refuseRunToolDeniesWhileEarlierRunner(runners(FLOOR, before), "0.1.0-beta.1"), (error) => error.code === "unavailable" && /runner-1/.test(error.message) && /tool_settings/.test(error.message) && error.message.includes(FLOOR));
 });
 
+// Review: the floor sat at beta.580 when the change first shipped in v0.1.0-beta.573, so runners of 573 through 579, which
+// read a run's own denies, were counted as earlier and every start that denied anything was 503 until 580.
+test("the floor is the first release that carries a run's own denies: v0.1.0-beta.573, not v0.1.0-beta.572", () => {
+  assert.equal(FLOOR, "0.1.0-beta.573");
+  assert.equal(presence.knowsRunToolDenies("0.1.0-beta.573", "0.1.0-beta.1"), true, "the first release with it");
+  assert.equal(presence.knowsRunToolDenies("0.1.0-beta.572", "0.1.0-beta.1"), false, "the last release without it");
+});
+
 test("through the API: while a runner of an earlier build is there, a start that denies anything is 503 unavailable and nothing is written, capabilities say false; once every runner knows it, it is taken", { timeout: 60_000 }, async (t) => {
   const { api, store } = await serve(t, { runner: false });
   assert.equal((await whenFree(() => api("POST", "/agents", agent("rolled", { instructions: "Answer.", tools: ["read"] })))).status, 201);

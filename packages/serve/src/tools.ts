@@ -56,9 +56,9 @@ import { answerIn, answerOnce } from "./runner/hand-back.js";
 import { waitingAsk } from "./browser-commands.js";
 import { type Redact, runnerSecrets } from "./runner/redact.js";
 import { HANDOVER_WAITING, type HandoverAnswered } from "./runner/journal-kinds.js";
-import type { LiveHandover, LiveViewerStore } from "./browser-live.js";
+import type { ViewerSeam, LiveViewerStore } from "./browser-live.js";
 import { provenFor, type RunnerLive } from "./live-reach.js";
-import { clearWaitEnded, markWaitEnded } from "./browser-wait-ended.js";
+import { waitEndedWriter } from "./browser-wait-ended.js";
 import { browserHoldWriter } from "./browser-hold.js";
 import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
@@ -130,11 +130,11 @@ export type ToolHost = {
   rowSummaryOn?(kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null): void;
   /** The run is on the runner: its live viewers are handed over through the store, not through files in its directory
    *  (browser-live.ts putLiveViewer/dropLiveViewer). The browser tool's live-viewer writers hang off this: `put` hands a
-   *  session's viewer over (its token sealed under the run's `sealKey`), `drop` takes one (or all of the run's) back. The
+   *  session's viewer over (its token sealed under the run's `sealKey`), `drop` takes that exact viewer back. The
    *  three fields below are what builds these (the one store, the claim the row is written under, the seal key); a tool's
    *  binding reads `liveViewers`, never them directly. Absent, no viewer is handed over (browser-live.ts
    *  sessionHandovers), and nothing is written in the run's folder. */
-  liveViewers?: { put(handover: LiveHandover): Promise<boolean>; drop(tag?: string): Promise<void> };
+  liveViewers?: ViewerSeam;
   /** On a runner on another host than its server (live-reach.ts runnerLiveOf): where its browser's viewer listens, the host
    *  its hand-over names, and the key the server's proof is checked with. Absent: loopback. */
   liveAt?: RunnerLive;
@@ -644,6 +644,7 @@ const browserTool: ToolEntry = {
     const heldHere = (): string[] => [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])];
     // The browser's take as the server reads it: written in order, and none from an earlier process of the run kept.
     const holdWriter = host.store && host.claim ? browserHoldWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
+    const waitWriter = host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
     const hands = person.personHands({
       gates,
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),
@@ -654,7 +655,7 @@ const browserTool: ToolEntry = {
       // The Screen tab's ended state, one settings row the server reads per poll (browser-wait-ended.ts); cleared as a
       // session opens (onSessions, below).
       waitEnded: (at, why) => {
-        if (host.store && host.claim) void markWaitEnded(host.store.settings, host.claim.runId, { at: new Date(at).toISOString(), why }, host.claim.epoch).catch(() => undefined);
+        void waitWriter?.mark({ at: new Date(at).toISOString(), why }).catch(() => undefined);
       },
       // Who drives the browser, for the run read's computer state (browser-hold.ts): one settings row while a take is live.
       held: (tag, on, at) => void holdWriter?.held(tag, on, at),
@@ -707,7 +708,7 @@ const browserTool: ToolEntry = {
     // Each session's viewer reaches the server as it launches, and goes as it ends: through the store, under the run's claim
     // (host.liveViewers); never a file in the run's folder, which is the agent's workspace.
     const viewers = live.sessionHandovers(host.liveViewers, at?.host);
-    const onSession = (row: { session: { tag: string }; liveView: { fullscreen: string } | null }, change: string) => viewers.changed(row, change);
+    const onSession = viewers.changed;
     // Where the agent's computer records (its claim's `record`, computer.record): each session's video, by its computer,
     // from its launch (or its reopening after a restart) to its release, through the live view's one screencast of it.
     const recordSession = sessionRecordings(view, computer?.record);
@@ -752,7 +753,7 @@ const browserTool: ToolEntry = {
       if (change === "released") await sessionEnded((row as unknown as { session: Parameters<typeof sessionEnded>[0] }).session, (row as unknown as { conversationId: number }).conversationId);
       await recordSession(row.session.tag, change === "released" ? null : row.session.resourceId);
       // A session that opens, whatever let the last one go: the Screen tab's ended state goes (browser-wait-ended.ts).
-      if (change === "launched" && host.store && host.claim) await clearWaitEnded(host.store.settings, host.claim.runId, host.claim.epoch).catch(() => undefined);
+      if (change === "launched" && waitWriter) await waitWriter.clear().catch(() => undefined);
       await saved?.(row, change);
       await onSession(row, change);
     };
@@ -847,7 +848,7 @@ const browserTool: ToolEntry = {
       for (const row of kept.filter((r) => (r.state === "live" || r.state === "held") && r.resourceId !== null)) {
         try {
           const opened = await watched?.liveView?.({ id: row.resourceId!, tag: row.tag });
-          await viewers.reopened(row.tag, opened?.fullscreen);
+          await viewers.reopened(row.tag, row.resourceId, opened?.fullscreen);
           if (opened) await recordSession(row.tag, row.resourceId);
         } catch {
           // A browser that cannot be reached has no view to give: the owner reads none, as for any session without one.
@@ -984,7 +985,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
   // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose price can't be worked out is refused unsent): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models) or, on the gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input (on the gateway, the operator's price for it where AGENT_FAL_PRICES names one; a job whose units can't be worked out from its input is held and booked at its worst case, the most the model's own fal input schema lets one job make (its longest duration, most outputs, largest size) at fal's price, or refused unsent where no schema bounds it or the server's AGENT_FAL_ESTIMATE is off): ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
     callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models) or, on the model gateway, any other model fal's catalog has that the server can price unless the agent holds it to its own (fal.only_listed), at fal's list price for its input, or the operator's price for it where one is set (a job whose price can't be worked out is refused unsent): ${FAL_CALL}.`,
     needs: [],
     needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],

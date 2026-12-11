@@ -1,7 +1,6 @@
-// The runner's spec for a run on a CLI harness (claude-agent, codex, opencode): what the old per-run process built for
-// one (app.ts, its harness branch), built here from the run's launch record and its revision, and handed to the kernel's
-// adapter loop as one AdapterRunSpec, the CLI counterpart of adapterRunSpecFromLaunch (adapter-run-spec.ts). The
-// dispatch runs a CLI run on `createAdapterLoop((claim, run) => cliRunSpecFromLaunch(launch, run, deps, claim))`.
+// The runner builds the spec for a Claude Agent, Codex or OpenCode run from its launch record and revision. Dispatch
+// passes the CLI spec builder to the kernel's adapter loop, alongside the corresponding builder for pi in
+// adapter-run-spec.ts.
 //
 // The adapter is the one main builds for the harness (its harness-table entry's adapter, adapters.ts): the installed SDK,
 // CLI or binary, its provider on the harness's own wire (Anthropic's Messages, or the Responses API through serve's
@@ -126,9 +125,8 @@ export type CliSpecDeps = AdapterSpecDeps;
 /** The revision's body, as the store keeps it (agent-body.ts). */
 type RevisionBody = Readonly<Partial<AgenticBody>>;
 
-/** The run's model and the catalog that prices it, as main chooses a CLI run's (app.ts wireModels and runModels): on the
- *  harness's own wire where its entry says its model is chosen there (a pin there is its own provider/model-id, never a
- *  gateway's), else as the run's usual models, a pin sent as pinned (modelAskOf). */
+/** Resolve the run's model and pricing catalog. When the harness chooses on its own wire, pass the pin as that
+ *  provider/model ID. Otherwise pass the original pin to the normal run model resolver. */
 async function modelsOf(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined): Promise<{ model: ModelRef; models: AdapterNeeds["models"]; unpriced: ReadonlySet<string> }> {
   if (entry.onWire(env)) {
     // As main chooses it (wireModels): the gateway's Claude model, claude-agent's default behind it, priced as the gateway's.
@@ -782,7 +780,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ tools: { end: (options) => remoteProjectCapture ? Promise.resolve() : tools.end(options) }, ...(run.stillHolds ? { stillHolds: run.stillHolds } : {}), ...(run.claimLost ? { lost: run.claimLost } : {}) });
   // On an Archil region with no serverless exec, the checkout now, as the pi spec makes it (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, noExec, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
   const root = runFolder(deps.data, runRow.agentId, claim.runId);
@@ -897,8 +895,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
-  // the CLI's own error names the harness first, as main words it (harness-app.ts: `<harness>: <error>`), so the run's
-  // error and its Timeline row say which CLI said it.
+  // a CLI error uses the harness name as a prefix (`<harness>: <error>`) in the run's error and Timeline row.
   // The run's models of other tiers, for its learned workflows' nodes of a tier (learnedTierRoutes, filled once the seed's
   // lay chose the workflows, below): each on a proxy of its own beside the CLI session's (openTierProxies, pi's), on the
   // session's booking, reached through the session's port with a `tier`. The CLI never sees them.

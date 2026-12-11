@@ -31,7 +31,7 @@ describe("ToolCard", () => {
     const cut = html(effect({ status: "stopped", output: null, error: 'call node "ask": llm failed: the provider refused the request' }));
     expect(cut).toContain("Stopped: call node");
     expect(cut).not.toContain("text-destructive-text");
-    // A cut code node: serve writes its receipt as the output and only the word "stopped" as the error (runner/code-wasm.ts).
+    // A cut code node: serve writes its receipt as the output and only the word "stopped" as the error (packages/serve/src/runner/code-wasm.ts).
     const receipt = { engine: "quickjs-wasm", vm_ms: 0, run_ms: 0, in_bytes: 12, out_bytes: 0 };
     for (const output of [receipt, null]) {
       const bare = html(effect({ tool: "code", status: "stopped", output, error: "stopped" }));
