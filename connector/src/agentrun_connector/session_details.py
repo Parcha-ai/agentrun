@@ -71,7 +71,7 @@ def tool(kind, call, text, name=None, error=None):
         return None
     detail = {'type': kind, 'tool_call_id': sha256(call.encode('utf-8', 'replace')).hexdigest(), 'text': text}
     if isinstance(name, str) and name:
-        detail['tool_name'] = name[:256]
+        detail['tool_name'] = name
     if isinstance(error, bool):
         detail['is_error'] = error
     return detail

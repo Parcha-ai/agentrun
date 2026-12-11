@@ -196,13 +196,16 @@ def tick(state, queue, stopping=None):
                 return "connection_changed"
             if not acknowledged:
                 break
+        details_pending = False
         if detail_sessions and not queue.count():
-            if not deliver_details(state, queue, epoch, detail_sessions, stopping):
+            detail_status = deliver_details(state, queue, epoch, detail_sessions, stopping)
+            if detail_status is None:
                 return "connection_changed"
+            details_pending = detail_status == "pending"
         delivery = []
 
         def finished(_latest):
-            delivery.append("queued" if queue.count() else "delivered")
+            delivery.append("queued" if queue.count() or details_pending else "delivered")
             return {"retry_after_seconds": 0, "failures": 0, "delivery_state": delivery[0]}
 
         if not state.apply_connection_epoch(epoch, finished):
@@ -233,21 +236,21 @@ def deliver_details(state, queue, epoch, sessions, stopping):
         source, candidate = pending.pop(0)
         queue.detail_cursor = getattr(queue, 'detail_cursor', 0) + 1
         if not state.apply_connection_epoch(epoch, lambda _: None):
-            return False
+            return None
         events, after = queue.detail_page(source, candidate, secrets)
         if after is None:
             continue
         if events:
             if not state.apply_connection_epoch(epoch, lambda _: None):
-                return False
+                return None
             ack = request(epoch['origin'], epoch['credential'], 'POST', '/connectors/' + epoch['connector_id'] + '/events',
                           {'selections_revision': epoch['selections_revision'], 'events': events})
             if set(ack['accepted_event_ids']) != {event['event_id'] for event in events}:
                 raise OSError('partial_session_details_acknowledgement')
         if not state.apply_connection_epoch(epoch, lambda _: queue.accept_detail_page(source, candidate.id, after)):
-            return False
+            return None
         pending.append((source, candidate))
-    return True
+    return "pending" if pending else "delivered"
 
 
 def retry(state, error=None, expected=None):

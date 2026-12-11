@@ -131,7 +131,7 @@ class State:
                     if reported in selections:
                         continue
                     metadata = {key: value for key, value in reported.items() if key != "share_session_details"}
-                    if metadata in approved or {**metadata, "share_session_details": True} in approved:
+                    if (metadata in approved or {**metadata, "share_session_details": True} in approved) and metadata not in selections:
                         # One side may turn off detail sharing while retaining
                         # the same source's original metadata permission.
                         selections.append(metadata)
