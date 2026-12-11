@@ -26,7 +26,7 @@
 //   say so, held or not), it is refused, never sent.
 import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
-import { openStep } from "../stall-profile.js";
+import { openStep } from "../open-steps.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import type { Workspace } from "./workspace.js";
 
@@ -401,8 +401,8 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), and `failed` where it failed. `runId`: each sync is open under it while it runs, with the bytes it
- *  has read, for a runner's stall profile. */
+ *  one call (`coalesced`), and `failed` where it failed. `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  with the bytes it has taken of its budget, for a runner's stall profile. */
 export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (asked?: SyncAsked) => Promise<Result<void>> {
   let last: Promise<unknown> = Promise.resolve();
   return (asked) => {

@@ -913,21 +913,69 @@ test("exec drains a backlog of the log stream's lines in time linear in its leng
 	const line = frame(1, `${"x".repeat(200)}\n`);
 	const burst = Buffer.concat(Array.from({ length: n }, () => line));
 	for (let at = 0; at < burst.length; at += 1024) live.send(burst.subarray(at, at + 1024));
-	const realShift = Array.prototype.shift;
+	// The lines moved on long queues: by a shift(), every line after the first; by a splice() at the front, every line
+	// after the ones it takes.
+	const { shift: realShift, splice: realSplice } = Array.prototype;
 	let moved = 0;
 	Array.prototype.shift = function (...args) {
 		if (this.length > 1_000) moved += this.length - 1;
 		return realShift.apply(this, args);
+	};
+	Array.prototype.splice = function (start, count, ...args) {
+		if (this.length > 1_000) moved += Math.max(0, this.length - start - (count ?? this.length));
+		return realSplice.call(this, start, count, ...args);
 	};
 	try {
 		live.end(0);
 		await ended;
 	} finally {
 		Array.prototype.shift = realShift;
+		Array.prototype.splice = realSplice;
 	}
 	// Shifted off one by one, about n * n / 2 (1.25 billion) moves: seconds of a held loop.
 	assert.ok(moved <= 2 * n, `${moved} lines moved to drain ${n}`);
 	assert.equal(bytes, n * (line.length - 3), "every line read, once");
+	assert.equal(await proc.wait(), 0);
+});
+
+test("exec keeps no more of the log stream's lines than it has still to read: a reader always a wave behind lets go of what it read", async () => {
+	const live = liveCommand();
+	const proc = await live.provider.host.exec(REF.id, ["computerd", "stdio"], { timeoutMs: 60_000 });
+	await live.opened;
+	const line = frame(1, `${"x".repeat(200)}\n`);
+	const size = line.length - 3;
+	// The queue's length at its longest: each line the stream gives is pushed onto it.
+	const realPush = Array.prototype.push;
+	let longest = 0;
+	Array.prototype.push = function (...items) {
+		if (typeof items[0]?.stream === "string") longest = Math.max(longest, this.length + items.length);
+		return realPush.apply(this, items);
+	};
+	let read = 0;
+	const reads = async (lines) => {
+		for (let left = lines; left > 0; ) {
+			const chunk = proc.stdout.read(size);
+			if (chunk) (read += chunk.length), left--;
+			else await new Promise((done) => setImmediate(done));
+		}
+	};
+	try {
+		// 40 waves of 1,000 lines, each read whole once the next has come: the reader is never caught up (a wave behind, more
+		// than the streams' own buffers hold), and the queue never empties.
+		const waves = 40;
+		const wave = Buffer.concat(Array.from({ length: 1_000 }, () => line));
+		for (let at = 0; at < waves; at++) {
+			for (let sent = 0; sent < wave.length; sent += 1024) live.send(wave.subarray(sent, sent + 1024));
+			await reads(at === 0 ? 0 : 1_000);
+		}
+		// A queue that keeps what was read holds all 40,000.
+		assert.ok(longest <= 4_000, `the queue held ${longest} lines with a wave of 1,000 unread`);
+		live.end(0);
+		await reads(1_000);
+	} finally {
+		Array.prototype.push = realPush;
+	}
+	assert.equal(read, 40_000 * size, "every line read, once");
 	assert.equal(await proc.wait(), 0);
 });
 

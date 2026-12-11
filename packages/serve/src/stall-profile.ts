@@ -30,35 +30,6 @@ const BEAT_MS = 100;
 /** How many functions a line names, and how many callers of each. */
 const NAMED = 3;
 const CALLERS = 4;
-/** How many open steps a runner's line names. */
-const STEPS_NAMED = 5;
-const MIB = 1024 * 1024;
-
-/** A step open on this thread (a computer's folder sync): its run, its name, and the bytes it has taken so far. */
-export interface OpenStep {
-  readonly run: string;
-  readonly step: string;
-  bytes: number;
-}
-/** The steps open now, oldest first, for a runner's line: what was under way when its loop was held. */
-const openSteps = new Set<OpenStep>();
-
-/** Opens `step` of run `run` until its close(). */
-export function openStep(run: string, step: string): OpenStep & { close(): void } {
-  const open = { run, step, bytes: 0, close: () => void openSteps.delete(open) };
-  openSteps.add(open);
-  return open;
-}
-
-/** This thread at one moment, for a runner's line: its open steps (the oldest STEPS_NAMED, each `run:step:bytes`), how
- *  many are open, and its memory (resident, the JavaScript heap's used, and outside the heap: buffers). */
-export function heldSnapshot(): Record<string, string | number> {
-  const steps: string[] = [];
-  for (const { run, step, bytes } of openSteps) if (steps.push(`${run}:${step}:${bytes}`) >= STEPS_NAMED) break;
-  const { rss, heapUsed, external } = process.memoryUsage();
-  return { steps: steps.join(",") || "none", open: openSteps.size, rss_mib: Math.round(rss / MIB), heap_mib: Math.round(heapUsed / MIB), external_mib: Math.round(external / MIB) };
-}
-
 /** A CPU profile, as far as a line reads it (V8's Profiler.Profile). */
 export interface StallProfile {
   readonly nodes: readonly { readonly id: number; readonly callFrame: { readonly functionName: string; readonly url: string; readonly lineNumber: number }; readonly children?: readonly number[] }[];
@@ -127,10 +98,10 @@ const prefixed = (prefix: string, fields: Record<string, string | number>) => Ob
 /** Watches this thread's event loop from a worker, and says a line through `write` for each profile, until stop(). Neither
  *  the worker nor the timer holds the process up. A worker that fails or can't start ends the watch alone, and says so in
  *  one `<event>_off` line. `event` and `fields` name the line (a runner's: `runner_stall_profile`, `runner`). `snapshot`
- *  (a runner's: heldSnapshot) is taken on this thread at each beat, and a line carries the hold's length and two of them:
- *  the last one before the hold (`before_`) and the first after it (`after_`), of the latest hold before the line. A
- *  snapshot can't be taken while the loop is held, nor by the worker, which sees none of this thread's state. `workerUrl`
- *  is a test's to set. */
+ *  (a runner's: open-steps.ts heldSnapshot) is taken on this thread at each beat, and a line carries the hold's length
+ *  and two of them: the last one before the hold (`before_`) and the first after it (`after_`), of the latest hold
+ *  before the line. A snapshot can't be taken while the loop is held, nor by the worker, which sees none of this
+ *  thread's state. `workerUrl` is a test's to set. */
 export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js"), event = SERVER_STALL_PROFILE, fields = {}, snapshot }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL; event?: string; fields?: Readonly<Record<string, string>>; snapshot?: () => Record<string, string | number> }): { stop: () => Promise<void> } {
   const beat = new Int32Array(new SharedArrayBuffer(4));
   let last = performance.now();

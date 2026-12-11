@@ -46,7 +46,7 @@ import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
-import { openStep } from "../stall-profile.js";
+import { openStep } from "../open-steps.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one

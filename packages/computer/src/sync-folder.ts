@@ -288,7 +288,8 @@ export class FolderSync {
 	 * file above it), then empty directories, then, once every put has landed, deletes (deepest first), then the meta when
 	 * it differs from the last written. An entry of the manifest advances only once its write answered; what failed is
 	 * sent again at the next sync, and the sync fails in words naming it. `listed`: told how many entries the computer's
-	 * listing gave, once it answered (a step mark's count). `taken`: told the bytes this sync has read so far, at each change.
+	 * listing gave, once it answered (a step mark's count). `taken`: told the bytes this sync has taken of its
+	 * budget (each body's size, at its header, before the body comes; given back for a retry), at each change.
 	 */
 	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void } = {}): Promise<Result<SyncCounts>> {
 		const { signal } = options;

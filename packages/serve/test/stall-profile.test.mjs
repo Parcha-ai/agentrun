@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const { busiest, heldSnapshot, openStep, stallProfileLine, startStallProfile } = await import("../dist/stall-profile.js");
+const { busiest, stallProfileLine, startStallProfile } = await import("../dist/stall-profile.js");
+const { heldSnapshot, openStep } = await import("../dist/open-steps.js");
 
 /** A hold of this thread, made as a long render makes one: many calls of one function. */
 function rendersOne(text) {
