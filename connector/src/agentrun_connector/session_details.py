@@ -1,0 +1,239 @@
+"""Read explicitly approved text and tool traffic from a single native transcript."""
+
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+
+from .native_usage import native_file, native_root
+from .codex_usage import MAX_READ_BYTES
+
+MAX_ENTRIES = 24
+MAX_TEXT = 16384
+MAX_TEXT_WIRE = 32000
+MAX_PAGE_WIRE = 50000
+# Codex emits harness instructions and environment records as user-role input.
+CODEX_CONTEXT = re.compile(r"(?:#[^\n]*\n\s*)?<(environment_context|user_instructions|INSTRUCTIONS|turn_aborted|subagent_notification|skill|user_shell_command|user_action|recommended_plugins|codex_internal_context)(?:\s[^>]*)?>[\s\S]*?</\1>\s*")
+CLAUDE_REMINDER = re.compile(r"<system-reminder>[\s\S]*?(?:</system-reminder>|$)")
+SECRET_NAME = re.compile(r"token|password|passwd|secret|api.?key|access.?key|private.?key|authorization", re.I)
+SECRET_VALUE = re.compile(r"\b(?:Bearer\s+[^\s\"',;}]+|(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|arc_|agk_)[\w./+=-]{8,}|AKIA[A-Z0-9]{16})", re.I)
+SECRET_ASSIGNMENT = re.compile(r"""(?ix)(?<![\w.-])(["']?[\w.-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)""")
+PRIVATE_KEY = re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z ]+ )?PRIVATE KEY-----|$)')
+
+
+def secret_values(credential):
+    return tuple(sorted({v for k, v in os.environ.items() if SECRET_NAME.search(k) and len(v) >= 6} | ({credential} if credential else set()), key=len, reverse=True))
+
+
+def clean(text, secrets):
+    text = text.replace('\0', '\uFFFD').encode('utf-8', errors='replace').decode('utf-8')
+    for value in secrets:
+        text = text.replace(value, '[redacted]')
+    return SECRET_ASSIGNMENT.sub(r'\1"[redacted]"', SECRET_VALUE.sub('[redacted]', PRIVATE_KEY.sub('[redacted]', text)))
+
+
+def clipped(text):
+    truncated = len(text) > MAX_TEXT
+    text = text[:MAX_TEXT]
+    if len(json.dumps(text)) > MAX_TEXT_WIRE:
+        low, high = 0, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if len(json.dumps(text[:middle])) <= MAX_TEXT_WIRE:
+                low = middle
+            else:
+                high = middle - 1
+        return text[:low], True
+    return text, truncated
+
+
+def text_of(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return '\n'.join(b['text'] for b in value if isinstance(b, dict) and
+                         b.get('type') in ('text', 'input_text', 'output_text') and isinstance(b.get('text'), str))
+    return ''
+
+
+def codex_user_text(text):
+    rest = text.lstrip()
+    position = 0
+    while match := CODEX_CONTEXT.match(rest, position):
+        position = match.end()
+    return rest[position:] if position else text
+
+
+def tool(kind, call, text, name=None, error=None):
+    if not isinstance(call, str) or not call:
+        return None
+    detail = {'type': kind, 'tool_call_id': sha256(call.encode('utf-8', 'replace')).hexdigest(), 'text': text}
+    if isinstance(name, str) and name:
+        detail['tool_name'] = name[:256]
+    if isinstance(error, bool):
+        detail['is_error'] = error
+    return detail
+
+
+def entries(row, candidate):
+    if candidate.harness == 'claude':
+        kind, msg = row.get('type'), row.get('message')
+        if (row.get('sessionId') != candidate.native_id or row.get('cwd') != candidate.project_path or
+                kind not in ('user', 'assistant') or not isinstance(msg, dict) or msg.get('role', kind) != kind or
+                row.get('isMeta') or row.get('isSidechain')):
+            return
+        content = msg.get('content')
+        if isinstance(content, str):
+            text = CLAUDE_REMINDER.sub('', content) if kind == 'user' else content
+            if text.strip():
+                yield {'type': kind, 'text': text}
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get('type') == 'text' and isinstance(block.get('text'), str):
+                text = CLAUDE_REMINDER.sub('', block['text']) if kind == 'user' else block['text']
+                if text.strip():
+                    yield {'type': kind, 'text': text}
+            elif kind == 'assistant' and block.get('type') == 'tool_use':
+                yield tool('tool_call', block.get('id'), json.dumps(block.get('input', {}), ensure_ascii=False, separators=(',', ':')), block.get('name'))
+            elif kind == 'user' and block.get('type') == 'tool_result':
+                yield tool('tool_result', block.get('tool_use_id'), text_of(block.get('content')), error=block.get('is_error'))
+        return
+    p = row.get('payload')
+    if row.get('type') != 'response_item' or not isinstance(p, dict):
+        return
+    kind = p.get('type')
+    if kind == 'message' and p.get('role') in ('user', 'assistant'):
+        content = p.get('content')
+        if isinstance(content, list) and p['role'] == 'user':
+            content = [{**b, 'text': codex_user_text(b['text'])} for b in content
+                       if isinstance(b, dict) and isinstance(b.get('text'), str)]
+            content = [b for b in content if b['text'].strip()]
+        text = text_of(content)
+        if text:
+            yield {'type': p['role'], 'text': text}
+    elif kind in ('function_call', 'custom_tool_call'):
+        args = p.get('arguments') if kind == 'function_call' else p.get('input')
+        yield tool('tool_call', p.get('call_id'), args if isinstance(args, str) else json.dumps(args, ensure_ascii=False), p.get('name'))
+    elif kind in ('function_call_output', 'custom_tool_call_output'):
+        output = p.get('output')
+        text = text_of(output.get('content') if isinstance(output, dict) else output)
+        error = not output['success'] if isinstance(output, dict) and isinstance(output.get('success'), bool) else None
+        yield tool('tool_result', p.get('call_id'), text, error=error)
+
+
+def digest(values):
+    return sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def anchor(file, cursor):
+    # Detect a truncate-and-regrow on the same inode. Keep only a hash of the
+    # bytes immediately preceding the cursor, never a plaintext transcript tail.
+    offset = cursor['offset']
+    file.seek(max(0, offset - 128))
+    return sha256(file.read(min(offset, 128))).hexdigest()
+
+
+def read_page(candidate, previous, secrets):
+    """A cursor carries file identity, offset and next block. It never contains conversation content."""
+    if not candidate.usage_path or not candidate.native_id or not candidate.project_path:
+        return [], previous
+    path = Path(candidate.usage_path)
+    if candidate.harness == 'claude' and (path.stem != candidate.native_id or path.suffix != '.jsonl'):
+        return [], previous
+    batch = []
+    try:
+        with native_file(path, native_root(candidate.harness)) as (f, info):
+            same = (previous.get('device'), previous.get('inode')) == (info.st_dev, info.st_ino) and previous['offset'] <= info.st_size
+            same = same and previous.get('anchor') == anchor(f, previous)
+            state = dict(previous) if same else {'device': info.st_dev, 'inode': info.st_ino, 'offset': 0, 'block': 0,
+                                                   'base': previous.get('max_position', -1) + 1}
+            if not same and candidate.harness == 'codex':
+                f.seek(0)
+                head = json.loads(f.readline(MAX_READ_BYTES))
+                header = head.get('payload') or {}
+                if head.get('type') != 'session_meta' or header.get('id') != candidate.native_id or header.get('cwd') != candidate.project_path:
+                    return [], previous
+                source = header.get('source')
+                state['fork_replay'] = bool(header.get('forked_from_id') or header.get('parent_thread_id') or isinstance(source, dict) and source.get('subagent'))
+            f.seek(state['offset'])
+            read = size = 0
+            while read < MAX_READ_BYTES:
+                offset, block = state['offset'], state['block']
+                raw = f.readline(MAX_READ_BYTES)
+                read += len(raw)
+                if not raw:
+                    break
+                if not raw.endswith(b'\n'):
+                    if len(raw) == MAX_READ_BYTES:
+                        state.update(offset=f.tell(), skipping=True, block=0)
+                    break
+                state.update(offset=f.tell(), block=0)
+                if state.pop('skipping', False):
+                    continue
+                try:
+                    row = json.loads(raw)
+                    if not isinstance(row, dict):
+                        continue
+                    if candidate.harness == 'codex' and row.get('type') == 'session_meta':
+                        header = row.get('payload')
+                        state['other_session'] = not (isinstance(header, dict) and header.get('id') == candidate.native_id
+                                                      and header.get('cwd') == candidate.project_path)
+                        continue
+                    if state.get('other_session'):
+                        continue
+                    at = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00'))
+                    if at.tzinfo is None or at > datetime.now(timezone.utc) + timedelta(minutes=5):
+                        continue
+                except (KeyError, ValueError, AttributeError, UnicodeError, RecursionError):
+                    continue
+                if state.get('fork_replay'):
+                    p = row.get('payload')
+                    if isinstance(p, dict) and p.get('thread_id') == candidate.native_id:
+                        state['fork_replay'] = False
+                    else:
+                        continue
+                stamp = at.astimezone(timezone.utc).isoformat()
+                blocks = entries(row, candidate)
+                payload = row.get('payload')
+                native = row.get('uuid') if candidate.harness == 'claude' else payload.get('id') if isinstance(payload, dict) else None
+                fallback = None
+                for idx, detail in enumerate(blocks):
+                    if idx < block or not detail:
+                        continue
+                    position = state['base'] + offset * 65536 + idx
+                    if position > (1 << 53) - 1:
+                        return batch, state
+                    # Native record and tool IDs survive compaction. Older messages
+                    # have only a timestamp and content: preserve repeated identical
+                    # simultaneous records using their occurrence at that timestamp.
+                    identity = native or detail.get('tool_call_id')
+                    if not identity:
+                        fallback = fallback or digest(row)
+                        counts = state.get('repeats', {}) if state.get('repeat_stamp') == stamp else {}
+                        identity = [fallback, counts.get(fallback, 0)]
+                    text, truncated = clipped(clean(detail['text'], secrets))
+                    detail['text'] = text
+                    if 'tool_name' in detail:
+                        detail['tool_name'] = clean(detail['tool_name'], secrets)[:256]
+                    if truncated:
+                        detail['truncated'] = True
+                    # Version the visible entry. A changed local redaction rule can
+                    # yield a new version; an immutable ID always names one payload.
+                    detail.update(entry_id=digest([candidate.id, identity, idx, detail]), position=position)
+                    item_size = len(json.dumps(detail)) + 1200
+                    if len(batch) >= MAX_ENTRIES or size + item_size > MAX_PAGE_WIRE:
+                        state.update(offset=offset, block=idx)
+                        state['anchor'] = anchor(f, state)
+                        return batch, state
+                    size += item_size
+                    batch.append((stamp, detail))
+                    state['max_position'] = position
+                if fallback is not None:
+                    state.update(repeat_stamp=stamp, repeats={**counts, fallback: counts.get(fallback, 0) + 1})
+            state['anchor'] = anchor(f, state)
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
+        return [], previous
+    return batch, state

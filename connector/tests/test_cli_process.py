@@ -421,6 +421,24 @@ class CliProcessTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", "-m", "agentrun_connector", *args, "--state-dir", str(self.state_dir)],
                               input=input, capture_output=True, text=True, env=self.env, timeout=timeout)
 
+    def test_connect_session_details_requires_capability_and_scope_confirmation(self):
+        peer = self.peer()
+        args = ["connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--subscribe-harness", "claude",
+                "--credential-file", self.credential(peer.origin), "--yes", "--no-start"]
+        unsupported = self.cli(*args, "--share-session-details")
+        self.assertNotEqual(unsupported.returncode, 0)
+        self.assertIn("session_details_unavailable", unsupported.stdout)
+        self.assertIsNone(peer.connector)
+        peer.telemetry_available = True
+        peer.telemetry_capabilities["session_details"] = True
+        opt_in = self.cli(*args, "--share-session-details")
+        self.assertEqual(opt_in.returncode, 0, opt_in.stdout)
+        self.assertTrue(peer.connector["selections"][0]["share_session_details"])
+        self.assertTrue(State(self.state_dir).data["approved_selections"][0]["share_session_details"])
+        metadata = self.cli(*args)
+        self.assertEqual(metadata.returncode, 0, metadata.stdout)
+        self.assertNotIn("share_session_details", peer.connector["selections"][0])
+
     def hostile_pythonpath(self):
         directory = self.home / "untrusted-imports"
         directory.mkdir()

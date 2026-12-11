@@ -127,6 +127,14 @@ class State:
             if matched:
                 approved = latest["approved_selections"]
                 selections = [source for source in response["selections"] if source in approved]
+                for reported in response["selections"]:
+                    if reported in selections:
+                        continue
+                    metadata = {key: value for key, value in reported.items() if key != "share_session_details"}
+                    if metadata in approved or {**metadata, "share_session_details": True} in approved:
+                        # One side may turn off detail sharing while retaining
+                        # the same source's original metadata permission.
+                        selections.append(metadata)
                 retain_sources({source["source_id"] for source in selections})
                 latest.update(selections=selections, selections_revision=response["selections_revision"])
                 self._save(latest)

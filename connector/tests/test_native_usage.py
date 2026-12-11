@@ -49,6 +49,7 @@ class NativeSessionUsage(unittest.TestCase):
                                approved_selections=self.sources, observing=True)
         self.state.save()
         self.sent = []
+        self.details = []
         self.supported = ['codex', 'claude']
         self.usage_scope = 'e' * 64
         self.accept = True
@@ -66,13 +67,43 @@ class NativeSessionUsage(unittest.TestCase):
         def request(_origin, _token, _method, path, body=None):
             if path.partition('?')[0].endswith('/capabilities'):
                 self.assertTrue(path.endswith('?usage_ids=true'))
-                return {'token_usage': {'polling': True, 'supported_harnesses': self.supported, 'measurement_ids': self.identified, 'cumulative_request': self.cumulative}}
+                return {'session_details': True, 'token_usage': {'polling': True, 'supported_harnesses': self.supported, 'measurement_ids': self.identified, 'cumulative_request': self.cumulative}}
             if path.endswith('/heartbeat'):
-                return {'selections_revision': 1, 'selections': self.sources, 'usage_scope': self.usage_scope}
+                return {'selections_revision': 1, 'selections': getattr(self, 'server_sources', self.sources), 'usage_scope': self.usage_scope}
+            self.details.extend(e['detail'] for e in body['events'] if 'detail' in e)
+            if any('detail' in e for e in body['events']) and getattr(self, 'lose_detail_ack', False):
+                raise OSError('delivery interrupted')
             self.sent.extend(e for e in body['events'] if 'usage' in e)
             return {'accepted_event_ids': [e['event_id'] for e in body['events']] if self.accept else []}
         with patch.object(daemon, 'request', request), patch.object(adapters, 'command_json', return_value=None):
             daemon.tick(self.state, self.queue)
+
+    def test_content_needs_source_consent_and_retries_each_unacknowledged_native_entry(self):
+        path = self.claude / 'project' / (self.native + '.jsonl')
+        append(path, {'type':'user','sessionId':self.native,'cwd':self.project,'timestamp':self.at,
+                      'message':{'role':'user','content':'explicitly shared question'}})
+        # A server capability and even an expanded remote selection cannot expand local approval.
+        self.server_sources = [{**s, 'share_session_details': True} for s in self.sources]
+        self.poll()
+        self.assertEqual(self.details, [])
+        self.state.data.update(approved_selections=self.server_sources, selections=self.server_sources)
+        self.state.save()
+        self.lose_detail_ack = True
+        self.poll()
+        self.assertEqual([d['text'] for d in self.details], ['explicitly shared question'])
+        self.open_queue()
+        self.lose_detail_ack = False
+        self.poll()
+        self.poll()
+        self.assertEqual(len(self.details), 2)
+        self.assertEqual(self.details[0]['entry_id'], self.details[1]['entry_id'])
+        self.assertFalse(self.queue.db.execute("SELECT count(*) FROM events WHERE payload LIKE '%shared question%'").fetchone()[0])
+        # A remote removal always wins, even though the source still consents.
+        self.server_sources = self.sources
+        append(path, {'type':'assistant','sessionId':self.native,'cwd':self.project,'timestamp':self.at,
+                      'message':{'role':'assistant','content':'after consent removal'}})
+        self.poll()
+        self.assertEqual(len(self.details), 2)
 
     def claude_message(self, tokens=12, native=None, model='claude-test', at=None, request='req-test'):
         return {'type': 'assistant', 'sessionId': native or self.native, 'cwd': self.project,

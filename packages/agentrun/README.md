@@ -13,7 +13,9 @@ On your first interactive connection, a server that offers device sign-in gives 
 Choose the workspace and the sessions or future projects and harnesses to observe. The CLI
 starts its bundled observer and sends newly reported input and output tokens when the server
 supports them. Use `--origin URL` for another server and `agentrun connect status` to check
-delivery. The first connection prepares a private Python runtime on macOS or Linux (including WSL).
+delivery. To include the selected sessions’ conversation, tool arguments and tool results for workspace
+members, use `agentrun connect --share-session-details` with a destination that supports it.
+The first connection prepares a private Python runtime on macOS or Linux (including WSL).
 
 To inspect connection options without pairing or starting a server:
 
