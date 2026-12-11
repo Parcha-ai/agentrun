@@ -211,6 +211,8 @@ test("a media read is capped at web_save's 200 MiB, or the lower cap its caller 
   assert.equal((await read("https://m.example/a.mp3", signal)).length, 100);
   assert.equal((await read("https://m.example/a.mp3", signal, { maxBytes: 100 })).length, 100, "exactly the cap");
   await assert.rejects(read("https://m.example/a.mp3", signal, { maxBytes: 99 }), /over 99 bytes/);
+  // A read of a file's start (cut, as an image's header is read) takes its first bytes; any other read refuses a file over its cap.
+  assert.equal((await read("https://m.example/a.mp3", signal, { maxBytes: 16, cut: true })).length, 16, "a header read takes the file's start");
   await assert.rejects(read("https://m.example/big", signal, { maxBytes: SAVE_MAX_BYTES * 2 }), /over 200 MiB/, "never above web_save's cap");
   dialled.length = 0;
   await assert.rejects(read("http://m.example/a.mp3", signal, { httpsOnly: true }), /http: is not https/);

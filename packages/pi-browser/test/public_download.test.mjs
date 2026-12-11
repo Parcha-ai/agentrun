@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import test from "node:test";
-import { BrowserFailureError, publicDownload, publicFetch } from "../dist/index.js";
+import { BrowserFailureError, publicDownload, publicFetch, publicHead } from "../dist/index.js";
 
 const PUBLIC = "93.184.216.34";
 // Private addresses the guard must refuse, each named once here for review. A name the guard refuses by its suffix
@@ -253,13 +253,15 @@ test("no stated length, or a length of an encoded body: the chunks are joined as
   assert.deepEqual([...(await publicDownload("https://cdn.example/f", { ...encoded, maxBytes: MAX })).bytes], [1, 2, 3, 4, 5, 6]);
 });
 
-test("with cut, a body over the cap is not refused: its first maxBytes come back, the rest unread, and the answer says cut", async () => {
+test("publicHead: a body over the cap is not refused: its first maxBytes come back, the rest unread, and the answer says cut", async () => {
   for (const headers of [{ "content-type": "image/png" }, { "content-type": "image/png", "content-length": "256" }]) {
     const net = network({ answers: { "https://cdn.example/f": () => new Response(BINARY, { status: 200, headers }) } });
-    const answer = await publicDownload("https://cdn.example/f", { ...net, maxBytes: 16, cut: true });
+    const answer = await publicHead("https://cdn.example/f", { ...net, maxBytes: 16 });
     assert.deepEqual([[...answer.bytes], answer.cut], [[...BINARY.slice(0, 16)], true], JSON.stringify(headers));
+    // The same file through publicDownload is refused, as any file over its cap is.
+    await assert.rejects(publicDownload("https://cdn.example/f", { ...net, maxBytes: 16, cut: true }), /refused: the file is over 16 bytes/);
   }
   const whole = network({ answers: { "https://cdn.example/f": () => new Response(BINARY.slice(0, 7), { status: 200, headers: { "content-type": "image/png" } }) } });
-  const answer = await publicDownload("https://cdn.example/f", { ...whole, maxBytes: 16, cut: true });
+  const answer = await publicHead("https://cdn.example/f", { ...whole, maxBytes: 16 });
   assert.deepEqual([[...answer.bytes], answer.cut], [[0, 1, 2, 3, 4, 5, 6], undefined]);
 });

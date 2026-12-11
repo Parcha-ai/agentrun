@@ -2593,11 +2593,12 @@ export const publicMediaUpload = (guard: () => Promise<Omit<PublicFetchOptions, 
 /** A MediaReader over the public-host guard web_fetch and web_save download through (`guard`: their fetch options),
  *  within web_save's size cap and download slots. */
 export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal" | "httpsOnly" | "maxRedirects">>, slots: SaveSlots = SERVER_SLOTS): MediaReader => async (url, signal, read = {}) => {
-  const { publicDownload } = await import("@parcha/pi-browser");
+  const { publicDownload, publicHead } = await import("@parcha/pi-browser");
   const bound = AbortSignal.any([signal, AbortSignal.timeout(MEDIA_TIMEOUT_MS)]);
   const release = await slots.take(bound);
   try {
-    const file = await publicDownload(url, { ...(await guard()), maxBytes: Math.min(read.maxBytes ?? SAVE_MAX_BYTES, SAVE_MAX_BYTES), httpsOnly: read.httpsOnly === true, maxRedirects: read.maxRedirects, cut: read.cut === true, signal: bound, userAgent: FETCH_USER_AGENT });
+    // A read that wants only a file's start (`cut`: an image's header) reads its first bytes; any other, the whole file.
+    const file = await (read.cut ? publicHead : publicDownload)(url, { ...(await guard()), maxBytes: Math.min(read.maxBytes ?? SAVE_MAX_BYTES, SAVE_MAX_BYTES), httpsOnly: read.httpsOnly === true, maxRedirects: read.maxRedirects, signal: bound, userAgent: FETCH_USER_AGENT });
     if (!file.bytes) throw new Error(`the host answered ${file.status}`);
     return file.bytes;
   } finally {
