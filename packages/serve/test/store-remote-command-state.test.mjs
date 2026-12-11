@@ -373,6 +373,7 @@ for (const overlongLease of [false, true]) {
     assert.deepEqual(reply.cancelled, []);
     assert.equal(JSON.parse((await f.load(id)).value).lease_expires_at, deadline);
     if (overlongLease) {
+      // Renewal clamps the lease, so a longer stored lease is needed to exercise the independent deadline check.
       const current = JSON.parse((await f.load(id)).value);
       await f.store.settings.put(PREFIX + id, { ...current, lease_expires_at: deadline + 1 });
     }

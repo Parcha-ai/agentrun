@@ -8,7 +8,7 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
-import type { PollEvent, PollResult } from "../native/remote-command-state.js";
+import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
@@ -2406,8 +2406,8 @@ export type SecureRewriteOptions = { readonly vacuum?: boolean };
 export interface NativeCommands {
   /** Count this connector's pending commands and insert the queued command in one transaction. */
   admit(command: { readonly command_id: string; readonly connector_id: string; readonly state: "queued" }): Promise<"admitted" | "full" | "collision">;
-  /** Decide a poll transition while the command's row is locked. */
-  movePoll(connectorId: string, commandId: string, event: PollEvent): Promise<PollResult>;
+  /** Decide a command transition while the command's row is locked. */
+  move(connectorId: string, commandId: string, event: CommandEvent): Promise<CommandReply>;
 }
 
 export interface Store {
