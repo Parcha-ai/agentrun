@@ -6,7 +6,7 @@
 // as the kernel holds it (/proc/<pid>/environ). The other programs serve starts get lists of their own (helper-env.ts,
 // harness-install.ts npmEnv). Every value here is fake.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
@@ -15,6 +15,7 @@ const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { forRun, RUN_ENV_NAMES } = await import("../dist/runner/run-env.js");
+const { GATEWAY_SETTING } = await import("../dist/model-gateway.js");
 const helpers = await import("../dist/helper-env.js");
 const install = await import("../dist/harness-install.js");
 
@@ -92,18 +93,25 @@ const DUMP = `require("node:fs").writeFileSync(process.argv.at(-1), require("nod
 const namesOf = (text) => text.split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("=")));
 
 /** The environment a run's process is started with by a runner whose environment is `env`. */
-async function startedWith(t, env) {
+async function startedWith(t, env, { log = () => {}, savedBase, refused } = {}) {
   const { store, dir: data } = await storeOn(t);
+  if (savedBase !== undefined) {
+    await store.settings.put(GATEWAY_SETTING, { v: 1, base_url: savedBase, ids: "as_named", models: {} });
+  }
   await store.agents.create({ id: "agent", name: "Plain" }, { id: "rev", kind: "agentic", body: { instructions: "Answer." } });
   const body = launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body });
   const out = join(data, "environ.txt");
   const deps = { store, data, sealKey: SEAL_KEY, env, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, "-e", DUMP, out] })({
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log, argv: [process.execPath, "-e", DUMP, out] })({
     signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
-  await assert.rejects(loop.start(claim), /ended with its run/);
+  await assert.rejects(loop.start(claim), refused ?? /ended with its run/);
+  if (refused !== undefined) {
+    assert.equal(existsSync(out), false, "the child did not start");
+    return;
+  }
   return readFileSync(out, "latin1");
 }
 
@@ -134,6 +142,66 @@ test("no secret reaches a run's process from its runner's environment: a compute
 
 /** A run's process environment, as the kernel holds it, as an object. */
 const envOf = (environ) => Object.fromEntries(environ.split("\0").filter(Boolean).map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)]));
+
+const URL_LOGIN = "fixture%40person";
+const URL_PASSWORD = "fixture%3Apassword";
+const userinfo = (address) => address.replace("://", `://${URL_LOGIN}:${URL_PASSWORD}@`);
+const refusalOf = (name) => (error) => {
+  assert.equal(error.message, `The child environment setting ${name} has an invalid endpoint or unsupported credentials.`);
+  assert.equal(error.cause, undefined);
+  return true;
+};
+
+test("the proxy login stays in the runner and the child receives the same endpoint without it", { timeout: 60_000 }, async (t) => {
+  const wanted = {
+    HTTP_PROXY: "http://proxy.invalid:8080/tunnel?mode=example#relay",
+    HTTPS_PROXY: "https://[2001:db8::1]:8443",
+    http_proxy: "http://proxy.invalid",
+    https_proxy: "https://proxy.invalid",
+  };
+  const base = Object.freeze({
+    ...KEPT,
+    HTTP_PROXY: userinfo(wanted.HTTP_PROXY),
+    HTTPS_PROXY: userinfo(wanted.HTTPS_PROXY),
+    http_proxy: `http://${URL_LOGIN}@proxy.invalid`,
+    https_proxy: `https://:${URL_PASSWORD}@proxy.invalid`,
+    NO_PROXY: "localhost, .example.invalid",
+    OLLAMA_HOST: "[::1]:11434",
+  });
+  const logs = [];
+  for (let start = 0; start < 2; start++) {
+    const env = envOf(await startedWith(t, base, { log: (line) => logs.push(line) }));
+    for (const [name, value] of Object.entries(wanted)) assert.equal(env[name], value, name);
+    assert.equal(env.NO_PROXY, base.NO_PROXY);
+    assert.equal(env.OLLAMA_HOST, base.OLLAMA_HOST);
+  }
+  assert.equal(base.HTTP_PROXY, userinfo(wanted.HTTP_PROXY));
+  assert.deepEqual(logs.filter((line) => line.includes("removed URL credentials")).sort(),
+    Object.keys(wanted).map((name) => `removed URL credentials from child environment setting ${name}`).sort());
+});
+
+test("an ambiguous proxy or credentialed strict endpoint refuses before spawn with value-free words", { timeout: 60_000 }, async (t) => {
+  const malformed = `http://${URL_LOGIN}@${URL_PASSWORD}@proxy.invalid`;
+  const entries = {
+    HTTP_PROXY: malformed,
+    FIRECRAWL_PROXY_BASE_URL: userinfo("https://relay.invalid/web"),
+    ANTHROPIC_BASE_URL: userinfo("https://model.invalid/v1"),
+    OLLAMA_HOST: `${URL_LOGIN}:${URL_PASSWORD}@localhost:11434`,
+    AGENTRUN_API_ONLY_MCP_ORIGINS: `https://mcp.invalid,${userinfo("https://other.invalid")}`,
+  };
+  for (const [name, value] of Object.entries(entries)) {
+    await startedWith(t, { ...KEPT, [name]: value }, { refused: refusalOf(name) });
+  }
+});
+
+test("the spawn check includes a model endpoint read from saved settings", { timeout: 60_000 }, async (t) => {
+  const base = Object.fromEntries(Object.entries(KEPT).filter(([name]) => name !== "AGENT_MODEL_BASE_URL"));
+  const control = "https://model.invalid/v1";
+  const env = envOf(await startedWith(t, base, { savedBase: control }));
+  assert.equal(env.AGENT_MODEL_BASE_URL, control);
+  assert.equal(base.AGENT_MODEL_BASE_URL, undefined);
+  await startedWith(t, base, { savedBase: userinfo(control), refused: refusalOf("AGENT_MODEL_BASE_URL") });
+});
 
 test("a run whose runner names Azure OpenAI's resource, Bedrock's region and Node's proxy and CA switches has them in its process: pi-ai resolves the Azure endpoint there; NODE_PATH never reaches it", { timeout: 60_000 }, async (t) => {
   const { resolveAzureBaseUrl } = await import("@earendil-works/pi-ai/api/azure-openai-config");
