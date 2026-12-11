@@ -8,21 +8,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
 import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
-import { unmarkedBreakingMigrations } from "../dist/store/postgres/migrate.js";
+import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 
 const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
-test("every shipped migration past LAST_UNMARKED that an earlier runner cannot run beside says so in its header", () => {
-  const unmarked = unmarkedBreakingMigrations(migrationsIn());
-  assert.deepEqual(
-    unmarked,
-    [],
-    unmarked
-      .map((m) => `${m.file}: ${m.breaking.map((b) => `${b.why} (${b.statement})`).join("; ")}. Make it additive (the cleanup lands one release later), or put "${RUNNERS_BREAKING}" in its leading comment, which raises the runner floor to its version: every runner of an earlier build stops, hands its runs back and exits when it is applied.`)
-      .join("\n"),
-  );
+test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
+  assert.deepEqual(migrationFindings(migrationsIn()), []);
 });
 
 test("0023, the first migration past LAST_UNMARKED, is additive: a nullable column, and a NOT NULL one with a default and a CHECK", () => {
@@ -69,6 +62,16 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
     "DO $fn1$ BEGIN PERFORM 1; END $fn1$; ALTER TABLE runs DROP COLUMN labels;",
   ]) {
     assert.ok(found(sql).length > 0, `found in: ${sql}`);
+  }
+});
+
+test("qualified tables still require the breaking marker when ADD omits COLUMN", () => {
+  for (const table of ["agentrun.runs", 'IF EXISTS ONLY "my schema" . "runs"', "runs *"]) {
+    const sql = `ALTER TABLE ${table} ADD attempt BIGINT NOT NULL`;
+    const lint = (sql) => migrationFindings([{ version: 50, name: "attempt", sql }]);
+    assert.match(lint(sql)[0] ?? "", /0050_attempt.sql statement 1 .*RUNNER_BREAKING/, table);
+    assert.deepEqual(lint(sql + " DEFAULT 0"), []);
+    assert.deepEqual(lint(`${RUNNERS_BREAKING}\n${sql}`), []);
   }
 });
 

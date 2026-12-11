@@ -16,7 +16,7 @@ import type pg from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
 import { RunnerBelowFloor, SchemaVersionUnknown } from "../store.js";
 import { SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
-import { breakingStatements } from "./migration-lint.js";
+import { findings } from "./migration-policy.js";
 import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
 
@@ -65,11 +65,15 @@ export function marksBreaking(sql: string): boolean {
 const fileOf = ({ version, name }: Pick<Migration, "version" | "name">): string => `${String(version).padStart(4, "0")}_${name}.sql`;
 
 /** CI checks every shipped file. A server checks only files still pending after verifying the ledger. */
-export function unmarkedBreakingMigrations(migrations: readonly Migration[]) {
-  return migrations
-    .filter((m) => m.version > LAST_UNMARKED && !(m.breaking ?? marksBreaking(m.sql)))
-    .map((m) => ({ file: fileOf(m), breaking: breakingStatements(m.sql) }))
-    .filter((m) => m.breaking.length > 0);
+export function migrationFindings(migrations: readonly Migration[]) {
+  return migrations.flatMap((m) => {
+    const file = fileOf(m);
+    const marked = marksBreaking(m.sql) && m.breaking !== false;
+    return [
+      ...m.check ? findings(file.replace(/\.sql$/, ".check.sql"), m.check, 0, false, true, VALIDATED_AT_OPEN) : [],
+      ...findings(file, m.sql, m.version, marked, m.version > LAST_UNMARKED, VALIDATED_AT_OPEN),
+    ];
+  });
 }
 
 class MigrationLintError extends Error {
@@ -235,10 +239,9 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
       }
     }
     const pending = migrations.slice(top ?? 0);
-    const unmarked = unmarkedBreakingMigrations(pending);
-    if (unmarked.length > 0) {
-      const files = unmarked.map(({ file, breaking }) => `${file} (${[...new Set(breaking.map(({ why }) => why))].join(", ")})`).join(", ");
-      throw new MigrationLintError(`${placeOf(schema)} refuses pending migrations ${files}: make the changes additive or mark them with ${RUNNERS_BREAKING}. No migration was applied.`);
+    const issues = migrationFindings(pending);
+    if (issues.length > 0) {
+      throw new MigrationLintError(`${placeOf(schema)} refuses pending migrations ${issues.join(" ")} No migration was applied.`);
     }
     // Postgres checks database CREATE privilege even with IF NOT EXISTS. A schema made ahead of time needs no CREATE.
     if (!exists) await createSchema(client, schema);
