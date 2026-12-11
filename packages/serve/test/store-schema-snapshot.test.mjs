@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SQLITE } from "../dist/store/dialect.js";
+import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOn } from "./store-helpers.mjs";
 import { postgresOnly } from "./store-target.mjs";
 import { catalogAt, loadSnapshot, withFreshSqlite } from "./store-schema-snapshot-support.mjs";
@@ -13,6 +15,45 @@ test("the fresh SQLite catalog matches the store schema snapshot", async () => {
 test("the fresh PostgreSQL catalog matches the store schema snapshot", postgresOnly("fresh PostgreSQL catalog"), async (t) => {
   const { file } = await storeOn(t);
   assert.deepEqual(await catalogAt(file), expectedPostgres(await loadSnapshot()));
+});
+
+// Check the projection even in a SQLite-only run. The two fresh-catalog
+// tests above separately compare each engine with its side of this contract.
+for (const field of ["port", "slots", "knows"]) {
+  test(`the runner ${field} column is nullable int64 on SQLite and nullable int32 on PostgreSQL`, async () => {
+    const sqlite = await loadSnapshot();
+    const postgres = expectedPostgres(sqlite);
+    const column = { nullable: true, default: null, collation: null };
+    assert.deepEqual(sqlite.runners.columns[field], { ...column, type: "int64" });
+    assert.deepEqual(postgres.runners.columns[field], { ...column, type: "int32" });
+  });
+}
+
+test("only PostgreSQL has the full, non-unique journal index by run and commit", async () => {
+  const sqlite = await loadSnapshot();
+  const postgres = expectedPostgres(sqlite);
+  assert.equal(Object.hasOwn(sqlite.pi_entries.indexes, "pi_entries_by_commit"), false);
+  assert.deepEqual(postgres.pi_entries.indexes.pi_entries_by_commit, {
+    keys: ["run_id", "commit_seq"],
+    unique: false,
+    predicate: null,
+  });
+});
+
+test("firing ties use SQLite's implicit rowid and PostgreSQL's generated ord", async () => {
+  const sqlite = await loadSnapshot();
+  const postgres = expectedPostgres(sqlite);
+  const columns = sqlite.trigger_firings.columns;
+  assert.equal(Object.hasOwn(columns, "ord"), false);
+  assert.equal(Object.hasOwn(columns, "rowid"), false);
+  assert.equal(SQLITE.firingOrder, "rowid");
+  assert.equal(postgresDialect("fixture").firingOrder, "ord");
+  assert.deepEqual(postgres.trigger_firings.columns.ord, {
+    type: "int64",
+    nullable: false,
+    default: "generated always as identity",
+    collation: null,
+  });
 });
 
 test("catalog normalization preserves the null guard, literal text, and index bounds", () => {
