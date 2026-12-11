@@ -7,7 +7,8 @@ import { sourceKey } from '../dist/source-sync/registry.js';
 
 async function setup(t, error) {
   const { store } = await storeOn(t); await agentWithRevision(store);
-  await store.settings.put(sourceKey('agent-1'), { version: 1, id: 'a'.repeat(64), agent_id: 'agent-1', enabled: true, generation: 'fixture', sequence: 0, snapshot: 'b'.repeat(64), capture_revision: 'rev-1' });
+  const source = { runtime: 'codex', machine_id: 'fixture-machine', project: '/fixture/project', selector: { kind: 'project' } };
+  await store.settings.put(sourceKey('agent-1'), { version: 1, id: 'a'.repeat(64), agent_id: 'agent-1', source, enabled: true, generation: 'fixture', sequence: 0, snapshot: 'b'.repeat(64), capture_revision: 'rev-1' });
   const service = sourceService(store, { data: '/fixture/private-data', sealKey: new Uint8Array(32), env: {} }, async () => { throw Error('No preparation expected'); });
   service.sync.options.read = async () => { throw error; };
   return service;

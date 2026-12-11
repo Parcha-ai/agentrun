@@ -212,7 +212,7 @@ export class RemoteConnectors {
       const captured=await cliCaptureOf(this.store,entry);
       if(moved){
         const source=await readSource(this.store.settings,agentId);
-        if(!source||source.id!==moved.id||source.connection?.connector_id!==id||source.connection.target_id!==b.target_id)throw new ApiError('forbidden','The managed agent no longer has this source association.');
+        if(source.status!=='valid'||source.row.id!==moved.id||source.row.connection?.connector_id!==id||source.row.connection.target_id!==b.target_id)throw new ApiError('forbidden','The managed agent no longer has this source association.');
         // Metadata refresh is allowed after Move; execution never becomes native again.
       }else if(prior.cli_connection_id){
         if(captured?.binding.connection_id!==prior.cli_connection_id)throw new ApiError('forbidden','The retained CLI profile no longer matches this target.');
@@ -237,7 +237,9 @@ export class RemoteConnectors {
     const entry=await getAgent(this.store,target.agent_id);
     if(!entry?.revision||entry.agent.archivedAt||entry.agent.purgedAt)throw new ApiError('not_found','The connected agent is unavailable.');
     const native=nativeOf(entry.revision.body), moved=sourceSyncOf(entry.revision.body), capture=await cliCaptureOf(this.store,entry);
-    const record=await readSource(this.store.settings,entry.agent.id);
+    const stored=await readSource(this.store.settings,entry.agent.id);
+    // Before Move the connector gets its authority from the agent's existing binding. The registry still checks its own row before any write.
+    const record=stored.status==='valid'?stored.row:undefined;
     if(moved?record?.id!==moved.id||record?.connection?.connector_id!==id||record?.connection?.target_id!==targetId:target.cli_connection_id?capture?.binding.connection_id!==target.cli_connection_id:native?.remote?.connector_id!==id||native.remote.target_id!==targetId)
       throw new ApiError('forbidden','This connector no longer owns the agent’s source association.');
     const guards:SettingsGuard[]=[{key:keyOf('connector',id),fields:{revoked:false,config_sync:true,credential_hash:connector.credential_hash,expires:connector.expires}},
@@ -248,6 +250,8 @@ export class RemoteConnectors {
       guards.push({key:`cli-learning-connection:${target.cli_connection_id}`,fields:{active:true,generation:row.generation,agent_id:target.agent_id}});
     }
     const {runtime,machine_id,project,selector}=target.target;
+    if(stored.status==='invalid'&&stored.raw!==null&&typeof stored.raw==='object'&&'enabled' in stored.raw&&stored.raw.enabled===false)
+      throw new ApiError('forbidden',"This source does not own the agent's sync connection.");
     return {agentId:target.agent_id,authority:{source:{runtime,machine_id,project,selector},connection:{connector_id:id,target_id:targetId},captureRevision:record?.capture_revision??entry.revision.id,guards}};
   }
   async disconnectTarget(binding:NativeBinding){
