@@ -140,6 +140,7 @@ export {
 	providers,
 } from "./providers.js";
 export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
+export { withConfiguredImage } from "./box-image.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,
