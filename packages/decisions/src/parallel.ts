@@ -10,6 +10,7 @@ import type { DecisionCapabilities, DecisionContext, DecisionOutcome, DecisionPr
 import { parallelCitations } from "./evidence.js";
 import { openrouterProvider, type OpenRouterOptions } from "./openrouter.js";
 import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
+import { retryMove } from "./retry-move.js";
 
 /** Parallel's list price for one `fast` decision request, up to 100 questions: $1 per 1,000 requests
  *  (https://docs.parallel.ai/resources/pricing, read 2026-11-20). */
@@ -151,6 +152,7 @@ export function parallelProvider(options: ParallelOptions = {}): DecisionProvide
       // Sent and lost: it may have been answered and billed, so it is booked and never sent again.
       const lost = (attempts: number, what: string, status?: number) => new DecisionProviderError("outcome_unknown", `Parallel ${what} after the request was sent; it may have been answered, and is not sent again.`, { attempts, ...(status !== undefined ? { status } : {}), costUsd: PARALLEL_LIST_PRICE_USD, costBasis: "estimate" });
       for (let attempt = 1; ; attempt++) {
+        const limits = { attempt, maxAttempts, retryBaseMs, retryMaxMs };
         let response: Response;
         try {
           // It carries the key: a redirect is an error, never followed to an address the key was not meant for.
@@ -158,9 +160,10 @@ export function parallelProvider(options: ParallelOptions = {}): DecisionProvide
         } catch (error) {
           // A deadline that ends a request in flight may have ended it after Parallel answered: only the host's cancel is not a lost outcome.
           if (signal.aborted) throw ctx.signal.aborted ? stopped(attempt) : lost(attempt, "passed its deadline");
-          if (!neverSent(error)) throw lost(attempt, "lost the connection");
-          if (attempt >= maxAttempts) throw new DecisionProviderError("connection", "Parallel could not be reached.", { attempts: attempt });
-          await sleep(Math.min(retryMaxMs, retryBaseMs * 2 ** (attempt - 1)), undefined, { signal }).catch(() => { throw stopped(attempt); });
+          const move = retryMove({ kind: neverSent(error) ? "never-sent" : "possibly-charged" }, limits);
+          if (move.kind === "finish") throw lost(attempt, "lost the connection");
+          if (move.kind === "give-up") throw new DecisionProviderError("connection", "Parallel could not be reached.", { attempts: attempt });
+          await sleep(move.delayMs, undefined, { signal }).catch(() => { throw stopped(attempt); });
           continue;
         }
         if (response.ok) {
@@ -179,9 +182,14 @@ export function parallelProvider(options: ParallelOptions = {}): DecisionProvide
         // A 429 was refused unanswered; it is sent again only when Parallel says when.
         const wait = status === 429 ? retryAfterMs(response) : undefined;
         // A wait that would not end before the deadline is never started: the retry after it would have no time to answer.
-        if (wait !== undefined && attempt < maxAttempts && wait < deadlineAt - Date.now()) {
+        const move = retryMove(
+          wait === undefined ? { kind: "refused-without-delay" } : { kind: "refused-with-delay", delayMs: wait },
+          limits,
+          () => deadlineAt - Date.now(),
+        );
+        if (move.kind === "retry") {
           await response.body?.cancel().catch(() => {});
-          await sleep(wait, undefined, { signal }).catch(() => { throw stopped(attempt); });
+          await sleep(move.delayMs, undefined, { signal }).catch(() => { throw stopped(attempt); });
           continue;
         }
         const refId = await response.json().then((b: unknown) => (isRecord(b) && isRecord(b.error) && typeof b.error.ref_id === "string" ? b.error.ref_id : undefined), () => undefined);

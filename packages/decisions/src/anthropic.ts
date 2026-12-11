@@ -7,6 +7,7 @@ import type { DecisionCapabilities, DecisionContext, DecisionOutcome, DecisionPr
 import { raced } from "./openrouter.js";
 import { claudeFacts, takesEffort, temperatureFor, type TemperatureRecord, temperatureRecord } from "./claude-models.js";
 import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
+import { retryMove } from "./retry-move.js";
 
 const KEY_VARIABLE = "ANTHROPIC_API_KEY";
 const BASE_VARIABLE = "ANTHROPIC_BASE_URL";
@@ -170,16 +171,18 @@ export function anthropicProvider(options: AnthropicOptions = {}): AnthropicProv
       // Sent and lost: it may have been answered and billed, so it is never sent again, at an unknown cost.
       const lost = (attempts: number, what: string, status?: number) => new DecisionProviderError("outcome_unknown", `Anthropic ${what} after the request was sent; it may have been answered, and is not sent again.`, { attempts, ...(status === undefined ? {} : { status }), costUsd: null, costBasis: "unknown" });
       for (let attempt = 1; ; attempt++) {
+        const limits = { attempt, maxAttempts, retryBaseMs, retryMaxMs };
         let response: Response;
         try {
           // It carries the key: a redirect is an error, never followed to an address the key was not meant for.
           response = await fetcher(`${root}/v1/messages`, { method: "POST", headers, body, signal, redirect: "error" });
         } catch (error) {
           if (signal.aborted) throw ctx.signal.aborted ? stopped(attempt) : lost(attempt, "passed its deadline");
-          if (!neverSent(error)) throw lost(attempt, "lost the connection");
-          if (attempt >= maxAttempts) throw new DecisionProviderError("connection", "Anthropic could not be reached.", { attempts: attempt });
+          const move = retryMove({ kind: neverSent(error) ? "never-sent" : "possibly-charged" }, limits);
+          if (move.kind === "finish") throw lost(attempt, "lost the connection");
+          if (move.kind === "give-up") throw new DecisionProviderError("connection", "Anthropic could not be reached.", { attempts: attempt });
           const unreached = () => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("timeout", "Anthropic could not be reached before the deadline.", { attempts: attempt }); };
-          await sleep(Math.min(retryMaxMs, retryBaseMs * 2 ** (attempt - 1)), undefined, { signal }).catch(unreached);
+          await sleep(move.delayMs, undefined, { signal }).catch(unreached);
           continue;
         }
         if (response.ok) {
@@ -192,9 +195,14 @@ export function anthropicProvider(options: AnthropicOptions = {}): AnthropicProv
         if (status === 408 || (status >= 500 && status <= 599)) { void response.body?.cancel().catch(() => {}); throw lost(attempt, `answered HTTP ${status}`, status); }
         const wait = status === 429 ? retryAfterMs(response) : undefined;
         void response.body?.cancel().catch(() => {});
-        if (wait !== undefined && attempt < maxAttempts && wait < deadlineAt - Date.now()) {
+        const move = retryMove(
+          wait === undefined ? { kind: "refused-without-delay" } : { kind: "refused-with-delay", delayMs: wait },
+          limits,
+          () => deadlineAt - Date.now(),
+        );
+        if (move.kind === "retry") {
           const limited = () => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("rate_limited", `Anthropic rate-limited the request after ${attempt} attempts.`, { status, attempts: attempt }); };
-          await sleep(wait, undefined, { signal }).catch(limited);
+          await sleep(move.delayMs, undefined, { signal }).catch(limited);
           continue;
         }
         const details = { status, attempts: attempt };

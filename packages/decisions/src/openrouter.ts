@@ -12,6 +12,7 @@ import { checkCapabilities, DecisionProviderError, imageDimensions } from "@parc
 import type { DecisionCapabilities, DecisionContext, DecisionImage, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer } from "@parcha/agentrun-dsl";
 import { urlCitations } from "./evidence.js";
 import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
+import { retryMove } from "./retry-move.js";
 
 const KEY_VARIABLE = "OPENROUTER_API_KEY";
 const BASE_URL = "https://openrouter.ai/api";
@@ -267,6 +268,7 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
       const lost = (attempts: number, what: string, status?: number) => new DecisionProviderError("outcome_unknown", `OpenRouter ${what} after the request was sent; it may have been answered, and is not sent again.`, { attempts, ...(status !== undefined ? { status } : {}), costUsd: null, costBasis: "unknown" });
       const app = { ...(options.app?.url ? { "HTTP-Referer": options.app.url } : {}), ...(options.app?.title ? { "X-OpenRouter-Title": options.app.title } : {}), ...(options.app?.categories ? { "X-OpenRouter-Categories": options.app.categories } : {}) };
       for (let attempt = 1; ; attempt++) {
+        const limits = { attempt, maxAttempts, retryBaseMs, retryMaxMs };
         // A form body is read as it is sent, so each attempt builds its own.
         const { body, headers } = bodyOf(payload, images);
         let response: Response;
@@ -275,9 +277,10 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
           response = await fetcher(url, { method: "POST", headers: { ...headers, ...app, authorization: `Bearer ${key}` }, body, signal, redirect: "error" });
         } catch (error) {
           if (signal.aborted) throw ctx.signal.aborted ? stopped(attempt) : lost(attempt, "passed its deadline");
-          if (!neverSent(error)) throw lost(attempt, "lost the connection");
-          if (attempt >= maxAttempts) throw new DecisionProviderError("connection", "OpenRouter could not be reached.", { attempts: attempt });
-          await sleep(Math.min(retryMaxMs, retryBaseMs * 2 ** (attempt - 1)), undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("timeout", "OpenRouter could not be reached before the deadline.", { attempts: attempt }); });
+          const move = retryMove({ kind: neverSent(error) ? "never-sent" : "possibly-charged" }, limits);
+          if (move.kind === "finish") throw lost(attempt, "lost the connection");
+          if (move.kind === "give-up") throw new DecisionProviderError("connection", "OpenRouter could not be reached.", { attempts: attempt });
+          await sleep(move.delayMs, undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("timeout", "OpenRouter could not be reached before the deadline.", { attempts: attempt }); });
           continue;
         }
         if (response.ok) {
@@ -293,9 +296,14 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
         if (status === 408 || (status >= 500 && status <= 599)) { void response.body?.cancel().catch(() => {}); throw lost(attempt, `answered HTTP ${status}`, status); }
         // A 429 was refused unanswered; it is sent again only when OpenRouter says when, and only if that is before the deadline.
         const wait = status === 429 ? retryAfterMs(response) : undefined;
-        if (wait !== undefined && attempt < maxAttempts && wait < deadlineAt - Date.now()) {
+        const move = retryMove(
+          wait === undefined ? { kind: "refused-without-delay" } : { kind: "refused-with-delay", delayMs: wait },
+          limits,
+          () => deadlineAt - Date.now(),
+        );
+        if (move.kind === "retry") {
           void response.body?.cancel().catch(() => {});
-          await sleep(wait, undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("rate_limited", `OpenRouter rate-limited the request after ${attempt} attempts.`, { status, attempts: attempt }); });
+          await sleep(move.delayMs, undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("rate_limited", `OpenRouter rate-limited the request after ${attempt} attempts.`, { status, attempts: attempt }); });
           continue;
         }
         void response.body?.cancel().catch(() => {});
