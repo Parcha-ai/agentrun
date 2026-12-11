@@ -19,7 +19,8 @@ const [{ geminiChatFetch, chatRequestOf, jsonSchemaOf, signatureOf, detailsOf },
   import("../dist/runner/gemini-chat-fetch.js"), import("../dist/provider.js"), import("../dist/harness-agy.js"), import("../dist/harness-table.js"), import("../dist/wires.js"), import("../dist/runner/model-route.js"),
 ]);
 const { geminiPolicy, geminiUsage } = await import("@parcha/agentrun-harness-acp");
-const { startModelProxy, ROUTE_ORIGIN } = await import("@parcha/agentrun-kernel/host");
+const { startModelProxy, ROUTE_ORIGIN, usageCostOf } = await import("@parcha/agentrun-kernel/host");
+const { applyOpenRouterReportedCost } = await import("@earendil-works/pi-ai/utils/openrouter-cost");
 
 const KEY = `sk-or-test-${Math.random().toString(36).slice(2, 10)}`;
 const STREAM = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse";
@@ -221,6 +222,45 @@ test("a whole generateContent: one answer, its text joined, its calls, finish an
   assert.deepEqual(geminiUsage(JSON.stringify(whole)), { input: 9, output: 3, cacheRead: 0 });
 });
 
+/** What pi-ai's rule for OpenRouter's usage accounting makes of `stated` (applyOpenRouterReportedCost), as the route's
+ *  Messages translation passes it on (model-route.ts reportedOf): a figure above 0, else none. */
+const piStated = (stated) => {
+  const priced = { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  applyOpenRouterReportedCost(priced, stated);
+  return priced.cost.totalFromProvider === true && priced.cost.total > 0 ? priced.cost.total : undefined;
+};
+/** OpenRouter's stated costs, as each case states it, with what the route passes on (piStated, near enough). */
+const STATED = [
+  ["OpenRouter's charge", { cost: 0.004314, is_byok: false }, 0.004314],
+  ["no cost stated", {}, undefined],
+  ["a $0 cost, no figure (as on Messages)", { cost: 0, is_byok: false }, undefined],
+  ["no is_byok said", { cost: 0.004314 }, undefined],
+  ["a person's own key: OpenRouter's fee and the provider's charge", { cost: 0.0001, is_byok: true, cost_details: { upstream_inference_cost: 0.002 } }, 0.0021],
+  ["a person's own key, the provider's charge in its parts", { cost: 0.0001, is_byok: true, cost_details: { upstream_inference_cost: null, upstream_inference_prompt_cost: 0.0015, upstream_inference_completions_cost: 0.0005 } }, 0.0021],
+  ["a person's own key, the provider's charge unsaid", { cost: 0.0001, is_byok: true, cost_details: null }, undefined],
+];
+
+test("OpenRouter's stated cost rides on the answer's last chunk as usage.cost, where the model proxy reads an answer's own cost, by pi-ai's rule as on the Messages translation, streamed or whole", async (t) => {
+  const answerWith = (stated) => ({ sse: [delta({ content: "hi" }), finish("stop"), { ...usage(30, 4), usage: { ...usage(30, 4).usage, ...stated } }] });
+  const or = await openRouter(t, STATED.flatMap(([, stated]) => [answerWith(stated), answerWith(stated)]));
+  const send = geminiChatFetch({ model: "google/gemini-4-neon", key: () => KEY, base: or.base });
+  const ask = { contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+  for (const [why, stated, near] of STATED) {
+    const want = piStated(stated);
+    assert.equal(want === undefined, near === undefined, `pi-ai's rule: ${why}`);
+    if (near !== undefined) assert.ok(Math.abs(want - near) < 1e-12, `pi-ai's rule: ${why} ${want}`);
+    const streamedText = await (await post(send, STREAM, ask)).text();
+    const last = chunksOf(streamedText).at(-1);
+    const whole = await (await post(send, WHOLE, ask)).json();
+    for (const [how, end, text] of [["streamed", last, streamedText], ["whole", whole, JSON.stringify(whole)]]) {
+      assert.deepEqual(end.usage, want === undefined ? undefined : { cost: want }, `${how}, ${why}: ${JSON.stringify(end)}`);
+      assert.deepEqual(end.usageMetadata, { promptTokenCount: 30, candidatesTokenCount: 4, totalTokenCount: 34 }, `${how}, ${why}: Gemini's usage as before`);
+      assert.deepEqual(geminiUsage(text), { input: 30, output: 4, cacheRead: 0 }, `${how}, ${why}: booked from its tokens as before`);
+      assert.equal(usageCostOf(text), want, `${how}, ${why}: the proxy reads it as the answer's own cost`);
+    }
+  }
+});
+
 test("OpenRouter's refusal answers as Gemini's error at its status, the key cut; an error inside its stream ends the stream with one; no key, no request", async (t) => {
   const or = await openRouter(t, [
     { status: 429, json: { error: { code: 429, message: `Rate limited for key ${KEY}` } } },
@@ -275,6 +315,7 @@ test("a failure is booked by when it came: before the model began, a refusal at 
     { sse: [delta({ reasoning: "thinking it over" }), failure()] },
     { sse: [delta({ content: "half" }), failure(reported)] },
     { sse: [delta({ content: "half" }), failure()] },
+    { sse: [delta({ content: "half" }), failure({ usage: { ...reported.usage, cost: 0.003, is_byok: false } })] },
   ]);
   const real = globalThis.fetch;
   globalThis.fetch = (input, init) => {
@@ -331,6 +372,11 @@ test("a failure is booked by when it came: before the model began, a refusal at 
   const whole = await ask(WHOLE);
   assert.equal(whole.status, 504);
   assert.deepEqual([whole.booking.ended.end, whole.booking.ended.label, whole.booking.usage.usd], ["lost", "gateway_timeout", null], shown(whole.booking));
+
+  // The usage OpenRouter reported with its stated cost: the work cut short at that cost, as on the Messages translation.
+  const charged = await ask(STREAM);
+  assert.deepEqual(charged.chunks.at(-1).usage, { cost: 0.003 }, "the stated cost rides with the error");
+  assert.deepEqual([charged.booking.usage.usd, charged.booking.usage.tableUsd, charged.booking.usage.estimated, charged.booking.ended.label], [0.003, 0.01, undefined, "error"], shown(charged.booking));
 });
 
 test("the model proxy's stall bound hears every chunk OpenRouter sends, the ones held back from the client too", async (t) => {
@@ -445,6 +491,46 @@ test("agy's Gemini policy on the kernel's model proxy forwards through the route
   while (!booked.length && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(booked.length, 1);
   assert.equal(booked[0].inputTokens ?? booked[0].input, 30, JSON.stringify(booked[0]));
+});
+
+test("agy's Gemini policy on the kernel's model proxy, through the route: an answer OpenRouter states a cost for is booked at it, reported, the table's price beside it; one it states none for at the table's price, an estimate", async (t) => {
+  // The live run's completed request: OpenRouter charged $0.004314, the table priced it otherwise.
+  const answerWith = (stated) => ({ sse: [delta({ content: "hi" }), finish("stop"), { ...usage(30, 4), usage: { ...usage(30, 4).usage, ...stated } }] });
+  const or = await openRouter(t, [answerWith({ cost: 0.004314, is_byok: false }), answerWith({})]);
+  const real = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    return real(url.startsWith("https://openrouter.ai/api/") ? `${or.base}/${url.slice("https://openrouter.ai/api/".length)}` : input, init);
+  };
+  t.after(() => (globalThis.fetch = real));
+  const provider = providerFor("gemini-generate", { OPENROUTER_API_KEY: KEY }, { provider: "openrouter", modelId: "google/gemini-4-neon" }, "agy", { forwardsRoute: true });
+  assert.equal(provider.origin, ROUTE_ORIGIN, "on the route's origin, whose answers state their cost");
+  const booked = [];
+  const key = "proxy-key-for-test";
+  const proxy = await startModelProxy(
+    {
+      policy: geminiPolicy({ model: provider.modelId, tools: [], auth: "x-goog-api-key" }),
+      hooks: { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage) },
+      model: provider.modelId,
+      origin: provider.origin,
+      credential: async () => await provider.credential(),
+      fetch: provider.fetch,
+      price: () => 0.0057,
+    },
+    key,
+  );
+  t.after(() => proxy.close());
+  for (const n of [1, 2]) {
+    const answer = await real(`${proxy.url}${STREAM}`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello" }] }] }) });
+    assert.equal(answer.status, 200);
+    assert.deepEqual(chunksOf(await answer.text())[0].candidates[0].content.parts, [{ text: "hi" }]);
+    const end = Date.now() + 5000;
+    while (booked.length < n && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(booked.length, 2, JSON.stringify(booked));
+  const [stated, unsaid] = booked;
+  assert.deepEqual([stated.usd, stated.tableUsd, stated.estimated], [0.004314, 0.0057, undefined], `OpenRouter's charge, reported: ${JSON.stringify(stated)}`);
+  assert.deepEqual([unsaid.usd, unsaid.tableUsd, unsaid.estimated], [0.0057, undefined, true], `the table's price, an estimate: ${JSON.stringify(unsaid)}`);
 });
 
 test("Codex's, pi's and Claude Code's routes for OpenRouter models: the vendor's own model on its wire, the defaults and pi's are byte-identical with OpenRouter on Messages and Responses and without; another vendor's model, refused before, goes on the route", () => {
