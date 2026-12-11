@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_PRICING_PATH, falJob } from "../dist/fal-gateway.js";
+import { FAL_PRICING_PATH, FAL_UNPRICED_HOLD_USD, falJob } from "../dist/fal-gateway.js";
 import { falImageSizeDefaultOf, falLengthRules } from "../dist/fal-length-rule.js";
 
 const KEY = "sk-run-key-size";
@@ -116,16 +116,16 @@ test("with estimates on, a job no default size prices is held at its worst case 
   assert.match(book.admits[0].basis, /^estimated: .*16 megapixels \(image_size up to 2048x2048, 4 megapixels an image, × num_images up to 4\)/);
 });
 
-test("with estimates on, a job neither its default size nor its schema bounds is refused, nothing sent", async () => {
+test("with estimates on, a job neither its default size nor its schema bounds is sent on the gateway at the unpriced hold, never refused", async () => {
   const base = baseOf();
   const gw = gateway(base, "megapixels");
   const worst = { seconds: { why: "gives its input no duration field to bound the length by" }, outputs: { n: 1, from: "one output" }, megapixels: { why: "lets image_size be any string" } };
   const { book, answer: pending } = run(base, gw, lengths({ why: "states no default for its input's image_size" }, worst).rules, { prompt: "a cat" }, { estimate: true });
-  const answer = await pending;
-  assert.equal(answer.ok, false, JSON.stringify(answer));
-  assert.match(answer.refused, /names no image_size.*nor can a job of it be held at its worst case: fal's OpenAPI for it lets image_size be any string/);
-  assert.equal(gw.submits().length, 0);
-  assert.equal(book.admits.length, 0);
+  await pending;
+  assert.equal(gw.submits().length, 1, "sent: the gateway prices it");
+  assert.equal(book.admits.length, 1);
+  assert.equal(book.admits[0].holdUsd, FAL_UNPRICED_HOLD_USD);
+  assert.match(book.admits[0].basis, /could not be worked out here \(.*lets image_size be any string/);
 });
 
 test("a job that names its size, or one priced without one, never reads a default", async () => {

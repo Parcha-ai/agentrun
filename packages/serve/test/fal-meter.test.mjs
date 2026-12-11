@@ -375,7 +375,7 @@ test("a unit that can't be known before the job runs: refused unsent under a cap
 test("a price that can't be read makes the job unpriceable: get_pricing failing, or listing no price for the endpoint", async (t) => {
   const failing = await setup(t, { pricing: () => ({ content: [{ type: "text", text: "rate limited" }], isError: true }) });
   const refused = await failing.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "x" } });
-  assert.equal(textOf(refused), "mcp:fal/run_model was not sent: fal's price for fal-ai/ideogram/v3 could not be read (its get_pricing answered an error), so a run with a spend cap can't send it. Nothing was sent.");
+  assert.equal(textOf(refused), "mcp:fal/run_model was not sent: fal's price for fal-ai/ideogram/v3 could not be read (its get_pricing answered rate limited), so a run with a spend cap can't send it. Nothing was sent.");
   assert.equal(failing.received("run_model"), 0);
 
   const unlisted = await setup(t);
