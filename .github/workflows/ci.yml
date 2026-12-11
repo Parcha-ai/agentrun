@@ -135,6 +135,45 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
         run: node scripts/release-only.mjs --base "$BASE"
 
+  changes:
+    # Which side jobs a pull request reaches (scripts/ci-changes.mjs): each job below that names one of these outputs in its
+    # `if:` starts only when it is 'true', so a job no changed path reaches boots no machine. A path the script does not
+    # know, a shared root (the root manifests, the lockfile, scripts/, .github/: this file among them) or a diff it cannot
+    # read turns every one on, and so does any event but a pull request: the merge queue runs every job. verify needs this
+    # job, so a failure here fails the required check rather than skipping a job unseen.
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      serve_postgres: ${{ steps.jobs.outputs.serve_postgres }}
+      console: ${{ steps.jobs.outputs.console }}
+      computer_docker: ${{ steps.jobs.outputs.computer_docker }}
+      deploy_compose: ${{ steps.jobs.outputs.deploy_compose }}
+      runas: ${{ steps.jobs.outputs.runas }}
+      pane_jail: ${{ steps.jobs.outputs.pane_jail }}
+      image_custody: ${{ steps.jobs.outputs.image_custody }}
+      real_chrome: ${{ steps.jobs.outputs.real_chrome }}
+      phoned: ${{ steps.jobs.outputs.phoned }}
+      console_e2e: ${{ steps.jobs.outputs.console_e2e }}
+      python_client: ${{ steps.jobs.outputs.python_client }}
+      stranger: ${{ steps.jobs.outputs.stranger }}
+      macos_local_run: ${{ steps.jobs.outputs.macos_local_run }}
+      binary: ${{ steps.jobs.outputs.binary }}
+      receipts_spec: ${{ steps.jobs.outputs.receipts_spec }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: The side jobs this change reaches
+        id: jobs
+        env:
+          EVENT: ${{ github.event_name }}
+        run: node scripts/ci-changes.mjs --event "$EVENT" --base HEAD^1
+
   test:
     # The checks and suites `verify` gates, in jobs that run at once on the build job's output. `checks` keeps the
     # generated-file and type checks and the version-specific steps; `packages` and `source` are the two package
@@ -330,9 +369,10 @@ jobs:
     # how long a job's tests take, so a fifth job would not shorten them. The count here and in the step below must
     # agree (scripts/ci-plan.test.mjs).
     name: serve store on Postgres (${{ matrix.shard }}/4)
-    # Left out of a release-only change (the plan job).
-    needs: [plan]
-    if: needs.plan.outputs.release_only != 'true'
+    # Left out of a release-only change (the plan job), and of a pull request that reaches neither the server nor a package
+    # it depends on (the changes job).
+    needs: [plan, changes]
+    if: needs.plan.outputs.release_only != 'true' && needs.changes.outputs.serve_postgres == 'true'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
     runs-on: *own-runner
     timeout-minutes: 30
@@ -399,8 +439,9 @@ jobs:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
     # workspaces. Its typecheck, tests, build and Storybook build run here; verify needs it like the test shards.
     name: console
-    needs: [plan]
-    if: needs.plan.outputs.release_only != 'true'
+    # Left out of a release-only change, and of a pull request that reaches neither the console nor what it imports.
+    needs: [plan, changes]
+    if: needs.plan.outputs.release_only != 'true' && needs.changes.outputs.console == 'true'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
     runs-on: *own-runner
     timeout-minutes: 15
@@ -426,7 +467,8 @@ jobs:
     # and its tests pass on the oldest and the newest Python it supports, against loopback servers and the real server
     # with the faux model, from the build job's output (here a server that is not built fails the demo, not skips it).
     name: python-client (${{ matrix.python }})
-    needs: [build]
+    needs: [build, changes]
+    if: needs.changes.outputs.python_client == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -496,9 +538,12 @@ jobs:
     # import package's scanner rebuilt from its source, byte for byte. A skipped job fails it, and so does a test matrix
     # the plan cut, unless the plan found the change release-only: then this job checks the change out, classifies it
     # again (scripts/release-only.mjs --verify) and passes only when its own classification agrees, the plan cut the any
-    # pool's shards and nothing more, the plan, test and lean shards passed, and each job left out was skipped or passed.
+    # pool's shards and nothing more, the plan, changes, test and lean shards passed, and each job left out was skipped or
+    # passed. Otherwise the store's suite on Postgres and the console count as skipped only where the changes job said
+    # 'false' for them: on a pull request that reaches neither. The changes job says 'true' for every job in the merge
+    # queue, so there a skip fails this job.
     name: verify
-    needs: [plan, test, test-lean, serve-postgres, console, import-wasm]
+    needs: [plan, changes, test, test-lean, serve-postgres, console, import-wasm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -507,13 +552,20 @@ jobs:
         if: needs.plan.outputs.release_only != 'true'
         env:
           PLAN: ${{ needs.plan.result }}
+          CHANGES: ${{ needs.changes.result }}
           EXCLUDE: ${{ needs.plan.outputs.test_exclude }}
           RESULT: ${{ needs.test.result }}
           LEAN_SHARDS: ${{ needs.test-lean.result }}
           POSTGRES: ${{ needs.serve-postgres.result }}
+          POSTGRES_REACHED: ${{ needs.changes.outputs.serve_postgres }}
           CONSOLE: ${{ needs.console.result }}
+          CONSOLE_REACHED: ${{ needs.changes.outputs.console }}
           IMPORT_WASM: ${{ needs.import-wasm.result }}
-        run: test "$PLAN" = success && test "$EXCLUDE" = '[]' && test "$RESULT" = success && test "$LEAN_SHARDS" = success && test "$POSTGRES" = success && test "$CONSOLE" = success && test "$IMPORT_WASM" = success
+        run: >-
+          test "$PLAN" = success && test "$CHANGES" = success && test "$EXCLUDE" = '[]' && test "$RESULT" = success && test "$LEAN_SHARDS" = success
+          && { test "$POSTGRES" = success || { test "$POSTGRES" = skipped && test "$POSTGRES_REACHED" = false; }; }
+          && { test "$CONSOLE" = success || { test "$CONSOLE" = skipped && test "$CONSOLE_REACHED" = false; }; }
+          && test "$IMPORT_WASM" = success
       - uses: actions/checkout@v4
         if: needs.plan.outputs.release_only == 'true'
         with:
@@ -544,6 +596,7 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
           PLAN: ${{ needs.plan.result }}
+          CHANGES: ${{ needs.changes.result }}
           EXCLUDE: ${{ needs.plan.outputs.test_exclude }}
           RESULT: ${{ needs.test.result }}
           LEAN_SHARDS: ${{ needs.test-lean.result }}
@@ -559,6 +612,8 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
+    needs: [changes]
+    if: needs.changes.outputs.computer_docker == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -589,6 +644,8 @@ jobs:
     # from it on one store, and a run of an agent in the runner's place completed on a faux model (no key, no network).
     # Outside the verify matrix: it needs a Docker daemon, not both Node versions. deploy/walk/reclaim.sh, the takeover
     # walk, is run by hand: it takes about three minutes, half of them waiting out a lease.
+    needs: [changes]
+    if: needs.changes.outputs.deploy_compose == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -620,8 +677,9 @@ jobs:
     # table per architecture, and Node runs WebAssembly in the jail on each. Then the server's codemode suites with every
     # script jailed (AGENTRUN_SCRIPT_JAIL=required) on the jail built here, on the build job's output, and the Codex
     # adapter's suite with its code-mode host jailed on it. It runs when image-custody does, or the Codex adapter changes
-    # (.github/actions/changed-paths).
-    needs: [build]
+    # (the changes job, scripts/ci-changes.mjs).
+    needs: [build, changes]
+    if: needs.changes.outputs.runas == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -630,32 +688,19 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
-          fetch-depth: 2
-      - name: Does this change reach the server, its runner, its launcher or its image?
-        id: paths
-        uses: ./.github/actions/changed-paths
-        with:
-          paths: packages/serve/ packages/run-adapters-codex/ .github/workflows/ci.yml
-          what: server, runner, launcher or image
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.paths.outputs.run == 'true'
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: steps.paths.outputs.run == 'true'
       # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
       - uses: actions/setup-node@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           node-version: '24.22.3'
           cache: pnpm
       # Verbose, so the log names each test with its PASS, or its SKIP and why. The pane's tier B tests (Landlock's signal
       # scope, ABI 6: a hosted pane's one path) must run on the x64 runner, whose kernel has ABI 8: there a skip fails.
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         env:
           CGO_ENABLED: '0'
@@ -665,23 +710,17 @@ jobs:
       # reaches neither another slot's folder nor, after its give-back, its own last run's (privileged_test.go). Root
       # starts it with those capabilities, so this step runs under sudo; the step above skips these tests.
       - name: The run helper's privileged tests (packages/serve/runas, as root)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         run: sudo env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/go-root-cache" GOFLAGS=-buildvcs=false go test -count=1 -v -run Privileged ./...
-      - if: steps.paths.outputs.run == 'true'
-        run: npm install --global npm@11.21.0 --ignore-scripts
-      - if: steps.paths.outputs.run == 'true'
-        run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: npm install --global npm@11.21.0 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           name: build-24.22.3
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
-        if: steps.paths.outputs.run == 'true'
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
       - name: The jail, built as the image builds it
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         env:
           CGO_ENABLED: '0'
@@ -692,7 +731,6 @@ jobs:
       # script host's address-space headroom under the jail's own RLIMIT_AS (test/script-host-headroom.test.mjs). As the
       # runner's user, never root.
       - name: The codemode suites with every script jailed (packages/serve, AGENTRUN_SCRIPT_JAIL=required)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL: required
@@ -706,7 +744,6 @@ jobs:
       # The same from the bundle npm packs (scripts/pack-stage.mjs), the one the image runs: the script host is a file of
       # its own there, importing no chunk, and a script in either language runs jailed on it.
       - name: A codemode script jailed from the packed bundle (packages/serve)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
@@ -727,7 +764,6 @@ jobs:
       # / and that it can change none of them (test/trusted-layout-check.mjs); the suite's step checks again, first, as
       # the uid that runs Codex.
       - name: A Codex and a jail the run user can't change (root's, under /agentrun-codex)
-        if: steps.paths.outputs.run == 'true'
         run: |
           pkg=$(node --input-type=module -e "import { findCodex } from './packages/run-adapters-codex/dist/binary.js'; import { realpathSync } from 'node:fs'; import { dirname } from 'node:path'; console.log(dirname(dirname(realpathSync(findCodex().path))))")
           sudo mkdir -p /agentrun-codex /agentrun-trust-rows/open /agentrun-trust-rows/sticky
@@ -766,7 +802,6 @@ jobs:
             if node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex "$relay"; then echo "the layout check took $relay, a jail through a link of the run user's" >&2; exit 1; fi
           done
       - name: The Codex adapter's tests with its code-mode host jailed (packages/run-adapters-codex, AGENTRUN_SCRIPT_JAIL=required)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/run-adapters-codex
         env:
           AGENTRUN_SCRIPT_JAIL: required
@@ -789,7 +824,6 @@ jobs:
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
       # AppArmor switch for unprivileged user namespaces off; elsewhere they skip.
       - name: The image's install held in a user namespace that maps no root (packages/serve, as root)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -799,14 +833,11 @@ jobs:
       # in the job, since it changes the job's Node.
       - name: The image's Node, by the Dockerfile
         id: image-node
-        if: steps.paths.outputs.run == 'true'
         run: echo "version=$(sed -n 's/^ARG NODE_VERSION=//p' packages/serve/docker/Dockerfile)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           node-version: ${{ steps.image-node.outputs.version }}
       - name: The script host's headroom under the jail, on the image's Node (packages/serve)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
@@ -822,49 +853,34 @@ jobs:
     # leak test with the pinned Codex (codex-pane-leak: over app-server's stdio, a command the model asks for in a
     # terminal landing at the box's exec-server, nothing of the runner reaching a model or a client). The test shards run
     # both with a stand-in jail; this job runs them with the real one. It runs when the runas job does.
-    needs: [build]
+    needs: [build, changes]
+    if: needs.changes.outputs.pane_jail == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - name: Does this change reach the server, its runner, its launcher or its image?
-        id: paths
-        uses: ./.github/actions/changed-paths
-        with:
-          paths: packages/serve/ .github/workflows/ci.yml
-          what: server, runner, launcher or image
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: steps.paths.outputs.run == 'true'
       - uses: actions/setup-node@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           node-version: '24.22.3'
           cache: pnpm
-      - if: steps.paths.outputs.run == 'true'
-        run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           name: build-24.22.3
           path: ${{ runner.temp }}/build
       - name: The build job's output, for this tree and this Node
-        if: steps.paths.outputs.run == 'true'
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.paths.outputs.run == 'true'
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
       - name: The pane jail, built as the image builds it
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         env:
           CGO_ENABLED: '0'
         run: go build -trimpath -ldflags=-s -o "$RUNNER_TEMP/agentrun-jail" ./jail
       - name: A Codex pane under the real jail (tier B required)
-        if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve
         env:
           AGENTRUN_JAIL_TIER_B: required
@@ -880,39 +896,28 @@ jobs:
     # the server with its runner in one process, and the two processes on a Postgres store whose URL is a canary. It runs
     # when a change reaches the server, its runner, its launcher, its image or this file. Outside the verify matrix: it
     # needs a Docker daemon, not both Node versions.
+    needs: [changes]
+    if: needs.changes.outputs.image_custody == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
-          fetch-depth: 2
-      - name: Does this change reach the server, its runner, its launcher or its image?
-        id: paths
-        uses: ./.github/actions/changed-paths
-        with:
-          paths: packages/serve/ .github/workflows/ci.yml
-          what: server, runner, launcher or image
       # Docker's classic image store, so the image built next is loaded as built, its layers not compressed and unpacked
       # again (about 54 s on the containerd store). The step prints the store and fails unless the switch took.
       - name: Docker on its classic image store
-        if: steps.paths.outputs.run == 'true'
         run: sh scripts/ci-docker-classic-store.sh
       - name: The image, built once
         id: image
-        if: steps.paths.outputs.run == 'true'
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-custody:ci .
       # The script jail in the image as built, as the server's user, under no_new_privs and Docker's default seccomp
       # profile: every layer holds and every reach of its probe is blocked, aimed at a process of the same uid.
       - name: The script jail holds in the image
-        if: steps.paths.outputs.run == 'true'
         run: >-
           docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci
           -c 'sleep 600 & exec /usr/local/bin/agentrun-jail probe --victim $!'
       # A codemode script through the jail from the image's own layout (packages/serve/docker/script-jail-check.mjs):
       # JavaScript runs in a confined child, and Python answers the opt-in words where the image has no Monty.
       - name: A codemode script runs jailed in the image
-        if: steps.paths.outputs.run == 'true'
         run: >-
           docker run --rm --user node --security-opt no-new-privileges -e AGENTRUN_SCRIPT_JAIL=required
           --entrypoint /usr/bin/tini agentrun-custody:ci -- node /opt/agentrun/packages/serve/docker/script-jail-check.mjs
@@ -927,7 +932,6 @@ jobs:
       # Under no_new_privs (hosted Northflank's shape: the helper's capabilities do nothing) a pane runs only where
       # Landlock scopes signals (tier B, Linux 6.12); on an older kernel it refuses, and nothing runs.
       - name: A pane's jail holds in the image
-        if: steps.paths.outputs.run == 'true'
         run: |
           docker network create pane-net >/dev/null
           trap 'docker rm -f pane-far >/dev/null 2>&1; docker network rm pane-net >/dev/null 2>&1' EXIT
@@ -966,7 +970,6 @@ jobs:
               *) exit 1 ;;
             esac'
       - name: Postgres for the two-process shape
-        if: steps.paths.outputs.run == 'true'
         run: docker pull postgres:17-alpine
       # The three shapes side by side (scripts/ci-at-once.sh), each with containers, a network and a Postgres of its own,
       # named by its own process: `one`, the server with its runner beside it in one process; `seal-file`, one process
@@ -974,7 +977,6 @@ jobs:
       # Postgres store. Every line is prefixed with its shape, each shape that fails is named, and one failing never
       # stops the others.
       - name: The three shapes, at once
-        if: steps.paths.outputs.run == 'true'
         run: >-
           sh scripts/ci-at-once.sh
           'one=sh packages/serve/docker/image-custody.sh agentrun-custody:ci'
@@ -986,7 +988,8 @@ jobs:
     # driver and its trace-export seal). They are not part of the verify matrix: they need one pinned browser, not both Node versions.
     # Chrome for Testing is used because the runner's own Chrome answers Extensions.loadUnpacked with "Method not available", so
     # Stagehand's extension cannot load in it. A missing or incapable Chrome fails a test here instead of skipping it.
-    needs: [build]
+    needs: [build, changes]
+    if: needs.changes.outputs.real_chrome == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -1028,7 +1031,8 @@ jobs:
     # dist/phoned.jar, checked (a dex jar stamped with the package version), then its JVM tests, the phone harness and
     # the conformance suite's phone kind against its real core over a scripted phone (pnpm --filter @parcha/agentrun-computer run test:phoned). Not part
     # of the verify gate.
-    needs: [build]
+    needs: [build, changes]
+    if: needs.changes.outputs.phoned == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1055,7 +1059,8 @@ jobs:
     # The console's flows in a real browser against the built server (apps/console/e2e): the page loads with the server's own
     # headers, CSP, cookies and redirects, which jsdom never sees. Each flow starts its own server on loopback with a fresh
     # data dir, four flows at once (run.mjs LANES, for the runner's 4 vCPUs); nothing leaves loopback. The same pinned Chrome for Testing as real-chrome, from the same cache.
-    needs: [build]
+    needs: [build, changes]
+    if: needs.changes.outputs.console_e2e == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1093,7 +1098,8 @@ jobs:
     # A package installed from its packed tarball into an empty directory, with an empty environment and home, runs the one command
     # its README gives with no key (scripts/stranger/<name>.json). Each spec runs on its own runner. A spec that says the package has
     # no such command is reported, not failed.
-    needs: [build]
+    needs: [build, changes]
+    if: needs.changes.outputs.stranger == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -1124,6 +1130,8 @@ jobs:
 
   macos-local-run:
     # The server on macOS: a run's folder swapped for a link reaches no host file. The binary job builds and runs the Bun binary on a Mac too.
+    needs: [changes]
+    if: needs.changes.outputs.macos_local_run == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -1162,63 +1170,35 @@ jobs:
             target: bun-linux-arm64
           - runner: macos-latest
             target: bun-darwin-arm64
+    needs: [changes]
+    if: needs.changes.outputs.binary == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
-          fetch-depth: 2
-      - name: Does this change reach the binary?
-        id: paths
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          PUSH_BASE: ${{ github.event.before }}
-        run: |
-          case "$EVENT" in
-            pull_request) base=HEAD^1 ;;
-            merge_group) base="$GROUP_BASE" ;;
-            *) base="$PUSH_BASE" ;;
-          esac
-          # A base this clone cannot reach (a new branch, a force push) builds the binary.
-          if [ "$base" != HEAD^1 ] && ! git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; echo "base $base unreachable: built"; exit 0
-          fi
-          changed=$(git diff --name-only --no-renames "$base" HEAD -- packages/import/ pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json scripts/build-binary.mjs scripts/build-binary.test.mjs scripts/is-main.mjs .bun-version .github/workflows/ci.yml)
-          echo "${changed:-no path the binary is built from changed}"
-          if [ -n "$changed" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: steps.paths.outputs.run == 'true'
       - uses: actions/setup-node@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           node-version: '24.22.3'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: steps.paths.outputs.run == 'true'
         with:
           bun-version-file: .bun-version
       # The entry prices requests with pi-ai's catalog, an optional peer it imports with a fallback: bun build leaves an
       # import it cannot resolve to fail at run time, so without pi-ai installed the binary compiles and prices nothing.
       # Only packages/import's dependencies and the root's (tsc) are installed: the test's Node run is the CLI built by tsc.
       - name: packages/import's dependencies, and its build for Node
-        if: steps.paths.outputs.run == 'true'
         run: |
           pnpm install --frozen-lockfile --ignore-scripts --filter @parcha/agentrun-import --filter .
           pnpm --filter @parcha/agentrun-import run build
       - name: The binary, built
-        if: steps.paths.outputs.run == 'true'
         env:
           TARGET: ${{ matrix.target }}
         run: node scripts/build-binary.mjs --target "$TARGET" --out "$RUNNER_TEMP/binary"
       - name: The binary on a made-up home, as Node runs the entry
-        if: steps.paths.outputs.run == 'true'
         env:
           TARGET: ${{ matrix.target }}
         run: AGENTRUN_BINARY="$RUNNER_TEMP/binary/agentrun-import-${TARGET#bun-}" node --test scripts/build-binary.test.mjs
       - uses: actions/upload-artifact@v4
-        if: steps.paths.outputs.run == 'true'
         with:
           name: agentrun-import-${{ matrix.target }}
           path: ${{ runner.temp }}/binary/
@@ -1229,24 +1209,16 @@ jobs:
   receipts-spec:
     # The TLA+ model of the recovery driver's effects (spec/receipts): TLC on both configs, then every guard mutant.
     # It runs when a change reaches the spec, its checkers or its action; receipts-spec-nightly.yml checks main daily.
+    needs: [changes]
+    if: needs.changes.outputs.receipts_spec == 'true'
     runs-on: ubuntu-latest
     # The configs stop at 300 s (they run at once) and each of the 9 mutants at 60 s; with setup, under 20 min.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
-          fetch-depth: 2
-      - name: Does this change reach the receipts spec?
-        id: paths
-        uses: ./.github/actions/changed-paths
-        with:
-          paths: spec/receipts/ scripts/spec/ .github/actions/receipts-spec/
-          what: receipts spec
-      - if: steps.paths.outputs.run == 'true'
-        uses: ./.github/actions/receipts-spec
+      - uses: ./.github/actions/receipts-spec
       - name: Keep the TLC logs and counterexample traces
-        if: always() && steps.paths.outputs.run == 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: receipts-tlc
