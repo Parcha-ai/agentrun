@@ -24,7 +24,7 @@ import { randomBytes } from "node:crypto";
 import { DEFAULT_HARNESS } from "../../harness.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { HOSTED_SEARCH_ALLOWANCE_TOKENS } from "../../hosted-search.js";
-import { sessionProvider, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
+import { sessionProvider, sessionRequestOutcome, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
 import { type CallStatus, KINDS } from "../journal-kinds.js";
 import { CALL_REFUSED } from "../../timeline/index.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
@@ -416,10 +416,10 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // proxy's booking does), so the model's cost stays $0. Image input on either wire (sessionModel): a host tool's images
   // (a screenshot) reach the model in its tool result. A proxy given its own stall bound (a local model's) is waited on
   // that long: the transport's 5 minutes would cut first.
-  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
+  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, keepOutcome: true, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
   // Each tier's model at its own proxy, under its own provider id (tierProvider): a conversation whose agent names it
   // (a subagent's) is sent there, and booked as the session's own requests are.
-  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
+  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, keepOutcome: true, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
   // on the tier would run.
@@ -545,6 +545,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       // the answer before pi stores it, so the answer, pi.usage and the live timeline carry it; unknown stays unknown.
       hook(GenerationTask, {
         afterResponse: async (message, api, hookContext: Context) => {
+          Object.assign(message, { agentrunRequestOutcome: sessionRequestOutcome(message) });
           // The turn's facts, for its calls' results: the input its request held (cached input included), the answer's
           // output, and the calls it made.
           turnOf(api.conversationId).open(turnFactsOf(message));

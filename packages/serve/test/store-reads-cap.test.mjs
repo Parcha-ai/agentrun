@@ -12,7 +12,7 @@ const { spendOverStore, spentOverStore } = await import("../dist/store-reads/cap
 const { purgeRun } = await import("../dist/agent-delete.js");
 const { spentFrom } = await import("../dist/cap.js");
 const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
-const { REQUEST_STARTED } = await import("../dist/timeline/index.js");
+const { REQUEST_REFUSED, REQUEST_STARTED } = await import("../dist/timeline/index.js");
 
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
@@ -123,12 +123,27 @@ test("an older crash-cut request followed by an unmarked refusal stays unknown l
 });
 
 const oldSpendOpening = "spend_cap_reached: the next model request was not sent. This is the provider's message.";
+
+test("a current refusal consumes an archived cancellation mark before the next priced answer", () => {
+  const refusal = answer(2, 0);
+  Object.assign(refusal.model[0], {
+    stopReason: "error", errorMessage: "The request was declined.", agentrunRequestOutcome: { kind: "refused", category: "cap" },
+  });
+  assert.equal(spentFrom([
+    { id: 1, conversationId: ROOT, kind: REQUEST_REFUSED },
+    refusal,
+    { id: 3, conversationId: ROOT, kind: REQUEST_STARTED, data: { heldUsd: 0.05 } },
+    answer(4, 0.02),
+  ]), 0.02);
+});
+
 const pricedProviderErrors = [
   { name: "old proxy body", errorMessage: '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"Not sent: fixture message"}}', liveUsd: 0.02 },
   { name: "old spend opening and settled hold", errorMessage: oldSpendOpening, liveUsd: 0.02, evidence: "settled" },
   { name: "old spend opening and unproven hold", errorMessage: oldSpendOpening, liveUsd: 0.05 },
   { name: "old spend opening and another request's same-turn booking", errorMessage: oldSpendOpening, liveUsd: 0.05, evidence: "other" },
   { name: "old spend opening and a matched zero booking still pending", errorMessage: oldSpendOpening, liveUsd: 0.05, evidence: "pending" },
+  { name: "old spend opening and a pending hold when the run exits", errorMessage: oldSpendOpening, liveUsd: 0.05, evidence: "exit" },
 ];
 for (const { name, errorMessage, liveUsd, evidence } of pricedProviderErrors) {
   test(`a current priced provider error with ${name} keeps its Timeline failure and the evidenced spend`, async (t) => {
@@ -143,7 +158,7 @@ for (const { name, errorMessage, liveUsd, evidence } of pricedProviderErrors) {
     const turn = 1;
     const providerIds = { "request-id": "first-request" };
     const otherIds = { "request-id": "different-request" };
-    const pending = evidence === "pending";
+    const pending = evidence === "pending" || evidence === "exit";
     const terminal = answer(15, 0.02);
     Object.assign(terminal.model[0], {
       stopReason: "error",
@@ -174,6 +189,9 @@ for (const { name, errorMessage, liveUsd, evidence } of pricedProviderErrors) {
         { type: "entry", value: { id: 12, conversationId: otherBooking, kind: "runner.turn", data: { turn, providerIds: otherIds, usd: 0.02, bookedUsd: 0.02 } } },
       ] : []),
       { type: "entry", value: terminal },
+      ...(evidence === "exit" ? [
+        { type: "entry", value: { id: 16, conversationId: ROOT, kind: "agentrun.end", data: { outcome: "failed" } } },
+      ] : []),
     ], context);
 
     const { store: reader } = await storeOn(t, { file, role: "runner" });

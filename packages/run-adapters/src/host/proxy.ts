@@ -37,6 +37,9 @@ const capRefusal = (error: unknown): boolean => {
   return fields?.code === SPEND_CAP_REACHED || fields?.refusal === SPEND_CAP_REACHED;
 };
 
+/** The session proxy's own before-send verdict. Provider headers never pass it through. */
+export const REQUEST_OUTCOME_HEADER = "x-agentrun-request-outcome";
+
 /** A route a policy admits: its method, its exact path, and the request headers forwarded with it. */
 export interface ProxyRoute {
   readonly method: string;
@@ -2159,7 +2162,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       status, method: String(req?.method ?? "").slice(0, 16), path: String(req?.url ?? "").slice(0, 200), ...(code ? { code } : {}), reason: message.slice(0, 200),
       ...(typeof agent === "string" && agent ? { userAgent: agent.slice(0, 120) } : {}),
     });
-    res.writeHead(status, { "content-type": "application/json", connection: "close" });
+    // Only the typed admission refusal supplies this code to refuse(). Upstream replies use the relay below.
+    res.writeHead(status, { "content-type": "application/json", connection: "close", ...(code === SPEND_CAP_REACHED ? { [REQUEST_OUTCOME_HEADER]: "cap" } : {}) });
     res.end(JSON.stringify({ error: { message, type: "agentrun_proxy", ...(code ? { code } : {}) } }));
   };
 

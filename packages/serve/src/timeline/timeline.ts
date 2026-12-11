@@ -1,3 +1,4 @@
+import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "../legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
@@ -148,16 +149,6 @@ export const CALL_REFUSED = "agentrun.refused";
  *  outcome, so its row reads interrupted with no status (`tool_status` null), never failed. */
 export const CALL_ENDED_WITH_RUN = "agentrun.ended-with-run";
 
-/** Whether pi's error for a request is the model proxy's own refusal of it for the run's spend cap, before it was sent:
- *  the proxy's JSON body after the HTTP status pi-ai puts first, read by its fields (`type` "agentrun_proxy", `code`
- *  "spend_cap_reached", as the proxy writes them), never by its words. Any other error, a provider's 400 included, is not.
- *  pi-ai puts the status first in either of its clients' forms: the Responses client's "400 {...}" with the fields under
- *  `error`, or the Messages client's "<api> API error (400): {...}" with them at the top (the runner's pi route speaks
- *  Messages to the session's proxy). */
-function proxyCapRefusal(errorMessage: unknown): boolean {
-  return proxyAnswerOf(errorMessage)?.code === "spend_cap_reached";
-}
-
 /** The code of the model proxy's answer once a ChatGPT plan's limit is reached (the kernel's PLAN_LIMIT_CODE): its words
  *  are the run's error as they are. */
 const PLAN_LIMIT_CODE = "plan_limit_reached";
@@ -171,26 +162,6 @@ const MODEL_REFUSED_CODE = "model_refused";
  *  providerRefusalOf): its words are the kernel's CONTENT_FILTERED, which the run's end reads as moderated. */
 const CONTENT_FILTER_CODE = "content_filter";
 
-/** The model proxy's own answer in pi's error for a request (`type` "agentrun_proxy"), its code and words, read by its
- *  fields after the HTTP status pi-ai puts first (proxyCapRefusal says the two forms), or as the whole error when it came
- *  as a stream's error event (pi-ai's error is then the event's data, as the stall's is); undefined for any other error. */
-function proxyAnswerOf(errorMessage: unknown): { code?: string; message?: string } | undefined {
-  if (typeof errorMessage !== "string") return undefined;
-  const at = errorMessage.indexOf("{");
-  if (at < 0) return undefined;
-  const head = errorMessage.slice(0, at);
-  // The provider's name is any word with no space (agentrun-session today; a route's own, such as openrouter/anthropic):
-  // the body's fields, never the name, say whose refusal it is.
-  if (head !== "" && !/^\d{3}\s*$/.test(head) && !/^\S+ API error \(\d{3}\):\s*$/.test(head)) return undefined;
-  try {
-    const body = JSON.parse(errorMessage.slice(at)) as { type?: unknown; code?: unknown; message?: unknown; error?: { type?: unknown; code?: unknown; message?: unknown } } | null;
-    const error = body?.error ?? body;
-    if (error?.type !== "agentrun_proxy") return undefined;
-    return { ...(typeof error.code === "string" ? { code: error.code } : {}), ...(typeof error.message === "string" ? { message: error.message } : {}) };
-  } catch {
-    return undefined;
-  }
-}
 /** Written right after an answer whose cost was not in when it was written (a harness's proxy books a response after
  *  answering it): that answer's cost is still to come, as a REQUEST_COST_LATE. Until it comes the cost is unknown. */
 export const REQUEST_COST_PENDING = "agentrun.request_cost_pending";
@@ -519,7 +490,12 @@ function createMeter() {
       if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
       if (continued > 0) return { kind: "continued" };
       if (error && capRefusals > 0) return { kind: "refusal_answer", category: "cap" };
-      if (error && proxyCapRefusal(message.errorMessage)) return { kind: "refusal_answer", category: "legacy_proxy_cap" };
+      if (error) {
+        const outcome = requestOutcomeOf(message);
+        if (outcome === "cap" || (outcome === "legacy" && legacyCapRefusal(message.errorMessage) === "proxy_cap")) {
+          return { kind: "refusal_answer", category: "proxy_cap" };
+        }
+      }
       const aborted = message.stopReason === "aborted";
       const name = str(message.model);
       const provider = str(message.provider);
