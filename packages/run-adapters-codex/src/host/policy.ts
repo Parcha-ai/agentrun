@@ -126,7 +126,15 @@ export interface CodexPolicyOptions {
   /** Told, before Codex has the piece of an answer, what the answer carries: `response()` when an answer starts, and
    *  `exec(callId, input)` for each code-mode `exec` call it holds, with its script. The session ties a script's nested
    *  calls to the `exec` of the latest answer, which is known here before Codex can run anything of it. */
-  announce?: { response(): void; exec(callId: string, input?: string): void; failed(): void; end(): void };
+  announce?: {
+    response(): void;
+    exec(callId: string, input?: string): void;
+    failed(): void;
+    end(): void;
+    /** Told, as one of Codex's own requests is shaped, the call ids of the custom tool outputs its input carries: Codex
+     *  answered each of those calls before it asked again, so the model's words that follow them are not said yet. */
+    answered?(callIds: readonly string[]): void;
+  };
   /** The route is a person's ChatGPT plan (its access token the credential), whose Responses API keeps rules of its own:
    *  no `max_output_tokens` is sent (none is clamped or added: the proxy limits no output and counts no input on it), the
    *  keys it does not take are dropped (PLAN_DROPPED_KEYS), a system-role message is refused in words, each request names
@@ -591,6 +599,10 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     // The host's own request beside Codex's (ProxyRequestContext.host) offers its own client tools (a learned workflow
     // node's `submit`); every other rule is the session's, a provider-hosted tool refused as ever.
     const own = context?.host !== undefined ? sideToolNames(body.tools) : allowed;
+    if (context?.host === undefined && options.announce?.answered && Array.isArray(body.input)) {
+      const answered = body.input.flatMap((item) => (isPlain(item) && item.type === "custom_tool_call_output" && typeof item.call_id === "string" ? [item.call_id] : []));
+      if (answered.length > 0) options.announce.answered(answered);
+    }
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(body)) {
       if (DROPPED_KEYS.has(key) || (plan && PLAN_DROPPED_KEYS.has(key))) continue;

@@ -332,8 +332,8 @@ const inAnother = (data: CallStartData | undefined): boolean => data?.parent !==
  *  so their order is timing: one that ever flips writes text said before a call after the call's start, and the turn reads
  *  as one that answered. It then ends completed, as it did before this rule, never failed with no answer: text said after
  *  a call cannot be written before the call's start, since the model says it only once the call has its result. Codex's
- *  code-mode `exec` is written at its first host call, or else from its rollout line, which the harness reads on a timer:
- *  an exec that calls no host tool can be written after the text that follows it, and that turn is asked once to go on. */
+ *  code-mode `exec` is written at its first host call, or when the model's next request carries its output, whichever
+ *  comes first: before the answer after it starts, even for a script that calls no host tool. */
 export function saidNothing(entries: readonly EntryRecord[], cli: boolean): boolean {
   if (cli) {
     const opened = entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
