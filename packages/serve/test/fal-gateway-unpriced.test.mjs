@@ -105,3 +105,16 @@ test("direct, with estimates off, or for a model refused by name, an unpriced jo
     assert.ok(!answer.refused.includes(KEY));
   }
 });
+
+test("a gateway error that echoes the run's key across the words' cutoff leaves no fragment of it in the refusal or the hold's basis", async () => {
+  const echoed = json({ error: { message: `${"x".repeat(190)}${KEY} and more` } }, 403);
+  for (const estimate of [false, true]) {
+    const base = baseOf();
+    const gw = gateway({ [`GET ${pricing(base)}`]: echoed, ...taken(base, MODEL) });
+    const book = ledger();
+    const answer = await job(book, base, gw.fetch, { estimate });
+    const words = estimate ? book.admits[0]?.basis ?? "" : answer.refused ?? "";
+    assert.ok(words.length > 0, JSON.stringify(answer));
+    assert.ok(!words.includes(KEY.slice(0, 8)), `${estimate}: ${words}`);
+  }
+});
