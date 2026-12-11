@@ -529,7 +529,7 @@ test('the verify job waits until every older release has finished its uploads, r
 });
 
 test('the verify job holds for any older upload job not ended, and never for its own run or a newer one', async () => {
-  for (const status of ['not listed', 'queued', 'waiting', 'pending', 'in_progress']) {
+  for (const status of ['not listed', 'queued', 'pending', 'in_progress']) {
     for (const name of UPLOAD_JOBS) {
       const runs = releaseRuns([[run(92, 'v0.1.0-beta.92', 'in_progress', uploads('completed', { [name]: status }))], [run(92, 'v0.1.0-beta.92', 'completed')]]);
       assert.equal(await waitForUploads({ repository: 'o/r', runId: 93, ...runs, log: () => {} }), 30_000, `${name} ${status}`);
@@ -569,7 +569,7 @@ test('the launcher step waits until every older release has ended its launcher s
   assert.deepEqual([...new Set(jobsAsked(runs))], ['https://api.github.com/repos/o/r/actions/runs/100/jobs?per_page=100'], 'neither its own run nor a newer one');
   assert.ok(runs.asked.every(each => each.auth === 'Bearer t'));
   for (const status of ['not listed', 'queued', 'waiting', 'pending', 'in_progress']) {
-    for (const job of [publishing('completed', status), status]) {
+    for (const job of [publishing('completed', status), ...(status === 'waiting' ? [] : [status])]) {
       const held = releaseRuns([[run(100, 'v0.1.0-beta.100', 'in_progress', uploads('completed', { publish: job }))], [run(100, 'v0.1.0-beta.100', 'completed')]]);
       assert.equal(await waitForOlderLaunchers({ repository: 'o/r', runId: 101, ...held, log: () => {} }), 30_000, `launcher ${status}, ${typeof job === 'string' ? 'the job' : 'its step'}`);
     }
@@ -583,6 +583,56 @@ test('the launcher step waits until every older release has ended its launcher s
   const newer = releaseRuns([[run(102, 'v0.1.0-beta.102', 'in_progress', uploads('completed', { publish: publishing('in_progress', 'pending') }))]]);
   assert.equal(await waitForOlderLaunchers({ repository: 'o/r', runId: 101, ...newer, log: () => {} }), 0);
   assert.deepEqual(jobsAsked(newer), []);
+});
+
+// beta.556's run sat at the npm-release approval from 12-10 05:55Z, never approved: the approval goes to the newest release. Its box and
+// pypi held their concurrency groups, every later release's box and pypi queued behind them, and the cut, the verify job and the
+// launcher step of every release from beta.557 to beta.589 each ran out their 40 minutes on it (beta.580: 2404 s and 2420 s).
+const parkedAt556 = (jobs = uploads('waiting')) => run(556, 'v0.1.0-beta.556', 'waiting', jobs);
+const queuedBehind = (id, others = 'completed') => run(id, `v0.1.0-beta.${id}`, 'in_progress', uploads(others, { pypi: 'pending', box: 'queued' }));
+test('a release run parked at the npm-release approval, and the pypi and box jobs queued behind it, hold none of the three waits', async () => {
+  const state = [parkedAt556(), queuedBehind(579), queuedBehind(580, 'completed'), ...done(1)];
+  for (const [label, waitFor] of [['cut', options => waitForRelease(options)], ['verify', options => waitForUploads({ ...options, runId: 590 })], ['launcher', options => waitForOlderLaunchers({ ...options, runId: 590 })]]) {
+    const runs = releaseRuns([state]);
+    const lines = [];
+    assert.equal(await waitFor({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 0, label);
+    assert.deepEqual([runs.waits, lines], [[], []], label);
+  }
+});
+
+test('only a job at the approval parks its group: a pypi or box job queued with nobody at the approval still holds the cut and the verify job', async () => {
+  for (const name of ['pypi', 'box']) {
+    const other = name === 'pypi' ? 'box' : 'pypi';
+    // The job at the approval is the other one: this one is queued for its own group, or a runner, and GitHub will start it.
+    const state = [run(580, 'v0.1.0-beta.580', 'in_progress', uploads('completed', { [name]: 'queued', [other]: 'waiting' }))];
+    for (const [label, waitFor] of [['cut', options => waitForRelease(options)], ['verify', options => waitForUploads({ ...options, runId: 590 })]]) {
+      const runs = releaseRuns([state, [run(580, 'v0.1.0-beta.580', 'completed')]]);
+      const lines = [];
+      assert.equal(await waitFor({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 30_000, `${label}: ${name}`);
+      assert.match(lines[0], new RegExp(`${name} queued`), `${label}: ${name}`);
+    }
+  }
+  // A publish job queued (not at the approval) holds both too: publish has no group, so nothing parks it.
+  for (const [label, waitFor] of [['cut', options => waitForRelease(options)], ['verify', options => waitForUploads({ ...options, runId: 590 })]]) {
+    const runs = releaseRuns([[parkedAt556(), run(580, 'v0.1.0-beta.580', 'in_progress', uploads('waiting', { publish: 'queued' }))], [parkedAt556()]]);
+    assert.equal(await waitFor({ repository: 'o/r', ...runs, log: () => {} }), 30_000, `${label}: publish queued`);
+  }
+});
+
+test('the verify job still waits for an older publish job approved and uploading, beside a parked run', async () => {
+  const runs = releaseRuns([[parkedAt556(), run(589, 'v0.1.0-beta.589', 'in_progress', uploads('completed', { publish: publishing('in_progress', 'pending'), pypi: 'pending', box: 'pending' }))], [parkedAt556(), run(589, 'v0.1.0-beta.589', 'in_progress', uploads('completed', { publish: publishing('completed', 'in_progress'), pypi: 'pending', box: 'pending' }))]]);
+  const lines = [];
+  assert.equal(await waitForUploads({ repository: 'o/r', runId: 590, ...runs, log: line => lines.push(line) }), 30_000);
+  assert.deepEqual(lines, ['Waiting for the release before this one: v0.1.0-beta.589 (run 589, publish in_progress, pypi pending, box pending; publish\'s packages in_progress, launcher pending).']);
+});
+
+test('the launcher step does not wait for an older publish job at the approval, and still waits for one approved and uploading', async () => {
+  const parked = releaseRuns([[run(588, 'v0.1.0-beta.588', 'waiting', uploads('waiting'))]]);
+  assert.equal(await waitForOlderLaunchers({ repository: 'o/r', runId: 590, ...parked, log: () => {} }), 0);
+  const approved = releaseRuns([[run(588, 'v0.1.0-beta.588', 'waiting', uploads('waiting')), run(589, 'v0.1.0-beta.589', 'in_progress', uploads('completed', { publish: publishing('completed', 'in_progress') }))], [run(588, 'v0.1.0-beta.588', 'waiting', uploads('waiting'))]]);
+  const lines = [];
+  assert.equal(await waitForOlderLaunchers({ repository: 'o/r', runId: 590, ...approved, log: line => lines.push(line) }), 30_000);
+  assert.deepEqual(lines, ['Waiting for the release before this one: v0.1.0-beta.589 (run 589, publish in_progress, pypi completed, box completed; publish\'s packages completed, launcher in_progress).']);
 });
 
 test('the launcher step uploads with a warning once the budget runs out, and refuses a run id that is not one', async () => {

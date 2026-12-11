@@ -64,10 +64,11 @@ setTimeout(() => {
 }, 1000);
 }
 `;
-// FIRST_UPLOADS names the packages uploaded alone before the others (release-preflight.mjs's firstUploads; none unless a run names one).
+// LAST_UPLOADS names the packages uploaded after the others, once npm accepted them all (release-preflight.mjs's lastUploads; none
+// unless a run names one).
 const preflight = `export const releasePackages = ['a', 'b', 'c'];
 export const ownVersionPackages = ['c'];
-export const firstUploads = (process.env.FIRST_UPLOADS ?? '').split(' ').filter(Boolean);
+export const lastUploads = (process.env.LAST_UPLOADS ?? '').split(' ').filter(Boolean);
 `;
 // The real check, run from the scratch directory as its root; the retries' waits are skipped, and each request is bounded by
 // HOSTED_TIMEOUT_MS (milliseconds) when the run sets it, so a hosted that never answers is seen in a second, not in 40.
@@ -212,6 +213,8 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
     await writeFile(join(dir, 'scripts/release-prebuilt.mjs'), archiveCheck);
+    // The real retry around npm publish, which runs the stub npm below.
+    await writeFile(join(dir, 'scripts/npm-publish-signed.sh'), readFileSync(new URL('./npm-publish-signed.sh', import.meta.url), 'utf8'));
     // The archives, and the receipt and the plan that name each one's sha256, as the verify job leaves them.
     await mkdir(join(dir, '.release/packages'));
     const archives = [];
@@ -319,11 +322,11 @@ test('only the launcher waits for the registry: it goes up under the holding tag
 // The listing lag is measured from the time each upload ended, so the step records it as npm accepts each one, the launcher's too;
 // the measurement runs once every package was waited for, and only measures.
 test('each upload npm accepted is recorded with its time, and the lag is measured once every package was verified, into the summary', async () => {
-  const { status, stderr, events, summary, lagTable } = await publish({ FIRST_UPLOADS: 'b' });
+  const { status, stderr, events, summary, lagTable } = await publish({ LAST_UPLOADS: 'b' });
   assert.equal(status, 0, stderr);
   const [lags, ...more] = lagged(events);
   assert.deepEqual(more, []);
-  assert.deepEqual([lags[0], lags.slice(1).sort()], ['b', ['a', 'c']], 'the first upload, then the others with the launcher');
+  assert.deepEqual(lags, ['a', 'b', 'c'], 'the others, then the last upload, then the launcher');
   const at = events.findIndex(event => event.startsWith('listing-lag '));
   assert.ok(['a', 'b', 'c'].every(pkg => events.indexOf(`verified ${pkg}`) < at), events.join(', '));
   assert.equal(lagTable, true);
@@ -601,7 +604,7 @@ test('the step asks the dist-tag pick for each package, with the tag the hosted 
   assert.match(step, /node scripts\/publish-dist-tag\.mjs --package "\$package" --tag "\$tag"/);
   const at = text => step.indexOf(text);
   assert.ok(at('scripts/hosted-serve-floor.mjs --package') < at('scripts/publish-dist-tag.mjs --package'), 'after the hosted check picks the tag');
-  assert.ok(at('scripts/publish-dist-tag.mjs --package') < at('npm publish '), 'before npm publish');
+  assert.ok(at('scripts/publish-dist-tag.mjs --package') < at('scripts/npm-publish-signed.sh '), 'before npm publish');
 });
 
 test('npm\'s dist-tags older than the release, absent, or at its version: every package as latest, each read once before its publish, the launcher\'s latest read back, nothing warned', async () => {
@@ -828,22 +831,42 @@ test('a holding tag npm does not remove is a warning: the launcher went out, and
   assert.deepEqual(warnings(stdout), [`The holding tag ${HOLD} stays on @scope/launcher: npm did not remove it. Nothing installs from it.`]);
 });
 
-// serve goes up alone before the other release packages (firstUploads): npm listed it last in each release measured.
-test('the packages in firstUploads go up alone before the others, which then go up at once', async () => {
-  const { status, stderr, events, npm } = await publish({ FIRST_UPLOADS: 'b' });
+// serve goes up after the other release packages (lastUploads), once npm accepted them all: it pins them exactly and goes out as latest.
+test('the packages in lastUploads go up after the others, as latest', async () => {
+  const { status, stderr, events, npm } = await publish({ LAST_UPLOADS: 'b' });
   assert.equal(status, 0, stderr);
-  assert.ok(events.indexOf('publish b') < events.indexOf('publish-start a'), `b's upload ends before a's starts: ${events.join(', ')}`);
+  assert.ok(events.indexOf('publish a') < events.indexOf('publish-start b'), `a's upload ends before b's starts: ${events.join(', ')}`);
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
   assert.ok(npm.includes(published('b', 'latest')));
 });
 
-test('a first upload npm refuses holds nothing back: the others go up and are verified, and the step fails naming it', async () => {
-  const { status, stderr, events, receipts } = await publish({ FIRST_UPLOADS: 'b', PUBLISH_FAILS: 'b' });
+// beta.589: serve went up first as latest, then npm refused the other nine on a Sigstore error, and serve@latest named pins npm never got.
+test('a last upload is held back when npm refused another package: it is never uploaded, and the step fails naming both', async () => {
+  const { status, stderr, events, npm, receipts } = await publish({ LAST_UPLOADS: 'b', PUBLISH_FAILS: 'a' });
   assert.equal(status, 1);
-  assert.ok(events.indexOf('publish-failed b') < events.indexOf('publish-start a'));
+  assert.equal(events.indexOf('publish-start b'), -1, events.join(', '));
+  assert.ok(!npm.some(line => line.includes('.release/packages/b.tgz')), 'b never reached npm');
+  assert.match(stderr, /^b is held back: npm refused a, which it pins, so it would go out naming a version npm does not have\.$/m);
+  assert.equal(receipts.a, undefined);
+  assert.equal(receipts.b, undefined);
+  assert.match(stderr, /npm refused publishing a b; every package published was verified/);
+});
+
+test('a last upload npm refuses itself is recorded as refused, after the others went up and were verified', async () => {
+  const { status, stderr, events, receipts } = await publish({ LAST_UPLOADS: 'b', PUBLISH_FAILS: 'b' });
+  assert.equal(status, 1);
+  assert.ok(events.indexOf('publish a') < events.indexOf('publish-start b'));
   assert.deepEqual(publishes(events), ['publish a', 'publish c', 'publish-failed b']);
   assert.deepEqual(receipts, { a: 'passed', b: undefined, c: 'passed' });
   assert.match(stderr, /npm refused publishing b; every package published was verified/);
+});
+
+test('a re-run after a held-back last upload uploads what npm refused, then the last upload', async () => {
+  const [first, second] = await publishRuns([{ LAST_UPLOADS: 'b', PUBLISH_FAILS: 'a' }, { LAST_UPLOADS: 'b' }]);
+  assert.equal(first.status, 1);
+  assert.equal(second.status, 0, second.stderr);
+  assert.ok(second.events.indexOf('publish a') < second.events.indexOf('publish-start b'), second.events.join(', '));
+  assert.deepEqual(second.receipts, { a: 'passed', b: 'passed', c: 'passed' });
 });
 
 test('a launcher whose wait for the older launchers fails is held back as a refused publish; the others are published and verified', async () => {

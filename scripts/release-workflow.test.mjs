@@ -151,27 +151,27 @@ test('the publish job publishes everything, the launcher at next while hosted is
   // serve, and after a refused upload only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
   // launcher step alone moves tags: its own tag to the version uploaded once npm serves it and its pins, then the holding tag off it.
   assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload');
-  assert.equal((run.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command');
-  assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
+  assert.equal((run.match(/\bnpm publish\b|npm-publish-signed\.sh/g) ?? []).length, 1, 'one publish command');
+  assert.match(run, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
   assert.match(run, /^ *tag="\$\(cat "\.release\/check\/\$1\/tag"\)"$/m, 'each under the tag its check picked');
-  assert.match(run, /\[\[ "\$first" != \*" \$package "\* && "\$after_pins" != \*" \$package "\* \]\] \|\| continue\n\s*upload "\$package" &/, 'the launcher is not among the uploads at once');
+  assert.match(run, /\[\[ "\$last" != \*" \$package "\* && "\$after_pins" != \*" \$package "\* \]\] \|\| continue\n\s*upload "\$package" &/, 'the launcher is not among the uploads at once');
   assert.doesNotMatch(run, /\$hold\b/, 'nothing goes up under the holding tag here');
   assert.doesNotMatch(run, /^\s*[^#\s].*\bnpm dist-tag\b/m, 'it runs no dist-tag command');
-  assert.equal((launcher.match(/^\s*npm publish\b.*$/gm) ?? []).length, 1, 'the launcher step uploads the launcher, once');
-  assert.match(launcher, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$hold" --provenance --registry=https:\/\/registry\.npmjs\.org\/ \|\| return/);
+  assert.equal((launcher.match(/^\s*(npm publish|bash scripts\/npm-publish-signed\.sh)\b.*$/gm) ?? []).length, 1, 'the launcher step uploads the launcher, once');
+  assert.match(launcher, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$hold" --provenance --registry=https:\/\/registry\.npmjs\.org\/ \|\| return/);
   const deps = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins || return');
-  const upload = launcher.indexOf('npm publish ".release/packages/$archive"');
+  const upload = launcher.indexOf('bash scripts/npm-publish-signed.sh ".release/packages/$archive"');
   const self = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins --self || return');
   assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), '(after a refused upload, npm serves the pins), then the launcher goes up, then npm serves it and its pins, then its tag moves');
   assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"']);
   // The holding tag is the run's own, and never a version or a range, which npm would not take as a tag.
   assert.match(launcher, /^ *hold="release-\$\{GITHUB_RUN_ID:-local\}"$/m);
   for (const { name, run: each = '' } of publish.steps) if (name !== 'Publish the launcher once npm lists its pins') assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, `no other step moves a tag: ${name}`);
-  // serve goes up alone first: npm listed it last in each release measured, and the launcher waits for it.
-  const { firstUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
-  assert.deepEqual(firstUploads, ['serve']);
-  assert.ok(firstUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
-  assert.match(run, /import \{ firstUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
+  // serve goes up after the others, once npm accepted them all: it pins them exactly and goes out as latest.
+  const { lastUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
+  assert.deepEqual(lastUploads, ['serve']);
+  assert.ok(lastUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
+  assert.match(run, /import \{ lastUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
   // A re-run's verify step reads the tag each launcher went out under from the earlier attempts' publish logs: the step that
   // uploads it logs the record, and the verify step reads it with the job's token, which may read the run's jobs.
   const verify = publish.steps.find(step => step.name === 'Verify every package published against the registry');
