@@ -37,7 +37,8 @@ const { viewOverStore } = await import("../dist/store-view.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endRepairKey } = await import("../dist/runner/end-repair.js");
 const { RunFinal } = await import("../dist/store/store.js");
-const { Gate, KernelFault } = await import("../dist/runner/loop.js");
+const { CLOSE_MS, Gate, KernelFault } = await import("../dist/runner/loop.js");
+const { ClaimRefused } = await import("../dist/runner/loop-contract.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 after(closeOpenSessions);
 
@@ -87,7 +88,7 @@ function heldStream(signal, answer) {
  *  resolves. `cap`: its launch's cap.
  *  `over`: laid on its spec. Returns its row once it rests, its journal's entries, its view, the origin's requests and
  *  what the runner warned. */
-async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (store) => store, afterEnd, waitForCompaction = true, beforeLast, beforeFetch, compact = true, last = { say: "done" } }) {
+async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (store) => store, afterEnd, waitForCompaction = true, beforeLast, beforeFetch, compact = true, runnerName = "runner-a", last = { say: "done" } }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-inflight-"));
   const { server, runners: [store] } = await stores();
   let runner;
@@ -145,7 +146,7 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
     computerForClaim: async () => ({ release: async () => {} }),
   };
   runner = startRunner({
-    store: storeOf(store), name: "runner-a", ...TIMING,
+    store: storeOf(store), name: runnerName, ...TIMING,
     createLoop: createDispatchLoop({
       launchOf: (runId) => store.runs.launch(runId),
       resolve: (_name, given) => createAdapterLoop(async (claim, run) => {
@@ -569,6 +570,7 @@ function holdRequestSpend(t, turn) {
   const entered = Promise.withResolvers();
   const resume = Promise.withResolvers();
   const result = Promise.withResolvers();
+  const bookingFinished = Promise.withResolvers();
   const precedingBooked = Promise.withResolvers();
   const cut = Promise.withResolvers();
   let asks = 0;
@@ -626,7 +628,11 @@ function holdRequestSpend(t, turn) {
               }
             }),
             afterRequest: async (usage, ticket, ended) => {
-              await io.models.afterRequest(usage, ticket, ended);
+              try {
+                await io.models.afterRequest(usage, ticket, ended);
+              } finally {
+                if (ticket?.turn === turn) bookingFinished.resolve();
+              }
               if (ticket?.turn === turn - 1) precedingBooked.resolve();
             },
           },
@@ -637,6 +643,7 @@ function holdRequestSpend(t, turn) {
     precedingBooked: precedingBooked.promise,
     cut: cut.promise,
     result: result.promise,
+    bookingFinished: bookingFinished.promise,
     release: resume.resolve,
   };
 }
@@ -1058,6 +1065,245 @@ for (const resumeBeforeCut of [true, false]) {
     }
     assert.equal(await held.result, "accepted", "the old port returned a ticket after its proxy closed");
     assert.equal(got.summaries.filter((pass) => pass === 1).length, 0, "the old pass did not send the compaction after its gate sealed");
+  });
+}
+
+for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
+  test(`a faulted pass's late booking leaves the retry's request to its own end (${mode})`, { timeout: 45_000 }, async (t) => {
+    const earlyEnd = mode === "early end";
+    const oldWriter = mode === "writer" || earlyEnd;
+    const oldAdmission = mode === "admission";
+    const held = holdRequestSpend(t, 4);
+    const flush = oldAdmission ? delayCompactionFlush(t, () => {}) : undefined;
+    const retryOpened = Promise.withResolvers();
+    const sideResponse = Promise.withResolvers();
+    const oldWriting = Promise.withResolvers();
+    const finishOldWrite = Promise.withResolvers();
+    const oldWriteFinished = Promise.withResolvers();
+    const sideWriting = Promise.withResolvers();
+    const finishSideWrite = Promise.withResolvers();
+    const writer = new AsyncLocalStorage();
+    t.after(retryOpened.resolve);
+    t.after(sideResponse.resolve);
+    t.after(finishOldWrite.resolve);
+    t.after(finishSideWrite.resolve);
+    const epochs = [];
+    const order = [];
+    const sideUsd = 0.005;
+    let faulted = false;
+    let results = 0;
+    let ending = false;
+    let side;
+    let sideBooking;
+    if (oldWriter) {
+      const setTimer = globalThis.setTimeout;
+      t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+        if (!ending || delay !== CLOSE_MS) return setTimer(callback, delay, ...args);
+        // Release after the short booking wait's continuation has had a turn to start the writer wait.
+        return setTimer((...fired) => {
+          callback(...fired);
+          setImmediate(finishSideWrite.resolve);
+        }, delay, ...args);
+      });
+    }
+    const got = await endedRun(t, {
+      cap: 5, answer: () => Promise.resolve(), waitForCompaction: oldWriter, storeOf: flush?.storeOf ?? held.tapStore, last: { call: "read_page" },
+      // The kernel's handoffs use the runner, run ID and session key. Each fixture has its own store but reuses run-1.
+      runnerName: `runner-booking-${mode.replace(" ", "-")}`,
+      beforeLast: () => withinAdmissionTest(oldWriter ? oldWriting.promise : flush?.flushing ?? held.entered),
+      afterEnd: async () => {
+        if (earlyEnd) {
+          finishOldWrite.resolve();
+          await withinAdmissionTest(oldWriteFinished.promise, "the old writer to settle");
+        }
+        finishSideWrite.resolve();
+        if (oldAdmission) await withinAdmissionTest(held.result, "the old admission to finish after the new end");
+        await sideBooking?.catch((error) => {
+          // An end that left without the writer may have sealed its journal already. Check the durable row below.
+          if (!oldWriter) throw error;
+        });
+      },
+      over: (spec, claim) => {
+        epochs.push(claim.epoch);
+        if (epochs.length === 1) {
+          if (!oldWriter) spec = held.spec(spec);
+          return {
+            ...spec,
+            ...(oldWriter ? { bookingWriteMs: 300 } : {}),
+            adapter: {
+              ...spec.adapter,
+              async open(sessionOf, io) {
+                const session = await spec.adapter.open(sessionOf, oldWriter ? {
+                  ...io,
+                  models: {
+                    ...io.models,
+                    afterRequest: (usage, ticket, ended) => writer.run(ticket?.turn, async () => {
+                      try {
+                        await io.models.afterRequest(usage, ticket, ended);
+                        if (ticket?.turn === 4) oldWriteFinished.resolve("stored");
+                      } catch (error) {
+                        if (ticket?.turn === 4) oldWriteFinished.resolve("refused");
+                        throw error;
+                      }
+                    }),
+                  },
+                } : io);
+                const turnEnd = session.turnEnd.bind(session);
+                t.mock.method(session, "turnEnd", async () => {
+                  try { return await turnEnd(); }
+                  finally {
+                    if (faulted) await withinAdmissionTest(retryOpened.promise, "the fault's closed harness to win before the old turn reports");
+                  }
+                });
+                return session;
+              },
+            },
+            hooks: {
+              beforeIntent: async () => {},
+              beforeResult: async () => {
+                if (++results !== 3) return;
+                faulted = true;
+                throw new Error("the old pass faulted before recording its result");
+              },
+              beforeBooking: async () => {
+                if (!oldWriter || writer.getStore() !== 4) return;
+                oldWriting.resolve();
+                await finishOldWrite.promise;
+              },
+              awaitingBookings() {
+                if (!earlyEnd || !ending) return;
+                order.push("end waited for the previous booking");
+                finishOldWrite.resolve();
+              },
+            },
+          };
+        }
+        retryOpened.resolve();
+        if (earlyEnd) {
+          ending = true;
+          throw new ClaimRefused("the replacement computer did not open");
+        }
+        return {
+          ...shortBound(spec),
+          bookingWriteMs: oldWriter ? 4_000 : 300,
+          adapter: {
+            ...spec.adapter,
+            open(session, io) {
+              return spec.adapter.open(session, {
+                ...io,
+                models: {
+                  ...io.models,
+                  async beforeRequest(request) {
+                    const ticket = await io.models.beforeRequest(request);
+                    if (!oldAdmission && !side && !request.side && request.host === undefined) {
+                      side = await io.models.beforeRequest({ model: MODEL, side: true, inputTokensMax: 100, outputTokensAsked: 1024 });
+                      order.push("side sent");
+                      sideBooking = sideResponse.promise.then(() => writer.run("retry", () => io.models.afterRequest(
+                        { input: 100, output: 1, cacheRead: 0, usd: sideUsd }, side, { end: "answered", usd: sideUsd },
+                      ))).then(() => {
+                        if (oldWriter) order.push("side booking stored");
+                      });
+                      sideBooking.catch(() => undefined);
+                      if (!oldWriter) {
+                        held.release();
+                        await withinAdmissionTest(held.bookingFinished, "the closed proxy to release its old ticket");
+                        order.push("old booking finished");
+                      }
+                    }
+                    return ticket;
+                  },
+                },
+              });
+            },
+          },
+          lifecycle: {
+            ...spec.lifecycle,
+            beforeRelease: [...(spec.lifecycle?.beforeRelease ?? []), async () => {
+              if (oldWriter) {
+                sideResponse.resolve();
+                await withinAdmissionTest(sideWriting.promise, "the retry's side booking to start writing");
+                finishOldWrite.resolve();
+                await withinAdmissionTest(oldWriteFinished.promise, "the sealed old writer to finish");
+                order.push("old writer finished");
+              }
+              ending = true;
+            }],
+          },
+          hooks: {
+            beforeIntent: async () => {},
+            beforeResult: async () => {},
+            beforeBooking: async () => {
+              if (!oldWriter || writer.getStore() !== "retry") return;
+              sideWriting.resolve();
+              await finishSideWrite.promise;
+            },
+            awaitingBookings() {
+              if (!ending) return;
+              if (!order.includes("end waited")) order.push("end waited");
+              if (mode === "answered") sideResponse.resolve();
+            },
+          },
+          endWaitForAdmissions: () => { order.push("end waited for admission"); },
+          endCutRead: async () => { order.push("end cut"); },
+          endCheckout: async () => {
+            if (oldWriter) order.push("end checkout");
+            if (flush) flush.release();
+            else sideResponse.resolve();
+          },
+        };
+      },
+    }).finally(() => { flush?.release(); held.release(); sideResponse.resolve(); retryOpened.resolve(); finishOldWrite.resolve(); finishSideWrite.resolve(); });
+    if (earlyEnd) {
+      assert.equal(got.row.state, "failed");
+      assert.match(got.row.summary, /replacement computer did not open/);
+      assert.deepEqual(epochs, [1, 1]);
+      assert.equal(got.requests.length, 3, "the retry never sent");
+      assert.deepEqual(got.summaries, [1], "the first pass sent the compaction");
+      const prior = bookingOf(got.closedEntries).find(({ request }) => request?.turn === 4);
+      assert.ok(prior.request.heldUsd > 0);
+      assert.equal(await oldWriteFinished.promise, "refused");
+      assert.equal(got.row.costUsd, null);
+      assert.equal(got.view.cost.usd, null);
+      assert.equal(got.view.cost.unpriced, 1);
+      assert.deepEqual(prior.turns, [], "the sealed writer has no settlement");
+      assert.ok(order.includes("end waited for the previous booking"), JSON.stringify({ order, turns: prior.turns, cost: got.view.cost, warned: got.warned }));
+      assert.ok(got.warned.some((line) => line.includes("requests still out at the run's end could not be booked cut")), "the end attempted the previous pass's cut");
+      return;
+    }
+    assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+    assert.deepEqual(epochs, [1, 1], "the fault restarted inside the same claim");
+    assert.equal(got.summaries.includes(1), oldWriter, "only the prior writer mode sent a first-pass compaction");
+    assert.ok(got.requests.length > 3, "the retry sent its foreground request");
+    const parts = bookingOf(got.closedEntries);
+    assert.ok(parts.every(({ turns }) => turns.length === 1), "every request booked once across both passes");
+    const inherited = parts.find(({ request }) => request?.turn === 4);
+    assert.equal(inherited.turns[0].bookedUsd, inherited.request.heldUsd, "retry recovery still books the old request at its hold");
+    assert.equal(got.row.costUsd, null, "the inherited cut leaves the stored cost unknown");
+    if (oldAdmission) {
+      assert.deepEqual(order, [], "the new end did not wait for the abandoned admission");
+      assert.equal(await held.result, "refused");
+      return;
+    }
+    if (oldWriter) assert.equal(await oldWriteFinished.promise, "refused", "the late old writer cannot write into the retry's journal");
+    assert.ok(side, "the retry admitted a separate side request");
+    const part = parts.find(({ request }) => request?.turn === side.turn);
+    assert.ok(part.request.heldUsd > sideUsd);
+    const [turn] = part.turns;
+    if (mode === "cut") {
+      assert.equal(turn.cut, true);
+      assert.equal(turn.usd, null);
+      assert.equal(turn.bookedUsd, part.request.heldUsd);
+      assert.equal(turn.atMost, true);
+      assert.deepEqual(order, ["side sent", "old booking finished", "end waited", "end cut"]);
+    } else {
+      assert.equal(turn.usd, sideUsd, `the retry's side request used its price: ${JSON.stringify(order)}`);
+      assert.equal(turn.cut, undefined);
+      assert.deepEqual(order, oldWriter
+        ? ["side sent", "old writer finished", "end waited", "side booking stored", "end checkout"]
+        : ["side sent", "old booking finished", "end waited"]);
+    }
+    assert.equal(got.view.cost.unpriced, mode === "cut" ? 2 : 1, "the old request is still unpriced");
+    assert.equal(got.view.cost.cut_at_end, mode === "cut" ? 1 : undefined);
   });
 }
 
