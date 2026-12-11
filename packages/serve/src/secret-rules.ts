@@ -25,11 +25,11 @@ export type CutKind =
 /** Whether a cut of each kind may be put back by a preview: fixed per kind, never per rule or per cut. */
 export const RESTORABLE: Readonly<Record<CutKind, boolean>> = Object.freeze({ format: false, held: false, dump: false, label: true, personal: true, jev: true });
 
-/** A place a rule matched, by offsets into the text it read; a label rule names its label (`name`: a variable's name, a
- *  flag, a header) so the placeholder check can tell a metavar (`--token TOKEN`) from a value. `code: false` marks a slot
- *  code does not fill (an UPPER_NAME=, a YAML key at a line's start, a flag's value): there a code shape is a value
- *  (ruling XII). `typed` marks a slot a type annotation reads the same as (`name: Type`, a YAML key or a Python
- *  annotation), where a type's name stays no value. */
+/** A place a rule matched, by offsets into the text it read; a label rule names its label (`name`: a variable's
+ *  name, a flag, a header) so the placeholder check can tell a metavar (`--token TOKEN`) from a value.
+ *  `code: false` marks a slot code does not fill (an UPPER_NAME=, a YAML key at a line's start, a flag's value):
+ *  there a code shape is a value. `typed` marks a slot a type annotation reads the same as (`name: Type`, a YAML
+ *  key or a Python annotation), where a type's name stays no value. */
 export type Hit = { readonly start: number; readonly end: number; readonly name?: string; readonly quoted?: boolean; readonly code?: boolean; readonly typed?: boolean };
 
 /** One of secretlint's finds: the message it reports (its anchor: `AWSSecretAccessKey`, `NPM_ACCESS_TOKEN`, ...) and the
@@ -45,15 +45,15 @@ export type ScrubContext = {
   readonly source: string;
   readonly homes: readonly string[];
   readonly path?: string;
-  /** What the rules read of the shell command whose output the text is, when the caller knows it (ruling LVI: an env
-   *  command's output is a dump though the command stands in no line of the text), made once (commandFacts). The rules
-   *  read the command only through these. */
+  /** What the rules read of the shell command whose output the text is, when the caller knows it (an env
+   *  command's output is a dump though the command stands in no line of the text), made once (commandFacts). The
+   *  rules read the command only through these. */
   readonly facts?: CommandFacts;
   /** The text is lines flattened onto one (a run's title): a prompt mid-line opens a command (flatDumps). */
   readonly flattened?: boolean;
   readonly lint: () => Promise<readonly LintFind[]>;
-  /** Where the line holding an offset starts and ends: a line break, or a JSON string's own quote the view decoded
-   *  (ruling XXVIII). Absent: line breaks alone. */
+  /** Where the line holding an offset starts and ends: a line break, or a JSON string's own quote the view
+   *  decoded. Absent: line breaks alone. */
   readonly lines?: LineBounds;
 };
 
@@ -73,15 +73,15 @@ function placeBefore(places: readonly number[], at: number): number {
   return low - 1;
 }
 
-/** A text's strings: its quotes (sorted, none an escape's) paired the way JSON reads them, an opening quote then the
- *  next as its closing one, where `source` (the text the quotes stand in as written) holds no line break between them.
- *  A line break inside resets: the quote before it opened nothing, and the next quote opens (rulings XXXIX, XLVI). Each
- *  pair is the indices of its two quotes. */
+/** A text's strings: its quotes (sorted, none an escape's) paired the way JSON reads them, an opening quote then
+ *  the next as its closing one, where `source` (the text the quotes stand in as written) holds no line break
+ *  between them. A line break inside resets: the quote before it opened nothing, and the next quote opens. Each
+ *  pair holds the two indices into `quotes`. */
 function pairQuotes(source: string, quotes: readonly number[]): [number, number][] {
   const pairs: [number, number][] = [];
   let open = -1;
-  // The first line break at or after the open quote, looked for once and again only after an open quote passes it
-  // (ruling LXIII): the quotes rise, so the search is linear in the text, never once per pair.
+  // Cache the first line break at or after the opening quote. Search again only after a later opening quote
+  // passes it, so the searches move forward through the text.
   let newline = -1;
   for (let i = 0; i < quotes.length; i++) {
     if (open < 0) {
@@ -105,9 +105,9 @@ function pairQuotes(source: string, quotes: readonly number[]): [number, number]
 /** A string's span, [its opening quote, its closing quote]. */
 export type StringSpan = readonly [number, number];
 
-/** `text`'s line bounds. Inside a string (one of `strings`, sorted and disjoint per list: the strings the view was
- *  decoded from, and its own), a line starts after the string's opening quote and ends at its closing quote, or at a
- *  line break in between. A position outside every string is bounded by line breaks alone (ruling XLVI): a value that
+/** `text`'s line bounds. Inside a string (one of `strings`, sorted and disjoint per list: the strings the view
+ *  was decoded from, and its own), a line starts after the string's opening quote and ends at its closing quote,
+ *  or at a line break in between. A position outside every string is bounded by line breaks alone: a value that
  *  starts outside every string never ends at a string's start (`os.environ["X"]`). */
 export function lineBounds(text: string, ...lists: readonly (readonly StringSpan[])[]): LineBounds {
   const indexed = lists.map((spans) => ({ spans, opens: spans.map(([open]) => open) }));
@@ -117,7 +117,7 @@ export function lineBounds(text: string, ...lists: readonly (readonly StringSpan
       const i = placeBefore(opens, at);
       return i >= 0 && spans[i]![1] >= at ? [spans[i]!] : [];
     });
-  // The text's line breaks, found once on first ask and searched by halves (ruling LXIX): a scan from `at` to the
+  // The text's line breaks, found once on first ask and searched by halves: a scan from `at` to the
   // nearest break is a scan to the text's start or end on one long line, once per match, quadratic in the line.
   let breaks: number[] | undefined;
   const lineBreaks = (): number[] => {
@@ -160,7 +160,7 @@ export type Cut = { rule: string; kind: CutKind; restorable: boolean; start: num
 
 const rule = (id: string, kind: CutKind, find: ScrubRule["find"], extra: Pick<ScrubRule, "shapeClass" | "replacement"> = {}): ScrubRule => Object.freeze({ id, kind, restorable: RESTORABLE[kind], find, ...extra });
 
-// ---------- the views (ruling A): the raw text and each JSON decoding of it, up to three, each mapped to the input
+// ---------- the views: the raw text and up to three JSON decodings, each mapped to the input
 
 /** A JSON string's escape: \n \t \r \b \f \" \\ \/ or \uXXXX. Read left to right, so `\\n` is an escaped backslash
  *  and a letter. */
@@ -190,11 +190,11 @@ function windowsPaths(text: string): (readonly [number, number])[] {
 }
 const DECODED: Readonly<Record<string, string>> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
 
-/** One reading of a text: `text` is what every rule reads (the decoded text with each escape still in it blanked, and
- *  each control character but a tab or a line break read as a blank); `source` is the same before that blanking (the
- *  held rule's); `depth` how many times the input was decoded to make it; `escapes` the spans of the escapes it blanked
- *  (a backslash it left as a typed path's separator is no escape: a hit is never widened over it, ruling XIII); `at`
- *  maps an offset in it to the input's (`at(text.length)` is the input's length). */
+/** One reading of a text: `text` is the decoded text passed to rules. Every escape still in it is blanked, and every
+ *  control character except a tab or a line break reads as a blank. The held rule reads `source`, the text before
+ *  that blanking. `depth` counts how many times the input was decoded; `escapes` records the spans of
+ *  the escapes it blanked (a backslash it left as a typed path's separator is no escape: a hit is never widened
+ *  over it); `at` maps an offset in it to the input's (`at(text.length)` is the input's length). */
 export type View = {
   readonly text: string;
   readonly source: string;
@@ -206,8 +206,8 @@ export type View = {
   /** The strings it was decoded from (their quotes `delimiters`), one list per view above it, each paired in the view
    *  that held it as its own (a string inside a string is its own level's). */
   readonly decodedStrings: readonly (readonly StringSpan[])[];
-  /** Its own JSON strings (ruling XXXIX: whether or not there is anything to decode): its quotes, no escape's and none
-   *  of `delimiters`, paired the JSON way (pairQuotes). Sorted. */
+  /** Its own JSON strings (whether or not there is anything to decode): its quotes, no escape's and none of
+   *  `delimiters`, paired the JSON way (pairQuotes). Sorted. */
   readonly strings: readonly StringSpan[];
 };
 
@@ -290,8 +290,8 @@ function blanked(text: string, escapes: readonly (readonly [number, number])[], 
 /** The most times a text is decoded: a JSON string inside a JSON string inside one (a tool's output kept in a record). */
 export const VIEW_DEPTH = 3;
 
-/** The quotes `source` holds that no escape writes (no odd run of backslashes before one): its JSON strings' bounds
- *  as it stands (ruling XXXIX: a view with no escape left has strings too). */
+/** The quotes `source` holds that no escape writes (no odd run of backslashes before one): its JSON strings'
+ *  bounds as it stands (a view with no escape left has strings too). */
 function quotesOf(source: string): number[] {
   const out: number[] = [];
   for (let at = source.indexOf('"'); at >= 0; at = source.indexOf('"', at + 1)) {
@@ -345,8 +345,8 @@ export function viewsOf(text: string): View[] {
 /** Each view's escape starts, in order (its escapes are disjoint, in order), for inputSpan's search by halves. */
 const escapeStarts = new WeakMap<View, number[]>();
 /** A view's span widened to hold each escape it starts or ends inside, mapped to the input: a cut never splits an
- *  escape, so a cut JSON string stays one. The escape holding each end is found by halves (ruling LXXXIII): a walk
- *  from the first escape is one per hit, quadratic in a JSON text holding many hits. */
+ *  escape, so a cut JSON string stays one. The escape holding each end is found by halves: a walk from the first
+ *  escape is one per hit, quadratic in a JSON text holding many hits. */
 export function inputSpan(view: View, start: number, end: number): [number, number] {
   let starts = escapeStarts.get(view);
   if (starts === undefined) {
@@ -389,13 +389,13 @@ export function shapeOf(of: Pick<ScrubRule, "kind" | "shapeClass">, value: strin
 
 export const lineCount = (value: string): number => value.split("\n").length;
 
-// ---------- placeholders (ruling D): a marker for a value, never one, by its whole shape
+// ---------- placeholders: recognize a marker by its whole shape
 
-/** A value's text in a typed command: inside escaped double quotes (a JSON string's), double or single quotes, or bare
- *  to the next blank, quote or shell operator. Four groups, one defined; the cut is the group alone, the quotes kept.
- *  Each group reads at most 1024 characters: a quoted one is taken whole (a lookahead's capture, never backtracked
- *  into) and then closes, or stands at the bound with the value going on, and valueHit reads the rest to the value's
- *  end (ruling LXXXVIII). */
+/** A value's text in a typed command: inside escaped double quotes (a JSON string's), double or single quotes, or
+ *  bare to the next blank, quote or shell operator. Four groups, one defined; the cut is the group alone, the
+ *  quotes kept. Each group reads at most 1024 characters: a quoted one is taken whole (a lookahead's capture,
+ *  never backtracked into) and then closes, or stands at the bound with the value going on, and valueHit reads
+ *  the rest to the value's end. */
 const VALUE = String.raw`(?:\\"(?=(?<vj>(?:[^"\\\n]|\\[^"\n]){1,1024}))\k<vj>(?:\\"|(?=[^"\\\n]|\\[^"\n]))|"(?=(?<vd>[^"\n]{1,1024}))\k<vd>(?:"|(?=[^"\n]))|'(?=(?<vs>[^'\n]{1,1024}))\k<vs>(?:'|(?=[^'\n]))|([^\s'"\x60;&|()<>]{1,1024}))`;
 
 /** The whole-value shapes of a marker: a variable ($VAR, ${VAR}, ${{ expr }}, %VAR%), a <slot>, a {{template}}, YOUR_...
@@ -441,35 +441,35 @@ const MEMBER_CHAIN = /^[A-Za-z_$][A-Za-z_$]{0,127}(?:\.[A-Za-z_$][A-Za-z_$]{0,12
 const CODE_CASE = /^[A-Za-z_$]{1,128}$/;
 const CAMEL_OR_SNAKE = /[a-z][A-Z]|[A-Za-z]_[A-Za-z]/;
 const CALL_AFTER = /^[ \t]{0,3}[([]/;
-/** A reference to a value, never one (ruling II): a shell expansion opening it (`$(...)`, `${...}`, `$NAME`, a
- *  backtick; escaped too, `\$NAME`, ruling XXXVIII), a secret manager's address (`op://`, `vault:`, `${{ secrets.X }}`, an AWS Secrets Manager ARN, a GCP
- *  secret's resource name), a template's slot (`{self.password}`, `{password}`) standing whole, or a member chain rooted
- *  at the environment (`process.env.`, `import.meta.env.`, `os.environ[`/`.get(`, `ENV[`, `System.getenv(`, ruling
- *  XLVII), in every slot. */
+/** A reference to a value, never one: a shell expansion opening it (`$(...)`, `${...}`, `$NAME`, a backtick;
+ *  escaped too, `\$NAME`), a secret manager's address (`op://`, `vault:`, `${{ secrets.X }}`, an AWS Secrets
+ *  Manager ARN, a GCP secret's resource name), a template's slot (`{self.password}`, `{password}`) standing
+ *  whole, or a member chain rooted at the environment (`process.env.`, `import.meta.env.`, `os.environ[`/`.get(`,
+ *  `ENV[`, `System.getenv(`), in every slot. */
 const REFERENCE = /^(?:\\?\$[({A-Za-z_]|\x60|process\.env\.|import\.meta\.env\.|os\.environ(?:\[|\.get\()|ENV\[|System\.getenv\(|op:\/\/|vault:|arn:aws:secretsmanager:|projects\/[^/\s]{1,128}\/secrets\/|\{[^{}\n]{1,256}\}$)/;
-/** A value elided for display anywhere in it (ruling II): a <slot>, a bullet, ***, a cut already made, or an ellipsis
- *  inside it (a trailing one is ELLIPSIS's: the rest is judged). */
+/** A value elided for display anywhere in it: a <slot>, a bullet, ***, a cut already made, or an ellipsis inside
+ *  it (a trailing one is ELLIPSIS's: the rest is judged). */
 const ELIDED = /<[^<>\n]{1,256}>|•|\*\*\*|\[redacted|…(?!$)/i;
 /** Punctuation a value's end may carry from the sentence or the syntax around it, stripped before it is judged. */
 const TRAILING_PUNCTUATION = /[,;:!?)\]}'"]{1,8}$/;
 const SENTENCE_END = /\.$/;
-/** A bare value opens with a letter, a digit or `_` (ruling II): `,`, `-`, `(` or `/` after a label is a list, a flag,
- *  a call or a path, never a password; a quoted value is a literal however it opens. In a slot code does not fill
- *  (ruling XII) a value opens with anything but a blank, a quote or `$` (a reference, read before). */
+/** A bare value opens with a letter, a digit or `_`: `,`, `-`, `(` or `/` after a label is a list, a flag, a call
+ *  or a path, never a password; a quoted value is a literal however it opens. In a slot code does not fill a
+ *  value opens with anything but a blank, a quote or `$` (a reference, read before). */
 const BARE_START = /^[A-Za-z0-9_]/;
 const LITERAL_START = /^[^\s'"$]/;
-/** YAML's own nodes where a value would stand (ruling XII): a tag (`!Ref`, `!Sub`, `!vault`, `!!binary`: letters, no
- *  digit), an alias (`*db_pw`), an anchor (`&db_pw`), a block indicator (`|`, `>-`), `~`. */
+/** YAML's own nodes where a value would stand: a tag (`!Ref`, `!Sub`, `!vault`, `!!binary`: letters, no digit),
+ *  an alias (`*db_pw`), an anchor (`&db_pw`), a block indicator (`|`, `>-`), `~`. */
 const YAML_NODE = /^(?:!{1,2}[A-Za-z][A-Za-z_.:/-]{0,63}|[*&][A-Za-z0-9_.-]{1,64}|[|>][+-]?[1-9]?|~)$/;
-/** The fewest characters a bare value holds (ruling II): `-p and`, `--api-key and kin` are prose. */
+/** The fewest characters a bare value holds: `-p and`, `--api-key and kin` are prose. */
 const BARE_MIN = 4;
 const EDGE_BLANK = /^\s|\s$/;
-/** Blank-edged quoted contents whose first or last blank-separated token is punctuation alone (no letter, digit or `_`):
- *  the quotes are one string's close and the next one's open, an operator between (`" + pw + "`, `" . $pw . "`,
- *  `", pw, "`, `" || pw || "`), no value's bound (ruling LVII). Read on the trimmed contents; an edge token that mixes
- *  punctuation with word characters (`" !Copper8 "`) is a value's. Bounded at 64 (ruling B). */
+/** Blank-edged quoted contents whose first or last blank-separated token is punctuation alone (no letter, digit
+ *  or `_`): the quotes are one string's close and the next one's open, an operator between (`" + pw + "`,
+ *  `" . $pw . "`, `", pw, "`, `" || pw || "`), no value's bound. Read on the trimmed contents; an edge token that
+ *  mixes punctuation with word characters (`" !Copper8 "`) is a value's. Bounded at 64. */
 const EDGE_TOKEN_PUNCT = /^[^\w\s]{1,64}(?:\s|$)|\s[^\w\s]{1,64}$/;
-/** The fewest characters quoted contents hold once trimmed (valueHit's least, ruling LVII). */
+/** The fewest characters quoted contents hold once trimmed (valueHit's least). */
 const INNER_MIN = 3;
 /** A value that runs straight into an angle-bracket placeholder (`wk_live_<redacted>`) is a kept prefix, the rest
  *  elided; read in the 8 characters after the value. */
@@ -489,14 +489,14 @@ const IDENTIFIER = /^[A-Za-z_$][\w$]{0,127}$/;
 /** A value that ends with, or is followed by, what ends an argument or an entry in code: `,`, `)`, `}`. */
 const ENDS_ENTRY = /[,)}]$/;
 const ENTRY_END_AFTER = /^[ \t]{0,3}[,)}]/;
-/** A type's name in a YAML key's slot, which a Python annotation shares (ruling XVI): PascalCase with a type's suffix, or
- *  a subscript, a union, a default or a call after it. Any other PascalCase word there is a value. */
+/** A type's name in a YAML key's slot, which a Python annotation shares: PascalCase with a type's suffix, or a
+ *  subscript, a union, a default or a call after it. Any other PascalCase word there is a value. */
 const TYPE_SUFFIX = /(?:Str|String|Bytes|Int|Float|Bool|Dict|List|Type|Field|Model|Settings|Config|Optional|Any|Token)$/;
 const TYPE_AFTER = /^[ \t]{0,3}[[|=(]/;
 const typeName = (whole: string, after: string): boolean => PASCAL_TYPE.test(whole) && (TYPE_SUFFIX.test(whole) || TYPE_AFTER.test(after));
 
 export function isPlaceholder(value: string, slot: Slot = {}): boolean {
-  // Inside quotes the quotes are the bound (rulings LV, LVII): the inner value is judged without its edge blanks, and a
+  // Inside quotes the quotes are the bound: the inner value is judged without its edge blanks, and a
   // cut takes the whole quoted contents. Only an unquoted value with an edge blank is no value.
   if (slot.bare === false && EDGE_BLANK.test(value)) {
     const inner = value.trim();
@@ -519,14 +519,14 @@ export function isPlaceholder(value: string, slot: Slot = {}): boolean {
     if (parts.includes(whole) || parts.join("_") === whole) return true;
   }
   if (ELIDED_AFTER.test(slot.after ?? "")) return true;
-  // In code a value equal to its own name is a name (an enum's member, a constant naming its key; ruling XIX).
+  // In code a value equal to its own name is a name (an enum's member, a constant naming its key).
   if (slot.code !== false && slot.name !== undefined && nameKey(whole) !== "" && nameKey(whole) === nameKey(slot.name)) return true;
   if (slot.bare === false) return false;
-  // The code shapes are no value in code alone (ruling XII): a call's opening after the value makes any slot code's.
+  // The code shapes are no value in code alone: a call's opening after the value makes any slot code's.
   if (slot.code === false && !CALL_AFTER.test(slot.after ?? "")) {
     return !LITERAL_START.test(whole) || whole.length < BARE_MIN || YAML_NODE.test(whole) || (slot.typed === true && typeName(whole, slot.after ?? ""));
   }
-  // In code an unquoted identifier that ends an argument, an element or an object's entry is a variable (ruling XXI).
+  // In code an unquoted identifier that ends an argument, an element or an object's entry is a variable.
   if (IDENTIFIER.test(whole) && (ENDS_ENTRY.test(value) || ENTRY_END_AFTER.test(slot.after ?? ""))) return true;
   if (!BARE_START.test(whole) || whole.length < BARE_MIN) return true;
   if (PASCAL_TYPE.test(whole) || CODE_CALL.test(whole)) return true;
@@ -534,11 +534,10 @@ export function isPlaceholder(value: string, slot: Slot = {}): boolean {
   return MEMBER_CHAIN.test(whole) || (CODE_CASE.test(whole) && CAMEL_OR_SNAKE.test(whole));
 }
 
-/** The end of the value VALUE's group `kind` (0 escaped-quoted, 1 double-, 2 single-quoted, 3 bare) stopped at `end`
- *  (ruling LXXXVIII, Greptile's P1 on 55b0239695: a 1500-character token was cut to its first 1024, the rest shown). A
- *  value that ended there ends there; one VALUE's bound stopped runs on to its closing quote, its line's end or, bare,
- *  to the next blank, quote or shell operator. The run last read is kept, so a value that stops inside it is answered
- *  without reading it again: linear in the text. */
+/** The end of the value whose group `kind` stopped at `end` (0 escaped-quoted, 1 double-quoted, 2 single-quoted,
+ *  3 bare). If the group reached its bound, continue to the closing quote or line end, or for a bare value to the next
+ *  blank, quote or shell operator. If the value already ended, keep that end. Reuse the last scanned run for
+ *  overlapping matches of the same group kind in the same text. */
 let valueRun: { text: string; kind: number; from: number; to: number } | undefined;
 const BARE_STOP = /[\s'"\x60;&|()<>]/;
 function valueEnd(text: string, kind: number, end: number): number {
@@ -631,7 +630,7 @@ const shellName = (names: string): string => {
 };
 /** The operators that end a command: `;`, `&`, `&&`, `||`, `|`, `|&` (a line's end always does, shell-lex.ts). */
 const shellEnds = (op: string): boolean => op === ";" || op === "&" || op === "&&" || op === "||" || op === "|" || op === "|&";
-/** curl reads on over a lone `&` (ruling XXIV: an unquoted URL's `?a=1&b=2`). */
+/** curl reads on over a lone `&` (an unquoted URL's `?a=1&b=2`). */
 const curlEnds = (op: string): boolean => op !== "&" && shellEnds(op);
 
 /** What commandWords may spend reading commands named inside an earlier command's read, in the characters its lex
@@ -875,14 +874,14 @@ function quoteEnd(text: string, at: number, limit: number, curl: boolean, misses
   misses[quote] = { from: at, to: i, final, subs: found };
   return -1;
 }
-/** Where a shell command whose name ends at `from` ends, and the substitutions it holds (`redis-cli -a 'Copper&lumen9'`
- *  read on over its quoted `&`): its line's end, or a shell operator outside quotes (`;`, `|`, `&`). A quoted part is
- *  read whole to its closing quote on its line. curl (ruling XXIV) runs on over a backslash's line break and a lone
- *  `&`, and ends at `&&`; a substitution (`$(…)`, a backtick pair), bare or in double quotes, is read whole and the
- *  command read on past it (its contents are no part of curl's arguments, and a `-u` after it is), and one that never
- *  closes ends the command where it opens. At most SHELL_LINE_MAX characters (CURL_MAX) are read. `misses` carries failed
- *  quote searches from one command to the next (quoteEnd), and a substitution's search is bounded and ends its command
- *  when it fails: linear in the text. */
+/** Where a shell command whose name ends at `from` ends, and the substitutions it holds
+ *  (`redis-cli -a 'Copper&lumen9'` read on over its quoted `&`): its line's end, or a shell operator outside
+ *  quotes (`;`, `|`, `&`). A quoted part is read whole to its closing quote on its line. curl runs on over a
+ *  backslash's line break and a lone `&`, and ends at `&&`; a substitution (`$(…)`, a backtick pair), bare or in
+ *  double quotes, is read whole and the command read on past it (its contents are no part of curl's arguments,
+ *  and a `-u` after it is), and one that never closes ends the command where it opens. At most SHELL_LINE_MAX
+ *  characters (CURL_MAX) are read. `misses` carries failed quote searches from one command to the next
+ *  (quoteEnd), and a substitution's search is bounded and ends its command when it fails: linear in the text. */
 function commandEnd(text: string, from: number, curl: boolean, misses: Record<string, QuoteMiss | undefined>): { end: number; subs: [number, number][] } {
   const limit = Math.min(text.length, from + (curl ? CURL_MAX : SHELL_LINE_MAX));
   const subs: [number, number][] = [];
@@ -985,8 +984,8 @@ const PEM_END = /-----END[ A-Z0-9]{0,40}PRIVATE KEY[ A-Z0-9]{0,40}-----/g;
 const PEM_BEGIN = /-----BEGIN[ A-Z0-9]{0,64}PRIVATE KEY[ A-Z0-9]{0,64}-----/y;
 const PEM_OFF = /[^A-Za-z0-9+/=:,. \t\r\n\\-]/g;
 const PEM_GAP = 16384;
-/** The fewest base64 characters a block's body holds to be a key (ruling V): a BEGIN line alone, or one a few
- *  characters on (a header in code, a string repeated), is none. */
+/** The fewest base64 characters a block's body holds to be a key: a BEGIN line alone, or one a few characters on
+ *  (a header in code, a string repeated), is none. */
 const PEM_BODY_MIN = 64;
 const BASE64_CHARS = /[A-Za-z0-9+/=]/g;
 /** A block's base64 run when no end is found (a key cut short): base64 words of 16 characters or more (or a padded
@@ -1037,7 +1036,7 @@ export function pemBlocks(text: string, spans: readonly (readonly [number, numbe
     } else body = text.slice(headerEnd, end![0]);
     // Escaped line breaks (`\n` in a JSON string's raw text) are no body.
     if ((body.replaceAll("\\n", "").replaceAll("\\r", "").match(BASE64_CHARS)?.length ?? 0) < PEM_BODY_MIN) {
-      // Else a block read line by line (ruling XXV): each line under the BEGIN line's own prefix (a Read tool's
+      // Else a block read line by line: each line under the BEGIN line's own prefix (a Read tool's
       // `     2→`, `cat -n`, `grep -n`, a diff's `+`), one base64 line at least, to its END or its body's end.
       const lineStop = pemLines(text, start, headerEnd, lines);
       if (lineStop === undefined) continue;
@@ -1049,8 +1048,8 @@ export function pemBlocks(text: string, spans: readonly (readonly [number, numbe
   return out;
 }
 
-/** A body line of a key read line by line: base64 alone, at least 16 characters (a line cut short counts); its last
- *  line may be shorter, when its END line follows (ruling XXXIII). */
+/** A body line of a key read line by line: base64 alone, at least 16 characters (a line cut short counts); its
+ *  last line may be shorter, when its END line follows. */
 const PEM_BODY_LINE = /^[A-Za-z0-9+/=]{16,4096}$/;
 const PEM_LAST_LINE = /^[A-Za-z0-9+/]{1,15}={0,2}$/;
 const PEM_END_LINE = /^-----END[ A-Z0-9]{0,40}PRIVATE KEY[ A-Z0-9]{0,40}-----/;
@@ -1062,12 +1061,12 @@ const leadToken = (token: string): string => (DIGIT_START.test(token) ? "\uE000"
 const leadTokens = (text: string): string[] => [...text.matchAll(LEAD_TOKEN)].map(([token]) => leadToken(token));
 const PEM_LEAD_MAX = 128;
 /** The longest run of `prefix` (a BEGIN line's text before its header, as tokens) that each of `heads` (the first
- *  two lines after the BEGIN line, or the one there is) opens with, token for token (rulings XXVIII, XLI): a Read
- *  tool's `     1→`, cat -n's, grep -n's `path:41:`, a diff's `-`, or nothing. Its end when the BEGIN line has more
- *  before its lead (a decoded string's field), its start when the BEGIN line has more after it
- *  (`     1→key = """-----BEGIN`), any run of it in general. Two lines must hold it, and it never ends on a token a
- *  body opens with (ruling XLI): a base64 character, or a digit run a base64 character follows. One line's chance
- *  match (a body opening with the prefix's last character, one in 64) would eat a body character. */
+ *  two lines after the BEGIN line, or the one there is) opens with, token for token: a Read tool's `     1→`, cat
+ *  -n's, grep -n's `path:41:`, a diff's `-`, or nothing. Its end when the BEGIN line has more before its lead (a
+ *  decoded string's field), its start when the BEGIN line has more after it (`     1→key = """-----BEGIN`), any
+ *  run of it in general. Two lines must hold it, and it never ends on a token a body opens with: a base64
+ *  character, or a digit run a base64 character follows. One line's chance match (a body opening with the
+ *  prefix's last character, one in 64) would eat a body character. */
 function sharedLead(prefix: readonly string[], heads: readonly string[]): readonly string[] {
   const tokens = heads.map((line) => leadTokens(line.slice(0, PEM_LEAD_MAX * 2)).slice(0, prefix.length));
   let best: readonly string[] = [];
@@ -1080,8 +1079,8 @@ function sharedLead(prefix: readonly string[], heads: readonly string[]): readon
   return best;
 }
 const BASE64_CHAR = /^[A-Za-z0-9+/=]$/;
-/** Whether a lead may end where `lead` does on each of `heads` (ruling XLI): not on a base64 character, and on a
- *  digit run only when no base64 character follows it (a separator: `→`, a tab, `:`). */
+/** Whether a lead may end where `lead` does on each of `heads`: not on a base64 character, and on a digit run
+ *  only when no base64 character follows it (a separator: `→`, a tab, `:`). */
 function leadEnds(lead: readonly string[], heads: readonly string[]): boolean {
   const last = lead[lead.length - 1]!;
   if (last === "\uE000") return heads.every((line) => !BASE64_CHAR.test(line.charAt(leadLength(lead, line) ?? 0)));
@@ -1099,16 +1098,16 @@ function leadLength(lead: readonly string[], line: string): number | undefined {
   }
   return re.lastIndex;
 }
-/** The end of a key read line by line from its BEGIN line at `start` (rulings XXV, XXVIII), or undefined when no base64
- *  line follows it. A line starts after a line break or where its decoded string starts (`lines`), so a JSON string's
- *  first line has its own lead; the lead is the longest run of the BEGIN line's prefix the next two lines open with, and
- *  every line after opens with it too. Then its PEM headers (Proc-Type, DEK-Info) and a blank after them, base64 lines,
- *  and its END line or the last base64 line (output cut short, `head`). */
+/** The end of a key read line by line from its BEGIN line at `start`, or undefined when no base64 line follows
+ *  it. A line starts after a line break or where its decoded string starts (`lines`), so a JSON string's first
+ *  line has its own lead; the lead is the longest run of the BEGIN line's prefix the next two lines open with,
+ *  and every line after opens with it too. Then its PEM headers (Proc-Type, DEK-Info) and a blank after them,
+ *  base64 lines, and its END line or the last base64 line (output cut short, `head`). */
 function pemLines(text: string, start: number, headerEnd: number, lines: LineBounds): number | undefined {
   const prefix = leadTokens(text.slice(Math.max(lines.start(start), start - PEM_LEAD_MAX), start));
   let eol = lines.end(headerEnd);
   if (text.charAt(eol) !== "\n" || text.slice(headerEnd, eol).trim() !== "") return undefined;
-  // The lead holds on the first two lines after the BEGIN line (a body line and the next, or its END), ruling XLI.
+  // The lead holds on the first two lines after the BEGIN line (a body line and the next, or its END).
   const firstEnd = lines.end(eol + 1);
   const heads = [text.slice(eol + 1, firstEnd)];
   if (text.charAt(firstEnd) === "\n") heads.push(text.slice(firstEnd + 1, lines.end(firstEnd + 1)));
@@ -1141,16 +1140,16 @@ function pemLines(text: string, start: number, headerEnd: number, lines: LineBou
  *  template's `{user}:{password}@`). */
 const URL_USERINFO = /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[A-Za-z0-9._~%!$&*+,;=-]{0,256}:([^\s"'\x60]{1,1024})@(?:[A-Za-z0-9][A-Za-z0-9-]{0,62}(?:\.[A-Za-z0-9-]{1,63}){0,16}|\[[0-9A-Fa-f:.]{2,45}\])(?=[:/?#\s"'\x60),;>\]]|$)/dg;
 
-/** A "password" that is a port (ruling XLII): `\d{1,5}` then a `/`, after a host-shaped "user" (`localhost`, an IPv4
- *  address, a dotted name; a bracketed IPv6 address is never read as a user). A Vite path (`localhost:5173/@vite`), an
- *  npm `pkg@ver` path, docker's `@sha256` and `ws://host:3000/x@v2` put an `@` after a host's port. Digits alone before
- *  the `@` (`root:1234@`), or after a user that names no host (`bob:12/25/1990@`, a dotless compose service's
- *  `api:8080/@vite` too), are a password. */
+/** A "password" that is a port: `\d{1,5}` then a `/`, after a host-shaped "user" (`localhost`, an IPv4 address, a
+ *  dotted name; a bracketed IPv6 address is never read as a user). A Vite path (`localhost:5173/@vite`), an npm
+ *  `pkg@ver` path, docker's `@sha256` and `ws://host:3000/x@v2` put an `@` after a host's port. Digits alone
+ *  before the `@` (`root:1234@`), or after a user that names no host (`bob:12/25/1990@`, a dotless compose
+ *  service's `api:8080/@vite` too), are a password. */
 const PORT_PASSWORD = /^\d{1,5}\//;
 const HOST_SHAPED = /^(?:localhost|[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,16})$/i;
-/** The URL userinfos URL_USERINFO reads, ports none: each its password's span, and the userinfo it stands in, from after
- *  `://` to the `@` the match accepted. url-password cuts the passwords; the email rule reads no address inside a
- *  userinfo (ruling XLIII). */
+/** The URL userinfos URL_USERINFO reads, ports none: each its password's span, and the userinfo it stands in,
+ *  from after `://` to the `@` the match accepted. url-password cuts the passwords; the email rule reads no
+ *  address inside a userinfo. */
 function urlUserinfos(text: string): { password: [number, number]; userinfo: [number, number] }[] {
   const out: { password: [number, number]; userinfo: [number, number] }[] = [];
   URL_USERINFO.lastIndex = 0;
@@ -1165,7 +1164,7 @@ function urlUserinfos(text: string): { password: [number, number]; userinfo: [nu
 
 /** A URL's password alone, of SECRET_SHAPES' `://user:password@` match: the user and the host stay. */
 function urlPassword(text: string, [start, end]: readonly [number, number]): Hit | undefined {
-  // `scheme://[::1]:8443;x@host`: a bracketed IPv6 host, never a user (ruling XXXV).
+  // `scheme://[::1]:8443;x@host`: a bracketed IPv6 host, never a user.
   if (text.charAt(start + 3) === "[") return undefined;
   const colon = text.indexOf(":", start + 3);
   const from = colon + 1;
@@ -1173,10 +1172,10 @@ function urlPassword(text: string, [start, end]: readonly [number, number]): Hit
   return to > from ? { start: from, end: to, quoted: true } : undefined;
 }
 
-/** secretlint's messages that name a URL with its password (a connection string, basic auth in a URL): url-password
- *  cuts the password alone of each, the user and the host kept. A second reading only: URL_USERINFO is what reads a
- *  password holding `/`, `+` or `@` (secretlint's rules do not, ruling XXIX). Every other message is a format's
- *  (secretlint rule, ruling C). */
+/** secretlint's messages that name a URL with its password (a connection string, basic auth in a URL):
+ *  url-password cuts the password alone of each, the user and the host kept. A second reading only: URL_USERINFO
+ *  is what reads a password holding `/`, `+` or `@` (secretlint's rules do not). Every other message is a
+ *  format's (secretlint rule). */
 const LINT_URLS: ReadonlySet<string> = new Set(["BasicAuth", "MongoDBConnection", "MySQLConnection", "PostgreSQLConnection"]);
 /** A URL secretlint names, to its password: scheme, `://`, a user, `:`, the password (to the last `@`), the host. */
 const LINT_URL = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^:@/\s]{0,256}:([^\s]{1,1024})@[^@\s]{1,512}$/d;
@@ -1192,11 +1191,11 @@ async function lintUrlPasswords(text: string, ctx: ScrubContext): Promise<Hit[]>
   return out;
 }
 
-/** The shapes that open with a public prefix, each with the characters of the run (a blob) its prefix could sit inside
- *  (ruling X). A prefix holding `-` or `_` (sk-, ghp_, github_pat_, xoxb-, whsec_) and a JWT can only sit inside a
- *  base64url run, so `/`, `+`, `.`, `:` and `=` stand outside one: a key in a URL's or a file's path is a key. AKIA and
- *  AIza sit inside standard base64 too: `+` is of the run, `/` is a path's separator (s3://bucket/AKIA...), and a run
- *  ends on `=`'s padding. */
+/** The shapes that open with a public prefix, each with the characters of the run (a blob) its prefix could sit
+ *  inside. A prefix holding `-` or `_` (sk-, ghp_, github_pat_, xoxb-, whsec_) and a JWT can only sit inside a
+ *  base64url run, so `/`, `+`, `.`, `:` and `=` stand outside one: a key in a URL's or a file's path is a key.
+ *  AKIA and AIza sit inside standard base64 too: `+` is of the run, `/` is a path's separator
+ *  (s3://bucket/AKIA...), and a run ends on `=`'s padding. */
 const URL_SAFE_RUN = /[A-Za-z0-9_-]/;
 const BASE64_RUN_BEFORE = /[A-Za-z0-9+_-]/;
 const BASE64_RUN_AFTER = /[A-Za-z0-9+=_-]/;
@@ -1218,12 +1217,12 @@ const LETTER_OR_DIGIT = /[A-Za-z0-9]/;
 const ENV_NAME_RUN = /^[A-Z][A-Z0-9]{0,31}(?:_[A-Z0-9]{1,32}){0,8}_$/;
 /** How far back a run before a prefix is read: a longer one is a blob's. */
 const RUN_LOOKBACK = 256;
-/** How far a key's run is read past its shape's match (ruling XI): a longer run fails the scrub closed. Below
- *  SCRUB_OVERLAP, so a chunk's overlap still holds every cut whole. */
+/** How far a key's run is read past its shape's match: a longer run fails the scrub closed. Below SCRUB_OVERLAP,
+ *  so a chunk's overlap still holds every cut whole. */
 export const KEY_RUN_MAX = 65_536;
 
-/** Whether a prefix's match at `start` opens a key (ruling X): the run of its blob's characters right before it is
- *  empty, holds no letter or digit (`"+AKIA...`, `-sk-...`), or is an environment variable's name and its `_`. */
+/** Whether a prefix's match at `start` opens a key: the run of its blob's characters right before it is empty,
+ *  holds no letter or digit (`"+AKIA...`, `-sk-...`), or is an environment variable's name and its `_`. */
 function opensKey(text: string, start: number, before: RegExp): boolean {
   let from = start;
   while (from > 0 && start - from < RUN_LOOKBACK && before.test(text.charAt(from - 1))) from--;
@@ -1233,8 +1232,9 @@ function opensKey(text: string, start: number, before: RegExp): boolean {
   return !LETTER_OR_DIGIT.test(run) || ENV_NAME_RUN.test(run);
 }
 
-/** A key's end (ruling XI): a match that opens a key runs on through its blob's characters past the shape's own bound,
- *  so a longer run is cut whole, never skipped nor cut short; a run longer than KEY_RUN_MAX from its start throws (fails closed). */
+/** A key's end: a match that opens a key runs on through its blob's characters past the shape's own bound, so a
+ *  longer run is cut whole, never skipped nor cut short; a run longer than KEY_RUN_MAX from its start throws
+ *  (fails closed). */
 function keyEnd(text: string, start: number, end: number, after: RegExp): number {
   let to = end;
   const limit = Math.min(text.length, start + KEY_RUN_MAX);
@@ -1243,9 +1243,9 @@ function keyEnd(text: string, start: number, end: number, after: RegExp): number
   return to;
 }
 
-/** A view's text with each escape's letter a level further down blanked too (ruling XXXIII): a JSON string nested past
- *  the views' depth leaves `\\n` before a key, its `\\` blanked and its `n` a letter a shape's own lookbehind and
- *  opensKey would glue onto the key. Same length, so a hit's offsets hold. */
+/** A view's text with each escape's letter a level further down blanked too: a JSON string nested past the views'
+ *  depth leaves `\\n` before a key, its `\\` blanked and its `n` a letter a shape's own lookbehind and opensKey
+ *  would glue onto the key. Same length, so a hit's offsets hold. */
 const BACKSLASH_RUN = /\\{2,64}/g;
 let nestedMemo: { text: string; source: string; out: string } | undefined;
 function nestedBlanked(text: string, source: string | undefined): string {
@@ -1318,18 +1318,18 @@ const CREDENTIAL_RULES = CREDENTIAL_FORMATS
     return (spans.get(id) ?? []).map(([start, end]) => ({ start, end }));
   }));
 
-/** A PEM block stored base64'd (rulings LXII a, LXXIV): a k8s Secret's `tls.key`, a kubeconfig's `client-key-data`,
- *  `base64 key.pem`'s output. The anchor is `-----BEGIN ` as base64 writes it at any byte offset of the encoded text
- *  (a BOM, a line break, a blank, a pkcs12 `Bag Attributes` preamble before the block): at an offset 0, 1 or 2 (mod 3)
- *  it encodes to one of three fixed runs, which start 0, 2 or 3 characters (mod 4) into a 4-character group
- *  (BASE64_PEM_ALIGN). The encoding starts at the run's start: a run whose start puts the anchor off its alignment is
- *  another run's middle, no PEM's (`QQLS0t...`), unless what stands before the aligned start holds no letter or digit
- *  (a diff's `+`, ruling X's reading). A format, never restorable: the run whole, its preamble too, and the lines a
- *  wrap carries it on (a line of a wrap's width, 60 to 80 and a multiple of 4: each next line under the first line's
- *  own lead (a Read tool's `     2→`, `cat -n`, grep's `file:`, a diff's `+`, as pemLines reads leads) or indented, a
- *  run no longer than the first, ending its line or its string (a decoded view blanks the string's quote before a `}`,
- *  `]` or `,`), the first shorter one its last). A certificate's (`client-certificate-data`) is cut too: public, but an
- *  over-cut fails closed (the lead, 13:37Z). */
+/** A base64-encoded PEM block, as in a Kubernetes Secret's `tls.key`, a kubeconfig's `client-key-data`, or the
+ *  output of `base64 key.pem`. The encoded `-----BEGIN ` anchor has three forms depending on its byte offset within
+ *  its encoding group. They start at character 0, 2 or 3 modulo 4. This also lets the scan find a header after a BOM,
+ *  a line break, a blank or a PKCS#12 Bag Attributes preamble.
+ *
+ *  Align the anchor to the run's start. An unaligned anchor belongs to the middle of some other run unless the
+ *  characters before its aligned start contain no letter or digit, as with a diff's `+`. The format cut includes the
+ *  encoded run and its preamble and cannot be restored. A wrapped run starts with a line of 60–80 characters in a
+ *  multiple of four. A continuation must have the same line lead (as in `pemLines`) or be indented. Its run cannot
+ *  exceed the first line's width and must end at a line or string boundary. The first shorter continuation is the
+ *  last. The decoded view blanks a closing string quote before a `}`, `]` or `,`, so these boundaries are still
+ *  recognized. The cut also includes encoded public certificates such as `client-certificate-data` to fail closed. */
 const BASE64_PEM = /LS0tLS1CRUdJTi|0tLS0tQkVHSU4g|tLS0tLUJFR0lOI/g;
 const BASE64_PEM_ALIGN: Readonly<Record<string, number>> = { LS0tLS1CRUdJTi: 0, "0tLS0tQkVHSU4g": 2, tLS0tLUJFR0lOI: 3 };
 /** The fewest base64 characters after the anchor: a BEGIN line's encoding alone is no block. */
@@ -1372,7 +1372,7 @@ function base64WrapLine(text: string, at: number, lead: readonly string[], width
 function base64Pems(text: string, lines: LineBounds): Hit[] {
   const out: Hit[] = [];
   // The base64 run holding each anchor, found by one walk forward (linear: never a walk back per anchor), and every
-  // anchor inside a block already cut skipped (ruling LXXIII: a wrap's lines are read once).
+  // anchor inside a block already cut skipped (a wrap's lines are read once).
   let scanned = 0;
   let runStart = 0;
   BASE64_PEM.lastIndex = 0;
@@ -1414,13 +1414,12 @@ function base64Wrap(text: string, start: number, end: number, lines: LineBounds)
   }
   return { end, length };
 }
-/** The base64 PEMs whose anchor straddles a wrap's line break (ruling LXXIX: a preamble's length, `openssl pkcs12
- *  -nodes | base64`'s Bag Attributes, puts it there at about one length in six). Each line break after a wrap line (a
- *  run of a wrap's width ending its line, what stands glued before it no letter or digit, as LXXIV reads a diff's `+`)
- *  is read once: the line's last 13 characters joined to the next line's first 13 (under the first line's lead or
- *  indented) hold the anchor across the break, on its alignment counted from the line's start. The block runs from that
- *  line's start through its wrap. Line breaks inside a block `found` already cut, or one cut here, are not read again
- *  (linear, ruling LXXIII). */
+/** Find base64 PEM anchors that cross a wrap boundary. A preamble such as PKCS#12 Bag Attributes can put the header
+ *  there. Once per candidate line break, join the previous wrap line's last 13 characters to the next line's first
+ *  13. The preceding run must end at the line break and any text glued to its start must contain no letter or digit.
+ *  The next line must have the same lead or be indented. Check for the anchor across the break with alignment
+ *  measured from the previous line's start. Include both lines and the rest of the wrap in the cut. Skip line breaks
+ *  inside any block already found, so an existing block is not scanned again. */
 function straddlingPems(text: string, lines: LineBounds, found: readonly Hit[]): Hit[] {
   const out: Hit[] = [];
   const half = BASE64_PEM_SPLIT;
@@ -1458,8 +1457,8 @@ function straddlingPems(text: string, lines: LineBounds, found: readonly Hit[]):
   return out;
 }
 
-/** secretlint's recommended rules (secret-cut.ts lintFinds), each key it names found where it stands: kind format all
- *  (ruling C), an AWS secret access key after its name too, so no keep restores one. */
+/** Cut the values reported by `lintFinds` in `packages/serve/src/secret-cut.ts` as non-restorable format cuts.
+ *  This includes an AWS secret access key after its name. The URL-password rule handles URL-specific findings. */
 const SECRETLINT = rule("secretlint", "format", async (text, ctx) => (await ctx.lint()).filter((find) => !LINT_URLS.has(find.id)).flatMap((find) => placesOf(text, find.value)));
 
 // ---------- held
@@ -1482,10 +1481,10 @@ function blankRuns(text: string, start: number, last: number): number {
   return runs;
 }
 
-/** Every place a form (one MIN_SECRET long or more, with no blank of its own) stands in `text` split by one run of
- *  blanks (a line wrapped, a space typed into it; ruling XXXII: two runs are words, `alpha beta gamma`): the span from
- *  its first character to its last, the blanks between included, so a cut over it takes the form whole (ruling XIV).
- *  Each blank's offset is kept, not a copy of the text's: an offset in the text with its blanks taken out maps back by a
+/** Every place a form (one MIN_SECRET long or more, with no blank of its own) stands in `text` split by one run
+ *  of blanks (a line wrapped, a space typed into it; two runs are words, `alpha beta gamma`): the span from its
+ *  first character to its last, the blanks between included, so a cut over it takes the form whole. Each blank's
+ *  offset is kept, not a copy of the text's: an offset in the text with its blanks taken out maps back by a
  *  search over them. */
 function blankSplitPlaces(text: string, forms: readonly string[]): Span[] {
   const blanks: number[] = [];
@@ -1529,11 +1528,11 @@ const HELD = rule("held-value", "held", (_text, ctx) => (ctx.held.length ? heldS
 
 // ---------- label
 
-/** The scrubber's own name test (ruling I), apart from secret-name.ts keyShaped (the run environment's cut, which reads
- *  any segment): a name labels a secret when its LAST segment (`_`, `-`, `.` or a camel hump apart, a trailing number
- *  aside) is a credential word, or is KEY after a qualifier that makes it one (`API_KEY`, `SECRET_KEY`; never `cache_key`,
- *  `foreign_key`, `GIT_CONFIG_KEY_0`, `KEY`), or the name is one of PASSWORD_NAMES. So a name about a secret
- *  (`token_type`, `PASSWORD_FILE`, `SECRET_NAME`, `KEY_PREFIX`) is none. */
+/** The scrubber's own name test, apart from `keyShaped` in `packages/serve/src/secret-name.ts` (the run
+ *  environment's cut, which reads any segment): a name labels a secret when its LAST segment (`_`, `-`, `.` or a
+ *  camel hump apart, a trailing number aside) is a credential word, or is KEY after a qualifier that makes it one
+ *  (`API_KEY`, `SECRET_KEY`; never `cache_key`, `foreign_key`, `GIT_CONFIG_KEY_0`, `KEY`), or the name is one of
+ *  PASSWORD_NAMES. So a name about a secret (`token_type`, `PASSWORD_FILE`, `SECRET_NAME`, `KEY_PREFIX`) is none. */
 const CREDENTIAL_WORDS: ReadonlySet<string> = new Set(["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PAT", "CREDENTIAL", "CREDENTIALS", "DSN", "APIKEY", "PASSPHRASE"]);
 const KEY_QUALIFIERS: ReadonlySet<string> = new Set(["API", "SECRET", "ACCESS", "PRIVATE", "AUTH", "SIGNING", "MASTER", "ENCRYPTION"]);
 /** Credential words that name a credential only after another segment: `DB_PASS`, `AWS_CREDENTIALS`, `MYSQL_PWD`, `GH_PAT`. */
@@ -1543,7 +1542,7 @@ const PASSWORD_NAMES: ReadonlySet<string> = new Set(["PGPASSWORD", "SSHPASS", "R
 const CAMEL_HUMP = /([a-z0-9])([A-Z])/g;
 const NAME_SEPARATORS = /[-_.]{1,8}/;
 const DIGITS_ONLY = /^\d{1,8}$/;
-/** `camel`: a camel hump separates segments too (`apiKey`, `clientSecret`); labelsSecret says when (ruling LXXII). */
+/** `camel`: a camel hump separates segments too (`apiKey`, `clientSecret`); labelsSecret says when. */
 const secretName = (name: string, camel = false): boolean => {
   const segments = (camel ? name.replace(CAMEL_HUMP, "$1_$2") : name).toUpperCase().split(NAME_SEPARATORS).filter(Boolean);
   if (PASSWORD_NAMES.has(segments.join("_"))) return true;
@@ -1558,24 +1557,24 @@ const secretName = (name: string, camel = false): boolean => {
 /** A resource's name (DNS-1123: lower-case words joined by `-` or `.`): a k8s object's, which Helm's camelCase keys
  *  reference (`existingSecret: app-credentials`). */
 const RESOURCE_NAME = /^[a-z0-9]{1,63}(?:[-.][a-z0-9]{1,63}){1,8}$/;
-/** A camelCase name that refers to a Secret object, or a key inside one, by name (ruling LXXX): Helm's existingSecret
- *  family at a segment boundary, last or before an upper-case segment: `existingSecret`, `metricsExistingSecret`,
- *  Bitnami's `existingSecretKey`, `existingSecretPasswordKey`. `secretName`, `secretRef` and `existingSecretName` end in
- *  no credential word, so they label no secret to begin with. */
+/** A camelCase name that refers to a Secret object, or a key inside one, by name: Helm's existingSecret family at
+ *  a segment boundary, last or before an upper-case segment: `existingSecret`, `metricsExistingSecret`, Bitnami's
+ *  `existingSecretKey`, `existingSecretPasswordKey`. `secretName`, `secretRef` and `existingSecretName` end in no
+ *  credential word, so they label no secret to begin with. */
 const SECRET_OBJECT_NAME = /(?:(?:^|[^A-Za-z0-9])e|[a-z0-9]E)xistingSecret(?:$|[A-Z])/;
-/** Whether `name` labels a secret for its value (`bare`: the unquoted value, undefined when it is quoted), ruling LXXII:
- *  a camel hump separates segments whatever the value (`dbPassword: v`, `clientSecret: v`, `authToken=v`), code's
- *  readings decided by code's evidence and the placeholder check as for any name. A bare resource's name under a name
- *  of the existingSecret family is a reference to a Secret object, no value (ruling LXXX: under any other camelCase
+/** Whether `name` labels a secret for its value (`bare`: the unquoted value, undefined when it is quoted): a
+ *  camel hump separates segments whatever the value (`dbPassword: v`, `clientSecret: v`, `authToken=v`), code's
+ *  readings decided by code's evidence and the placeholder check as for any name. A bare resource's name under a
+ *  name of the existingSecret family is a reference to a Secret object, no value (under any other camelCase
  *  credential name a resource-shaped value, a UUID, a passphrase `tidal-oxide-lantern`, `abc123.def456`, is one). */
 const labelsSecret = (name: string, bare?: string): boolean => {
   if (secretName(name)) return true;
   return secretName(name, true) && (bare === undefined || !SECRET_OBJECT_NAME.test(name) || !RESOURCE_NAME.test(bare));
 };
 const UPPER_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
-/** A line's lead a tool or a diff puts before what it shows (ruling XXVII): a Read tool's `    12→`, `cat -n`'s
- *  `    12\t`, grep -n's `path:12:` (`path-12-` on a context line) or `12:`, a diff's `+` or `-` (its ` ` is indentation).
- *  One grammar for every rule anchored at a line's start: the config slot, pemLines, a dump's lines. */
+/** A line's lead a tool or a diff puts before what it shows: a Read tool's `    12→`, `cat -n`'s `    12\t`, grep
+ *  -n's `path:12:` (`path-12-` on a context line) or `12:`, a diff's `+` or `-` (its ` ` is indentation). One
+ *  grammar for every rule anchored at a line's start: the config slot, pemLines, a dump's lines. */
 const NUMBER_LEAD = String.raw`[ \t]{0,8}\d{1,7}(?:\t|→)|(?=[^\s:=]{0,255}[./])[^\s:=]{1,256}[:-]\d{1,7}[:-]`;
 const LINE_LEAD = String.raw`(?:${NUMBER_LEAD}|\d{1,7}:|[+-])`;
 const LEAD_AT_START = new RegExp(`^${LINE_LEAD}`);
@@ -1593,15 +1592,15 @@ const lineEndAt = (text: string, at: number, lines: LineBounds): boolean => {
   return to - at <= 1100 && LINE_REST.test(text.slice(at, to));
 };
 
-/** Code's evidence for a config-shaped slot (ruling XXVII; without it the slot is config's): a `{` or `(` left open
- *  before the name on its line, a declaration's keyword or `self.`/`this.` before it, an entry's `,` after the value,
- *  or a lower-case name, a spaced `=` and a code expression for its value. */
+/** Code's evidence for a config-shaped slot (without it the slot is config's): a `{` or `(` left open before the
+ *  name on its line, a declaration's keyword or `self.`/`this.` before it, an entry's `,` after the value, or a
+ *  lower-case name, a spaced `=` and a code expression for its value. */
 const CODE_KEYWORD = /(?:^|[\s;{(])(?:const|let|var|def)[ \t][^\n]{0,256}$|(?:self|this)\.$/;
 const CODE_EXPRESSION = /^[A-Za-z_$][\w$]{0,127}(?:\.[A-Za-z_$][\w$]{0,127}){1,16}$/;
 const OPENERS = /[{(]/g;
 const CLOSERS = /[})]/g;
 function codeEvidence(before: string, name: string, value: string, spaced: boolean): boolean {
-  if (ENDS_ENTRY.test(value)) return true; // ruling XLV: `,`, `)`, `}`
+  if (ENDS_ENTRY.test(value)) return true; // A comma or closing parenthesis or brace is evidence of a code entry.
   if ((before.match(OPENERS)?.length ?? 0) > (before.match(CLOSERS)?.length ?? 0)) return true;
   if (CODE_KEYWORD.test(before)) return true;
   return spaced && !UPPER_NAME.test(name) && CODE_EXPRESSION.test(value);
@@ -1610,7 +1609,7 @@ function codeEvidence(before: string, name: string, value: string, spaced: boole
 /** An INI or TOML section's header, and a line a section holds (a key and its value, a comment, a blank). */
 const INI_HEADER = /^[ \t]{0,8}\[[A-Za-z0-9_. :"'-]{1,64}\][ \t\r]{0,8}$/;
 const INI_LINE = /^[ \t]{0,8}(?:[;#][^\n]{0,1024}|[A-Za-z0-9_.-]{1,64}[ \t]{0,3}[=:][^\n]{0,1024})?[ \t\r]{0,8}$/;
-/** Whether the line starting at `from` sits in an INI section (ruling XXX): above it only a section's lines, up to its
+/** Whether the line starting at `from` sits in an INI section: above it only a section's lines, up to its
  *  `[section]` header, at most 64 lines up. */
 function iniSection(text: string, from: number): boolean {
   let end = from;
@@ -1624,23 +1623,23 @@ function iniSection(text: string, from: number): boolean {
   return false;
 }
 
-/** npm's registry credentials in an .npmrc: `//registry/:_authToken=`, `:_password=`, `:_auth=`, and a bare `_auth=`
- *  (ruling XXX). npm's underscore keys are credentials by name, so the key is its own anchor (ruling LVIII, after LII's
- *  line leads): anything but a letter or a digit before it opens it, anywhere on its line (`//registry/:`, a Read
- *  tool's `12→`, grep's `path:12:`, a diff's `+`, `foo 12:`, a blank, a quote). Not after `_` (`foo_authToken`,
- *  `a__auth`: a longer name's tail, secret-assign's), `$` or `.` (`this._auth=`: a member's). The key's separator is
- *  any npm writes or reads (ruling LXXVI): `=` with blanks around it or none (ini allows them: `_authToken = tok`), or a
- *  quoted key's `:` (`"//registry/:_authToken": "tok"`, a JSON or YAML map of npm's config). npm config list's own
- *  mask, `= (protected)`, is no value VALUE reads. */
+/** npm's registry credentials in an .npmrc: `//registry/:_authToken=`, `:_password=`, `:_auth=`, and a bare
+ *  `_auth=`. npm's underscore keys are credentials by name, so the key is its own anchor (after a line lead):
+ *  anything but a letter or a digit before it opens it, anywhere on its line (`//registry/:`, a Read tool's
+ *  `12→`, grep's `path:12:`, a diff's `+`, `foo 12:`, a blank, a quote). Not after `_` (`foo_authToken`,
+ *  `a__auth`: a longer name's tail, secret-assign's), `$` or `.` (`this._auth=`: a member's). The key's separator
+ *  is any npm writes or reads: `=` with blanks around it or none (ini allows them: `_authToken = tok`), or a
+ *  quoted key's `:` (`"//registry/:_authToken": "tok"`, a JSON or YAML map of npm's config). npm config list's
+ *  own mask, `= (protected)`, is no value VALUE reads. */
 const NPMRC_AUTH = new RegExp(String.raw`(?<![\w$.])(_authToken|_password|_auth)(?:[ \t]{0,3}=(?!=)|["'][ \t]{0,3}:)[ \t]{0,3}${VALUE}`, "gd");
-/** npm (pnpm, yarn), read as a command (commandWords) when it runs `config set` or `set`: there a key and its value
- *  are two words (`npm config set //registry/:_authToken tok`), ruling LXXVI. */
+/** npm (pnpm, yarn), read as a command (commandWords) when it runs `config set` or `set`: there a key and its
+ *  value are two words (`npm config set //registry/:_authToken tok`). */
 const NPM_COMMAND = new RegExp(shellName("npm|pnpm|yarn"), "g");
 /** `c` is npm's and pnpm's alias of `config` (`npm c set …`). */
 const NPM_SET = subcommandAt([["set"], ["config", "set"], ["c", "set"]]);
 /** An npm auth key ending a `set` argument (`//registry/:_authToken`); the next word is its value. */
 const NPM_AUTH_KEY = /(?:^|[^\w$.])(_authToken|_password|_auth)$/;
-/** Each `npm set` key's value, at least 3 characters: the word after the key's (ruling LXXVI). */
+/** Each `npm set` key's value, at least 3 characters: the word after the key's. */
 const npmSet = (text: string): Hit[] => {
   const out: Hit[] = [];
   for (const words of commandWords(text, NPM_COMMAND, { max: SHELL_LINE_MAX, ends: shellEnds, after: NPM_SET })) {
@@ -1652,16 +1651,17 @@ const npmSet = (text: string): Hit[] => {
   }
   return out;
 };
-/** An npm key's value: a slot code does not fill (ruling XII). */
+/** An npm key's value: a slot code does not fill. */
 const npmAuth = (m: RegExpExecArray): Hit | undefined => flagValue(valueHit(m, 2, 3, m[1]!));
 
-/** NAME=value, as a shell or .env writes it: a key-shaped name or one of PASSWORD_NAMES. An upper-case name (an
- *  environment variable's) is cut whatever its value; any other (a keyword argument, `token=tok`) when its value is a
- *  quoted literal, or as its line's whole (`.properties`, `my.cnf`, ruling XXX). Never after `?` or `&` (a URL's parameter: url-credential reads those) or `-` (a flag). */
+/** NAME=value, as a shell or .env writes it: a key-shaped name or one of PASSWORD_NAMES. An upper-case name's
+ *  value is cut whatever its shape, quoted or bare. For other names the value must be a quoted literal or the
+ *  whole value on its line (`.properties`, `my.cnf`). The placeholder check applies as it does for every label.
+ *  This rule skips names after `?` or `&` (url-credential reads those parameters) or `-` (a flag). */
 const ASSIGN = new RegExp(String.raw`(?<![A-Za-z0-9_$?&])([A-Za-z_][A-Za-z0-9_]{0,63})=(?!=)${VALUE}`, "gd");
-/** name = value, name: value, "name": "value" (TOML, INI, YAML, JSON, an object literal): the name may be quoted and
- *  hold a `-`. A quoted value is cut wherever it stands; a bare one runs to its line's end, and its slot is config's
- *  unless code's evidence stands (ruling XXVII). */
+/** name = value, name: value, "name": "value" (TOML, INI, YAML, JSON, an object literal): the name may be quoted
+ *  and hold a `-`. A quoted value is cut wherever it stands; a bare one runs to its line's end, and its slot is
+ *  config's unless code's evidence stands. */
 const ASSIGN_SPACED = new RegExp(String.raw`(?<![A-Za-z0-9_$?&])([A-Za-z_][A-Za-z0-9_]{0,63})(?:[ \t]{1,3}=(?!=)[ \t]{0,3}|=[ \t]{1,3})${VALUE}`, "gd");
 const ASSIGN_COLON = new RegExp(String.raw`(?<![A-Za-z0-9_$.])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,3}:(?![:=/])[ \t]{0,3}${VALUE}`, "gd");
 /** A bare value in code's casing with no digit: a name (`password`, `secret_key`, `apiToken`) or a member chain
@@ -1679,37 +1679,37 @@ const MEMBER_OBJECT_BEFORE = /(?:^|[^\w$.])([A-Za-z_$][\w$]{0,127}(?:\.[A-Za-z_$
 const CODE_ROOT_BEFORE = /(?:^|[^\w$.])(?:self|this|cls|process\.env|import\.meta\.env)\.$/;
 /** A statement's `;` right after a value, on its line. */
 const STATEMENT_END_AFTER = /^[ \t]{0,3};/;
-/** Whether the name at `at`, its value ending at `end`, is written as an object's member beyond doubt (rulings LIII,
- *  LIX): after a language's root (`self.`, `this.`, `cls.`) or the environment's always; after any other object only when a `;` ends the
- *  statement. A dotted name alone (`service.DB_PASSWORD=`, `spring.datasource.password=`) is a `.properties` or INI
- *  key's as much as an object's: undecidable, so config's, cut. */
+/** Whether the name at `at`, its value ending at `end`, is written as an object's member beyond doubt: after a
+ *  language's root (`self.`, `this.`, `cls.`) or the environment's always; after any other object only when a `;`
+ *  ends the statement. A dotted name alone (`service.DB_PASSWORD=`, `spring.datasource.password=`) is a
+ *  `.properties` or INI key's as much as an object's: undecidable, so config's, cut. */
 const memberWrite = (text: string, at: number, end: number, lines: LineBounds): boolean => {
   const before = text.slice(Math.max(0, at - 320), at);
   if (CODE_ROOT_BEFORE.test(before)) return true;
   if (!MEMBER_OBJECT_BEFORE.test(before)) return false;
   return STATEMENT_END_AFTER.test(text.slice(end, Math.min(end + 8, lines.end(end))));
 };
-/** A bare value that is an identifier with `[`, `(` or `.` and a name right after it (the character after the value
- *  included: VALUE stops at a quote or `(`): an index, a call or a member read starts there (`config["password"]`,
- *  `get_secret("db")`, `settings.db.password`), a reference where the left side is code's (ruling LX). */
+/** A bare value that is an identifier with `[`, `(` or `.` and a name right after it (the character after the
+ *  value included: VALUE stops at a quote or `(`): an index, a call or a member read starts there
+ *  (`config["password"]`, `get_secret("db")`, `settings.db.password`), a reference where the left side is code's. */
 const REFERENCE_START = /^[A-Za-z_$][\w$]{0,127}(?:[[(]|\.[A-Za-z_$])/;
 const referenceStart = (text: string, value: string, end: number): boolean => REFERENCE_START.test(value + text.slice(end, end + 2));
-/** A write to the environment under a credential's name (ruling LI, XLVII's write side): `os.environ["X"] = v`,
- *  `ENV["X"]=v`, `process.env.X = v`, `import.meta.env.X = v`. The value is a label's. */
+/** A write to the environment under a credential's name (including writes through environment members):
+ *  `os.environ["X"] = v`, `ENV["X"]=v`, `process.env.X = v`, `import.meta.env.X = v`. The value is a label's. */
 const ENV_ASSIGN = new RegExp(String.raw`(?<![A-Za-z0-9_$.])(?:os\.environ|ENV|process\.env|import\.meta\.env)(?:\[(["'])([A-Za-z_][A-Za-z0-9_]{0,63})\1\]|\.([A-Za-z_][A-Za-z0-9_]{0,63}))[ \t]{0,3}=(?!=)[ \t]{0,3}${VALUE}`, "gd");
 const envAssign = (m: RegExpExecArray): Hit | undefined => {
   const name = m[2] ?? m[3]!;
   if (!secretName(name, m[7] === undefined)) return undefined;
-  // Ruling LIII: a bare name is a variable's (`os.environ["PGPASSWORD"] = password`). Any other value is the
+  // A bare value that is a name, as in `os.environ["PGPASSWORD"] = password`, is a variable's. Any other value is the
   // environment's, as NAME=value's is (code: false): the code-shape guesses are read here, never after the value (a
   // JSON string's end and its object's `}` after it read as an entry's end).
-  if (m[7] !== undefined && (codeName(m[7]) || referenceStart(m.input, m[7], m.indices![7]![1]))) return undefined; // rulings LIII, LX
+  if (m[7] !== undefined && (codeName(m[7]) || referenceStart(m.input, m[7], m.indices![7]![1]))) return undefined;
   const hit = valueHit(m, 4, 3, name);
   return hit && { ...hit, code: false };
 };
-/** Whether the `-` before a name at `at` makes it a flag's (`--db-password=`, `-Dkey=`, `cmd -PGPASSWORD=`): it does
- *  unless a line start or a digit stands before the `-` (ruling XL): a diff's `-` line and grep -C's `path-N-` lead
- *  open a line. A line start is `lines`', so a decoded string's start counts where its quote is blanked. */
+/** Whether the `-` before a name at `at` makes it a flag's (`--db-password=`, `-Dkey=`, `cmd -PGPASSWORD=`): it
+ *  does unless a line start or a digit stands before the `-`: a diff's `-` line and grep -C's `path-N-` lead open
+ *  a line. A line start is `lines`', so a decoded string's start counts where its quote is blanked. */
 const flagDash = (text: string, at: number, lines: LineBounds): boolean => {
   if (text.charAt(at - 1) !== "-") return false;
   const dash = at - 1;
@@ -1720,9 +1720,9 @@ const flagDash = (text: string, at: number, lines: LineBounds): boolean => {
 /** A name's match, unless a flag's `-` stands before it. */
 const notFlag = <T>(text: string, lines: LineBounds, read: (m: RegExpExecArray) => T | undefined) => (m: RegExpExecArray): T | undefined =>
   flagDash(text, m.index, lines) ? undefined : read(m);
-/** Where a rejected `name: value` is read again: at its value, when a blank or a quote stands before the value (the
- *  value may be the next key: `content : password: x` in a decoded JSON string, or a quoted value that is a line,
- *  `"stdout":"password: x"`, ruling XXXIX), never inside a glued chain (an ARN's `:secret:`). */
+/** Where a rejected `name: value` is read again: at its value, when a blank or a quote stands before the value
+ *  (the value may be the next key: `content : password: x` in a decoded JSON string, or a quoted value that is a
+ *  line, `"stdout":"password: x"`), never inside a glued chain (an ARN's `:secret:`). */
 const afterBlank = (m: RegExpExecArray): number | undefined => {
   const start = m.indices!.slice(3).find((span) => span !== undefined)?.[0];
   if (start === undefined) return undefined;
@@ -1746,50 +1746,50 @@ const assign = (text: string, lines: LineBounds, source?: string) => (m: RegExpE
   if (!labelsSecret(name, bare ? m[5] : undefined)) return undefined;
   const hit = valueHit(m, 2, 3, name);
   if (!hit) return undefined;
-  // A bare value ending with `,`, `)` or `}` ends an argument or an entry: code's evidence (ruling XLV), so the code
-  // checks (XIX name==value, XXI identifier, a member chain) read it, the ending stripped.
+  // A bare value ending with `,`, `)` or `}` ends an argument or an entry: code's evidence, so the code
+  // checks for a self-named value, an identifier or a member chain read it without the closing punctuation.
   const entry = bare && ENDS_ENTRY.test(m[5]!);
   const end = m.indices![5]?.[1] ?? hit.end;
-  if (bare && (codeName(m[5]!) || referenceStart(text, m[5]!, end)) && memberWrite(text, m.index, end, lines)) return undefined; // rulings LIII, LIX, LX
-  // NAME=value with an upper-case name is the environment's slot, quoted or not (rulings XII, XIX).
+  if (bare && (codeName(m[5]!) || referenceStart(text, m[5]!, end)) && memberWrite(text, m.index, end, lines)) return undefined;
+  // NAME=value with an upper-case name is the environment's slot, quoted or not.
   if (UPPER_NAME.test(name)) return entry ? hit : { ...hit, code: false };
   if (!bare) return hit;
-  // A lower-case name=value is a config's line (.properties, my.cnf) when it is its line's whole (ruling XXX); else
+  // A lower-case name=value is a config's line (.properties, my.cnf) when it is its line's whole; else
   // it is a keyword argument's, never cut bare.
   const key = m.index - (DOTTED_KEY_BEFORE.exec(text.slice(Math.max(0, m.index - 320), m.index))?.[0].length ?? 0);
   if (CODE_KEYWORD.test(text.slice(key, m.index))) return undefined; // `self.token=token`: an attribute's, code's
   // Before a command on its line (e.g. `db_password=x ./run.sh`), a lower-case name=value is that command's environment, as
-  // an upper-case one is (ruling LXI c).
-  // After a `;` alone (code's statement as much as a shell's) code's shapes stay no value (ruling LXX).
+  // an upper-case one is.
+  // After a `;` alone (code's statement as much as a shell's) code's shapes stay no value.
   const env = key === m.index ? commandEnv(text, m.index, end, lines) : undefined;
   if (env === "statement") return hit;
   if (env === "command") return entry ? hit : { ...hit, code: false };
   if (!keyStartAt(text, key, m.index, lines) || !lineEndAt(text, hit.end, lines)) return undefined;
   return entry ? hit : { ...hit, code: false };
 };
-/** A shell's prompt (ruling LXX): a virtualenv's `(name) ` maybe, a `user@host` and its `:path` or a bracketed
- *  `[user@host dir]` maybe, then `$`, `#`, `%`, `>` or `❯` and a blank (`bob@h:~/app$ `, `root@h:~# `, `# `). */
+/** A shell's prompt: a virtualenv's `(name) ` maybe, a `user@host` and its `:path` or a bracketed
+ *  `[user@host dir]` maybe, then `$`, `#`, `%`, `>` or `❯` and a blank (`user@host:~/app$ `, `root@h:~# `, `# `). */
 const PROMPT = String.raw`(?:\([^()\n]{1,64}\)[ \t]{1,3})?(?:[A-Za-z0-9_.-]{1,64}@[A-Za-z0-9_.-]{1,64}(?::[^\s$#]{0,256})?|\[[^\]\n]{1,256}\])?[$#%>❯][ \t]{1,3}`;
-/** A command word's options (ruling LXXXII): a flag, its `=argument` or its next word as an argument maybe (a word
- *  with no `=` that is no flag: `-u app`, `--user=app`, `-E`), each before a blank. Which flag takes an argument is
- *  the command's own; reading a next word as one is the read that leaves the assignment after it. */
+/** A command word's options: a flag, its `=argument` or its next word as an argument maybe (a word with no `=`
+ *  that is no flag: `-u app`, `--user=app`, `-E`), each before a blank. Which flag takes an argument is the
+ *  command's own; reading a next word as one is the read that leaves the assignment after it. */
 const COMMAND_OPTIONS = String.raw`(?:-{1,2}[A-Za-z][A-Za-z0-9-]{0,63}(?:=[^\s;&|]{0,1024}|[ \t]{1,3}[^\s=;&|-][^\s=;&|]{0,1024})?[ \t]{1,3}){0,8}`;
-/** What stands before a command's environment (rulings LXI c, LXX): its line's start (a lead, indentation, a prompt:
- *  group 1) or a shell's `;`, `&&`, `||` or `|`, then `env`, `sudo` or `export` maybe (group 2) and its options
- *  (ruling LXXXII), then any other NAME=value before it. */
+/** What stands before a command's environment: its line's start (a lead, indentation, a prompt: group 1) or a
+ *  shell's `;`, `&&`, `||` or `|`, then `env`, `sudo` or `export` maybe (group 2) and its options, then any other
+ *  NAME=value before it. */
 const ENV_PREFIX_BEFORE = new RegExp(
   String.raw`(?:^${LINE_LEAD}?[ \t]{0,32}(${PROMPT})?|(?:;|&&|\|\|?)[ \t]{1,8})(?:(env|sudo|export)[ \t]{1,3}${COMMAND_OPTIONS})?(?:[A-Za-z_][A-Za-z0-9_]{0,63}=[^\s;&|]{0,1024}[ \t]{1,8}){0,8}$`,
 );
 /** What follows it: any other NAME=value, then a blank and a command's word (no `=` in it). */
 const ENV_PREFIX_AFTER = /^(?:[ \t]{1,8}[A-Za-z_][A-Za-z0-9_]{0,63}=[^\s;&|]{0,1024}){0,8}[ \t]{1,8}[A-Za-z0-9_./~][^\s=;&|]{0,1024}(?=[\s;&|]|$)/;
-/** Or a shell's `&&` or `||` (ruling LXX): the line goes on as a shell's, never code's. */
+/** Or a shell's `&&` or `||`: the line goes on as a shell's, never code's. */
 const ENV_PREFIX_CHAIN = /^(?:[ \t]{1,8}[A-Za-z_][A-Za-z0-9_]{0,63}=[^\s;&|]{0,1024}){0,8}[ \t]{0,8}(?:&&|\|\|)/;
-/** Or a `;`: a statement's end in code as much as in a shell (ruling LXX). */
+/** Or a `;`: a statement's end in code as much as in a shell. */
 const ENV_PREFIX_STATEMENT = /^(?:[ \t]{1,8}[A-Za-z_][A-Za-z0-9_]{0,63}=[^\s;&|]{0,1024}){0,8}[ \t]{0,8};/;
-/** Whether the name=value at [at, end) is a shell's environment on its line (rulings LXI c, LXX): "command" when it
- *  prefixes a command or a shell's `&&`/`||` follows it, or a `;` does after a prompt, `env`, `sudo` or `export` (a
- *  slot code does not fill); "statement" when a `;` follows it with no such mark (code's or a shell's: code's shapes
- *  stay no value there); else undefined. */
+/** Whether the name=value at [at, end) is a shell's environment on its line: "command" when it prefixes a command
+ *  or a shell's `&&`/`||` follows it, or a `;` does after a prompt, `env`, `sudo` or `export` (a slot code does
+ *  not fill); "statement" when a `;` follows it with no such mark (code and shell statements share this form;
+ *  code's shapes stay no value there); else undefined. */
 const commandEnv = (text: string, at: number, end: number, lines: LineBounds): "command" | "statement" | undefined => {
   const from = lines.start(at);
   const to = lines.end(end);
@@ -1801,11 +1801,11 @@ const commandEnv = (text: string, at: number, end: number, lines: LineBounds): "
   if (!ENV_PREFIX_STATEMENT.test(after)) return undefined;
   return before[1] !== undefined || before[2] !== undefined ? "command" : "statement";
 };
-/** A flag whose value is itself NAME=value (ruling LXX): `docker run -e NAME=v`, `--env NAME=v`, `--env=NAME=v`,
- *  `kubectl create secret generic x --from-literal=NAME=v`, a quote maybe before the name (group 1). The name may be
- *  dotted, a value's path (ruling LXXXI: `helm install --set auth.postgresPassword=v`, `--from-literal=db.password=v`):
- *  its last segment decides, as secretName reads any name. Each segment may be dashed, as a Helm path's (ruling LXXXVI:
- *  `--from-literal=postgres-password=v`, Bitnami's keys, read as `--set postgres-password=v` is). The value is a
+/** A flag whose value is itself NAME=value: `docker run -e NAME=v`, `--env NAME=v`, `--env=NAME=v`,
+ *  `kubectl create secret generic x --from-literal=NAME=v`, a quote maybe before the name (group 1). The name may
+ *  be dotted, a value's path (`helm install --set auth.postgresPassword=v`, `--from-literal=db.password=v`): its
+ *  last segment decides, as secretName reads any name. Each segment may be dashed, as a Helm path's
+ *  (`--from-literal=postgres-password=v`, Bitnami's keys, read as `--set postgres-password=v` is). The value is a
  *  flag's, a slot code does not fill. */
 const ENV_FLAG = new RegExp(String.raw`(?<![\w-])-{1,2}[A-Za-z][A-Za-z0-9-]{0,63}(?:=|[ \t]{1,3})(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_-]{0,63}){0,8})=(?!=)${VALUE}`, "gd");
 const envFlag = (m: RegExpExecArray): Hit | undefined => {
@@ -1814,23 +1814,23 @@ const envFlag = (m: RegExpExecArray): Hit | undefined => {
   const hit = valueHit(m, 3, 3, m[2]!);
   return hit && { ...hit, code: false };
 };
-/** Helm's list flags (ruling LXXXI): `--set`, `--set-string` and `--set-file` take a comma-separated list of name=value
- *  (`--set db.user=u,db.password=x`), a `\,` an escaped comma inside a value; `--set-literal` takes one name=value,
- *  commas and all, and ENV_FLAG reads it. A quote maybe opens the list (group 1). */
+/** Helm's list flags: `--set`, `--set-string` and `--set-file` take a comma-separated list of name=value
+ *  (`--set db.user=u,db.password=x`), a `\,` an escaped comma inside a value; `--set-literal` takes one
+ *  name=value, commas and all, and ENV_FLAG reads it. A quote maybe opens the list (group 1). */
 const HELM_LIST_FLAG = /^--set(?:-string|-file)?(?:=|[ \t])/;
 const HELM_SET = /(?<![\w-])--set(?:-string|-file)?(?:=|[ \t]{1,3})(["']?)/g;
 /** A list item's name (a Helm path: dots, `[0]` indices, `\.` escaped dots, `/` in annotation keys) and its `=`. */
 const HELM_NAME = /[A-Za-z_][A-Za-z0-9_.[\]\/\\-]{0,255}=(?!=)/y;
-/** How many items of one list helmSetLists reads. A value runs to its end, however long (ruling LXXXVIII): each list is
- *  read once, so the reading stays linear without a bound on it. */
+/** How many items of one list helmSetLists reads. A value runs to its end, however long: each list is read once,
+ *  so the reading stays linear without a bound on it. */
 const HELM_PAIRS = 64;
-/** Each credential's value in each Helm list (ruling LXXXI): every item's name decides its own value, which runs to the
- *  next unescaped `,`, a blank (the list's quote when one opened it) or the line's end. A flag's slot: code does not
+/** Each credential's value in each Helm list: every item's name decides its own value, which runs to the next
+ *  unescaped `,`, a blank (the list's quote when one opened it) or the line's end. A flag's slot: code does not
  *  fill it. */
 function helmSetLists(text: string): Hit[] {
   const hits: Hit[] = [];
-  // Where the last list read ended: a `--set` inside it is a value's text, read already, and read again from each
-  // such `--set` a list of them was read up to 64 x 1024 over (ruling LXXXV).
+  // Remember the end of the last list. A `--set` candidate inside it is part of a value already read. Each
+  // candidate inside the list is skipped so the list is not read again from that position.
   let scanned = 0;
   for (const m of text.matchAll(HELM_SET)) {
     if (m.index < scanned) continue;
@@ -1861,8 +1861,8 @@ function helmSetLists(text: string): Hit[] {
   }
   return hits;
 }
-/** Whether a dotted key in [key, name) starts its line. The key's grammar takes a `-` (`max-pool-size`), so a grep -C
- *  lead (`app.yml-41-`) reads as its first segments: the line may start at any of the key's `.` or `-` (ruling XL). */
+/** Whether a dotted key in [key, name) starts its line. The key's grammar takes a `-` (`max-pool-size`), so a
+ *  grep -C lead (`app.yml-41-`) reads as its first segments: the line may start at any of the key's `.` or `-`. */
 const keyStartAt = (text: string, key: number, name: number, lines: LineBounds): boolean => {
   for (let at = key; at <= name; at++) {
     if (at > key && text.charAt(at - 1) !== "." && text.charAt(at - 1) !== "-") continue;
@@ -1872,10 +1872,10 @@ const keyStartAt = (text: string, key: number, name: number, lines: LineBounds):
 };
 /** A bare word that is itself a `name=value` (`dbname=widgets`, `next=1`), not base64's `=` padding at its end. */
 const NEXT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}=(?!=)[^\s=]/;
-/** An assignment right before a name on its line, a blank between (`host=db `, `A=1 `): its line separates assignments
- *  by blanks (ruling LXVII). */
+/** An assignment right before a name on its line, a blank between (`host=db `, `A=1 `): its line separates
+ *  assignments by blanks. */
 const ASSIGNMENT_BEFORE = /(?:^|[\s"';])[A-Za-z_][A-Za-z0-9_.-]{0,63}=\S{0,1024}[ \t]{1,8}$/;
-/** Whether the context decides that the blank after the name's `=` at [at, end) ends an empty value (ruling LXVII): an
+/** Whether the context decides that the blank after the name's `=` at [at, end) ends an empty value: an
  *  assignment stands right before it on its line, or it prefixes a command (commandEnv). */
 const emptyByContext = (text: string, at: number, end: number, lines: LineBounds): boolean => {
   const from = lines.start(at);
@@ -1920,7 +1920,7 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   // separate assignments that blank ends an empty value: another assignment right before it on its line (libpq's
   // `host=db password= dbname=x`, a shell's `A=1 B= c=2`) or a command it prefixes (e.g. `TOKEN= OTHER=1 ./run.sh`). Nothing
   // else decides it: a .env's or a .properties' `DB_PASSWORD= realm=x` may hold the password `realm=x`, so the next
-  // word is the value, cut (ruling LXVII, narrowing LXI's empty-value negative).
+  // word is the value, cut.
   if (value !== undefined && text[m.index + name.length] === "=" && NEXT_ASSIGNMENT.test(value) && emptyByContext(text, m.index, m.index + name.length + 1, lines)) return undefined;
   if (!labelsSecret(name, value)) return undefined;
   const hit = valueHit(m, nameGroup + 1, 3, name);
@@ -1930,10 +1930,10 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   const whole = lineEndAt(text, hit.end, lines);
   const prose = !whole && nameGroup === 2 ? colonProseEnd(text, value, hit.end, lines) : undefined;
   if (!whole && prose === undefined) return undefined;
-  if (nameGroup === 1 && (codeName(value) || referenceStart(text, value, hit.end)) && memberWrite(text, m.indices![1]![0], hit.end, lines)) return undefined; // rulings LIII, LIX, LX
-  // The slot is config's unless code's evidence stands (ruling XXVII: what can't be decided is config's, cut); a
-  // section's lines are config's whatever their value's shape (ruling XXX). A YAML key's slot (the name unquoted)
-  // is one a type annotation fills too (`typed`, ruling XVI).
+  if (nameGroup === 1 && (codeName(value) || referenceStart(text, value, hit.end)) && memberWrite(text, m.indices![1]![0], hit.end, lines)) return undefined;
+  // The slot is config's unless code's evidence stands (what can't be decided is config's, cut); a
+  // section's lines are config's whatever their value's shape. A YAML key's slot (the name unquoted)
+  // is one a type annotation fills too (`typed`).
   const nameStart = m.indices![nameGroup]![0] - (nameGroup === 2 ? m[1]!.length : 0);
   const from = lines.start(nameStart);
   const before = nameStart - from <= 320 ? text.slice(from, nameStart) : "";
@@ -1945,20 +1945,20 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   return { ...hit, code: false, ...(nameGroup === 2 && m[1] === "" ? { typed: true } : {}) };
 };
 
-/** A connection string's password (ruling LXI a): libpq's `k=v k=v` (`psql "host=db password=..."`), ADO's `k=v;k=v;`
- *  and ODBC's (`PWD={...};`). The key, any case, opens the text or follows `;`, a blank or a quote; blanks may stand
- *  around its `=` (groups 2, 3: libpq and ADO allow them, ruling LXVIII); its value ends at `;`, a blank, a quote or the
- *  end, or is ODBC's braced value (group 4: `}}` an escaped brace inside it, `{` any character but its first, so a
+/** A connection string's password: libpq's `k=v k=v` (`psql "host=db password=..."`), ADO's `k=v;k=v;` and ODBC's
+ *  (`PWD={...};`). The key, any case, opens the text or follows `;`, a blank or a quote; blanks may stand around
+ *  its `=` (groups 2, 3: libpq and ADO allow them); its value ends at `;`, a blank, a quote or the end, or is
+ *  ODBC's braced value (group 4: `}}` an escaped brace inside it, `{` any character but its first, so a
  *  template's `{{...}}` is no braced value). */
 const CONNECTION_PASSWORD = new RegExp(String.raw`(?<![^\s;"'])(password|passwd|pwd)([ \t]{0,3})=([ \t]{0,3})(?:\{(?!\{)((?:[^}\n]|\}\}){1,1024})\}|${VALUE})`, "dgi");
-/** An ADO pair beside a key's (rulings LXVIII, LXXXIII): a key (ADO's hold blanks, `User Id`), blanks maybe around its
- *  `=` (`Server = db`) and a value, read from the `;` or quote before it. Code's `x = 1;` reads the same: the slot's
- *  code shapes decide there, as for any connection string's value. The value may be empty (ruling LXXXIV:
- *  `Application Name=;`, its `;` or the read's end right after the `=`); code's `==` is no pair. */
+/** An ADO pair beside a key's: a key (ADO's hold blanks, `User Id`), blanks maybe around its `=` (`Server = db`)
+ *  and a value, read from the `;` or quote before it. Code's `x = 1;` reads the same: the slot's code shapes
+ *  decide there, as for any connection string's value. The value may be empty (`Application Name=;`, its `;` or
+ *  the read's end right after the `=`); code's `==` is no pair. */
 const ADO_PAIR = /^[ \t]{0,8}[A-Za-z](?:[A-Za-z0-9 _.-]{0,62}[A-Za-z0-9_.-])?([ \t]{0,3})=([ \t]{0,3})(?:[^\s=]|$)/;
-/** An ADO pair's reading (ruling LXXXIII): "plain" when its `=` stands against its key and value (a connection
- *  string's, as code rarely writes it beside a statement's `;`), "spaced" when blanks stand around it (`Server = db`:
- *  code's `x = 1;` reads the same), undefined when no pair stands. */
+/** An ADO pair's reading: "plain" when its `=` stands against its key and value (a connection string's, as code
+ *  rarely writes it beside a statement's `;`), "spaced" when blanks stand around it (`Server = db`: code's
+ *  `x = 1;` reads the same), undefined when no pair stands. */
 type AdoPair = "plain" | "spaced" | undefined;
 const adoPair = (slice: string): AdoPair => {
   const pair = ADO_PAIR.exec(slice);
@@ -1966,7 +1966,7 @@ const adoPair = (slice: string): AdoPair => {
 };
 /** Blanks only (none too). */
 const BLANKS = /^[ \t]{0,8}$/;
-/** A libpq pair right after a value (ruling LXXXIII: `password = x host=db`): a blank, a key, `=` and a value. */
+/** A libpq pair right after a value (`password = x host=db`): a blank, a key, `=` and a value. */
 const LIBPQ_PAIR_AFTER = /^[ \t]{1,8}[A-Za-z_][A-Za-z0-9_.-]{0,63}=(?!=)[^\s=]/;
 /** The pairs before a key the connection-string reads, at most this far back on its line. */
 const CONNECTION_BEFORE = 1024;
@@ -1977,8 +1977,8 @@ const CONNECTION_BEFORE = 1024;
 const FORMAT_FIELD = /^(?:[A-Za-z_][A-Za-z_.]{0,127}|\d{1,3})?(?:![rsa])?(?::[^{}\n]{0,32})?$/;
 /** `pwd`'s value as a path: the shell's working directory (`PWD=/srv/app`), never a password. */
 const PWD_PATH = /^(?:[/~.]|[A-Za-z]:[\\/]|%2F)/i;
-/** Whether the key at `at` (its line from `from`) follows ADO's `;` that closes another pair (ruling LXVIII): blanks,
- *  the `;`, and back to the `;` or quote before it, ADO_PAIR. */
+/** Whether the key at `at` (its line from `from`) follows ADO's `;` that closes another pair: blanks, the `;`,
+ *  and back to the `;` or quote before it, ADO_PAIR. */
 const adoKey = (text: string, at: number, from: number): AdoPair => {
   let semi = at;
   while (semi > from && (text.charAt(semi - 1) === " " || text.charAt(semi - 1) === "\t")) semi--;
@@ -1988,15 +1988,15 @@ const adoKey = (text: string, at: number, from: number): AdoPair => {
   while (open > limit && !";\"'".includes(text.charAt(open - 1))) open--;
   return adoPair(text.slice(open, semi - 1));
 };
-/** A pair whose key is a connection string's own (ruling LXXXIII): its server, database, user, port, driver, provider
- *  or security keys, ADO's, ODBC's and libpq's, blanks maybe around its `=`. Code names its variables otherwise. */
+/** A pair whose key is a connection string's own: its server, database, user, port, driver, provider or security
+ *  keys, ADO's, ODBC's and libpq's, blanks maybe around its `=`. Code names its variables otherwise. */
 const CONNECTION_KEY_PAIR = /^[ \t]{0,8}(?:server|data[ \t]{1,3}source|host|address|addr|network[ \t]{1,3}address|database|initial[ \t]{1,3}catalog|user[ \t]{1,3}id|uid|user|port|driver|provider|dsn|integrated[ \t]{1,3}security|encrypt|trustservercertificate)[ \t]{0,3}=[ \t]{0,3}[^\s;=]/i;
 /** How many pairs on each side of a key connectionKeyBeside reads. */
 const CONNECTION_PAIRS = 16;
 /** Whether a connection string's own key stands among the `;`-separated pairs before the key at `at` or after its
- *  value's `;` at `stop` (ruling LXXXIII): positive evidence of a connection string, so its slot is config's whatever
- *  the value's shape. Read in the source to the line's start or end or a quote as written, at most CONNECTION_PAIRS
- *  pairs and CONNECTION_BEFORE characters each way. */
+ *  value's `;` at `stop`: positive evidence of a connection string, so its slot is config's whatever the value's
+ *  shape. Read in the source to the line's start or end or a quote as written, at most CONNECTION_PAIRS pairs and
+ *  CONNECTION_BEFORE characters each way. */
 const connectionKeyBeside = (source: string, at: number, stop: number, from: number, to: number): boolean => {
   let semi = at;
   while (semi > from && (source.charAt(semi - 1) === " " || source.charAt(semi - 1) === "\t")) semi--;
@@ -2016,15 +2016,15 @@ const connectionKeyBeside = (source: string, at: number, stop: number, from: num
   }
   return false;
 };
-/** The ADO pair after the `;` at `semi` (ruling LXXXIII: `Password = x; Server=db`, the key first). */
+/** The ADO pair after the `;` at `semi` (`Password = x; Server=db`, the key first). */
 const adoPairAfter = (text: string, semi: number): AdoPair => (text.charAt(semi) === ";" ? adoPair(text.slice(semi + 1, semi + 1 + 160)) : undefined);
-/** An ADO value's run over blanks (ruling LXXXIII): from a value's end, the offset of its stop, its `;`, a line break
- *  or its line's end, at most CONNECTION_BEFORE on. A tab is the value's when its `;` follows on the line
- *  (`Pwd=Copper\tlumen x;`, ruling LXXXVII); with none in reach the first tab stops it (a tab-separated column after
- *  it). A view blanks each escape it decodes (`\n`, `\t`, `\"`, whatever the encodings around it put), so where the
- *  view's character is not the source's an escape stands, and the run stops at it: the decoded view holds the line
- *  break, tab or quote there, and reads it as above. The text's next stop, and the tabs before it, are read forward
- *  once and kept while the values asked about stand before it: linear in the text. */
+/** An ADO value's run over blanks: from a value's end, the offset of its stop, its `;`, a line break or its
+ *  line's end, at most CONNECTION_BEFORE on. A tab is the value's when its `;` follows on the line
+ *  (`Pwd=Copper\tlumen x;`); with none in reach the first tab stops it (a tab-separated column after it). A view
+ *  blanks each escape it decodes (`\n`, `\t`, `\"`, whatever the encodings around it put), so where the view's
+ *  character is not the source's an escape stands, and the run stops at it: the decoded view holds the line
+ *  break, tab or quote there, and reads it as above. The text's next stop, and the tabs before it, are read
+ *  forward once and kept while the values asked about stand before it: linear in the text. */
 const adoRun = (text: string, source: string, lines: LineBounds) => {
   let from = Infinity;
   let next = -1;
@@ -2062,19 +2062,19 @@ const connectionPassword = (text: string, lines: LineBounds, source = text) => {
     const key = m[1]!;
     const spaced = m[2] !== "" || m[3] !== "";
     // A view blanks the escapes it decodes: blanks around `=` are a connection string's only as written (`Password=\"`
-    // in a JSON string is a quote's, ruling LXXXIII), and the pairs before the key are read to the quote as written.
+    // in a JSON string is a quote's), and the pairs before the key are read to the quote as written.
     if (spaced && !BLANKS.test(source.slice(m.indices![2]![0], m.indices![3]![1]).replace("=", ""))) return undefined;
     const from = lines.start(m.index);
     const before0 = adoKey(source, m.index, from);
-    // The value's end as matched, and where an ADO run over blanks from it would stop (ruling LXXXIII).
+    // The value's end as matched, and where an ADO run over blanks from it would stop.
     const matched = m.indices![0]![1];
     const blankAfter = text.charAt(matched) === " " || text.charAt(matched) === "\t";
     const stop = blankAfter ? runTo(matched) : matched;
-    // An ADO string's: a pair before the key's `;`, or one after the value's `;` (the key first, ruling LXXXIII).
+    // An ADO string's: a pair before the key's `;`, or one after the value's `;` (the key first).
     const after0 = adoPairAfter(text, stop);
     const ado = before0 !== undefined || after0 !== undefined;
     // A blank around `=` is code's spacing as often as a connection string's: it is one only beside another pair, ADO's
-    // `;` closing one, or libpq's pair and a blank right before the key or right after the value (rulings LXVIII, LXXXIII).
+    // `;` closing one, or libpq's pair and a blank right before the key or right after the value.
     const libpq = (m.index - from <= 320 && ASSIGNMENT_BEFORE.test(text.slice(from, m.index))) || LIBPQ_PAIR_AFTER.test(text.slice(matched, matched + 72));
     if (spaced && !ado && !libpq) return undefined;
     // A spaced key beside spaced pairs only (`a = 1; password = x;`) reads as code's statements as well: its slot is one
@@ -2104,12 +2104,13 @@ const connectionPassword = (text: string, lines: LineBounds, source = text) => {
     return codeSlot || codeEvidence(before, key, text.slice(hit.start, end), spaced) ? out : { ...out, code: false };
   };
 };
-/** A query string's or a form body's password (rulings LXI b, LXXI): after `?` or `&`, any length (url-credential's
- *  16-character least holds for its other names). The key's last name is password, passwd or pwd, after other name
- *  segments maybe (`new_password`, `current_password`) or before `_confirmation` (Rails'); a form's nested key holds it
- *  bracketed, as typed or percent-encoded (`user[password]`, `user%5Bpassword%5D`), and opens anywhere a word does (the
- *  text's start, a blank, a quote: `curl -d "user[password]=..."`). The value (group 2) runs to a blank or the next `&`;
- *  queryPassword ends it where its argument ends, and reads one QUERY_VALUE_MAX stopped on to its run's end. */
+/** A query string's or a form body's password: after `?` or `&`, any length (url-credential's 16-character least
+ *  holds for its other names). The key's last name is password, passwd or pwd, after other name segments maybe
+ *  (`new_password`, `current_password`) or before `_confirmation` (Rails'); a form's nested key holds it
+ *  bracketed, as typed or percent-encoded (`user[password]`, `user%5Bpassword%5D`), and opens anywhere a word
+ *  does (the text's start, a blank, a quote: `curl -d "user[password]=..."`). The value (group 2) runs to a blank
+ *  or the next `&`; queryPassword ends it where its argument ends, and reads one QUERY_VALUE_MAX stopped on to
+ *  its run's end. */
 const QUERY_VALUE_MAX = 1024;
 const QUERY_VALUE_STOP = /[\s&]/;
 const QUERY_PASSWORD = new RegExp(
@@ -2118,14 +2119,14 @@ const QUERY_PASSWORD = new RegExp(
 );
 /** The characters that open an argument's part, each with the one that closes it. */
 const ARGUMENT_CLOSERS: Readonly<Record<string, string>> = { '"': '"', "'": "'", "\x60": "\x60", "(": ")", "[": "]", "<": ">", "{": "}" };
-/** How far back from a key its argument's start is read (ruling LXXI): a longer argument's opener is missed, its value
- *  read to the next blank, an over-cut a string's end still bounds (ruling XLIX). */
+/** How far back from a key its argument's start is read: a longer argument's opener is missed, its value read to
+ *  the next blank, an over-cut a string's end still bounds. */
 const ARGUMENT_BACK = 512;
 const ARGUMENT_DEPTH = 64;
-/** The closers of the parts left open at each key of a text, innermost last, read left to right once (ruling LXXI): from
- *  the argument's start (the last blank before the first key, at most ARGUMENT_BACK back; every blank after starts
- *  another), each quote opening or closing its own kind, each bracket opening its kind and each closer closing the
- *  innermost part it closes. Keys are asked in rising order; one asked before the last restarts the read. */
+/** The closers of the parts left open at each key of a text, innermost last, read left to right once: from the
+ *  argument's start (the last blank before the first key, at most ARGUMENT_BACK back; every blank after starts
+ *  another), each quote opening or closing its own kind, each bracket opening its kind and each closer closing
+ *  the innermost part it closes. Keys are asked in rising order; one asked before the last restarts the read. */
 function argumentClosers(text: string): (at: number) => readonly string[] {
   let pos = -1;
   let open: string[] = [];
@@ -2145,14 +2146,14 @@ function argumentClosers(text: string): (at: number) => readonly string[] {
   };
 }
 const QUOTE_CLOSERS = new Set(['"', "'", "\x60"]);
-/** What may follow a bracket that ends its argument, to the value's blank or `&` (ruling LXXVIII): more closers, then a
- *  sentence's punctuation maybe (`(see …?password=x).`). A bracket followed by more of the word is the URL's own. */
+/** What may follow a bracket that ends its argument, to the value's blank or `&`: more closers, then a sentence's
+ *  punctuation maybe (`(see …?password=x).`). A bracket followed by more of the word is the URL's own. */
 const ARGUMENT_TAIL = /^[)\]}>"'\x60]{1,8}[.,;:!?]{0,3}$/;
-/** Where a value an argument holds ends (ruling LXXVIII), as an offset in it, or -1 (to its blank or `&`). Inside a
- *  quote the innermost quote decides: a bracket opened in it may be the string's own (a URL's `(`), and its quote cannot
- *  stand in it unescaped; a `)` before that quote is cut with the value, since it may be the value's last character.
- *  With no quote open a bracket's closer ends the value only where it ends the argument too (ARGUMENT_TAIL); else the
- *  next bracket out is asked, and with none the value runs on: an undecided end is cut. */
+/** Where a value an argument holds ends, as an offset in it, or -1 (to its blank or `&`). Inside a quote the
+ *  innermost quote decides: a bracket opened in it may be the string's own (a URL's `(`), and its quote cannot
+ *  stand in it unescaped; a `)` before that quote is cut with the value, since it may be the value's last
+ *  character. With no quote open a bracket's closer ends the value only where it ends the argument too
+ *  (ARGUMENT_TAIL); else the next bracket out is asked, and with none the value runs on: an undecided end is cut. */
 function argumentEnd(value: string, open: readonly string[]): number {
   for (let at = open.length - 1; at >= 0; at--) {
     if (QUOTE_CLOSERS.has(open[at]!)) return value.indexOf(open[at]!);
@@ -2163,10 +2164,10 @@ function argumentEnd(value: string, open: readonly string[]): number {
   }
   return -1;
 }
-/** A query's or form's password (rulings LXXI, LXXVIII): its value to a blank, the next `&` or where the part its
- *  argument left open before the key ends (argumentEnd), never at a character a value holds (`'`, `\`, `[`, `#`, `<`
- *  with no part open). After `?` or `&` it is a URL's or a form's literal; a bracketed key opening a word elsewhere
- *  reads code's shapes as code's (`form[password]=newPassword`). */
+/** A query's or form's password: its value to a blank, the next `&` or where the part its argument left open
+ *  before the key ends (argumentEnd), never at a character a value holds (`'`, `\`, `[`, `#`, `<` with no part
+ *  open). After `?` or `&` it is a URL's or a form's literal; a bracketed key opening a word elsewhere reads
+ *  code's shapes as code's (`form[password]=newPassword`). */
 const queryPassword = (text: string) => {
   const closers = argumentClosers(text);
   // The end of the run a value stopped at QUERY_VALUE_MAX was last read on to (Greptile P1 on 683391d4fd: a 1500-character
@@ -2189,10 +2190,10 @@ const queryPassword = (text: string) => {
   };
 };
 
-/** A k8s Secret's values (ruling LXII b): each key's under its `data:` (base64) or `stringData:` map, the key any name a
- *  Secret takes (`tls.key`, `.dockerconfigjson`, `db-url`), in a YAML document whose `kind:` is Secret (between `---`
- *  lines), or a JSON one (`"kind": "Secret"` in the text, `kubectl get secret -o json`). A block scalar's (`key: |`)
- *  lines are each cut. */
+/** A k8s Secret's values: each key's under its `data:` (base64) or `stringData:` map, the key any name a Secret
+ *  takes (`tls.key`, `.dockerconfigjson`, `db-url`), in a YAML document whose `kind:` is Secret (between `---`
+ *  lines), or a JSON one (`"kind": "Secret"` in the text, `kubectl get secret -o json`). A block scalar's
+ *  (`key: |`) lines are each cut. */
 const K8S_SECRET_KIND = /^[ \t]{0,8}kind:[ \t]{1,3}(["']?)Secret\1[ \t]{0,8}(?:#[^\n]{0,1024})?$/;
 const YAML_DOC_START = /^(?:---|\.\.\.)(?:[ \t]|$)/;
 const K8S_DATA = /^([ \t]{0,32})(?:data|stringData):[ \t]{0,8}(?:#[^\n]{0,1024})?$/;
@@ -2205,14 +2206,14 @@ const K8S_ENTRY_JSON = /[ \t\r\n]{0,64}"([^"\\\n]{1,253})"[ \t\r\n]{0,64}:[ \t\r
 const indentOf = (body: string): number => body.length - body.trimStart().length;
 /** A line's body's start in the text (linesOf drops a numbered lead from the body). */
 const bodyAt = (line: Line): number => line.end - line.body.length;
-/** A unified diff's evidence in a text (ruling LXXV): a hunk's header, or a line a `+` opens (YAML opens none with it). */
+/** A unified diff's evidence in a text: a hunk's header, or a line a `+` opens (YAML opens none with it). */
 const DIFF_EVIDENCE = /^(?:@@ -\d{1,9}|\+)/;
 /** A diff line's `+` or `-` marker, never a file's header (`--- a/x`, `+++ b/x`) nor a YAML document's `---`. */
 const DIFF_MARKER = /^[+-](?!(?:--|\+\+)(?:[ \t]|$))/;
 /** A diff's file header: another file's lines start after it. */
 const DIFF_FILE_HEADER = /^(?:diff --git|\+\+\+)[ \t]/;
-/** `text`'s lines as the k8s reader reads them: in a diff (ruling LXXV), each line's marker column (` ` a context line's,
- *  `+`, `-`) read as a blank, so a hunk's lines keep the indentation they have in the file whichever marker each has;
+/** `text`'s lines as the k8s reader reads them: in a diff, each line's marker column (` ` a context line's, `+`,
+ *  `-`) read as a blank, so a hunk's lines keep the indentation they have in the file whichever marker each has;
  *  a document starts at a file's header or at a `---` under any marker. */
 function k8sLines(text: string): { lines: readonly Line[]; docStart: (row: number) => boolean } {
   const read = linesOf(text);
@@ -2273,18 +2274,19 @@ function k8sSecretValues(text: string): Hit[] {
   }
   return out;
 }
-/** A kubeconfig's key data (ruling LXII b): `client-key-data:` and any other `*-key-data` key, YAML or JSON. Its `token:`
- *  and `password:` are secret-assign's names already. */
+/** A kubeconfig's key data: `client-key-data:` and any other `*-key-data` key, YAML or JSON. Its `token:` and
+ *  `password:` are secret-assign's names already. */
 const KUBE_KEY_DATA = new RegExp(String.raw`(?<![\w.-])(["']?)([A-Za-z0-9-]{0,64}key-data)\1[ \t]{0,3}:[ \t]{0,3}${VALUE}`, "dg");
-/** A docker config's registry credentials (ruling LXII c): `"auth"` (base64 of user:password), `"identitytoken"` and
- *  `"registrytoken"`, under an `"auths"` map before them in the text, or in a read of a `config.json` (the call's path
- *  or a path its command names). */
+/** Cut a Docker config's registry credentials (`auth`, the base64 encoding of user:password, plus `identitytoken`
+ *  and `registrytoken`) if an `"auths"` marker precedes the value's key by at most 64 KiB. A call that names
+ *  `config.json` in its path or command can supply this context without an `"auths"` marker. */
 const DOCKER_AUTH = /"(auth|identitytoken|registrytoken)"[ \t]{0,8}:[ \t]{0,8}"([^"\\\n]{1,4096})"/dg;
 const DOCKER_AUTHS = '"auths"';
 const DOCKER_CONFIG = /(?:^|[\\/])config\.json$/;
 const DOCKER_AUTHS_BEFORE = 65_536;
-/** Each `"auths"` in the text and whether the call read a config.json are found once a text (ruling LXXIII), never
- *  once a match: a text of many `"auth"` keys is read in linear time. */
+/** Check the config.json context once per text. Otherwise collect the sorted `"auths"` offsets in one scan.
+ *  Each candidate uses one binary search for the nearest preceding marker. The work is linear in the text plus
+ *  logarithmic work per candidate with no file context. */
 const dockerAuth = (text: string, ctx: ScrubContext): ((m: RegExpExecArray) => Hit | undefined) => {
   const read = (ctx.path !== undefined && dockerConfigPath(ctx.path)) || commandNames(ctx.facts, dockerConfigPath);
   const auths: number[] = [];
@@ -2302,8 +2304,8 @@ const dockerAuth = (text: string, ctx: ScrubContext): ((m: RegExpExecArray) => H
 
 const SSHPASS = new RegExp(String.raw`\bsshpass[ \t]{1,3}-p[ \t]{0,3}${VALUE}`, "gd");
 
-/** A mysql-family command, read as a command (commandWords); its `-p<pw>` read inside (no blank after
- *  `-p`: `-p word` prompts for the password and names a database, ruling D). */
+/** A mysql-family command, read as a command (commandWords); its `-p<pw>` read inside (no blank after `-p`:
+ *  `-p word` prompts for the password and names a database). */
 const MYSQL_COMMAND = new RegExp(shellName("mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mysqlsh|mariadb|mariadb-dump|mariadb-admin"), "g");
 const mysqlPasswords = (text: string): Hit[] => {
   const out: Hit[] = [];
@@ -2327,7 +2329,7 @@ const REDIS_COMMAND = new RegExp(shellName("redis-cli"), "g");
 const OPENSSL_PASS = /(?<![A-Za-z0-9-])(-(?:passin|passout|pass|k))[ \t]{1,3}(["']?)pass:([^\s"']{1,1024})\2/dg;
 /** A .netrc line: `machine <host>` (or `default`), maybe `login`/`account`, then `password <pw>`. */
 const NETRC = /(?:\bmachine[ \t]{1,3}[^\s]{1,256}|\bdefault)(?:[ \t]{1,3}(?:login|account)[ \t]{1,3}[^\s]{1,256}){0,2}[ \t]{1,3}(password)[ \t]{1,3}([^\s]{1,1024})/dg;
-/** A flag's value: a slot code does not fill (ruling XII). */
+/** A flag's value: a slot code does not fill. */
 const flagValue = (hit: Hit | undefined): Hit | undefined => (hit ? { ...hit, code: false } : undefined);
 function passwordFlags(text: string): Hit[] {
   return [
@@ -2344,19 +2346,19 @@ function passwordFlags(text: string): Hit[] {
 /** The schemes a credential header names before its credential: a scheme alone (`Authorization: Bearer` and nothing
  *  after it) is a header named, no value. */
 const SCHEMES = String.raw`(?:Bearer|Basic|Token|Bot|ApiKey|Digest|Negotiate|NTLM|AWS4-HMAC-SHA256)`;
-/** A credential header's value (curl -H, a request dump, a JSON headers object): the scheme kept, the credential cut.
- *  The value is the scheme's credential, or with no scheme a token's characters (ruling D): never a type annotation,
- *  a call, a word of prose. */
+/** A credential header's value (curl -H, a request dump, a JSON headers object): the scheme kept, the credential
+ *  cut. The value is the scheme's credential, or with no scheme a token's characters: never a type annotation, a
+ *  call, a word of prose. */
 const AUTH_HEADER = new RegExp(
   String.raw`(?<![A-Za-z0-9-])((?:Proxy-)?Authorization|X-Api-Key|Api-Key|X-Auth-[A-Za-z0-9-]{1,32}|X-Access-Token|Private-Token|X-Goog-Api-Key)(["']?)[ \t]{0,3}:[ \t]{0,3}(["'\x60]?)(?:(${SCHEMES})[ \t]{1,3})?(?!${SCHEMES}(?![^\s"'\x60\\,]))([A-Za-z0-9._~+/=:-][^\s"'\x60\\,;(){}<>[\]]{0,4095})`,
   "gdi",
 );
 const TOKEN_RUN = /^[A-Za-z0-9._~+/=:-]{8,4096}$/;
-/** What before a header's name makes it a code object's key or a call's argument (ruling III): `{`, `,` or `(`, an
- *  opening quote maybe between. */
+/** What before a header's name makes it a code object's key or a call's argument: `{`, `,` or `(`, an opening
+ *  quote maybe between. */
 const CODE_KEY_BEFORE = /[{,(][ \t]{0,4}["']?$/;
-/** Whether a header name stands as a code key (quoted and followed by its colon, `"Authorization":`, or after `{`, `,`,
- *  `(`) with no string literal after it: then its value is an expression, never cut (ruling III). */
+/** Whether a header name stands as a code key (quoted and followed by its colon, `"Authorization":`, or after
+ *  `{`, `,`, `(`) with no string literal after it: then its value is an expression, never cut. */
 const codeKeyWithoutLiteral = (text: string, m: RegExpExecArray, nameQuote: string, valueQuote: string): boolean =>
   !valueQuote && (nameQuote !== "" || CODE_KEY_BEFORE.test(text.slice(Math.max(0, m.index - 8), m.index)));
 const authHeader = (text: string) => (m: RegExpExecArray): Hit | undefined => {
@@ -2373,7 +2375,7 @@ const COOKIE_PAIR = /[A-Za-z0-9_.-]=[^\s;]/;
 /** A Set-Cookie's attributes: no cookie's value. */
 const COOKIE_ATTRIBUTES: ReadonlySet<string> = new Set(["path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned"]);
 const COOKIE_SPLIT = /;[ \t]{0,8}/;
-/** Whether every cookie's value in a header is an expansion or a placeholder (`sid=$SID; csrf=${CSRF}`; ruling XXIII). */
+/** Whether every cookie's value in a header is an expansion or a placeholder (`sid=$SID; csrf=${CSRF}`). */
 const cookiesUnset = (value: string): boolean =>
   value
     .split(COOKIE_SPLIT)
@@ -2388,8 +2390,8 @@ const cookieHeader = (text: string) => (m: RegExpExecArray): Hit | undefined => 
   return { start, end: start + value.length, name: m[1]! };
 };
 
-/** A curl command, its continuation lines included, read as one (commandWords with curlEnds: `;`, `|`, `&&`, `||`,
- *  a line's end, none of them quoted; a lone `&` does not end it, ruling XXIV); its `-u user:pass`, `-uuser:pass`,
+/** A curl command, its continuation lines included, read as one (commandWords with curlEnds: `;`, `|`, `&&`,
+ *  `||`, a line's end, none of them quoted; a lone `&` does not end it); its `-u user:pass`, `-uuser:pass`,
  *  `--user user:pass` or `--user=user:pass` password read inside. */
 const CURL_COMMAND = new RegExp(shellName("curl"), "g");
 /** How long a curl `-u` user may be before its `:`. */
@@ -2433,11 +2435,11 @@ const curlUsers = (text: string): Hit[] => {
 
 type Line = { readonly start: number; readonly end: number; readonly body: string };
 
-/** A line-numbered read's prefix (cat -n, a Read tool's "  12→", grep -n's `path:12:`: LINE_LEAD's numbered leads,
- *  ruling XXVII; a diff's `+`/`-` is not dropped, a PEM line opens with `-`), dropped before a line's shape is read. A JSON
- *  string's quotes are not of its lines either (a text kept as one JSON string reads `"$ env` on its first line and
- *  `$ ls"` on its last): linesOf leaves the quotes of a text that opens and closes with one out of its lines, so a dump
- *  never takes them. */
+/** A line-numbered read's prefix (cat -n, a Read tool's " 12→", grep -n's `path:12:`: LINE_LEAD's numbered leads;
+ *  a diff's `+`/`-` is not dropped, a PEM line opens with `-`), dropped before a line's shape is read. A JSON
+ *  string's quotes are not of its lines either (a text kept as one JSON string reads `"$ env` on its first line
+ *  and `$ ls"` on its last): linesOf leaves the quotes of a text that opens and closes with one out of its lines,
+ *  so a dump never takes them. */
 const NUMBERED = new RegExp(`^(?:${NUMBER_LEAD})`);
 /** A JSON object's field opening a line (`{"stdout":"$ env`: a record decoded whole, its string's escaped line breaks
  *  read as lines): up to the last `":"` of a line that opens with `{`, `[` or `,` (its quotes blanks where a decoded view
@@ -2490,7 +2492,7 @@ const notPrompt = (body: string): boolean => !PROMPT_LINE.test(body);
  *  and `>` are left out: they open a markdown heading or quote far more often than a root prompt (`# Export`), and
  *  their env commands are read by ENV_COMMAND as before. */
 const PROMPT_HEAD = /^\s{0,8}(?:\([^()\n]{1,64}\)[ \t]{1,3})?(?:[$%❯]|(?:[A-Za-z0-9_.-]{1,64}@[A-Za-z0-9_.-]{1,128}:[^\s]{0,256}|\[[^\]@\n]{1,64}@[^\]\n]{1,192}\])[$#])\s{1,3}(?=\S)/;
-/** A line that is a dump's cut already made: no file's content (ruling VIII: a cut text read again is cut no more). */
+/** A line that is a dump's cut already made: no file's content (a cut text read again is cut no more). */
 const DUMP_MARKER_LINE = /^\s{0,8}\[redacted:[a-z0-9-]{1,64}(?: \d{1,9} lines)?\]\s{0,8}$/;
 const notMarker = (body: string): boolean => !DUMP_MARKER_LINE.test(body);
 
@@ -2502,8 +2504,8 @@ const ENV_COMMAND = /^\s{0,8}(?:(?:[$#%>❯]|[A-Za-z]:\\[^>\n]{0,256}>)\s{0,3})?
 const PRINTENV_NAMES = /^\s{0,8}(?:[$#%>❯]\s{0,3})?(?:sudo\s{1,3})?printenv((?:[ \t]{1,3}[A-Za-z_][A-Za-z0-9_]{0,127}){1,16})\s{0,8}$/;
 const ECHO_VARIABLE = /^\s{0,8}(?:[$#%>❯]\s{0,3})?echo[ \t]{1,3}(["']?)\$\{?([A-Za-z_][A-Za-z0-9_]{0,127})\}?\1\s{0,8}$/;
 const NAME_RUN = /[A-Za-z_][A-Za-z0-9_]{0,127}/g;
-/** Names every login environment has: two among a block of eight lines or more (not `export` lines, which a script
- *  writes) make it a dump with no command before it (ruling G). */
+/** Names used to recognize login environment output. Without a preceding command, the rule looks for two distinct
+ *  names from this set among eight or more assignment lines. Both names must come from lines without `export`. */
 const ENV_NAMES = new Set(["PATH", "HOME", "SHELL", "USER", "PWD", "LANG"]);
 const ENV_UNCOMMANDED_LINES = 8;
 
@@ -2561,12 +2563,12 @@ function envDumps(text: string): Hit[] {
 const READ_COMMAND = /^\s{0,8}(?:[$#%>❯]\s{0,3})?(?:sudo\s{1,3})?(?:cat|less|more|head|tail|bat|batcat|nl|type|Get-Content|gc)(?:\s{1,3}-{1,2}[A-Za-z0-9=-]{1,24}(?:\s{1,3}\d{1,6})?){0,4}\s{1,3}(["']?)([^\s"']{1,512})\1\s{0,8}$/;
 const READ_TOOL = /^\s{0,8}(?:⏺\s{0,2})?Read\(([^()\s]{1,512})\)\s{0,8}$/;
 const readPath = (body: string): string | undefined => READ_COMMAND.exec(body)?.[2] ?? READ_TOOL.exec(body)?.[1];
-/** What the rules read of a call's command (ruling LVI): the file it prints whole when it is one read alone (`cat
- *  ~/.pgpass`: its output is that file's content), its path words, whether it prints the environment, and each path
- *  test's answer over those words, asked once. Made once for a call (commandFacts) and handed to every scrub of its
- *  output (ScrubOptions `commandFacts`: run-export.ts, share-host.ts screenShare), so a call's output read string by
- *  string never reads its command again; a scrub given the command alone makes them once for all its views. Nothing is
- *  kept between scrubs. */
+/** What the rules read of a call's command: the file it prints whole when it is one read alone (`cat ~/.pgpass`:
+ *  its output is that file's content), its path words, whether it prints the environment, and each path test's
+ *  answer over those words, asked once. Made once for a call (commandFacts) and handed to every scrub of its
+ *  output (ScrubOptions `commandFacts`: `packages/serve/src/run-export.ts`, and `screenShare` in
+ *  `packages/serve/src/share-host.ts`), so a call's output read string by string never reads its command again; a
+ *  scrub given the command alone makes them once for all its views. Nothing is kept between scrubs. */
 export type CommandFacts = { readonly command: string; readonly readPath: string | undefined; readonly paths: readonly string[]; readonly dumps: boolean; readonly names: Map<(path: string) => boolean, boolean> };
 /** How many times a command was read into its facts: a test's count that a call's command is read once. */
 export const commandFactsMade = { count: 0 };
@@ -2723,9 +2725,9 @@ function flatDumps(text: string): Hit[] {
   }
   return out;
 }
-/** A command's output, given apart from its command (ruling LVI): all of it is a dump when the command prints the
- *  environment or a variable's value, alone on its line or among others. An approval outcome's head line is cut with
- *  it (ruled so: never split on run-view's words). */
+/** Treat output supplied separately from its command as a dump when the command prints the environment or a
+ *  variable's value, alone on its line or among others. Keep an approval outcome's heading inside the dump.
+ *  The cut is independent of the wording in `packages/serve/src/run-view.ts`. */
 const commandDumps = (text: string, given: CommandFacts | undefined): Hit[] => (given?.dumps ? wholeDump(text) : []);
 
 const PATH_SEPARATOR = /[\\/]/;
@@ -2739,14 +2741,14 @@ export const envFilePath = (path: string): boolean => {
 const SSH_FILE = /(?:^|[\\/])\.ssh[\\/][^\\/]{1,512}$/;
 /** A path under a .ssh folder. */
 export const sshFilePath = (path: string): boolean => SSH_FILE.test(path);
-/** A file of credentials, path-anchored like ~/.ssh's: .netrc (_netrc), .pgpass (pgpass.conf on Windows, under
- *  %APPDATA%\postgresql), .git-credentials, .pypirc, .npmrc, .my.cnf, .vault-token, ~/.aws/credentials, a docker config
- *  (~/.docker/config.json), a kubeconfig (~/.kube/config, kubeconfig, *.kubeconfig). Ruling LXXVII added pgpass.conf
- *  and the four after .pypirc, the lead's list, no more. */
+/** Match credential file names at a path boundary: .netrc, _netrc, .pgpass, pgpass.conf (including under
+ *  `%APPDATA%\postgresql` on Windows), .git-credentials, .pypirc, .npmrc, .my.cnf, .vault-token, and the directory tails
+ *  .aws/credentials, .docker/config.json and .kube/config. The kubeconfig basename form also accepts a prefix
+ *  and optional YAML extension. */
 const CREDENTIAL_FILE = /(?:^|[\\/])(?:[._]netrc|\.pgpass|pgpass\.conf|\.git-credentials|\.pypirc|\.npmrc|\.my\.cnf|\.vault-token|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.kube[\\/]config|[A-Za-z0-9_.-]{0,64}kubeconfig(?:\.ya?ml)?)$/i;
-/** A variable that names a credential file by that file's own name (ruling LXXVII): `$PGPASSFILE`, `${PGPASSFILE}`
- *  (libpq's override of ~/.pgpass), `$NETRC_FILE`. Its name less a trailing `FILE` or `_FILE`, as a dotted base name,
- *  is one CREDENTIAL_FILE names. */
+/** A variable that names a credential file by that file's own name: `$PGPASSFILE`, `${PGPASSFILE}` (libpq's
+ *  override of ~/.pgpass), `$NETRC_FILE`. Its name less a trailing `FILE` or `_FILE`, as a dotted base name, is
+ *  one CREDENTIAL_FILE names. */
 const FILE_VARIABLE = /^\$\{?([A-Za-z_][A-Za-z0-9_]{0,63}?)_?FILE\}?$/i;
 export const credentialFilePath = (path: string): boolean => {
   if (CREDENTIAL_FILE.test(path)) return true;
@@ -2770,9 +2772,9 @@ const sshLine = (body: string): boolean =>
   body.trim() === "" || COMMENT_LINE.test(body) || SSH_CONFIG.test(body) || (body.length <= 20_000 && KEY_LINE.test(body)) || PEM_LINE.test(body) || BASE64_LINE.test(body) || PEM_HEADER_LINE.test(body);
 
 /** The text whole, its trailing blanks left out, when the caller says it is the content of a file `fits` names. */
-/** The words of a call's command that may name a file: split at blanks and shell operators, an option's `--name=` and
- *  a word's quotes dropped, wherever they stand in it as the shell removes them (`grep app ~/.pgpass`,
- *  `jq . "$HOME/.docker/config.json"`, `--env-file=.env`, `cat ~/'.pgpass'`, ruling LXXVII). */
+/** The words of a call's command that may name a file: split at blanks and shell operators, an option's `--name=`
+ *  and a word's quotes dropped, wherever they stand in it as the shell removes them (`grep app ~/.pgpass`,
+ *  `jq . "$HOME/.docker/config.json"`, `--env-file=.env`, `cat ~/'.pgpass'`). */
 const COMMAND_WORD_SPLIT = /[\s|;&<>()]{1,64}/;
 const OPTION_NAME = /^-{1,2}[A-Za-z0-9-]{1,64}=/;
 const WORD_QUOTES = /["']/g;
@@ -2787,9 +2789,10 @@ function commandNames(facts: CommandFacts | undefined, fits: (path: string) => b
 }
 const dockerConfigPath = (path: string): boolean => DOCKER_CONFIG.test(path);
 const pathWords = (command: string): string[] => command.slice(0, COMMAND_MAX).split(COMMAND_WORD_SPLIT).map((word) => word.replace(OPTION_NAME, "").replace(WORD_QUOTES, "")).filter(Boolean);
-/** The text whole, its trailing blanks left out, when the caller says it is the content of a file `fits` names: the call
- *  read that file (`ctx.path`), or its command names one anywhere (ruling LXII d: `grep app ~/.pgpass`, `jq . ~/.docker/
- *  config.json`, `grep -v ^# .env`; an over-cut, `ls ~/.ssh/known_hosts`'s, fails closed). */
+/** When the call's path or any of its command words names a file matched by `fits`, cut the whole text up to
+ *  its trailing blanks. This covers a command that reads only part of a file as well as one that reads it
+ *  whole. The rule fails closed even when a matching path is only listed. When the entire text is already a dump
+ *  marker, keep that marker. */
 const wholeText = (text: string, ctx: ScrubContext, fits: (path: string) => boolean): Hit[] => {
   if (!((ctx.path !== undefined && fits(ctx.path)) || commandNames(ctx.facts, fits)) || DUMP_MARKER_LINE.test(text)) return [];
   const end = text.trimEnd().length;
@@ -2811,14 +2814,14 @@ function fileReads(text: string, fits: (path: string) => boolean, line: (body: s
 
 // ---------- personal
 
-/** A home folder's user (ruling VII): the user segment alone of /home/<user>, /Users/<user> and <drive>:\\Users\\<user>,
- *  for every user (the default cloud user and the CI runner's too), is cut, and a cut writes `<user>` in its place, so
- *  a path keeps its shape (only the user segment changes). /root names no one and is never cut. /home/<user> is cut only with a
- *  further path segment after the user or when it is a home the caller holds (ruling E): an app's route
- *  (`/home/settings`, `navigate("/home/feed")`) names no user. Bare /home and /home/ name no user; the folders every
- *  user shares (macOS's /Users/Shared, Windows' Public and Default) are no one's home. A Claude project's folder name
- *  (`-home-<user>-proj`, `-Users-<user>-proj`) holds a home too: its user is cut when the caller holds that home or the
- *  name stands under `.claude/projects/`. */
+/** A home folder's user: the user segment alone of /home/<user>, /Users/<user> and <drive>:\\Users\\<user>, for
+ *  every user (the default cloud user and the CI runner's too), is cut, and a cut writes `<user>` in its place,
+ *  so a path keeps its shape (only the user segment changes). /root names no one and is never cut. /home/<user>
+ *  is cut only with a further path segment after the user or when it is a home the caller holds: an app's route
+ *  (`/home/settings`, `navigate("/home/feed")`) names no user. Bare /home and /home/ name no user; the folders
+ *  every user shares (macOS's /Users/Shared, Windows' Public and Default) are no one's home. A Claude project's
+ *  folder name (`-home-<user>-proj`, `-Users-<user>-proj`) holds a home too: its user is cut when the caller
+ *  holds that home or the name stands under `.claude/projects/`. */
 const HOME_UNIX = /(?<![A-Za-z0-9._~-])\/(home|Users)\/([^\s/\\"'`:;,()<>[\]{}|*?$&=%]{1,64})(?=[/\\\s"'`:;,()<>[\]{}|]|$)/dg;
 const HOME_WINDOWS = /\b[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)([^\s/\\"'`:;,()<>[\]{}|*?$&=%]{1,64})(?=[/\\\s"'`:;,()<>[\]{}|]|$)/dgi;
 /** A path segment after a folder: a separator, then a character a segment holds. */
@@ -2873,16 +2876,16 @@ const FORGE_NO_REPLY = /^users\.noreply\./;
 /** A URL's user with no password (`ssh://deploy@build-01.corp.io`): `://` right before the address. URL_USERINFO reads a
  *  user and a password; a user alone is no address either. */
 const USER_ONLY_BEFORE = /:\/\/$/;
-/** A commit trailer's line naming a bot identity before the address (ruling VI): `Signed-off-by: lintbot[bot] <...>`. */
+/** A commit trailer's line naming a bot identity before the address: `Signed-off-by: lintbot[bot] <...>`. */
 const BOT_TRAILER = /(?:^|[\s"'{,])[A-Za-z][A-Za-z-]{1,40}:[ \t][^\n]{0,512}\[bot\]/;
-/** A local part's grammar (ruling XVII): it starts and ends with a letter or a digit (`+@router.post`, `4021-@pytest`,
- *  `%@domain` are none). Leading punctuation is dropped before it is read, so `<-jane@...` still finds jane. */
+/** A local part's grammar: it starts and ends with a letter or a digit (`+@router.post`, `4021-@pytest`,
+ *  `%@domain` are none). Leading punctuation is dropped before it is read, so `<-user@…` still finds the address. */
 const LOCAL_LEAD = /^[._%+-]{1,64}/;
 const LOCAL_END = /[A-Za-z0-9]$/;
 /** systemd unit types: `getty@tty1.service`, `user@1001.service` name a unit's instance, not an address. */
 const UNIT_TYPES: ReadonlySet<string> = new Set(["service", "socket", "timer", "target", "mount", "path", "slice", "device", "scope"]);
-/** The letter of an escape one level down that a blanked `\\` leaves right before an address (`\\tgit@` read raw: the
- *  `t` is the escape's): its length, 0 when none (ruling XVIII). */
+/** The letter of an escape one level down that a blanked `\\` leaves right before an address (`\\tgit@` read raw:
+ *  the `t` is the escape's): its length, 0 when none. */
 const NESTED_ESCAPE = /^(?:[bfnrt/]|u[0-9A-Fa-f]{4})/;
 function nestedEscape(source: string, at: number): number {
   let run = 0;
@@ -2890,8 +2893,8 @@ function nestedEscape(source: string, at: number): number {
   if (run < 2 || run % 2) return 0;
   return NESTED_ESCAPE.exec(source.slice(at, at + 5))?.[0].length ?? 0;
 }
-/** The address rule: `userinfos` (from urlUserinfos, sorted) are the URL userinfos url-password reads; an address that
- *  starts inside one is a user's or a password's tail (ruling XLIII), and is none. */
+/** The address rule: `userinfos` (from urlUserinfos, sorted) are the URL userinfos url-password reads; an address
+ *  that starts inside one is a user's or a password's tail, and is none. */
 const email = (text: string, source: string, userinfos: readonly { userinfo: [number, number] }[]) => {
   const froms = userinfos.map(({ userinfo }) => userinfo[0]);
   return (m: RegExpExecArray): Hit | undefined => emailAt(text, source, m, froms, userinfos);
@@ -2968,7 +2971,7 @@ export const SCRUB_RULES: readonly ScrubRule[] = Object.freeze([
   rule("env-file", "dump", (text, ctx) => [...wholeText(text, ctx, envFilePath), ...fileReads(text, envFilePath, (body) => ENV_FILE_LINE.test(body))]),
   rule("credential-file", "dump", (text, ctx) => [...wholeText(text, ctx, credentialFilePath), ...fileReads(text, credentialFilePath, (body) => notPrompt(body) && notMarker(body))]),
   // A key file read (authorized_keys, known_hosts, a key) or a config read is a dump; key lines printed with no read
-  // naming their file (ssh-keyscan's public host keys) are not cut (ruling G).
+  // naming their file (ssh-keyscan's public host keys) are not cut.
   rule("ssh-file", "dump", (text, ctx) => [...wholeText(text, ctx, sshFilePath), ...fileReads(text, sshFilePath, sshLine)]),
   rule("sshpass", "label", (text) => each(text, SSHPASS, (m) => flagValue(valueHit(m, 1, 1, "sshpass -p")))),
   rule("mysql-password", "label", (text) => [...mysqlPasswords(text), ...scanMysql(text)]),
@@ -2976,7 +2979,7 @@ export const SCRUB_RULES: readonly ScrubRule[] = Object.freeze([
   rule("auth-header", "label", (text) => [...each(text, AUTH_HEADER, authHeader(text)), ...each(text, COOKIE_HEADER, cookieHeader(text))]),
   rule("curl-user", "label", (text) => [...curlUsers(text), ...scanCurl(text)]),
   // The generic label comes after the labels a command or a header names, so where both read one value (a header
-  // in a string, ruling XXXIX), the cut is named for the narrower label.
+  // in a string), the cut is named for the narrower label.
   rule("secret-assign", "label", (text, ctx) => {
     const lines = linesOfContext(text, ctx);
     return [
