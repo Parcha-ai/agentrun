@@ -5,7 +5,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runModels, FAUX_ENV } from "../dist/model.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
-import { KINDS } from "../dist/runner/journal-kinds.js";
+import { allowancesNowOf, capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { createWorkflowLoop } from "../dist/runner/workflow-loop.js";
@@ -131,6 +131,8 @@ const cases = [
     expected: { capUsd: 5, pause: "p2", lastRaise: { to: 5, pause: "p1" } }, verdict: "advance", resume: "p2" },
   { name: "a retry after matched p2 keeps its original resume identity", history: [p1, r1, p2, retry1, r2], usd: 7,
     expected: { capUsd: 7, pause: null, lastRaise: { to: 7, pause: "p2" } }, verdict: "retry", recovered: "p2" },
+  { name: "the pending cap wins over a different raw last raise", history: [p1, r1, p2, raised(0, "p1", [13])], waiting: "p2", usd: 7,
+    expected: { capUsd: 5, pause: "p2", lastRaise: { to: 0, pause: "p1" } }, verdict: "advance", resume: "p2" },
 ];
 
 for (const example of cases) {
@@ -186,4 +188,41 @@ test("an unlinked retry preserves each loop's last-raise shape", { timeout: 60_0
     assert.equal(Object.hasOwn(result.effect[0].data, "pause"), false);
     assert.deepEqual(result.markers, []);
   }
+});
+
+test("the root raise fold keeps pause identity and the latest raw raise", async (t) => {
+  const { foldCapRaiseState } = await import("../dist/runner/cap-raise-state.js");
+  const budget1 = { id: 21, kind: KINDS.budget, data: p1.data };
+  const budget2 = { id: 22, kind: KINDS.budget, data: p2.data };
+  const priorRaise = { id: 23, kind: KINDS.raise, data: { ...r1.data, pause: "21" } };
+  const currentRaise = { id: 24, kind: KINDS.raise, data: { ...r2.data, pause: "22" } };
+  const rows = [
+    { name: "no journal budget or raise gives no history", entries: [], budget: undefined, lastRaise: undefined },
+    { name: "the newest outstanding budget supplies its exact pending figures", entries: [budget1, budget2], budget: budget2, lastRaise: undefined },
+    { name: "a queued raise and a person's resume are outside the budget fold", entries: [budget2, { id: 23, kind: "raise", data: { capUsd: 100 } }, { id: 24, kind: KINDS.resume }], budget: budget2, lastRaise: undefined },
+    { name: "an old-pause retry cannot answer the newer pause", entries: [budget1, budget2, priorRaise], budget: budget2, lastRaise: { to: 5, pause: "21" } },
+    { name: "a matched raise clears the newer pending budget", entries: [budget1, budget2, priorRaise, currentRaise], budget: undefined, lastRaise: { to: 7, pause: "22" } },
+    { name: "a numeric pause in a legacy raise does not match the string ID", entries: [budget2, { ...currentRaise, data: { ...currentRaise.data, pause: 22 } }], budget: budget2, lastRaise: { to: 7, pause: 22 } },
+  ];
+  for (const { name, entries, budget, lastRaise } of rows) await t.test(name, () => {
+    const pending = budget ? { id: String(budget.id), data: budget.data } : undefined;
+    assert.deepEqual(foldCapRaiseState(entries), { budget: pending, lastRaise });
+  });
+
+  await t.test("claim history keeps a raw zero while applied startup keeps its last positive raise", () => {
+    const zero = { id: 25, kind: KINDS.raise, data: { capUsd: 0, takes: [13] } };
+    const before = [budget1, priorRaise, zero];
+    assert.deepEqual(foldCapRaiseState(before).lastRaise, { to: 0 });
+    assert.equal(capNowOf(launchCap, before), 5);
+    assert.equal(ceilingNowOf(6, before), 9);
+    assert.equal(keyNowOf(before), 8);
+    assert.deepEqual(allowancesNowOf(before), r1.data.allowances);
+
+    const after = [budget1, priorRaise, budget2, currentRaise, zero];
+    assert.deepEqual(foldCapRaiseState(after).lastRaise, { to: 0 });
+    assert.equal(capNowOf(launchCap, after), 7);
+    assert.equal(ceilingNowOf(6, after), undefined);
+    assert.equal(keyNowOf(after), 8);
+    assert.equal(allowancesNowOf(after), undefined);
+  });
 });
