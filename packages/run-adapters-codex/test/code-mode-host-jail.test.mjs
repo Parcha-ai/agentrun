@@ -475,7 +475,7 @@ test('the adapter reads the setting from its process\'s environment when it is g
   }
 });
 
-// A run walled in a namespace of its own (agentrun-hosted's wall: a tmpfs root of the run's uid, the folders it made on the
+// A run walled in a namespace of its own (a runner's wall: a tmpfs root of the run's uid, the folders it made on the
 // way to what it binds in, root's files bound read-only beneath, the tmpfs remounted read-only, every capability dropped
 // and no_new_privs) owns its / and those folders, and can change none of them.
 const WALL_STATUS = 'Name:\tnode\nUid:\t1001\t1001\t1001\t1001\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n';

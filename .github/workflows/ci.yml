@@ -795,7 +795,7 @@ jobs:
           for named in /agentrun-chain/jail-via-relay /agentrun-chain/jail-via-relay-folder; do namei -l "$named"; done
           sudo touch /agentrun-trust-rows/open/file /agentrun-trust-rows/sticky/file /agentrun-trust-rows/world-writable
           sudo chmod 0777 /agentrun-trust-rows/open && sudo chmod 1777 /agentrun-trust-rows/sticky && sudo chmod 0666 /agentrun-trust-rows/world-writable
-          # A walled run's layout, as agentrun-hosted's wall makes one: a tmpfs of the run user's, a folder of its made on
+          # A walled run's layout, as a runner that walls each run makes one: a tmpfs of the run user's, a folder of its made on
           # the way (0111), root's Codex package bound read-only beneath it, then the tmpfs remounted read-only
           # (/agentrun-wall); and the same left read-write (/agentrun-wall-rw). walkBeyond's walled rows walk them.
           for w in /agentrun-wall /agentrun-wall-rw; do
