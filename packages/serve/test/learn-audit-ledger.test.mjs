@@ -819,19 +819,41 @@ test("(agree_on) a served answer that differs from its shadow's only in its rati
 test("(agree_on) a revision read that fails while the audit is settled leaves its row for a later claim, never a whole-answer disagreement", { timeout: 300_000 }, async (t) => {
   const w = await world(t, { learning: { audit_every: 1, hold_window: 1, hold_disagree: 1, agree_on: ["answer", "sure"] }, says: () => SHADOW_SAYS, submit: () => ({ answer: 42, sure: true }) });
   const revision = w.store.agents.revision.bind(w.store.agents);
-  let failing = false;
+  // Failing from before the served run: its audit is settled twice, by its shadow's own settle in the background once
+  // both runs ended (runner/audit.ts settleWhenShadowEnded) and by the next claim, in either order, and both read agree_on
+  // while it fails. Turned on only after the served run, the background settle may have written the row already, from a
+  // read that worked (the next test).
+  let failing = true;
   w.store.agents.revision = (id) => (failing && /agreeOnOfRun/.test(new Error().stack ?? "") ? Promise.reject(new Error("the store is busy")) : revision(id));
   const served = await w.start("same-1", "What is six times seven");
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
-  failing = true;
+  const unsettled = () => w.logs.some((line) => line.includes("the audits were not settled") && line.includes("the store is busy"));
+  await until(unsettled, "the shadow's settle, refused by the failed read");
+  assert.equal((await w.audits()).find((one) => one.run === "same-1"), undefined, "no row from the shadow's settle while the read fails");
   const next = await w.start("same-next", "What is seven times six");
   assert.equal(next.metrics?.path, "workflow", `not held on a failed read: ${JSON.stringify(next.metrics)}`);
-  assert.equal((await w.audits()).find((one) => one.run === "same-1"), undefined, "no row while the read fails");
-  assert.ok(w.logs.some((line) => line.includes("the audits were not settled") && line.includes("the store is busy")), w.logs.join("\n"));
+  assert.equal((await w.audits()).find((one) => one.run === "same-1"), undefined, "no row from the claim while the read fails");
   failing = false;
   const later = await w.start("same-later", "What is seven times six again");
   assert.equal(later.metrics?.path, "workflow", `not held: ${JSON.stringify(later.metrics)}`);
   assert.equal((await w.audits()).find((one) => one.run === "same-1")?.agreed, true, "settled at the later claim on agree_on");
+});
+
+// The other order: the shadow's settle wrote the row, from a read of agree_on that worked, before the read fails. The
+// claim whose read fails keeps it as written: it never rewrites it, adds another, or holds on it.
+test("(agree_on) a row the shadow's settle wrote before a revision read fails is kept as written: agreed on agree_on, no hold", { timeout: 300_000 }, async (t) => {
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 1, hold_disagree: 1, agree_on: ["answer", "sure"] }, says: () => SHADOW_SAYS, submit: () => ({ answer: 42, sure: true }) });
+  const revision = w.store.agents.revision.bind(w.store.agents);
+  let failing = false;
+  w.store.agents.revision = (id) => (failing && /agreeOnOfRun/.test(new Error().stack ?? "") ? Promise.reject(new Error("the store is busy")) : revision(id));
+  const served = await w.start("same-1", "What is six times seven");
+  assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
+  const row = await until(async () => (await w.audits()).find((one) => one.run === "same-1"), "same-1's row, written by its shadow's settle");
+  assert.equal(row.agreed, true, JSON.stringify(row));
+  failing = true;
+  const next = await w.start("same-next", "What is seven times six");
+  assert.equal(next.metrics?.path, "workflow", `not held: ${JSON.stringify(next.metrics)}`);
+  assert.deepEqual((await w.audits()).filter((one) => one.run === "same-1"), [row], "the row as written, once");
 });
 
 // A run that asked to learn with agree_on (its launch's learning.settings), of an agent whose definition names none: its
