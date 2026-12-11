@@ -12,6 +12,7 @@
 !connector/NOTICE
 !connector/PROVENANCE.md
 !connector/src/agentrun_connector/*.py
+!connector/src/agentrun_connector/secret_shapes.json
 # Out wherever they are, even inside the allowed folders: secrets, installed dependencies and build output.
 **/.env
 **/.env.*

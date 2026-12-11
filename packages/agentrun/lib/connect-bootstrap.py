@@ -17,11 +17,16 @@ def private_directory(path):
         raise ValueError("The AgentRun connector cache needs a private, user-owned directory.")
 
 
+def bundled_files(source):
+    return sorted(path for path in source.iterdir()
+                  if path.is_file() and (path.suffix == ".py" or path.name == "secret_shapes.json"))
+
+
 def main():
     cache, source, requirements = map(Path, sys.argv[1:4])
-    files = sorted(source.glob("*.py"))
-    if not (source / "__main__.py").is_file():
+    if not (source / "__main__.py").is_file() or not (source / "secret_shapes.json").is_file():
         raise ValueError("AgentRun's bundled connector is missing. Reinstall the AgentRun CLI.")
+    files = bundled_files(source)
     digest = hashlib.sha256(requirements.read_bytes())
     # A venv records its base interpreter's location. Rebuild when it moves or is upgraded.
     digest.update(os.fsencode(os.path.realpath(sys.executable)) + b"\0" + sys.version.encode())

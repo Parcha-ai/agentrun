@@ -148,7 +148,8 @@ def authorize(api_origin, *, if_advertised=False):
     except APIError as error:
         # Only discovery can select the legacy prompt. After a grant starts, its
         # denial, expiry or cancellation must end this attempt.
-        disabled = error.status == 503 and error.payload.get("detail", {}) == {"code": "device_authorization_unavailable"}
+        refusal = error.payload.get("error", error.payload.get("detail"))
+        disabled = error.status == 503 and isinstance(refusal, dict) and refusal.get("code") == "device_authorization_unavailable"
         if if_advertised and (error.status in {404, 405, 501} or disabled):
             return None
         if error.status in {404, 503}:

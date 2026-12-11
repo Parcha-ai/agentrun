@@ -136,14 +136,15 @@ def tick(state, queue, stopping=None):
         selected_usage = set((eligible[cursor:] + eligible[:cursor])[:32])
         queue.usage_cursor = cursor + 32
         for candidate in candidates:
-            source = next((source for source in selected if source["harness"] == candidate.harness and
-                           ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
-                            (source["include_future_sessions"] and (source["mode"] == "harness" or
-                             (source["mode"] == "project" and source["source_id"] == candidate.project_id))))), None)
-            if source:
+            matching = [source for source in selected if source["harness"] == candidate.harness and
+                        ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
+                         (source["include_future_sessions"] and (source["mode"] == "harness" or
+                          (source["mode"] == "project" and source["source_id"] == candidate.project_id))))]
+            if matching:
+                source = matching[0]
                 options = {}
                 if candidate.id in selected_usage:
-                    options.update(collect_usage=True, since=since[source['source_id']])
+                    options.update(collect_usage=True, since=min(since[item['source_id']] for item in matching))
                     if getattr(queue, 'measurement_ids', False):
                         options['usage_workspace'] = usage_scope
                 if getattr(queue, 'session_labels_enabled', False):

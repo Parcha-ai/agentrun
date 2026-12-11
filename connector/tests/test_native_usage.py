@@ -280,3 +280,21 @@ class NativeSessionUsage(unittest.TestCase):
         self.poll()
         self.assertEqual([(e['metadata']['harness'], e['usage']['input_tokens'], e['usage']['output_tokens']) for e in self.sent],
                          [('codex', 40, 6)])
+
+    def test_adding_session_selection_keeps_earliest_subscription_usage_boundary(self):
+        # A newly added explicit session selection appears before an older project/harness subscription.
+        # Unread usage written between the two pairing times must still be reported, not skipped.
+        path = self.claude / 'project' / (self.native + '.jsonl')
+        external_id, _ = self.state.candidate_ids('claude', [(self.native, self.project)], projects=True)[0]
+        session_source = {'source_id': external_id, 'harness': 'claude', 'mode': 'session',
+                          'external_session_id': external_id, 'include_future_sessions': False}
+        self.sources = [session_source, *self.sources]
+        self.state.data.update(selections=self.sources, approved_selections=self.sources)
+        self.state.save()
+        between = timestamp(self.since + 2)
+        later_pair = self.since + 10
+        self.queue.begin_usage({external_id}, later_pair)
+        append(path, self.claude_message(at=between, tokens=19, request='req-between'))
+        self.poll()
+        self.assertEqual([(e['metadata']['harness'], e['usage']['input_tokens'], e['usage']['output_tokens']) for e in self.sent],
+                         [('claude', 15, 19)])

@@ -961,18 +961,22 @@ class CliProcessTests(unittest.TestCase):
 
     def test_fresh_interactive_enrollment_uses_device_sign_in_or_the_legacy_key_prompt(self):
         # A fresh CLI already knows its destination. No owner key or device-auth flag should be needed.
-        for flow in ("device", "legacy", "denied"):
+        for flow in ("device", "legacy", "legacy_v2_503", "denied"):
             with self.subTest(flow=flow):
                 peer = self.device_peer()
                 if flow == "legacy":
                     peer.auth_responses["/api/v2/control/auth/device"] = (404, {})
+                elif flow == "legacy_v2_503":
+                    peer.auth_responses["/api/v2/control/auth/device"] = (
+                        503, {"error": {"code": "device_authorization_unavailable", "message": "disabled"}},
+                    )
                 elif flow == "denied":
                     peer.token_responses = [(400, {"error": "access_denied"})]
                 terminal = TerminalProcess([sys.executable, "-I", "-m", "agentrun_connector", "connect",
                                             "--origin", peer.origin, "--workspace-id", "personal:test",
                                             "--no-start", "--state-dir", str(self.state_dir)], self.env)
                 self.addCleanup(terminal.close)
-                if flow == "legacy":
+                if flow in ("legacy", "legacy_v2_503"):
                     terminal.expect("API key for")
                     terminal.send("fixture-legacy-credential\n")
                 else:

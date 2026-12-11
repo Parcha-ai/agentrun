@@ -7,7 +7,7 @@ export async function connectorFiles(root) {
   const files = [["requirements.txt", join(root, "../../scripts/python-release/connector-smoke-requirements.txt")]];
   for (const name of ["LICENSE", "NOTICE", "PROVENANCE.md"]) files.push([name, join(source, name)]);
   for (const name of (await readdir(join(source, "src/agentrun_connector"))).sort()) {
-    if (name.endsWith(".py")) files.push([`agentrun_connector/${name}`, join(source, "src/agentrun_connector", name)]);
+    if (name.endsWith(".py") || name === "secret_shapes.json") files.push([`agentrun_connector/${name}`, join(source, "src/agentrun_connector", name)]);
   }
   return files;
 }
