@@ -1,8 +1,10 @@
 // What a run's spend cap leaves behind in serve once the kernel's cap (run-adapters kernel/cap) holds the money: the
 // refusal's code and words as every reader of a refusal reads them, the cap modes a run is created with, and the spend
 // and /usage meters read back from a run's entries (spentFrom, meterFiguresFrom), over marks the kernel's cap also reads.
-import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
-import { legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX } from "./legacy-cap-refusal.js";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { compactionAnswers, type EntryLike, legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, requestOutcomeOf, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
+import { KINDS } from "./runner/journal-kinds.js";
+import { obj } from "./timeline/util.js";
 
 /** How a request the cap refused begins its error, which the server ends the run with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
@@ -47,25 +49,38 @@ export const NATIVE_SEARCH_ALLOWANCE_TOKENS = 8 * 25_000;
  *  learning, the spend read back) reads the code through this, never a bare prefix. */
 export const CAP_REFUSAL_PREFIX = LEGACY_CAP_REFUSAL_PREFIX;
 
-/** The assistant entries that answer requests refused before they were sent.
- * Current runs name that state on REQUEST_STARTED. Older released stores use
- * the exact historical words decoder, even when an earlier request has a
- * normal start marker. */
+/** Entries excluded from spend by a before-send refusal or an unresolved legacy hold.
+ * Old REQUEST_STARTED refusal marks and the exact released words still read as before. */
 function refusedEntriesOf(rows: readonly EntryLike[]): Set<number> {
   const refused = new Set<number>();
   let explicit = 0;
+  let cancellations = 0;
+  let continuations = 0;
   rows.forEach((entry, at) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
-    const message = entry.kind === "pi.assistant" ? (entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined) : undefined;
+    const message = entry.kind === "pi.assistant" ? entry.model?.[0] : undefined;
     if (entry.kind === REQUEST_STARTED) {
       if (data[CAP_REFUSED_FIELD] === true) {
         explicit += 1;
       } else if (typeof data.request !== "string") explicit = 0;
-    } else if (message?.stopReason === "error") {
+    } else if (entry.kind === REQUEST_REFUSED) cancellations += 1;
+    else if (entry.kind === REQUEST_CONTINUED) continuations += 1;
+    else if (message?.stopReason === "error") {
       if (explicit > 0) {
         explicit -= 1;
         refused.add(at);
-      } else if (legacyCapRefusal(message.errorMessage)) refused.add(at);
+      } else {
+        const outcome = requestOutcomeOf(message);
+        if (outcome === "cap") {
+          if (cancellations === 0 && continuations === 0) refused.add(at);
+        } else if (legacyCapRefusal(message.errorMessage) === "spend_opening") {
+          if (outcome === "legacy" || unsettledLegacyHold(rows, at, refused)) refused.add(at);
+        }
+      }
+    }
+    if (message && !refused.has(at)) {
+      if (message.stopReason === "error" && cancellations > 0) cancellations -= 1;
+      else if (continuations > 0) continuations -= 1;
     }
   });
   return refused;
@@ -140,6 +155,55 @@ function openFigures(entries: readonly EntryLike[]): { generation: Figure[]; com
   return open;
 }
 
+const generationStart = (entry: EntryLike): boolean => {
+  const data = obj(entry.data);
+  return entry.kind === REQUEST_STARTED && typeof data?.request !== "string" && data?.[CAP_REFUSED_FIELD] !== true;
+};
+
+/** Some old start marks carry a hold but have no identity. A modern answer that quotes the old spend opening can
+ *  replace that hold only with a complete, identifiable booking already present when the answer was written. */
+function unsettledLegacyHold(rows: readonly EntryLike[], at: number, excluded: ReadonlySet<number>): boolean {
+  const answer = rows[at]!;
+  const usd = costOf(answer);
+  const before = rows.slice(0, at).filter((entry, index) => !excluded.has(index) &&
+    !notSentHere(entry) && !endUnrecorded(entry) && entry.model?.[0]?.stopReason !== "aborted" &&
+    !(entry.kind === REQUEST_STARTED && obj(entry.data)?.[CAP_REFUSED_FIELD] === true));
+  const { generation } = openFigures(before);
+  if (!generation.some((figure) => figure !== undefined)) return false;
+  if (generation.length !== 1 || usd <= 0) return true;
+
+  const own = (entry: EntryLike) => entry.conversationId === answer.conversationId;
+  const startAt = before.findLastIndex((entry) => own(entry) && generationStart(entry));
+  if (startAt < 0 || generation[0] !== obj(before[startAt]?.data)?.heldUsd) return true;
+  // A later generation or close makes it ambiguous which request is still open, even when the holds are equal.
+  if (before.slice(startAt + 1).some((entry) => generationStart(entry) || entry.kind === "pi.assistant" ||
+      entry.kind === "pi.compaction" || (entry.kind === REQUEST_ENDED && typeof obj(entry.data)?.request !== "string"))) return true;
+  const previous = before.findLastIndex((entry, index) => index < startAt && own(entry) &&
+    (generationStart(entry) || entry.kind === "pi.assistant" || entry.kind === REQUEST_ENDED || entry.kind === "pi.compaction"));
+  const session = before.find((entry) => own(entry) && entry.kind === KINDS.sessionKey && obj(entry.data)?.key === "root");
+  const conversation = obj(session?.data)?.conversation;
+  if (typeof conversation !== "number" || conversation === answer.conversationId) return true;
+  const booking = before.slice(previous + 1).filter((entry) => entry.conversationId === conversation &&
+    (entry.kind === RUNNER_RECORDS.request || entry.kind === RUNNER_RECORDS.response || entry.kind === RUNNER_RECORDS.turn));
+  const [request, response, receipt] = booking;
+  if (booking.length !== 3 || request?.kind !== RUNNER_RECORDS.request ||
+      response?.kind !== RUNNER_RECORDS.response || receipt?.kind !== RUNNER_RECORDS.turn ||
+      before.indexOf(request) >= startAt || before.indexOf(response) <= startAt) return true;
+
+  const admitted = obj(request.data);
+  const seen = obj(response.data);
+  const settled = obj(receipt.data);
+  if (!admitted || !seen || !settled || typeof admitted.turn !== "number" || admitted.pending === true ||
+      admitted.hold === true || admitted.reserve === true || admitted.side === true || typeof admitted.host === "string" ||
+      admitted.heldUsd !== generation[0] || admitted.turn !== seen.turn || admitted.turn !== settled.turn) return true;
+  const ids = obj(seen.providerIds);
+  const bookedIds = obj(settled.providerIds);
+  if (!ids || !bookedIds || !Object.keys(ids).length ||
+      !Object.entries(ids).every(([key, value]) => typeof value === "string" && value.length > 0 && bookedIds[key] === value)) return true;
+  return settled.usd !== usd || settled.bookedUsd !== usd || settled.cut === true || settled.atMost === true ||
+    settled.givenBack === true || settled.unsent === true || settled.stopped === true || settled.rule === "pending";
+}
+
 /** What the run's model requests cost, from its entries in log order: the one computation, which the one-store reader
  *  (store-reads/cap.ts spentOverStore) runs over A's journal. These readings are the cap's
  *  own, on its copy of the entries (the run's shown cost is the timeline's, unchanged): a request stopped before its end
@@ -195,7 +259,6 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
   });
   const taken = new Set<number>();
   const fieldsOf = (entry: EntryLike) => (entry.data ?? {}) as Record<string, unknown>;
-  const generationStart = (entry: EntryLike) => entry.kind === REQUEST_STARTED && typeof fieldsOf(entry).request !== "string" && fieldsOf(entry)[CAP_REFUSED_FIELD] !== true;
   // Each such end mark, with the earliest start holding its figure (-1 for none: any error entry then).
   const endsOf = (field: "error" | "lost" | "unpriced") => rows.flatMap((entry, at) => entry.kind === REQUEST_ENDED && fieldsOf(entry)[field] === true
     ? [{ at, from: rows.findIndex((start, i) => i < at && generationStart(start) && figureOf(fieldsOf(start)[HELD_FIELD]) === figureOf(fieldsOf(entry)[HELD_FIELD])) }]

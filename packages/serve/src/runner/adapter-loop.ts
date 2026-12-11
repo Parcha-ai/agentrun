@@ -687,6 +687,7 @@ const PI_ASSISTANT = "pi.assistant";
  *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
 const cliErrorAnswer = (harness: string, error: string, at: number) => ({
   role: "assistant",
+  agentrunRequestOutcome: { kind: "answer" },
   content: [],
   api: ADAPTER_API,
   provider: harness,
