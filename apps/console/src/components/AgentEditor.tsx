@@ -351,19 +351,31 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
     </SettingsSection>
   ) : null;
 
+  // On a phone the coding agent's action is its icon alone, so the name keeps the row.
+  const [phone, setPhone] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && !window.matchMedia("(min-width: 640px)").matches);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(min-width: 640px)");
+    const sync = () => setPhone(!media.matches);
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
+  // What the agent is, in words: its kind, then which revision is current of how many.
+  const about = agent ? [
+    agent.kind === "workflow" ? "Workflow" : agent.kind === "agentic" ? "Agent" : null,
+    current ? `rev ${current.version} of ${agent.revisions}, current` : `${agent.revisions} ${agent.revisions === 1 ? "revision" : "revisions"}`,
+  ].filter(Boolean).join(" · ") : "";
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className={cn(pageToolbarClass, "flex-wrap gap-3 px-5 md:px-8")}>
-        {!embedded && <><Button size="icon" variant="ghost" aria-label="Back" title="Back" onClick={onBack}><ArrowLeft aria-hidden /></Button>
-        <h1 className="min-w-0 flex-1 truncate font-mono text-xl font-semibold" title={creating ? undefined : d!.name}>{creating ? "New agent" : d!.name}</h1></>}
-        {!embedded && <CodingAgentAction label={creating ? "Use coding agent" : "Use your agent"} prompt={editPrompt} />}
-        {/* Metadata can wrap under a standalone editor's name; Archive stays at the right edge. */}
-        {agent && (
-          <div className={cn("flex min-w-0 flex-1 flex-wrap items-center gap-3", !embedded && "basis-full sm:basis-auto")} role="group" aria-label="About this agent">
-            <Chip>{agent.kind}</Chip>
-            <span className="caps text-label text-muted-foreground">{current ? `rev ${current.version} current · ` : ""}{agent.revisions} {agent.revisions === 1 ? "revision" : "revisions"}</span>
-          </div>
-        )}
+      {/* The agent's name, with what it is in quiet words beside it (under it on a phone), then its actions at the right.
+          The name keeps the room: the words beside it give way first, cut short with the whole in their title. */}
+      <header className={cn(pageToolbarClass, "gap-3 px-5 md:px-8")}>
+        {!embedded && <Button size="icon" variant="ghost" aria-label="Back" title="Back" onClick={onBack}><ArrowLeft aria-hidden /></Button>}
+        <div className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-3">
+          {!embedded && <h1 className="min-w-0 shrink truncate font-mono text-xl font-semibold" title={creating ? undefined : d!.name}>{creating ? "New agent" : d!.name}</h1>}
+          {agent && <p role="group" aria-label="About this agent" className="min-w-0 shrink-[2] truncate font-mono text-label text-muted-foreground" title={about}>{about}</p>}
+        </div>
+        {!embedded && <CodingAgentAction label={creating ? "Use coding agent" : "Use your agent"} prompt={editPrompt} compact={phone} />}
         {agent && onArchive && <Button size="icon" className="ml-auto shrink-0" variant={agent.archived_at ? "primary" : "outline"} aria-label={agent.archived_at ? "Unarchive" : "Archive"} title={agent.archived_at ? "Unarchive" : "Archive"} onClick={() => onArchive(!agent.archived_at)}>{agent.archived_at ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />}</Button>}
       </header>
       {problem?.kind === "conflict" && (
