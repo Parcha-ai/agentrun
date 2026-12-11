@@ -8,7 +8,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { createLiveView, liveViewProvider } from "@parcha/pi-browser/live-view";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
-import { dropLiveViewer, liveViewerLink, putLiveViewer, sessionHandovers } from "../dist/browser-live.js";
+import { dropLiveViewer, liveViewerLink, putLiveViewer, sessionHandovers, viewerPublications } from "../dist/browser-live.js";
 import { heldFor } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { queued, storeOn } from "./store-helpers.mjs";
@@ -16,7 +16,7 @@ import { queued, storeOn } from "./store-helpers.mjs";
 const KEY = randomBytes(32);
 const START = "https://example.test/start";
 
-async function viewerRun(t, { fail = null, onStatus, beforePut } = {}) {
+async function viewerRun(t, { fail = null, onStatus, beforePut, afterPut } = {}) {
   const { store } = await storeOn(t);
   await queued(store, "run-1");
   const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
@@ -47,7 +47,9 @@ async function viewerRun(t, { fail = null, onStatus, beforePut } = {}) {
   const handovers = sessionHandovers({
     put: async (handover) => {
       await beforePut?.();
-      return putLiveViewer(store, KEY, claim, handover);
+      const written = await putLiveViewer(store, KEY, claim, handover);
+      if (written) await afterPut?.();
+      return written;
     },
     drop: (receipt) => dropLiveViewer(store, claim, receipt),
   });
@@ -252,10 +254,19 @@ test("teardown keeps a same-tag handover owned by another publisher", { timeout:
   const [{ tag }] = run.changes;
   const id = randomBytes(16).toString("base64url");
   const token = randomBytes(32).toString("base64url");
-  await putLiveViewer(run.store, KEY, run.claim, { id, token, tag, port: 45123 });
-  const replacement = await run.link();
-  await run.handovers.released();
-  assert.deepEqual(await run.link(), replacement);
+  const otherBinding = sessionHandovers({
+    put: (handover) => putLiveViewer(run.store, KEY, run.claim, handover),
+    drop: (receipt) => dropLiveViewer(run.store, run.claim, receipt),
+  });
+  try {
+    await otherBinding.reopened(tag, "another-resource", `http://127.0.0.1:45123/v/${id}#t=${token}`);
+    const replacement = await run.link();
+    assert.match(replacement?.viewer ?? "", new RegExp(id));
+    await run.handovers.released();
+    assert.deepEqual(await run.link(), replacement, "only the releasing binding's viewers are eligible");
+  } finally {
+    await otherBinding.released();
+  }
 });
 
 test("teardown drains a pending handover before removing its exact viewer", { timeout: 30_000 }, async (t) => {
@@ -273,4 +284,51 @@ test("teardown drains a pending handover before removing its exact viewer", { ti
   }
   await tornDown;
   assert.equal(await run.link(), undefined, "the pending put cannot outlive teardown");
+});
+
+for (const close of ["terminal status", "binding release"]) {
+  test(`${close} removes a viewer whose put committed without an acknowledgement`, { timeout: 30_000 }, async (t) => {
+    const run = await viewerRun(t, {
+      onStatus: () => Promise.resolve("gone"),
+      afterPut: () => { throw new Error("acknowledgement lost"); },
+    });
+    await run.turn();
+    const [{ tag }] = run.changes;
+    assert.ok(await run.link(), "the Store put committed before its acknowledgement was lost");
+    if (close === "terminal status") {
+      await run.turn(true);
+      assert.deepEqual(run.changes.map(({ change }) => change), ["launched", "released"]);
+      assert.equal(run.changes.at(-1).tag, tag);
+    } else {
+      await run.handovers.released();
+    }
+    assert.equal(await run.link(), undefined, "the exact receipt still authorizes cleanup after an uncertain put");
+  });
+}
+
+test("an uncertain viewer put can retry the same receipt", { timeout: 30_000 }, async (t) => {
+  let lose = true;
+  const run = await viewerRun(t, { afterPut: () => {
+    if (lose) {
+      lose = false;
+      throw new Error("acknowledgement lost");
+    }
+  } });
+  await run.turn();
+  const [opened] = run.changes;
+  const first = await run.link();
+  assert.ok(first);
+  assert.deepEqual(await run.reopen(opened.tag, opened.liveView.fullscreen, opened.resourceId), first);
+  await run.handovers.released();
+  assert.equal(await run.link(), undefined);
+});
+
+test("a put refused by the Store leaves no close receipt", async () => {
+  const publications = viewerPublications({
+    put: async () => false,
+    drop: async () => assert.fail("a refused put gives no close receipt"),
+  });
+  assert.equal(await publications.put({ tag: "browser", id: "viewer", resourceId: "resource", port: 45123, token: "test" }), false);
+  await publications.ended("browser", "resource");
+  await publications.released();
 });

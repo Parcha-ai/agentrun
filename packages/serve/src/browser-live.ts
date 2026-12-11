@@ -217,7 +217,7 @@ export type ViewerSeam = { put(handover: ViewerPublication): Promise<boolean>; d
 type Publication = ViewerReceipt & {
   resourceId: string;
   pending: Promise<unknown>;
-  accepted: boolean;
+  outcome: "none" | "written" | "uncertain";
   dropping?: Promise<void>;
 };
 
@@ -232,7 +232,7 @@ export function viewerPublications(seam: ViewerSeam | undefined) {
     if (!entry) return;
     entry.dropping ??= (async () => {
       await entry.pending.catch(() => undefined);
-      if (entry.accepted) await seam?.drop({ tag: entry.tag, id: entry.id });
+      if (entry.outcome !== "none") await seam?.drop({ tag: entry.tag, id: entry.id });
       byReceipt.delete(key);
     })();
     try {
@@ -246,19 +246,25 @@ export function viewerPublications(seam: ViewerSeam | undefined) {
       if (!seam || closed) return false;
       const { id, tag, resourceId } = handover;
       const key = keyOf(handover);
-      const entry = byReceipt.get(key) ?? { id, tag, resourceId, pending: Promise.resolve(), accepted: false };
+      const entry: Publication = byReceipt.get(key) ?? { id, tag, resourceId, pending: Promise.resolve(), outcome: "none" };
       if (entry.resourceId !== resourceId || entry.dropping) return false;
       byReceipt.set(key, entry);
       const pending = entry.pending.catch(() => undefined).then(async () => {
-        const accepted = await seam.put(handover);
-        entry.accepted ||= accepted;
-        return accepted;
+        try {
+          const written = await seam.put(handover);
+          if (written) entry.outcome = "written";
+          return written;
+        } catch (error) {
+          // The Store may have committed the put before the acknowledgement failed. Keep its exact close receipt.
+          entry.outcome = "uncertain";
+          throw error;
+        }
       });
       entry.pending = pending;
       try {
         return await pending;
       } finally {
-        if (entry.pending === pending && !entry.accepted && !entry.dropping) byReceipt.delete(key);
+        if (entry.pending === pending && entry.outcome === "none" && !entry.dropping) byReceipt.delete(key);
       }
     },
     drop,
