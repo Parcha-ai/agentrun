@@ -61,6 +61,13 @@ const plane = (search, fetch = "direct") => ({
 
 const readSnapshot = (env) => [...holdsFromEnv(env), ...activeHolds()];
 
+test("the host hold module supplies both Web inputs", () => {
+  const source = readFileSync(new URL("../src/web-run.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /\b(?:holdsFromEnv|activeHolds|reportHold)\(|web_provider_held/,
+    "the Web constructor's caller still assembles the hold snapshot or handles its reports");
+  assert.match(source, /\.\.\.webHoldOptions\(env, serverLog\)/);
+});
+
 test("spawn holds precede process holds, with a clock sample at each read", (t) => {
   cleanHolds(t);
   const envSearch = hold("search", "quota", NOW + 4_000);
