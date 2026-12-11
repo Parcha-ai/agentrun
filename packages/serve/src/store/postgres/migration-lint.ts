@@ -5,10 +5,7 @@
 // a column they never write made NOT NULL) fails their runs. Such a change lands in two releases: the additive half first,
 // and the destructive cleanup one release later, marked, which raises the runner floor.
 //
-// It reads statements, never meaning: a tightened constraint an earlier runner's writes break (a new UNIQUE, CHECK or
-// FOREIGN KEY on what it writes) is not found here, and its author marks it as well. A new PRIMARY KEY is found: it makes
-// its columns NOT NULL. A function's or DO block's body is not read: a destructive statement in one (an EXECUTE of a DROP)
-// is its author's to mark.
+// The migration policy also checks explicit constraint additions. Procedural bodies and dynamic SQL need review.
 
 /** One statement of a migration an earlier build's runner cannot run beside, and why. */
 export interface BreakingStatement {
@@ -17,45 +14,51 @@ export interface BreakingStatement {
   readonly statement: string;
 }
 
-/** `sql` with its comments gone and every string literal's text and dollar-quoted body emptied: what is left is the
- *  statements' own words, so a refusal's text or a function's body is never read as a statement. */
-function bare(sql: string): string {
-  let out = "";
-  for (let i = 0; i < sql.length; ) {
-    const rest = sql.slice(i);
-    if (rest.startsWith("--")) {
-      const end = sql.indexOf("\n", i);
-      i = end === -1 ? sql.length : end;
-      continue;
-    }
-    if (rest.startsWith("/*")) {
-      const end = sql.indexOf("*/", i + 2);
-      i = end === -1 ? sql.length : end + 2;
-      out += " ";
-      continue;
-    }
-    const dollar = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(rest);
-    if (dollar) {
-      const end = sql.indexOf(dollar[0], i + dollar[0].length);
-      i = end === -1 ? sql.length : end + dollar[0].length;
-      out += "''";
-      continue;
-    }
-    if (sql[i] === "'") {
-      let j = i + 1;
-      while (j < sql.length) {
-        if (sql[j] === "'" && sql[j + 1] === "'") j += 2;
-        else if (sql[j] === "'") break;
-        else j += 1;
-      }
-      i = j + 1;
-      out += "''";
-      continue;
-    }
-    out += sql[i];
-    i += 1;
+export interface Statement {
+  readonly words: string[];
+  readonly batched: boolean;
+}
+
+// Keep quoted identifiers as single tokens. Neither their punctuation nor anything in a string or
+// procedural body can end a statement, supply a keyword or mark an update as batched.
+export function statements(sql: string): Statement[] {
+  const found: Statement[] = [];
+  let words: string[] = [];
+  let batched = false;
+  function finish() {
+    if (words.length) found.push({ words, batched });
+    words = [];
+    batched = false;
   }
-  return out;
+  const token = /\s+|--[^\r\n]*|\/\*|\$(?:[a-z_]\w*)?\$|"(?:[^"]|"")*"|e'(?:\\[\s\S]|''|[^'\\])*'|'(?:''|[^'])*'|[a-z_\u0080-\uffff][\w$\u0080-\uffff]*|\d+|./giy;
+  for (let match; (match = token.exec(sql)); ) {
+    const word = match[0];
+    if (/^\s/.test(word)) continue;
+    if (word === ";") finish();
+    else if (word.startsWith("--")) {
+      if (!words.length && word.trimEnd() === "-- backfill: batched") batched = true;
+    } else if (word === "/*") {
+      let depth = 1;
+      const delimiter = /\/\*|\*\//g;
+      delimiter.lastIndex = token.lastIndex;
+      while (depth) {
+        const next = delimiter.exec(sql);
+        if (!next) {
+          token.lastIndex = sql.length;
+          break;
+        }
+        depth += next[0] === "/*" ? 1 : -1;
+      }
+      if (!depth) token.lastIndex = delimiter.lastIndex;
+    } else if (word.startsWith("$") && word.length > 1) {
+      const end = sql.indexOf(word, token.lastIndex);
+      token.lastIndex = end < 0 ? sql.length : end + word.length;
+      words.push("''");
+    } else if (word.endsWith("'")) words.push("''");
+    else words.push(word);
+  }
+  finish();
+  return found;
 }
 
 /** Each kind of statement an earlier build's runner cannot run beside: tested on one statement, upper-cased, with its
@@ -109,12 +112,11 @@ function addedColumns(statement: string): string[] {
 
 /** The statements of `sql` an earlier build's runner cannot run beside (BREAKING), in their order. */
 export function breakingStatements(sql: string): BreakingStatement[] {
-  const found: BreakingStatement[] = [];
-  for (const raw of bare(sql).split(";")) {
-    const statement = raw.replace(/\s+/g, " ").trim();
-    if (statement === "") continue;
-    const upper = statement.toUpperCase();
-    for (const kind of BREAKING) if (kind.test(upper)) found.push({ why: kind.why, statement });
-  }
-  return found;
+  return statements(sql).flatMap(breakingIn);
+}
+
+export function breakingIn({ words }: Statement): BreakingStatement[] {
+  const statement = words.join(" ");
+  const upper = words.map((word) => word.startsWith('"') ? '"identifier"' : word.toUpperCase()).join(" ");
+  return BREAKING.filter((kind) => kind.test(upper)).map(({ why }) => ({ why, statement }));
 }

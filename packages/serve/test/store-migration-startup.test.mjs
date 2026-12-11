@@ -3,8 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { openStore } from "../dist/store/open.js";
-import * as policy from "../dist/store/postgres/migrate.js";
-const { migrate, migrationsIn, runnerFloorOf, validateChecks } = policy;
+import { migrate, migrationFindings, migrationsIn, runnerFloorOf, validateChecks } from "../dist/store/postgres/migrate.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
 const pgOnly = postgresOnly("Postgres migration startup");
@@ -88,6 +87,7 @@ const refusals = {
   CONSTRAINT_VALIDATION: [
     mark + check, mark + fk, check + " NOT VALID", fk + " NOT VALID",
     mark + check.replace("run_attempts ", "runs ") + " NOT VALID",
+    mark + check.replace("run_attempts ", "other.run_attempts ") + " NOT VALID",
     mark + check.replace("run_attempts_died_check", "other") + " NOT VALID",
     mark + "ALTER TABLE runs ADD CHECK (epoch >= 0) NOT VALID",
     mark + "ALTER TABLE runs ADD x int, ADD COLUMN y int CHECK (y > 0)",
@@ -101,6 +101,7 @@ const refusals = {
   ],
   TEXT_COLLATION: [
     "CREATE TABLE x (a TEXT, b TEXT COLLATE \"C\")",
+    'CREATE TABLE IF NOT EXISTS "x;y" ("a""b" pg_catalog.text DEFAULT \'x\'::text)',
     'ALTER TABLE "runs" ADD COLUMN "a,b" text COLLATE "POSIX"',
     'ALTER TABLE runs ADD a TEXT DEFAULT \'COLLATE "C"\', ADD b TEXT COLLATE "C"',
     'ALTER TABLE runs ADD a text CHECK ((a COLLATE "C") <> \'\')',
@@ -117,12 +118,12 @@ const refusals = {
   BLOCKING_INDEX: [
     "CREATE INDEX i ON runs (epoch)", 'CREATE UNIQUE INDEX IF NOT EXISTS i ON ONLY s."runs" (epoch) WHERE epoch > 0',
     "CREATE INDEX /* CONCURRENTLY */ i ON runs (epoch)",
+    'CREATE INDEX i ON "runs" ((coalesce(summary, \'CONCURRENTLY\')))',
   ],
   CONCURRENT_INDEX: ["CREATE INDEX CONCURRENTLY i ON runs (epoch)"],
 };
 
-test("CI admits the shipped files and the neighboring safe statements", () => {
-  assert.deepEqual(policy.migrationFindings(shipped), []);
+test("CI admits neighboring safe statements", () => {
   for (const sql of [
     mark + check + " NOT VALID", mark + fk + " NOT VALID", batch, journal,
     'CREATE TABLE x (id TEXT COLLATE "C" UNIQUE, n int CHECK (n > 0), p int REFERENCES y(id))',
@@ -130,14 +131,20 @@ test("CI admits the shipped files and the neighboring safe statements", () => {
     mark + 'ALTER TABLE runs ALTER summary TYPE TEXT COLLATE "C"',
     "CREATE INDEX i ON run_attempts (epoch)", "UPDATE store_meta SET schema_version = 50 WHERE singleton = 1",
     "SELECT $$UPDATE runs SET id = 1;$$, 'CREATE INDEX i ON runs (id)'",
-  ]) assert.deepEqual(policy.migrationFindings([migration(50, "safe", sql)]), [], sql);
+    '/* outer /* inner */ UPDATE runs */ ALTER TABLE runs ADD "drop" text COLLATE "C"',
+  ]) assert.deepEqual(migrationFindings([migration(50, "safe", sql)]), [], sql);
+});
+
+test("neither a previous statement's marker nor a published file exempts a preflight", () => {
+  assert.match(migrationFindings([migration(50, "batch", "-- backfill: batched\nSELECT 1;" + batch.slice(batch.indexOf("WITH")))])[0], /statement 2 .*UNBOUNDED_UPDATE/);
+  assert.match(migrationFindings([{ ...shipped[25], check: "UPDATE runs SET epoch = 0" }])[0], /0026_run_disk.check.sql statement 1 .*UNBOUNDED_UPDATE/);
 });
 
 test("published exceptions require the exact version and digest", () => {
   for (const version of [19, 20, 23, 26, 33, 43]) {
     const { sql, name } = shipped[version - 1];
     for (const changed of [migration(version, name, sql + " "), migration(50, name, sql)]) {
-      assert.ok(policy.migrationFindings([changed]).length, name);
+      assert.ok(migrationFindings([changed]).length, name);
     }
   }
 });
@@ -145,7 +152,7 @@ test("published exceptions require the exact version and digest", () => {
 for (const [rule, violations] of Object.entries(refusals)) {
   test(`CI refuses ${rule} at the statement that needs changing`, () => {
     for (const sql of violations) {
-      const findings = policy.migrationFindings([migration(50, "unsafe", sql)]);
+      const findings = migrationFindings([migration(50, "unsafe", sql)]);
       assert.ok(findings.some((f) => f.includes(rule) && f.includes("0050_unsafe.sql") && f.includes("statement 1")), sql);
     }
   });
@@ -162,7 +169,7 @@ for (const [rule, violations] of Object.entries(refusals)) {
       const pending = [first, candidate];
       await assert.rejects(migrate(seen, schema, at, [...release, ...pending]), (error) => {
         assert.equal(error.name, "MigrationLintError", sql);
-        const findings = policy.migrationFindings(pending);
+        const findings = migrationFindings(pending);
         assert.ok(findings.some((f) => f.includes(rule) && f.includes("0042_candidate.sql") && f.includes("statement 2") && error.message.includes(f)), sql);
         assert.doesNotMatch(error.message, /private|SELECT|ALTER TABLE|UPDATE runs/i);
         return true;

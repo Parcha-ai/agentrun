@@ -8,21 +8,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
 import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
-import { unmarkedBreakingMigrations } from "../dist/store/postgres/migrate.js";
+import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 
 const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
-test("every shipped migration past LAST_UNMARKED that an earlier runner cannot run beside says so in its header", () => {
-  const unmarked = unmarkedBreakingMigrations(migrationsIn());
-  assert.deepEqual(
-    unmarked,
-    [],
-    unmarked
-      .map((m) => `${m.file}: ${m.breaking.map((b) => `${b.why} (${b.statement})`).join("; ")}. Make it additive (the cleanup lands one release later), or put "${RUNNERS_BREAKING}" in its leading comment, which raises the runner floor to its version: every runner of an earlier build stops, hands its runs back and exits when it is applied.`)
-      .join("\n"),
-  );
+test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
+  assert.deepEqual(migrationFindings(migrationsIn()), []);
 });
 
 test("0023, the first migration past LAST_UNMARKED, is additive: a nullable column, and a NOT NULL one with a default and a CHECK", () => {
