@@ -20,7 +20,8 @@ import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs"
 import { release, stores, until } from "./runner-support.mjs";
 import { PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
-const { startRunner } = await import("../dist/runner/runner.js");
+const { RUNNER_LOOPS, startRunner } = await import("../dist/runner/runner.js");
+const { keepPresence } = await import("../dist/runner/presence.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -107,22 +108,50 @@ const withCommit = (journal, commit) => new Proxy(journal, {
   },
 });
 
-/** The round trips of run `id` of `calls` bash calls, on a runner whose store goes through `proxy` (its own store, opened
- *  and closed here), from the runner's start to its close. */
-async function countRun({ run, schema }, proxy, id, calls, beforeClose) {
+/** Describe the first statement of a flight by its command and relation, omitting arguments and schema names. */
+function firstStatement(type, sql) {
+  const command = sql?.trimStart().match(/^[a-z]+\b/i)?.[0].toUpperCase();
+  if (!command) return `wire ${type}`;
+  if (command === "LISTEN") return "LISTEN <channel>";
+  const shape = sql.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"/g, "?");
+  const relation = /(?:\bFROM|\bINTO|^\s*UPDATE)\s+(?:[\w]+\.)?([a-z][\w]*)\b/i.exec(shape)?.[1];
+  return relation ? `${command} ${relation}` : command;
+}
+
+function trafficSince(trace, before) {
+  const roles = {};
+  for (const [connection, statements] of trace) {
+    const added = statements.slice(before.get(connection) ?? 0);
+    if (added.length === 0) continue;
+    const name = connection.app.split(":")[0] || "unnamed";
+    const role = roles[name] ??= { trips: 0, firstStatements: {} };
+    role.trips += added.length;
+    for (const statement of added) role.firstStatements[statement] = (role.firstStatements[statement] ?? 0) + 1;
+  }
+  return roles;
+}
+
+/** Count the runner's work pool from start to close. Its listener and claim renewals have their own pools, and the
+ *  fixture's direct store keeps its presence on the same schema away from the counting proxy. */
+async function countRun({ run, schema, server }, proxy, trace, id, calls, beforeClose) {
   const { start, ended, ran } = await run(id, { calls });
   const store = await openPostgresStore({ url: proxy.url, schema, role: "runner", testClock: () => Date.now() });
+  const name = `runner-${id}`;
+  const presence = keepPresence(server.runners, name, null, { slots: RUNNER_LOOPS });
   try {
-    const before = proxy.count();
-    const runner = start(`runner-${id}`, store, QUIET);
+    const count = () => proxy.connections.filter(({ app }) => app === `agentrun-store:${schema}`).reduce((sum, connection) => sum + connection.trips, 0);
+    const before = count();
+    const tracedBefore = new Map([...trace].map(([connection, statements]) => [connection, statements.length]));
+    const runner = start(name, store, { ...QUIET, presence });
     const row = await ended();
     await beforeClose();
     await runner.close();
-    const trips = proxy.count() - before;
+    const trips = count() - before;
     assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
     assert.equal(ran(), calls, "each call ran once");
-    return trips;
+    return { trips, traffic: trafficSince(trace, tracedBefore) };
   } finally {
+    await presence.close();
     await store.close();
   }
 }
@@ -134,32 +163,41 @@ test("on Postgres a tool step waits for a few dozen store round trips, not one p
   const reconnected = Promise.withResolvers();
   let reconnect = false;
   let listens = 0;
-  const proxy = await roundTripProxy(t, PG_URL, { onReady(connection, close) {
-    if (connection.app !== `agentrun-store-listen:${schema}` || !connection.log.at(-2)?.sql?.startsWith("LISTEN ")) return;
-    listens++;
-    if (reconnect && listens === 2) setImmediate(close);
-    if (listens === 1) listening.resolve();
-    if (listens === 3) reconnected.resolve();
-  } });
+  const trace = new Map();
+  const proxy = await roundTripProxy(t, PG_URL, {
+    onReady(connection, close) {
+      if (connection.app !== `agentrun-store-listen:${schema}` || !connection.log.at(-2)?.sql?.startsWith("LISTEN ")) return;
+      listens++;
+      if (reconnect && listens === 2) setImmediate(close);
+      if (listens === 1) listening.resolve();
+      if (listens === 3) reconnected.resolve();
+    },
+    onTrip(connection, type, sql) {
+      let statements = trace.get(connection);
+      if (!statements) trace.set(connection, statements = []);
+      statements.push(firstStatement(type, sql));
+    },
+  });
   const waitForListen = (ack, what) => Promise.race([
     ack.promise,
     once(AbortSignal.timeout(15_000), "abort").then(() => assert.fail(`Postgres did not acknowledge ${what}`)),
   ]);
   // The step's own share: a run of four calls less a run of one, over the three steps between them (a run's start and
   // end make round trips of their own, the same in both).
-  const one = await countRun({ ...opened, schema }, proxy, "run-one", 1, () => waitForListen(listening, "the one-call LISTEN"));
+  const one = await countRun({ ...opened, schema }, proxy, trace, "run-one", 1, () => waitForListen(listening, "the one-call LISTEN"));
   assert.equal(listens, 1, "the one-call runner subscribed once");
   reconnect = true;
-  const four = await countRun({ ...opened, schema }, proxy, "run-four", 4, () => waitForListen(reconnected, "the replacement LISTEN"));
+  const four = await countRun({ ...opened, schema }, proxy, trace, "run-four", 4, () => waitForListen(reconnected, "the replacement LISTEN"));
   assert.equal(listens - 1, 2, "the four-call runner subscribed, then reconnected once");
-  const perToolResult = (four - one) / 3;
-  const told = JSON.stringify({ one, four, perToolResult });
+  const perToolResult = (four.trips - one.trips) / 3;
+  const told = JSON.stringify({ one: one.trips, four: four.trips, perToolResult });
   t.diagnostic(told);
-  assert.ok(perToolResult > 0, `a tool step goes to the store: ${told}`);
+  const traffic = JSON.stringify({ one: one.traffic, four: four.traffic });
+  assert.ok(perToolResult > 0, `a tool step goes to the store: ${told}. Traffic: ${traffic}`);
   // ~190 once: each of a step's ~12 journal commits waited for each of its 11-25 statements in turn. Now 29: two per
   // journal commit, two per flush (the proof that the step's lazy commits held is read inside the flush, behind its BEGIN),
   // pi's entries read and the gate's settings read. 31 while that proof was a read of its own after the flush.
-  assert.ok(perToolResult <= 29, `a tool step's round trips: ${told}`);
+  assert.ok(perToolResult <= 29, `a tool step's round trips: ${told}. Traffic: ${traffic}`);
 });
 
 test("a runner that dies after any one of a tool step's journal commits leaves every commit that returned in the store, and the next claim ends the run with one answer, the call run once", { ...PG, timeout: 600_000 }, async (t) => {
