@@ -15,7 +15,7 @@ const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pat
 const MODEL = "faux/faux-1";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A logfmt line's fields: a quoted value holds no quote (print.ts value), so it ends at the next one.
-const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** The fields of run `runId`'s run_ended line, once the runner has said it. */
 async function endedLine(lines, runId) {
@@ -56,6 +56,7 @@ test("a scoped run logs start and terminal outcome labels without workspace or f
   const end = await endedLine(lines, id);
   const start = lines.find((line) => line.includes(" event=run_started ") && line.includes(` run=${id} `));
   assert.ok(start);
+  assert.equal(fields(start).run_outcomes_v1, "1");
   assert.deepEqual([fields(start).analytics, fields(start).harness, fields(start).model], ["hosted", "codex", "unknown"]);
   assert.deepEqual([end.analytics, end.harness, end.model, end.failure_code, end.cause],
     ["hosted", "codex", "unknown", "run_failed", "harness_error"]);

@@ -9,6 +9,8 @@ const fields = (line) => Object.fromEntries(line.split(" ").map((part) => part.s
 test("an end whose cost is unknown says cost_usd=unknown, never 0", () => {
   const line = runLine({ type: "ended", runId: "r1", agent: "a", status: "ended", costUsd: null });
   assert.equal(fields(line).cost_usd, "unknown");
+  assert.equal(fields(line).run_outcomes_v1, "1");
+  assert.equal(fields(line).analytics, undefined);
   assert.equal(fields(runLine({ type: "ended", runId: "r1", agent: "a", status: "ended", costUsd: 0 })).cost_usd, "0");
 });
 
@@ -33,7 +35,7 @@ test("a cancelled run says status=cancelled, a stopped one status=stopped", () =
 test("hosted end logs carry a fixed reason, code and evidence of model phase", async () => {
   const { errorOfRow } = await import("../dist/run-failure.js");
   const { outcomeModelPhase } = await import("../dist/runner/outcome-fields.js");
-  const hosted = { analytics: "hosted", harness: "codex", model: "gpt-6.1-terra" };
+  const hosted = { analytics: "hosted", harness: "codex", model: "gpt-6.1-terra", observesFirstRequest: true };
   const summary = "fixture workspace details remain private and never enter the log";
   const line = runLine({
     type: "ended", runId: "r1", agent: "a", status: "failed", cause: "internal", costUsd: null,
@@ -45,17 +47,18 @@ test("hosted end logs carry a fixed reason, code and evidence of model phase", a
     failure_code: "run_failed", cause: "internal", model_phase: "no_model_request_seen",
   });
   assert.ok(!line.includes(summary));
+  assert.equal(fields(line).observesFirstRequest, undefined);
   assert.equal(outcomeModelPhase(hosted, false, false), "unknown");
   assert.equal(outcomeModelPhase(hosted, undefined, true), "unknown");
-  assert.equal(outcomeModelPhase({ ...hosted, harness: "pi" }, false, true), "unknown");
+  assert.equal(outcomeModelPhase({ ...hosted, harness: "pi", observesFirstRequest: undefined }, false, true), "unknown");
   assert.equal(outcomeModelPhase(hosted, true, false), "model_request_seen");
 });
 
 test("outcome labels admit hosted workspace runs and fixed configured dimensions only", async () => {
   const { hostedOutcomeFields } = await import("../dist/runner/outcome-fields.js");
   const run = { id: "r1", agentId: "a", importedFrom: null, purgedAt: null };
-  const createStore = ({ workspace = "user:private", externalRef = null, purgedAt = null } = {}) => ({
-    runs: { workspace: async () => workspace },
+  const createStore = ({ workspace = "user:private", externalRef = null, purgedAt = null, launch } = {}) => ({
+    runs: { workspace: async () => workspace, launch: async () => ({ body: launch }) },
     agents: { get: async () => ({ externalRef, purgedAt }) },
   });
   const revision = { kind: "agentic", body: { harness: "codex", model: "agent-model/gpt-6.1-terra" } };
@@ -75,4 +78,25 @@ test("outcome labels admit hosted workspace runs and fixed configured dimensions
   assert.deepEqual(await hostedOutcomeFields(createStore(), run, { kind: "workflow", body: {} }), {
     analytics: "hosted", harness: "workflow", model: "unknown",
   });
+});
+
+test("outcome model uses the public pinned model and pane claims have no negative phase signal", async () => {
+  const { hostedOutcomeFields, outcomeModelPhase } = await import("../dist/runner/outcome-fields.js");
+  const launch = { harness: "codex", model: { modelId: "anthropic/claude-sonnet-5.5" } };
+  const store = (body) => ({
+    runs: { workspace: async () => "org:fixture", launch: async () => ({ body }) },
+    agents: { get: async () => ({ externalRef: null, purgedAt: null }) },
+  });
+  const run = { id: "r1", agentId: "a", importedFrom: null, purgedAt: null };
+  const revision = { kind: "agentic", body: { model: "gpt-6.1-terra" } };
+  const managed = await hostedOutcomeFields(store(launch), run, revision);
+  assert.equal(managed.harness, "codex");
+  assert.equal(managed.model, "claude-sonnet-5-5");
+  assert.equal(outcomeModelPhase(managed, false, true), "no_model_request_seen");
+  const attached = await hostedOutcomeFields(store({ cli_learning: { runtime: "codex-cli", model: "gpt-6.1-terra" } }), run, revision);
+  assert.equal(attached.harness, "codex");
+  assert.equal(outcomeModelPhase(attached, false, true), "unknown");
+  const pane = await hostedOutcomeFields(store({ ...launch, pane: "codex" }), run, revision);
+  assert.equal(outcomeModelPhase(pane, false, true), "unknown");
+  assert.equal(outcomeModelPhase(pane, true, true), "model_request_seen");
 });

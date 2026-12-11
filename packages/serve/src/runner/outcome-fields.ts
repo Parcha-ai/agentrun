@@ -1,10 +1,11 @@
 import { HARNESSES, harnessOfBody } from "../harness.js";
+import { SDK_RUNTIMES } from "../sdk/runtimes.js";
 import { type RevisionRow, type RunRow } from "../store/store.js";
 import { isObject } from "../validate.js";
 import { isShadowRun } from "../learn/audit.js";
 import type { RunnerStore } from "./store-port.js";
 
-const harnesses = new Set<string>([...HARNESSES, "claude-code", "antigravity", "agy", "cursor", "goose"]);
+const harnesses = new Set<string>([...HARNESSES, ...SDK_RUNTIMES, "claude-code", "antigravity", "cursor", "goose"]);
 // Hosted catalog IDs, independent of workspace model aliases or a user's provider key.
 const models = new Set([
   "claude-fable-5", "claude-fable-5-2", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
@@ -18,7 +19,12 @@ const models = new Set([
   "deepseek-v4-pro", "deepseek-v4.1-flash", "grok-4.7",
 ]);
 
-export type OutcomeFields = { readonly analytics: "hosted"; readonly harness: string; readonly model: string };
+export type OutcomeFields = {
+  readonly analytics: "hosted";
+  readonly harness: string;
+  readonly model: string;
+  readonly observesFirstRequest?: true;
+};
 export type ModelPhase = "model_request_seen" | "no_model_request_seen" | "unknown";
 
 export async function hostedOutcomeFields(
@@ -35,17 +41,29 @@ export async function hostedOutcomeFields(
   if (!revision || !isObject(body)) return { analytics: "hosted", harness: "unknown", model: "unknown" };
   if (revision.kind === "workflow") return { analytics: "hosted", harness: "workflow", model: "unknown" };
   if (revision.kind !== "agentic") return { analytics: "hosted", harness: "unknown", model: "unknown" };
-  const binding = [body.native, body.cli_learning, body.sdk].find(isObject);
-  const given = binding ? binding.runtime : body.harness;
-  const harness = given === "claude_agent" ? "claude-agent" : typeof given === "string" ? given
+  const launch = await store.runs.launch?.(run.id).catch(() => undefined);
+  const launched = isObject(launch?.body) ? launch.body : undefined;
+  const binding = [launched?.native, launched?.cli_learning, launched?.sdk, body.native, body.cli_learning, body.sdk].find(isObject);
+  const given = binding ? binding.runtime : launched?.harness ?? body.harness;
+  const harness = given === "claude_agent" ? "claude-agent"
+    : given === "codex-cli" ? "codex" : given === "claude-code-cli" ? "claude-code" : given === "agy" ? "antigravity"
+    : typeof given === "string" ? given
     : given === undefined && !binding ? harnessOfBody({}) : "unknown";
-  const configured = binding?.model ?? body.model;
-  const model = typeof configured === "string" ? configured.split("/").at(-1) : undefined;
-  return { analytics: "hosted", harness: harnesses.has(harness) ? harness : "unknown", model: model && models.has(model) ? model : "unknown" };
+  const pinned = launched?.model;
+  const configured = isObject(pinned) ? pinned.modelId : binding?.model ?? body.model;
+  const id = typeof configured === "string" ? configured.split("/").at(-1) : undefined;
+  const model = id ? [id, id.replace(/(?<=\d)\.(?=\d)/g, "-"), id.replace(/(?<=\d)-(?=\d)/g, ".")]
+    .find((candidate) => models.has(candidate)) : undefined;
+
+  // Pane and attached runtimes can make requests outside the runner's model hook.
+  return {
+    analytics: "hosted", harness: harnesses.has(harness) ? harness : "unknown", model: model ?? "unknown",
+    ...(launched && launched.pane === undefined && !binding && harness === "codex" ? { observesFirstRequest: true } : {}),
+  };
 }
 
 export function outcomeModelPhase(fields: OutcomeFields, observed: boolean | undefined, firstClaim: boolean): ModelPhase {
   if (observed === true) return "model_request_seen";
-  if (observed === false && firstClaim && fields.harness === "codex") return "no_model_request_seen";
+  if (observed === false && firstClaim && fields.observesFirstRequest) return "no_model_request_seen";
   return "unknown";
 }

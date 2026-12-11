@@ -80,7 +80,6 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
 export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number, loopDelayMs: number, memory?: ContainerMemory, memEnds?: number): string =>
   logLine("runner_gauge", {
     runner,
-    run_outcomes_v1: 1,
     active,
     slots,
     rss_mib: Math.round(rssBytes / MIB),
