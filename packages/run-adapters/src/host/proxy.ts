@@ -19,7 +19,7 @@ import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Serv
 import type { Socket } from "node:net";
 import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare } from "../types.js";
 import { type Ended, type InputRead, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
-import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
+import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -2494,11 +2494,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           return;
         }
       }
-      // Not 429: clients retry that, and the runner already refused this request (a turn cap, the host's budget). A cap's
-      // refusal ends in CAP_FINAL whatever its words hold, so its client never asks it again (pi-ai's retry): the words of
-      // a stop for good (stopRun's, a computer that could not start) are often a provider's, with a status or a timeout.
-      const cap = capRefusal(error);
-      return refuse(res, refusedStatus, `refused before it was sent: ${words}${cap ? CAP_FINAL : ""}`, req, cap ? SPEND_CAP_REACHED : undefined);
+      // Not 429: clients retry that, and the runner already refused this request (a turn cap, the host's budget).
+      return refuse(res, refusedStatus, `refused before it was sent: ${words}`, req, capRefusal(error) ? SPEND_CAP_REACHED : undefined);
     } finally {
       res.off("close", onLeft);
     }
