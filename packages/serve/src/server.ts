@@ -1785,7 +1785,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Load shedding (load-shed.ts): a read refused before it starts while the loop is behind, as the same watch measures it,
   // or while the server or the read's caller has its reads in flight. Off with AGENTRUN_SHED=0.
   const shedSettings = options.shed === undefined ? shedSettingsOf(process.env) : options.shed || undefined;
-  const shed = shedSettings ? new LoadShed(shedSettings, () => ({ lagMs: loopWatch.lagMs(), busyMs: loopWatch.busyMs() })) : undefined;
+  const shed = shedSettings ? new LoadShed(shedSettings, () => ({ lagMs: loopWatch.lagMs(), busyMs: loopWatch.busyMs(), longestMs: loopWatch.longestMs() })) : undefined;
   // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, background builds
   // first and then requests, newest first (loop-doing.ts): a listing's build, a webhook's notice, a request. One of them
   // held the loop.
