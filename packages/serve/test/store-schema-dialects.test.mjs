@@ -150,3 +150,26 @@ test("firing history uses the reverse insertion order within each timestamp", as
     [T0, "z"],
   ]);
 });
+
+test("pruning inside a tie keeps the most recently inserted firings", async (t) => {
+  const { triggers } = await withTriggers(t);
+  // Skipped schedule firings can all be pruned. Only the history cutoff
+  // decides which side of the tie survives.
+  const skipped = ["z", "a", "m", "b"].map((key) => ({
+    key,
+    by: "schedule",
+    nominalAt: T0,
+    status: "skipped",
+  }));
+  await triggers.record("nightly", skipped);
+  await triggers.prune("nightly", {
+    history: 2,
+    dayMs: 86_400_000,
+    keepByKey: () => false,
+    now: T0,
+  });
+  const kept = await triggers.firings("nightly");
+  assert.deepEqual(kept.map(({ at, key }) => [at, key]), [[T0, "b"], [T0, "m"]]);
+  assert.equal(await triggers.firing("nightly", "z"), undefined);
+  assert.equal(await triggers.firing("nightly", "a"), undefined);
+});

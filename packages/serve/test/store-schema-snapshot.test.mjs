@@ -5,7 +5,7 @@ import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOn } from "./store-helpers.mjs";
 import { postgresOnly } from "./store-target.mjs";
 import { catalogAt, loadSnapshot, withFreshSqlite } from "./store-schema-snapshot-support.mjs";
-import { expectedPostgres } from "./store-schema-known-differences.mjs";
+import { expectedPostgres, KNOWN_DIFFERENCES } from "./store-schema-known-differences.mjs";
 import { normalizeCatalog } from "./store-schema-normalizer.mjs";
 
 test("the fresh SQLite catalog matches the store schema snapshot", async () => {
@@ -15,6 +15,22 @@ test("the fresh SQLite catalog matches the store schema snapshot", async () => {
 test("the fresh PostgreSQL catalog matches the store schema snapshot", postgresOnly("fresh PostgreSQL catalog"), async (t) => {
   const { file } = await storeOn(t);
   assert.deepEqual(await catalogAt(file), expectedPostgres(await loadSnapshot()));
+});
+
+// Moving a difference between lists leaves both catalogs unchanged. Check
+// membership separately so a stale entry cannot survive on catalog parity alone.
+function labeledPaths(entries) {
+  return entries.map(({ label, path }) => [label, path]).sort();
+}
+
+test("known differences contain only the outstanding collation and check fixes", () => {
+  assert.deepEqual(labeledPaths(KNOWN_DIFFERENCES), [
+    ["D1", "minted_tokens.columns.refused.collation"],
+    ["D2", "runners.columns.refused.collation"],
+    ["D6", "learning_items.checks"],
+    ["D7", "learning_items.checks"],
+    ["D8", "learning_saves.checks"],
+  ]);
 });
 
 // Check the projection even in a SQLite-only run. The two fresh-catalog
