@@ -8,8 +8,10 @@ import { z } from "zod/v4";
  *   they cannot be generated from the zod schemas: the `const`-typed `op`
  *   discriminators and the per-property guidance descriptions do not survive
  *   zod-to-JSON-schema conversion, and `.refine()` emits nothing at all.
- *   The descriptions are exact copies of the reference contract and reach the model as tool input.
- *   RUN_INPUT_SCHEMA documents the deliberate deviation.
+ *   Their wording is pinned string-exact to the reference contract (models
+ *   are prompted against these descriptions) — see
+ *   tests/facade-contract.test.ts. One deliberate deviation is documented on
+ *   RUN_INPUT_SCHEMA below.
  *
  * - The zod schemas at the bottom are the RUNTIME validators: they parse
  *   tools/call arguments into typed values and enforce what the wire schema

@@ -3,6 +3,7 @@ packages/computer/src/local-chrome.ts	pr	#1718	0e59b8192fc79a2882d07cee4f05461ae
 packages/computer/src/modal.ts	file	js/src/config.ts	4c9e8cb98548e2876246a3f78e7a8282b68dc845cba9276f8019b759f568d143
 packages/computer/src/modal.ts	file	js/src/errors.ts	ffba59f463b8712283f51145263fcc164eaa4336b2f2ae71cf783ffdc5df8af0
 packages/computer/src/morph.ts	file	src/api.ts	05308baa0f782b716a50d022bb316797c9dd71252e4d4104bdc1b0bed686ff75
+packages/pi-browser/src/vendor/stagehand-facade/contract.ts	file	tests/facade-contract.test.ts	b423bc808ea80dd5e7d30df298952f50266648c169eb596e0b10babc70116914
 packages/run-adapters-claude-agent/src/harness.ts	file	docs/workspaces.md	20e24eb4f7cf75ab39750d432c428996b50e6ee88a96f953c79d246c5e2edfa7
 packages/run-adapters-claude-agent/src/harness.ts	file	docs/workspaces.md	364e550f383918e146aca7fcaf756e43fce0e97d7cc88f00204f1ac994a03338
 packages/run-adapters-claude-agent/src/harness.ts	file	docs/workspaces.md	cb6128f6fd0e642cdf430094c90aba8fba05905f5fbd00d2a142e45109411847
