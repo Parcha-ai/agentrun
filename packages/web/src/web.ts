@@ -223,6 +223,30 @@ const FLAT: Readonly<Record<string, string>> = {
   maxChars: "maxChars is now { part: { offset, maxChars } }",
 };
 
+type BreakerAt = (tool: Hold["tool"], provider: ProviderId) => Breaker;
+
+/** One first-use installer for the Web's lazy breakers and the breaker objects a caller brings. */
+function breakerSeeds(now: () => number, holds: () => readonly Hold[] | undefined) {
+  const seeded = new WeakSet<Breaker>();
+  const install = (tool: Hold["tool"], provider: ProviderId, breaker: Breaker): Breaker => {
+    if (seeded.has(breaker)) return breaker;
+    seeded.add(breaker);
+    for (const hold of holds() ?? []) {
+      const at = now();
+      if (hold.provider !== provider || hold.tool !== tool || !(hold.until > at)) continue;
+      // trip samples its own clock after this eligibility check, as it does for live limits.
+      const limit: Limit = hold.until === Number.POSITIVE_INFINITY ? { kind: hold.kind } : { kind: hold.kind, retryAfter: (hold.until - at) / 1_000 };
+      breaker.trip(limit);
+    }
+    return breaker;
+  };
+  const owned = () => {
+    const get = breakers(now);
+    return (tool: Hold["tool"], provider: ProviderId, name: string = provider): Breaker => install(tool, provider, get(name));
+  };
+  return { owned, supplied: install };
+}
+
 /** A fetch's ask (FetchAsk) as one shape: the objective to find, if any (a blank one is none), and the part to read, or
  *  to answer where nothing can be found. A JavaScript caller's ask the type refuses throws. */
 function askOf(options: FetchOptions): { find?: string; part: Part } {
@@ -268,23 +292,13 @@ export function createWeb(config: WebConfig): Web {
   };
   /** A receipt's `unsifted`, only in a run with a classifier. */
   const unsifted = (text: () => string) => (deciderNow() ? { unsifted: text() } : {});
-  const runBreakers = breakers(now);
-  const fetchBreakers = breakers(now);
+  const seeds = breakerSeeds(now, () => config.holds);
+  const runBreakers = seeds.owned();
+  const fetchBreakers = seeds.owned();
   // Each provider's own across both tools: a quota of the whole key holds web_search and web_fetch alike.
-  const keyBreakers = breakers(now);
+  const keyBreakers = seeds.owned();
   const pages = new Pages();
-  // Each breaker takes the holds known at the start once, at its first use: the Web's, and each a call brings.
-  const seeded = new WeakSet<Breaker>();
   const watched = (tool: Hold["tool"], provider: ProviderId, breaker: Breaker): Breaker => {
-    if (!seeded.has(breaker)) {
-      seeded.add(breaker);
-      for (const hold of config.holds ?? []) {
-        const at = now();
-        if (hold.provider !== provider || hold.tool !== tool || !(hold.until > at)) continue;
-        const limit: Limit = hold.until === Number.POSITIVE_INFINITY ? { kind: hold.kind } : { kind: hold.kind, retryAfter: (hold.until - at) / 1_000 };
-        breaker.trip(limit);
-      }
-    }
     if (!config.onHold) return breaker;
     const onHold = config.onHold;
     const told = () => {
@@ -304,7 +318,8 @@ export function createWeb(config: WebConfig): Web {
       },
     };
   };
-  const toolBreaker = (tool: "search" | "fetch", id: ProviderId, own: Breaker, key: Breaker): Breaker => withKeyBreaker(watched(tool, id, own), watched("key", id, key));
+  const toolBreaker = (tool: "search" | "fetch", id: ProviderId, own: BreakerAt, key: BreakerAt = keyBreakers): Breaker =>
+    withKeyBreaker(watched(tool, id, own(tool, id)), watched("key", id, key("key", id)));
   // Each paid request goes on its call's receipt (FeeLedger), the call's ledger passed to what sends it.
   const pay: Pay = config.pay ?? unmetered;
 
@@ -339,21 +354,32 @@ export function createWeb(config: WebConfig): Web {
   };
   let readers: Readers | undefined;
   // A provider that ends the order is made by webRead for each read, never here.
-  const readersOf = (): Readers => (readers ??= Object.fromEntries(config.order.fetch.filter((id) => !providerOf(id).fetch?.ends).map((id) => [id, readerOf(runOf(id), toolBreaker("fetch", id, fetchBreakers(id), keyBreakers(id)))])));
+  const readersOf = (): Readers => (readers ??= Object.fromEntries(config.order.fetch.filter((id) => !providerOf(id).fetch?.ends).map((id) => [id, readerOf(runOf(id), toolBreaker("fetch", id, fetchBreakers))])));
 
-  const destinationOf = (id: ProviderId, tool: "search" | "fetch", own: (name: string) => Breaker): Destination => {
+  const destinationOf = (id: ProviderId, tool: "search" | "fetch", own: BreakerAt): Destination => {
     const provider = providerOf(id);
     const keyed = (config.keys as Partial<Record<string, string>> | undefined)?.[id] !== undefined;
     const access = provider.key ? (keyed ? "keyed" : "unkeyed") : provider.keyless ? "keyless" : "none";
-    const held = toolBreaker(tool, id, own(id), keyBreakers(id)).holding();
+    const held = toolBreaker(tool, id, own).holding();
     return { id, access, ...(held ? { held } : {}) };
   };
 
   return {
     destinations: () => ({ search: config.order.search.map((id) => destinationOf(id, "search", runBreakers)), fetch: config.order.fetch.map((id) => destinationOf(id, "fetch", fetchBreakers)) }),
     async search(input, { n, signal, breakers: given, keyLimits = given ? "call" : "web", task, bounds, session } = {}) {
-      const ownOf = given ?? runBreakers;
-      const breakerOf = (name: string) => toolBreaker("search", name as ProviderId, ownOf(name), keyLimits === "web" ? keyBreakers(name) : ownOf(`${name} key`));
+      const breakerOf = (name: string) => {
+        const id = name as ProviderId;
+        if (!given) {
+          const key = keyLimits === "web" ? keyBreakers : (tool: Hold["tool"], provider: ProviderId) => runBreakers(tool, provider, `${name} key`);
+          return toolBreaker("search", id, runBreakers, key);
+        }
+        // Acquire the caller's breakers before installing either seed, in case the factory itself has effects.
+        const supplied = (name: string): BreakerAt => {
+          const breaker = given(name);
+          return (tool, provider) => seeds.supplied(tool, provider, breaker);
+        };
+        return toolBreaker("search", id, supplied(name), keyLimits === "web" ? keyBreakers : supplied(`${name} key`));
+      };
       const fees = new FeeLedger();
       const tries: Try[] = [];
       // An old shape throws (searchInputOf); only the objective, the queries and n are read.
