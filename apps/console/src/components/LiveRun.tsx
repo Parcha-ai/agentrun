@@ -26,6 +26,7 @@ const asApiError = (e: unknown): ApiError => (e instanceof ClientError ? e.toApi
  *  refusal; a server away or in trouble says that instead). */
 type Failure = { api: ApiError; title: string; cause: unknown };
 const failure = (e: unknown): Failure => ({ api: asApiError(e), title: refusalTitle(e), cause: e });
+type Readback = "restart" | "read-and-restart" | "read-and-notify" | "restart-after-read" | "restart-during-read";
 /** How often a run with a recording still being written is read again. */
 const RECORDING_REREAD_MS = 3_000;
 
@@ -45,7 +46,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const [files, setFiles] = useState<RunFile[]>([]);
   const [error, setError] = useState<Failure | null>(null);
   const [busy, setBusy] = useState<"stop" | "cancel" | "archive" | null>(null);
-  const [follows, setFollows] = useState(0);
+  const [followGeneration, setFollowGeneration] = useState(0);
 
   const status = useRef<string>("");
   // The holder's `onChanged` as this render has it, for the timeline's follow, which outlives the render that started it.
@@ -65,8 +66,6 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     if (run && harness.state === "loading") void readHarness(v2, run).then(setHarness);
   }, [run?.revision]); // eslint-disable-line react-hooks/exhaustive-deps
   const offer = messageOffer(harness, caps);
-  useLearningSettle(run, () => refresh(), () => setFollows((n) => n + 1));
-
   const refresh = async () => {
     const n = runReads.begin();
     try {
@@ -74,6 +73,26 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       if (runReads.current(n)) { setRun(r); setFiles(f.files); }
     } catch (e) { if (runReads.current(n)) setError(failure(e)); }
   };
+  const restartFollow = () => setFollowGeneration((n) => n + 1);
+  // The holder reads the run's card after the snapshot. A computer action can report its answer and restart the
+  // timeline while that snapshot is still on its way.
+  const completeReadback = (policy: Readback) => {
+    switch (policy) {
+      case "restart":
+        return restartFollow();
+      case "read-and-restart":
+        void refresh();
+        return restartFollow();
+      case "read-and-notify":
+        return refresh().then(() => onChanged?.());
+      case "restart-after-read":
+        return refresh().then(() => { restartFollow(); onChanged?.(); });
+      case "restart-during-read":
+        void refresh().then(() => onChanged?.());
+        return restartFollow();
+    }
+  };
+  useLearningSettle(run, () => refresh(), () => completeReadback("restart"));
   useEffect(() => { void refresh(); }, [runId]); // eslint-disable-line react-hooks/exhaustive-deps
   // Back after the server was away (a restart): the run and its files are read again, as the run may have moved on
   // meanwhile; the timeline's own read, which waited, carries on from its cursor.
@@ -109,15 +128,12 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       },
     }).catch((e) => { if (!ctl.signal.aborted) setError(failure(e)); });
     return () => ctl.abort();
-  }, [runId, follows]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [runId, followGeneration]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // A read that follows something a person did here, which nothing waits for: whoever holds this view (the Agent
-  // Factory's board) is told once it has landed, so the run's card is read anew at once, not at the board's next read.
-  const rereadAndTell = () => { void refresh().then(() => onChanged?.()); };
   const act = async (what: "stop" | "cancel") => {
     setBusy(what);
     try { await v2[what](runId); setError(null); } catch (e) { setError(failure(e)); }
-    setBusy(null); await refresh(); setFollows((n) => n + 1); onChanged?.();
+    setBusy(null); await completeReadback("restart-after-read");
   };
   // Only the archive's own effect is taken from its answer, at once: the run may have moved on since it was read (a final
   // timeline page's read can land first). The run and its files are read again after it, and that read is the newest.
@@ -128,13 +144,13 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       const r = await (run.archived_at ? v2.unarchiveRun(runId) : v2.archiveRun(runId));
       setRun((cur) => (cur ? { ...cur, archived_at: r.archived_at } : r)); setError(null);
     } catch (e) { setError(failure(e)); }
-    setBusy(null); rereadAndTell();
+    setBusy(null); void completeReadback("read-and-notify");
   };
   // A raise is taken from its answer only by reading the run again (the pause gives way), and the timeline is followed
   // anew; a refusal goes back to the raise control, which says it there.
   const thenReread = async <A,>(call: () => Promise<A>) => {
     const answer = await call();
-    await refresh(); setFollows((n) => n + 1); onChanged?.();
+    await completeReadback("restart-after-read");
     return answer;
   };
   const raiseCap = (usd: number) => thenReread(() => v2.raiseCap(runId, usd));
@@ -145,7 +161,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     let ok = true;
     // The same text sent again after a lost or refused answer goes under the same key: the server never takes it twice.
     try { await sendOnce(messageKeys, runId, text, v2.sendMessage); setError(null); } catch (e) { setError(failure(e)); ok = false; }
-    await refresh(); setFollows((n) => n + 1); onChanged?.();
+    await completeReadback("restart-after-read");
     return ok;
   };
 
@@ -154,7 +170,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const approve = async (approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) => {
     let refused: string | null = null;
     try { await v2.answerApproval(runId, approvalId, decision, note, confirmed); } catch (e) { refused = approvalRefusal(e); }
-    await refresh(); setFollows((n) => n + 1); onChanged?.();
+    await completeReadback("restart-after-read");
     return refused;
   };
 
@@ -162,7 +178,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // (who drives, or the refusal) as soon as it comes, and the run and its timeline are read again after it either way (an
   // answered ask moves the run on), without the tab waiting for that read.
   const computerMove = async <T,>(go: () => Promise<T>): Promise<T> => {
-    try { return await go(); } finally { rereadAndTell(); setFollows((n) => n + 1); }
+    try { return await go(); } finally { void completeReadback("restart-during-read"); }
   };
 
   // A workflow run's graph is read here, outside the tabs, so the header's cost (its totals) stays current whichever tab is
@@ -178,7 +194,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     // A run this server has no record of: said so, with the runs list to find it in.
     if (error.cause instanceof ClientError && error.cause.status === 404) return <NotHere what="run" id={runId} list={{ href: "#/runs", label: "Open the runs list" }} />;
     // Try again reads the run and its files, and follows its timeline again (a failed first read ended that).
-    return <ProblemCard problem={problem(error.cause, "the run")} onRetry={() => { setError(null); void refresh(); setFollows((n) => n + 1); }} />;
+    return <ProblemCard problem={problem(error.cause, "the run")} onRetry={() => { setError(null); void completeReadback("read-and-restart"); }} />;
   }
   // While it works, the run with the newest page's cost; ended, the run as its own read says (the end-of-run read).
   const final = isTerminalStatus(run.status);
@@ -190,7 +206,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {error && <div className="border-b p-3"><RunError title={error.title} error={error.api} /></div>}
       <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={final ? [] : inFlight} decisionAt={decisionIn(graph.data)} messages={offer.messages} harnessSteers={offer.steers}
-        graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} data={graphData} onSaid={setSaid} onMoved={rereadAndTell} /> : undefined}
+        graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} data={graphData} onSaid={setSaid} onMoved={() => { void completeReadback("read-and-notify"); }} /> : undefined}
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
