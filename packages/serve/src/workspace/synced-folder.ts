@@ -1,6 +1,6 @@
-// The synced folder, the runner's side (plan/sprint-11-16/c1-design.md): a computer that takes no Archil mount holds the
-// run's folder as a plain /workspace, and the runner keeps it on the run's disk through the disk's file API (a
-// FolderStore: ArchilWorkspace.syncStore). The computer holds no Archil client, token or route to Archil.
+// A computer without an Archil mount keeps the run's folder in its workspace.
+// The runner stores it on the run's disk through the file API, using FolderStore.
+// The computer itself has no Archil client, token or route to the service.
 //
 // - At the claim (resolve-computer.ts start), the store is listed and held to the caps (storedFolder) before anything is
 //   rented, so a folder over one is refused in words naming its size and the cap. Once the computer is up, the folder

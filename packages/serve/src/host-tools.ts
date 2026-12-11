@@ -1,7 +1,6 @@
-// The host tools of a run on a harness other than pi: its coding tools, from the run's coding source (coding-tools.ts:
-// pi's own read, write and edit on the run's environment, or in a box those, bash and the background tools on the
-// box's), so their arguments, their confinement and their refusals are pi's, word for word, pi's web_fetch, the public-host
-// guard included, and web_search, which stay on this machine.
+// Non-pi harnesses use the run's shared coding tools. Local calls use the run's environment.
+// Boxed calls use the box for file operations, bash and background commands.
+// Web search and guarded web fetch run through the host's web tools.
 // pi's tools take only the environment, their output and their diagnostics from a call's API, and a paid one its call's
 // id and the run's store, so that is all a call here gives them: the output's tail or head as the tool keeps it (pi's
 // limits), then the diagnostics, also when the tool failed. read, the web tools, bash_output and bash_list may run again

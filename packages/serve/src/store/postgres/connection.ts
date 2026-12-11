@@ -1,7 +1,7 @@
-// The store's connection on Postgres (sqlite/connection.ts StoreConnection): a pool of node-postgres clients, every one in
+// The PostgreSQL implementation of StoreConnection uses a pool of node-postgres clients, every one in
 // the store's schema (search_path), its lock waits bounded (lock_timeout) and its commits durable (synchronous_commit on),
 // but a journal's lazy commit (TransactionOptions.lazy: synchronous_commit off, durable at the next flush). Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
-// queue, calls run side by side; what must not interleave locks (postgres/dialect.ts), and a fenced statement that changes
+// queue, calls run side by side. Writers take explicit locks where work must serialize. A fenced statement that changes
 // no row rolls its transaction back with the typed error, as SQLite's worker does. A server's connection also holds the
 // store's owner lock (one server per schema): a session advisory lock on a client of its own, held until close. Beside its
 // pool it keeps two connections of their own, each a pool of one: the lease connection (a claim's renew) and the readiness

@@ -5,11 +5,9 @@ import { timelineOf } from "@timeline/index";
 import { Timeline } from "@/components/Timeline";
 import type { TimelineRow } from "@/lib/v2";
 
-// A trigger's message (a webhook's input, a schedule's) is the trigger's, never the person's: serve sends it as a `phase`
-// row with `origin: "trigger"` and the summary "<Source> <its name>: <first line>" (serve's; the timeline library's
-// projector alone says "<Source> <its id>", its own test timeline-trigger-origin.test.mjs, from the same entries). The
-// console labels the row with the trigger's own words, the summary's prefix ("Webhook inbound-lead", or the id once the
-// trigger is gone), its title the first line without that prefix, and never "You".
+// The server sends webhook and schedule input as a phase row with `origin: "trigger"`.
+// The console uses the trigger prefix as the byline and the first line of input as the title.
+// The prefix comes from the summary and carries the trigger ID when the trigger has been removed.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; });

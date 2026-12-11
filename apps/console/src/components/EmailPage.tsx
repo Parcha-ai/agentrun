@@ -12,7 +12,7 @@ import { type SecretsWhyNot, WHY_NOT_WORDS } from "@/lib/secrets";
 import type { ApiError, EmailAccount, EmailAccountBody, EmailTest } from "@/lib/v2";
 
 type Preset = "gmail" | "fastmail" | "icloud" | "other";
-/** The presets a person picks from, in the server's order (email/account.ts PRESETS). */
+/** The account presets, in the order the server offers them. */
 const PRESETS: { value: Preset; label: string }[] = [{ value: "gmail", label: "Gmail" }, { value: "fastmail", label: "Fastmail" }, { value: "icloud", label: "iCloud" }, { value: "other", label: "Other" }];
 /** Where each preset's person gets the password the server signs in with. */
 const HOW: Record<Preset, ReactNode> = {
@@ -21,7 +21,6 @@ const HOW: Record<Preset, ReactNode> = {
   icloud: <>An app-specific password, made under Sign-In and Security in your Apple Account.</>,
   other: <>Your mail server's IMAP and SMTP servers, and its password: an app password where it offers one.</>,
 };
-/** The server's own words for Outlook (email/account.ts OUTLOOK_REFUSAL). */
 const OUTLOOK = "Outlook needs Microsoft sign-in, which this server doesn't do yet.";
 /** The password field's name: a preset's provider makes an app password; Other's server may take the account's own. */
 function passwordLabel(preset: Preset): string {

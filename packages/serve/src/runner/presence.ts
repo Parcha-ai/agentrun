@@ -149,8 +149,7 @@ export async function refuseWhileNoRunner(runners: Pick<Runners, "live">): Promi
   if (refused !== undefined) throw new ApiError(RUNNER_REFUSED_CODE, refused);
 }
 
-/** A version as this repository's builds say it (the serve package's): x.y.z, x.y.z-beta.N, a canary's
- *  x.y.z-canary.<run>.g<sha7> (scripts/canary.mjs); build metadata (+...) is read past. */
+/** Core versions and optional prereleases, including beta and legacy canary values. Build metadata is ignored for precedence. */
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 /** `a` against `b`, both matched by VERSION, in semver's precedence (2.0.0, 11): the core numerically, then a version
@@ -188,7 +187,7 @@ export function buildAtLeast(version: string | null, floor: string): boolean {
  *  the release that is. A floor set too low lets a runner that does not know the mark keep what it marks. */
 export const LEARN_FLOOR = "0.1.0-beta.70";
 
-/** A canary's pre-release (scripts/canary.mjs): canary.<workflow run>.g<the commit's sha7>. */
+/** Legacy canary prereleases encode a workflow run number and the first seven hexadecimal digits of the commit. */
 const CANARY = /^canary\.\d+\.g[0-9a-f]{7}$/;
 /** A release's pre-release (a release is x.y.z, or x.y.z-beta.N). */
 const BETA = /^beta\.\d+$/;

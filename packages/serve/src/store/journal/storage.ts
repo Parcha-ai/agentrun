@@ -60,9 +60,8 @@ export type JournalLanding = { seq: number | undefined; unproven: boolean; lost:
 /** A claim's landing before its journal's first commit. */
 export const newLanding = (): JournalLanding => ({ seq: undefined, unproven: false, lost: false });
 
-/** The store's connection as the journal uses it (sqlite/connection.ts StoreConnection, on SQLite or Postgres): reads, and
- *  one interactive transaction per commit. Its dialect (store/dialect.ts) when it names one; a connection that names none
- *  is SQLite's, as every connection was before there were two. */
+/** The journal reads and writes through this subset of the shared store connection.
+ * Each commit uses one interactive transaction. A connection without a dialect uses SQLite rules. */
 export type JournalConnection = Pick<StoreConnection, "get" | "all" | "transaction"> & { readonly dialect?: Dialect };
 
 /** A value a statement binds. */

@@ -1,5 +1,5 @@
-// The installed OpenCode checked against the pins (src/versions.ts) before anything runs, with the typed errors a host
-// maps to a run's failure line. Written for AgentRun.
+// Check the installed OpenCode against the release pins before startup.
+// A mismatch returns a typed error that the host can use for the run's failure line.
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";

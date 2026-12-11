@@ -2,8 +2,8 @@
 // that names the app. HTTP-Referer is the app's permanent id (its URL; without it no app page), X-OpenRouter-Title its
 // display name, X-OpenRouter-Categories at most 2 of OpenRouter's own (an unknown one is dropped without an error).
 // X-OpenRouter-App-Visibility is never sent: a new app sent `hidden` stays hidden for good, and AgentRun's is public.
-// Sent by the model proxy where its upstream is OpenRouter's origin (proxy.ts), by serve's model route where pi-ai sends
-// to OpenRouter itself (runner/model-route.ts), and by the Decisions provider, which serve hands this app (decisions.ts).
+// The model proxy sends these headers for OpenRouter upstreams. Serve also supplies this attribution to direct pi-ai
+// requests to OpenRouter and to the Decisions provider.
 // A self-hosted server sends them on its owner's own key, so its usage counts toward AgentRun's listing, as Cline's and
 // Roo's do; AGENTRUN_OPENROUTER_ATTRIBUTION=off where it starts sends none.
 

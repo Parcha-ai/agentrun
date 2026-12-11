@@ -61,7 +61,7 @@ export async function bridgeCall<T>(path: string, body: unknown, signal: AbortSi
   return last.done as T;
 }
 
-/** The paths of pi's output files (utils/output-files.ts: `<TMPDIR>/pi-<kind>-<16 hex><ext>`) in `text`. */
+/** Distinct pi output paths found in the text for the given temporary directory. */
 export function spillPaths(text: string, dir: string = tmpdir()): string[] {
   const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return [...new Set(text.match(new RegExp(`${escaped}/pi-[a-z]+-[0-9a-f]{16}(?:\\.[A-Za-z0-9]{1,16})?`, "g")) ?? [])];
@@ -82,8 +82,8 @@ export async function keptIn<T>(value: T, keep: (path: string) => Promise<string
   return JSON.parse(swapped) as T;
 }
 
-/** The image pi reads a file as, from its first bytes, as pi's own check tells (utils/mime.ts): JPEG, PNG (not an
- *  animated one), GIF, WebP, BMP; else none, a text file. */
+/** Identify JPEG, non-animated PNG, GIF, WebP or BMP from the leading bytes.
+ * Return null for input the probe treats as text. */
 export function imageMimeType(head: Uint8Array): string | null {
   const at = (offset: number, text: string) => text.split("").every((char, i) => head[offset + i] === char.charCodeAt(0));
   const u32 = (offset: number) => offset + 4 <= head.length ? ((head[offset]! << 24) | (head[offset + 1]! << 16) | (head[offset + 2]! << 8) | head[offset + 3]!) >>> 0 : -1;
@@ -106,7 +106,7 @@ export function imageMimeType(head: Uint8Array): string | null {
   return null;
 }
 
-/** pi's BMP check (its utils/mime.ts isBmp): a header whose sizes, offsets, planes and depth hold together. */
+/** Recognize a BMP header with consistent file size, pixel offset, planes and depth. */
 function isBmp(head: Uint8Array): boolean {
   const u16 = (offset: number) => head[offset]! | (head[offset + 1]! << 8);
   const u32 = (offset: number) => (head[offset]! | (head[offset + 1]! << 8) | (head[offset + 2]! << 16) | (head[offset + 3]! << 24)) >>> 0;

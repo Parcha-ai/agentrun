@@ -149,7 +149,7 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
 /** Every name a run's process is started with, where its runner has it. */
 export const RUN_ENV_NAMES: ReadonlySet<string> = new Set([...PROCESS_ENV, ...LOCALE_ENV, ...AGENTRUN_ENV, ...READ_SETTINGS, ...Object.keys(PACKAGE_SETTINGS)]);
 
-/** The names a test's faux modules (test/fixtures, decisions' testing/faux-system-one.ts) read in a faux run's process. */
+/** Prefixes reserved for the variables faux fixtures read in a test run's child environment. */
 const FAUX_TEST = /^(AGENTRUN_TEST_|AGENTRUN_FAUX_|FAUX_)[A-Z0-9_]+$/;
 
 /** A Kubernetes service link's address (<SERVICE>_PORT=tcp://10.0.0.1:443): the platform's, even where the service's

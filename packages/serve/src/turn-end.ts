@@ -1,6 +1,5 @@
-// The end of a claude-agent or codex turn on a run's root conversation (harness-app.ts writes it; turns.ts reads it), and
-// the root's records of the messages the turns take. Data entries: no model, so the timeline shows no row for them and
-// the meters do not count them.
+// The root conversation records where a harness turn ends and which input it took.
+// These data entries carry no model requests and contribute no Timeline row or metered usage.
 
 /** `{ kind: TURN_END, data: TurnEndData }`: a turn of the session `key` is over. Written in the same commit as the turn's
  *  last entries. #1424's first form held only `key` and `status`, and closes the message sent last before it. The
@@ -18,6 +17,5 @@ export const MESSAGE_END = "adapter.message_end";
  *  PRICED_LATE entry). */
 export type TurnEndData = { key: string; message?: string; status: "completed" | "interrupted" | "failed"; answer?: number | null; error?: string; cost?: "booked" | "pending" };
 
-/** The `api` of every assistant message serve's bridge writes for a claude-agent or codex request (harness-app.ts): its
- *  stop reason says nothing of the turn's end (a cost, a cut, an interruption and an answer read alike). */
+/** API tag on the assistant messages the CLI bridge writes. The turn end is stored separately from the message's stop reason. */
 export const ADAPTER_API = "agentrun-adapter";
