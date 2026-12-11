@@ -177,8 +177,9 @@ type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
 export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string): SizeCatalog {
 	if (!(SIZED_KINDS as readonly string[]).includes(kind)) return { types: [] };
 	const own = entry.sizes?.[kind as SizedKind];
-	const selected = image ?? entry.namedImage;
-	const other = selected !== undefined && selected !== entry.defaultImage?.[kind];
+	const defaultImage = entry.defaultImage?.[kind];
+	const other = (entry.namedImage !== undefined && entry.namedImage !== defaultImage) ||
+		(image !== undefined && image !== defaultImage);
 	const sizes = own?.default !== undefined && other ? { ...own, default: undefined } : own;
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	const typed = serving.filter((one) => one.type !== undefined && one.size !== undefined).map((one) => ({ name: one.type!, ...one.size! }));

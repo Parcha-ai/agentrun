@@ -85,7 +85,9 @@ test("a declared default size applies when the operator names that same image", 
 	const ask = { cpus: 2, memoryGb: 4 };
 	const known = { ...desktop, namedImage: "fixed-image" };
 	assert.deepEqual(route(ask, [known], "desktop").picks[0]?.size, { via: "default", name: "default", cpus: 2, memoryGb: 4, diskGb: 10 });
-	assert.deepEqual(route(ask, [{ ...desktop, namedImage: "custom-image" }], "desktop").picks, []);
+	const custom = { ...desktop, namedImage: "custom-image" };
+	assert.deepEqual(route(ask, [custom], "desktop").picks, []);
+	assert.deepEqual(providerSizes(custom, "desktop", "fixed-image").types, [], "a custom operator image keeps its unknown size");
 });
 
 test("an exact type's size is in its provider's catalog, and a size that fits it picks that type's configuration and pinned image", () => {
