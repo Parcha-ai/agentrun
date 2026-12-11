@@ -139,8 +139,17 @@ test("the catalog shows GPUs too: Daytona's with what comes with each, Modal's s
 	assert.deepEqual(route({ gpu: { type: "T4", count: 1 }, cpus: 4, memoryGb: 16 }, [modalEntry]).picks[0].size, { via: "range", cpus: 4, memoryGb: 16 });
 });
 
+test("Modal offers its published 336 GiB ceiling and skips larger requests", () => {
+	for (const kind of ["sandbox", "desktop"]) {
+		assert.equal(route({ memoryGb: 336 }, [by.modal], kind).picks[0]?.size?.memoryGb, 336);
+		const tooLarge = route({ memoryGb: 512 }, [by.modal], kind);
+		assert.deepEqual(tooLarge.picks, []);
+		assert.match(reasons(tooLarge.skipped).modal, /336/);
+	}
+});
+
 test("the shipped catalogs (size catalog 12-07): each well formed; Modal a range for both kinds, its default the size its create gives with none asked; the unhonored ones unsized", async () => {
-	const modalRange = { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } };
+	const modalRange = { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 336 } };
 	const { DEFAULT_CPUS, DEFAULT_MEMORY_MB } = await import("../dist/drift.js");
 	const modalDefault = { name: "default", cpus: DEFAULT_CPUS, memoryGb: DEFAULT_MEMORY_MB / 1024 };
 	assert.deepEqual(by.modal.sizes, { sandbox: { range: modalRange, default: modalDefault }, desktop: { range: modalRange, default: modalDefault } }, "modal.ts create sizes a computer asked none at DEFAULT_CPUS and DEFAULT_MEMORY_MB");
