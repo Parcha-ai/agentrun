@@ -16,7 +16,7 @@ const snapshot = (own) => ({
   served: ['cancelRun', 'getRun'],
   own_server: own,
   harnesses: [{ id: 'pi', label: 'Pi', default_model: 'agent-model/m' }],
-  tools: [{ name: 'web_search', blurb: 'Search the web' }],
+  tools: [{ name: 'web_search', blurb: 'Search the web' }, { name: 'llm', blurb: 'Ask the model once', call_only: true }, { name: 'codemode', blurb: 'Run a script', meta: true }],
   limits: { max_body_bytes: 1048576, input_wait_s: 3600, max_cost_usd: null },
   catalog_sources: ['builtin', 'fal'],
 });
@@ -32,6 +32,10 @@ test('every command lands in one list: on Cloud, only on a server of your own, o
   assert.match(block, /\| `input_wait_s` \| 1 h \|/);
   assert.doesNotMatch(block, /max_cost_usd/, 'a spend range is money, and a null limit says nothing');
   assert.match(block, /\| `fal` \| fal's image, video and audio models/);
+  // A tool says how it is used: granted by name, a workflow call node's alone, or no grant at all.
+  assert.match(block, /\| `web_search` \| Search the web \| granted by name in an agent's `tools` \|/);
+  assert.match(block, /\| `llm` \| Ask the model once \| only in a workflow's `call` node \|/);
+  assert.match(block, /\| `codemode` \| Run a script \| not granted: allowed or denied in Settings → Tools \|/);
 });
 
 test('a document with no own_server list puts every command left out under one heading', () => {
@@ -72,7 +76,7 @@ test('a snapshot keeps what the cloud serves and says of itself, nothing it mark
     },
     '/capabilities': {
       harnesses: [{ id: 'pi', label: 'Pi', available: true, default_model: 'agent-model/m' }, { id: 'opencode', label: 'OpenCode', available: false }],
-      tools: [{ name: 'web_search', blurb: 'Search the web', available: true }, { name: 'email_send', blurb: 'Send', available: false }],
+      tools: [{ name: 'web_search', blurb: 'Search the web', available: true }, { name: 'email_send', blurb: 'Send', available: false }, { name: 'llm', blurb: 'Ask', available: true, call_only: true }, { name: 'codemode', blurb: 'Script', available: true, meta: true }],
       limits: { max_body_bytes: 1048576 },
     },
   };
@@ -87,7 +91,7 @@ test('a snapshot keeps what the cloud serves and says of itself, nothing it mark
   assert.deepEqual(read.served, ['getRun', 'listToolCatalog']);
   assert.deepEqual(read.own_server, ['GET /observations']);
   assert.deepEqual(read.harnesses, [{ id: 'pi', label: 'Pi', default_model: 'agent-model/m' }]);
-  assert.deepEqual(read.tools, [{ name: 'web_search', blurb: 'Search the web' }]);
+  assert.deepEqual(read.tools, [{ name: 'web_search', blurb: 'Search the web' }, { name: 'llm', blurb: 'Ask', call_only: true }, { name: 'codemode', blurb: 'Script', meta: true }]);
   assert.deepEqual(read.catalog_sources, ['builtin', 'fal']);
   assert.match(read.read_on, /^\d{4}-\d{2}-\d{2}$/);
 });

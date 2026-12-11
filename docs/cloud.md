@@ -32,9 +32,11 @@ agentrun tools catalog --grant monid:<provider>/<endpoint>   # one endpoint, wit
 ```
 
 A Composio toolkit you have not connected yet (`connected: false`) carries `connect`, for example
-`{"method": "POST", "path": "/v2/connections/github/link"}`. Call it with `agentrun api POST /connections/github/link`,
-or connect the app in the console's Connections. A run of an agent granted a toolkit with no connected account is
-refused until one is connected.
+`{"method": "POST", "path": "/v2/connections/github/link"}`. Calling it (`agentrun api POST /connections/github/link`)
+connects nothing by itself: it answers `state: "pending"` with a `console_url`, which the key's owner opens in their
+own browser, signed in to the console, to consent on the app's own page. Once they have,
+`agentrun tools catalog --connected true` lists the toolkit. You can also connect the app in the console's Connections.
+A run of an agent granted a toolkit with no connected account is refused until one is connected.
 
 ## What Cloud serves
 
@@ -53,31 +55,29 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Built-in tools
 
-Every run can be granted these by name in its agent's `tools`.
-
-| Tool | What it does |
-| --- | --- |
-| `read` | Read files in the run's folder |
-| `write` | Write files in the run's folder |
-| `edit` | Edit files in the run's folder |
-| `ask_person` | Lets the agent stop and ask you a question |
-| `web_fetch` | Read a public web page |
-| `web_search` | Search the web |
-| `web_save` | Save a public file into the run's folder |
-| `fal` | Make images, video and audio with fal |
-| `email_search` | Search the email account's mail |
-| `email_read` | Read an email or its thread |
-| `email_draft` | Save an email draft |
-| `email_send` | Send an email |
-| `email_file` | File an email under a folder or label |
-| `calendar_events` | Read the calendar's events |
-| `browser` | Browse websites in a hosted browser |
-| `subagent` | Run a task in a fresh helper conversation |
-| `pdf_pages` | Turn a PDF's pages into images |
-| `llm` | Ask the model once, with no tools |
-| `tools_search` | Find a tool by what it does, in a long list |
-| `tools_call` | Call a tool the run does not list |
-| `codemode` | Run a script that calls the run's tools |
+| Tool | What it does | How it is used |
+| --- | --- | --- |
+| `read` | Read files in the run's folder | granted by name in an agent's `tools` |
+| `write` | Write files in the run's folder | granted by name in an agent's `tools` |
+| `edit` | Edit files in the run's folder | granted by name in an agent's `tools` |
+| `ask_person` | Lets the agent stop and ask you a question | granted by name in an agent's `tools` |
+| `web_fetch` | Read a public web page | granted by name in an agent's `tools` |
+| `web_search` | Search the web | granted by name in an agent's `tools` |
+| `web_save` | Save a public file into the run's folder | granted by name in an agent's `tools` |
+| `fal` | Make images, video and audio with fal | granted by name in an agent's `tools` |
+| `email_search` | Search the email account's mail | granted by name in an agent's `tools` |
+| `email_read` | Read an email or its thread | granted by name in an agent's `tools` |
+| `email_draft` | Save an email draft | granted by name in an agent's `tools` |
+| `email_send` | Send an email | granted by name in an agent's `tools` |
+| `email_file` | File an email under a folder or label | granted by name in an agent's `tools` |
+| `calendar_events` | Read the calendar's events | granted by name in an agent's `tools` |
+| `browser` | Browse websites in a hosted browser | granted by name in an agent's `tools` |
+| `subagent` | Run a task in a fresh helper conversation | granted by name in an agent's `tools` |
+| `pdf_pages` | Turn a PDF's pages into images | only in a workflow's `call` node |
+| `llm` | Ask the model once, with no tools | only in a workflow's `call` node |
+| `tools_search` | Find a tool by what it does, in a long list | not granted: allowed or denied in Settings → Tools |
+| `tools_call` | Call a tool the run does not list | not granted: allowed or denied in Settings → Tools |
+| `codemode` | Run a script that calls the run's tools | not granted: allowed or denied in Settings → Tools |
 
 ### The tool catalog's sources
 
@@ -85,7 +85,7 @@ Every run can be granted these by name in its agent's `tools`.
 
 | Source | What it lists | Grant |
 | --- | --- | --- |
-| `builtin` | The tools every run has (the table above). | the tool's name, e.g. `web_search` |
+| `builtin` | The built-in tools (the table above). | the tool's name, e.g. `web_search`, for a tool granted by name |
 | `fal` | fal's image, video and audio models, each with its price per use. | `fal`, with the model in `tool_settings.fal.models` |
 | `monid` | Data endpoints of third-party providers, each with its price per call and, when listed alone with `--grant`, its input schema. | `monid:<provider>/<endpoint>` |
 | `composio` | App toolkits (GitHub, Gmail, Slack and more) that run as an account you connect; `connected` says whether you have, `connect` is the route that links one. | `mcp:<server>/*` for the toolkit, `mcp:<server>/<ACTION>` for one action |
@@ -207,19 +207,22 @@ others still finish. The workflow language reference (`agentrun skill read`) has
 results as a file:
 
 ```sh
-# Map: one run per input line. --wait prints each run once it ends. A start retried with the same
-# --idempotency-key replays the first answer instead of starting a second run.
-while read -r line; do
-  agentrun runs start "$MAPPER" --idempotency-key "map-$(printf %s "$line" | sha256sum | cut -c1-32)" \
-    --body "$(jq -n --arg c "$line" '{input: {content: $c}}')" --wait | jq -c '{run_id, status, result}' >> results.jsonl &
-done < inputs.txt
-wait
+# Map: one run per line of inputs.txt, 4 at a time. --wait prints each run once it ends. A start
+# retried with the same --idempotency-key replays the first answer instead of starting a second run.
+export MAPPER
+: > results.jsonl   # a new batch starts from an empty file
+tr '\n' '\0' < inputs.txt | xargs -0 -n 1 -P 4 sh -c '
+  key="map-$(printf %s "$1" | shasum -a 256 | cut -c1-32)"
+  agentrun runs start "$MAPPER" --idempotency-key "$key" --wait \
+    --body "$(jq -n --arg c "$1" "{input: {content: \$c}}")" | jq -c "{run_id, status, result}"
+' _ >> results.jsonl
 
 # Reduce: upload the results in one step, then start the combining run with the file.
-FILE_ID=$(agentrun files create --path results.jsonl --body @results.jsonl | jq -r .file.id)
+FILE_ID=$(agentrun files create --path results.jsonl --body @results.jsonl --body-type application/octet-stream \
+  | jq -r .file.file_id)
 agentrun runs start "$REDUCER" --wait \
   --body "$(jq -n --arg f "$FILE_ID" '{input: {content: "Combine the results in results.jsonl."}, file_ids: [$f]}')"
 ```
 
-Cloud bounds how many runs a workspace has going at once. A start past that bound is refused with a 429: start fewer at
-a time, or wait for one to end.
+Cloud bounds how many runs a workspace has going at once, so the map starts 4 at a time (`-P 4`). A start past that
+bound is refused with a 429: lower `-P`, or wait for a run to end.

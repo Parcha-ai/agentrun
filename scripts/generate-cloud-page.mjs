@@ -27,7 +27,7 @@ export const CLOUD_END = '<!-- cloud:end -->';
 /** What each source of the tool catalog lists and how a definition grants one of its entries. A source the snapshot
  *  names that is missing here fails --check: say what it is before the page lists it. */
 const SOURCE_WORDS = {
-  builtin: ['The tools every run has (the table above).', 'the tool\'s name, e.g. `web_search`'],
+  builtin: ['The built-in tools (the table above).', 'the tool\'s name, e.g. `web_search`, for a tool granted by name'],
   fal: ['fal\'s image, video and audio models, each with its price per use.', '`fal`, with the model in `tool_settings.fal.models`'],
   monid: ['Data endpoints of third-party providers, each with its price per call and, when listed alone with `--grant`, its input schema.', '`monid:<provider>/<endpoint>`'],
   composio: ['App toolkits (GitHub, Gmail, Slack and more) that run as an account you connect; `connected` says whether you have, `connect` is the route that links one.', '`mcp:<server>/*` for the toolkit, `mcp:<server>/<ACTION>` for one action'],
@@ -84,7 +84,8 @@ export async function readSnapshot(base, fetchImpl = fetch) {
     served: [...served].sort(),
     own_server: Array.isArray(ownServer) ? [...ownServer].sort() : null,
     harnesses: (caps.harnesses ?? []).filter((h) => h.available).map((h) => ({ id: h.id, label: h.label, default_model: h.default_model ?? null })),
-    tools: (caps.tools ?? []).filter((t) => t.available).map((t) => ({ name: t.name, blurb: t.blurb ?? t.summary ?? '' })),
+    // call_only and meta say how a tool is used, when it is not granted by name in an agent's tools.
+    tools: (caps.tools ?? []).filter((t) => t.available).map((t) => ({ name: t.name, blurb: t.blurb ?? t.summary ?? '', ...(t.call_only ? { call_only: true } : {}), ...(t.meta ? { meta: true } : {}) })),
     limits: caps.limits ?? {},
     catalog_sources: sources,
   };
@@ -103,6 +104,10 @@ const nounLines = (entries) => {
   for (const entry of entries) groups.set(entry.command[0], [...(groups.get(entry.command[0]) ?? []), entry.command[1] ?? '']);
   return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([noun, verbs]) => `- \`${noun}\`${verbs.some(Boolean) ? `: ${verbs.filter(Boolean).sort().join(', ')}` : ''}`);
 };
+
+/** How a built-in tool is used: granted by name in an agent's tools, named by a workflow's call node alone (call_only),
+ *  or, for a host tool over the run's own tools (meta), no grant at all but allowed or denied in Settings → Tools. */
+const toolUse = (tool) => (tool.meta ? 'not granted: allowed or denied in Settings → Tools' : tool.call_only ? 'only in a workflow\'s `call` node' : 'granted by name in an agent\'s `tools`');
 
 /** The generated block, markers included. */
 export function renderBlock(snapshot, commands = COMMANDS) {
@@ -126,11 +131,9 @@ export function renderBlock(snapshot, commands = COMMANDS) {
     '',
     '### Built-in tools',
     '',
-    'Every run can be granted these by name in its agent\'s `tools`.',
-    '',
-    '| Tool | What it does |',
-    '| --- | --- |',
-    ...snapshot.tools.map((t) => `| \`${t.name}\` | ${t.blurb.replace(/\|/g, '\\|')} |`),
+    '| Tool | What it does | How it is used |',
+    '| --- | --- | --- |',
+    ...snapshot.tools.map((t) => `| \`${t.name}\` | ${t.blurb.replace(/\|/g, '\\|')} | ${toolUse(t)} |`),
     '',
     '### The tool catalog\'s sources',
     '',

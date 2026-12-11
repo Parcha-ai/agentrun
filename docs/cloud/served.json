@@ -211,23 +211,28 @@
     },
     {
       "name": "pdf_pages",
-      "blurb": "Turn a PDF's pages into images"
+      "blurb": "Turn a PDF's pages into images",
+      "call_only": true
     },
     {
       "name": "llm",
-      "blurb": "Ask the model once, with no tools"
+      "blurb": "Ask the model once, with no tools",
+      "call_only": true
     },
     {
       "name": "tools_search",
-      "blurb": "Find a tool by what it does, in a long list"
+      "blurb": "Find a tool by what it does, in a long list",
+      "meta": true
     },
     {
       "name": "tools_call",
-      "blurb": "Call a tool the run does not list"
+      "blurb": "Call a tool the run does not list",
+      "meta": true
     },
     {
       "name": "codemode",
-      "blurb": "Run a script that calls the run's tools"
+      "blurb": "Run a script that calls the run's tools",
+      "meta": true
     }
   ],
   "limits": {
