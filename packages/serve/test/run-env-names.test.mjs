@@ -14,6 +14,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import ts from "typescript";
+import { dynamicReadFindings, indexedEnvReads, RUN_ENV_DYNAMIC_READS } from "./fixtures/run-env-read-names.mjs";
 
 const RUN_ENV = await import("../dist/runner/run-env.js");
 const { forRun, PACKAGE_SETTINGS, RUN_ENV_NAMES } = RUN_ENV;
@@ -72,15 +73,15 @@ function resolveSpec(from, spec) {
 /** The files a run's process can load from ENTRIES, the outside modules they import, and each dynamic import the scan
  *  couldn't name, as "<file> <expression>". */
 function reach() {
-  const seen = new Set();
+  const sources = new Map();
   const outside = new Set();
   const unnamed = new Set();
   const queue = ENTRIES.map((entry) => join(PACKAGES, entry));
   while (queue.length) {
     const file = queue.pop();
-    if (seen.has(file)) continue;
-    seen.add(file);
+    if (sources.has(file)) continue;
     const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+    sources.set(file, source);
     const consts = new Map();
     for (const statement of source.statements) {
       if (!ts.isVariableStatement(statement)) continue;
@@ -107,7 +108,7 @@ function reach() {
     };
     visit(source);
   }
-  return { files: [...seen].map((file) => relative(PACKAGES, file)), outside, unnamed };
+  return { sources, files: [...sources.keys()].map((file) => relative(PACKAGES, file)), outside, unnamed };
 }
 const REACH = reach();
 
@@ -155,19 +156,23 @@ function tableNames(source) {
 
 /** Each variable name the files read (as env.NAME, env["NAME"], a *_ENV constant or table naming it, envValue(env,
  *  "NAME") or Env("NAME")), comments left out, with the files that read it. */
-function readNames(files, root = PACKAGES) {
+function readNames(sources, root) {
   const where = new Map();
   const add = (name, file) => where.set(name, [...(where.get(name) ?? []), file]);
-  for (const file of files) {
-    const path = join(root, file);
-    const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+  for (const [path, source] of sources) {
+    const file = relative(root, path);
     const text = printer.printFile(source);
     for (const re of READS) for (const match of text.matchAll(re)) add(match[1], file);
     if (!Object.keys(TABLES_NOT_A_RUNS).some((folder) => file.startsWith(folder))) for (const name of tableNames(source)) add(name, file);
   }
   return where;
 }
-const READ = readNames(REACH.files);
+function addIndexedNames(reads, indexed) {
+  for (const { name, file } of indexed.resolved) reads.set(name, [...(reads.get(name) ?? []), file]);
+}
+const READ = readNames(REACH.sources, PACKAGES);
+const INDEXED = indexedEnvReads(REACH.sources, PACKAGES, resolveSpec);
+addIndexedNames(READ, INDEXED);
 const COMPUTED_READS = [
   ["serve/src/model.ts", [...Object.values(TIER_ENV), ...Object.values(HARNESS_MODEL_ENV)].flatMap((name) => [name, `${name}_PRICE`])],
   ["serve/src/browser-cost.ts", Object.keys(BROWSER_PRICES).map(priceEnvOf)],
@@ -212,6 +217,10 @@ const NOT_FOR_RUN = {
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
   AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",
   AGENTRUN_STORE_SCHEMA: "as AGENTRUN_STORE_POOL_SIZE",
+  AGENTRUN_EXPERIMENTAL_CODEX_TUI: "the server opt-in to a terminal attach, read by attach-clis.ts",
+  AGENTRUN_SERVE_HARNESS_RECIPES: "the host's recipe file list, read at bootstrap before a run starts",
+  AGENTRUN_SERVE_HARNESS_MODULES: "the host's module file list, read at bootstrap before a run starts",
+  AGENTRUN_OTLP_LOGS_ENDPOINT: "the runner's second collector address, withheld by RUNNER_ONLY",
 };
 
 function unlistedReads(reads) {
@@ -220,13 +229,39 @@ function unlistedReads(reads) {
       ? [] : [`${name} (${[...new Set(files)].join(", ")})`]);
 }
 
-function lintFixture(t, entry, supporting = {}) {
+function lintFixture(t, entry, supporting = {}, dispositions = new Map()) {
   const root = mkdtempSync(join(tmpdir(), "run-env-lint-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const sources = { "entry.ts": entry, ...supporting };
-  for (const [file, source] of Object.entries(sources)) writeFileSync(join(root, file), source);
-  return unlistedReads(readNames(Object.keys(sources), root));
+  const parsed = new Map();
+  for (const [file, source] of Object.entries(sources)) {
+    const path = join(root, file);
+    writeFileSync(path, source);
+    parsed.set(path, ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true));
+  }
+  const reads = readNames(parsed, root);
+  const indexed = indexedEnvReads(parsed, root, resolveSpec);
+  addIndexedNames(reads, indexed);
+  return [...unlistedReads(reads), ...dynamicReadFindings(indexed.dynamic, dispositions)];
 }
+
+test("the env lint follows a const destructured from a literal dynamic import", (t) => {
+  const result = lintFixture(t, 'const { NAME: SETTING } = await import("./values.js"); void env[SETTING];', {
+    "values.ts": 'export const NAME = "FIXTURE_DYNAMIC_IMPORT_ENV";',
+  });
+  assert.deepEqual(result, ["FIXTURE_DYNAMIC_IMPORT_ENV (entry.ts)"]);
+});
+
+test("a runtime read disposition covers only the named reader and occurrence", (t) => {
+  const dispositions = new Map([["entry.ts read env[name]", 1]]);
+  const read = "function read(env, name) { return env[name]; }";
+  assert.deepEqual(lintFixture(t, read, {}, dispositions), []);
+  assert.deepEqual(lintFixture(t, read + "\nfunction other(env, name) { return env[name]; }", {}, dispositions),
+    ["unresolved env[name] (entry.ts:2, other)"]);
+  assert.deepEqual(lintFixture(t, "function read(env, name) { return env[name] ?? env[name]; }", {}, dispositions),
+    ["unresolved env[name] (entry.ts:1, read)"]);
+  assert.deepEqual(lintFixture(t, "", {}, dispositions), ["unused disposition: entry.ts read env[name]"]);
+});
 
 test("the env lint reports an unlisted read through a plain constant", (t) => {
   assert.deepEqual(lintFixture(t, 'const SETTING = "FIXTURE_UNLISTED_ENV"; void env[SETTING];'),
@@ -258,6 +293,11 @@ test("the env lint refuses an unexplained runtime-indexed read", (t) => {
     ["unresolved env[name] (entry.ts:1, read)"]);
 });
 
+test("the env lint reports a cyclic alias as unresolved", (t) => {
+  assert.deepEqual(lintFixture(t, "const A = B; const B = A; void env[A];"),
+    ["unresolved env[A] (entry.ts:1, <module>)"]);
+});
+
 test("the env lint permits allowed names and ignores writes, comments and strings", (t) => {
   const result = lintFixture(t, `
     const SETTING = "PATH";
@@ -265,10 +305,16 @@ test("the env lint permits allowed names and ignores writes, comments and string
     const WRITE = "FIXTURE_WRITE_ENV";
     env[WRITE] = "value";
     delete env[WRITE];
+    for (env[WRITE] of values) {}
     // void env.FIXTURE_COMMENT_ENV;
-    const words = "void env[SETTING]";
+    const words = "void env[WRITE]";
   `);
   assert.deepEqual(result, []);
+});
+
+test("the env lint detects compound writes that also read a setting", (t) => {
+  assert.deepEqual(lintFixture(t, 'const SETTING = "FIXTURE_COMPOUND_ENV"; env[SETTING] ??= "value";'),
+    ["FIXTURE_COMPOUND_ENV (entry.ts)"]);
 });
 
 /** A Kubernetes service's link variables' names: <SERVICE>_SERVICE_HOST, _SERVICE_PORT[_NAME], _PORT_<n>_<PROTO>[...]. */
@@ -290,6 +336,10 @@ test("every variable the code a run's process loads reads by name is one it is s
     assert.equal(forRun(name, ""), false, `${name} is named as no run's, yet run-env.ts passes it`);
     assert.ok(READ.has(name), `${name} is named as no run's, yet no code of a run reads it: take it off the list`);
   }
+});
+
+test("every runtime-indexed read has an exact disposition", () => {
+  assert.deepEqual(dynamicReadFindings(INDEXED.dynamic, RUN_ENV_DYNAMIC_READS), []);
 });
 
 /** The folder of package `name`, as this test's package resolves it. */
