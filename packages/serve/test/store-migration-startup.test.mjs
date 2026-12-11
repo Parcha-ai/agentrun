@@ -84,6 +84,7 @@ WITH batch AS (SELECT run_id, id FROM pi_entries ORDER BY run_id, id LIMIT 1)
 UPDATE pi_entries AS target SET probe = 1 FROM batch WHERE target.run_id = batch.run_id AND target.id = batch.id`;
 
 const refusals = {
+  RUNNER_BREAKING: ["ALTER TABLE agentrun.runs ADD attempt BIGINT NOT NULL"],
   CONSTRAINT_VALIDATION: [
     mark + check, mark + fk, check + " NOT VALID", fk + " NOT VALID",
     mark + check.replace("run_attempts ", "runs ") + " NOT VALID",
