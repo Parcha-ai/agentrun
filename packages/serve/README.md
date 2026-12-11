@@ -949,7 +949,8 @@ HEAD, after its credential is checked) is refused, with `503 unavailable`, `retr
 
 - `loop_behind`: over the last 5 s, the 99th percentile of the event loop's lag (the measure `GET /v2/live` reads) is
   `AGENTRUN_SHED_LAG_MS` (default 500) or more, and the loop was held for `AGENTRUN_SHED_HELD_PCT` (default 50) percent
-  of that time or more. One stall of a second is not a loop behind; holds one after another are. Reads are let in again
+  of that time or more by holds other than its longest. One stall is not a loop behind, however long it was: once it is
+  over the loop is free, and the reads that waited on it are answered. Holds one after another are. Reads are let in again
   once either falls below. A loop that falls behind
   again within 10 s of that keeps reads refused for a cool-off past it, 5 s the first time, doubling up to 30 s. The wait
   named is the cool-off plus the 5 s window.

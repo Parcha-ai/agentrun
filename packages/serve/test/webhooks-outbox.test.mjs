@@ -49,8 +49,11 @@ test("the delivery log can be read after a temporary read refusal", async (t) =>
   assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
   assert.equal((await api("POST", "/settings/webhook/test")).body.status_code, 200);
   const id = hook.got[0].headers["webhook-id"];
-  now += 3_250;
-  loopWatch.tick();
+  // The loop behind: holds one after another (six of 600 ms), so the next read is shed once.
+  for (let i = 0; i < 6; i++) {
+    now += 250 + 600;
+    loopWatch.tick();
+  }
   const waits = [];
   const { attempts } = await webhookDeliveryLog(api, async (ms) => {
     waits.push(ms);
