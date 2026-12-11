@@ -10,7 +10,7 @@ import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 const { spendOverStore, spentOverStore } = await import("../dist/store-reads/cap.js");
 const { purgeRun } = await import("../dist/agent-delete.js");
 const { spentFrom } = await import("../dist/cap.js");
-const { runEntries } = await import("../dist/store-reads/journal.js");
+const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
 const { REQUEST_STARTED } = await import("../dist/timeline/index.js");
 
 const context = BACKGROUND_CONTEXT;
@@ -120,3 +120,49 @@ test("an older crash-cut request followed by an unmarked refusal stays unknown l
   }, "run-legacy");
   assert.equal(await spentOverStore(store, "run-legacy", context), null, "the purge tombstone keeps the unknown spend");
 });
+
+const oldRefusalForms = [
+  ["the old proxy body", '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"Not sent: fixture message"}}'],
+  ["the old spend opening", "spend_cap_reached: the next model request was not sent. This is the provider's message."],
+];
+for (const [form, errorMessage] of oldRefusalForms) {
+  test(`a current priced provider error with ${form} keeps its Timeline failure and live and purged spend`, async (t) => {
+    const { store, file } = await storeOn(t);
+    await agentWithRevision(store);
+    const runId = "run-provider-error";
+    await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
+    const claim = await store.claim(runId, "runner-a", { leaseMs: 60_000 });
+    const journal = store.journal(claim);
+    const terminal = answer(3, 0.02);
+    Object.assign(terminal.model[0], {
+      stopReason: "error",
+      errorMessage,
+      agentrunRequestOutcome: { kind: "answer" },
+    });
+    await commitWrites(journal, [
+      { type: "conversation", value: { id: ROOT } },
+      { type: "entry", value: { id: 2, conversationId: ROOT, kind: REQUEST_STARTED, data: { heldUsd: 0.05 } } },
+      { type: "entry", value: terminal },
+    ], context);
+
+    const { store: reader } = await storeOn(t, { file, role: "runner" });
+    const timeline = await runTimeline(reader, runId, context, { settled: true });
+    const usage = timeline.find((row) => row.kind === "usage")?.usage;
+    const errors = timeline.filter((row) => row.kind === "error" && row.summary.startsWith("Model request failed")).length;
+    const live = await spentOverStore(reader, runId, context);
+    await store.runs.update(claim, { state: "ended", costUsd: live });
+    await purgeRun({
+      store,
+      madeFrom: async () => [],
+      forgetCopies: async () => {},
+      forgetRun: async () => {},
+      kept: async (id) => ({ meters: null, spend: await spendOverStore(reader, id, context), learning: null }),
+      turnOver: async () => false,
+      waitMs: 0,
+      pollMs: 1,
+    }, runId);
+    assert.deepEqual({ usage, errors, live, purged: await spentOverStore(reader, runId, context) }, {
+      usage: { usd: 0.02, requests: 1 }, errors: 1, live: 0.02, purged: 0.02,
+    });
+  });
+}
