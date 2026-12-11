@@ -18,6 +18,7 @@ const validationEnv = "AGENTRUN_STORE_MIGRATION_VALIDATION_MS";
 const attemptsEnv = "AGENTRUN_STORE_MIGRATION_ATTEMPTS";
 const backoffEnv = "AGENTRUN_STORE_MIGRATION_BACKOFF_MS";
 
+// Top-level cases run sequentially in this test process.
 function setEnv(t, key, value) {
   const saved = process.env[key];
   process.env[key] = value;
@@ -82,7 +83,13 @@ test("migration lock refusal leaves no queued writer and the next open applies t
     migration(42, "blocked", "ALTER TABLE runs ADD COLUMN migration_test integer"),
   ];
   await holder.query(`BEGIN; LOCK TABLE ${schema}.runs IN SHARE UPDATE EXCLUSIVE MODE`);
-  const seen = track(conn);
+  const seen = track(conn, async (sql, params) => {
+    if (sql === migrations.at(-1).sql) {
+      assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "5s");
+      assert.equal((await conn.query("SHOW statement_timeout")).rows[0].statement_timeout, "30s");
+    }
+    return conn.query(sql, params);
+  });
   try {
     await assert.rejects(migrate(seen, schema, at, migrations), {
       name: "MigrationLimitError",
@@ -114,6 +121,31 @@ test("server lock and attempt overrides reach the migrating session", { ...pgOnl
   } finally {
     await holder.query("ROLLBACK");
   }
+});
+
+test("a transient lock refusal releases the migration lock before retry", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  await restore(conn, schema);
+  const holder = await connect();
+  const probe = await connect();
+  setEnv(t, lockEnv, "150");
+  setEnv(t, backoffEnv, "1");
+  await conn.query("SET lock_timeout = '10ms'");
+  await holder.query(`BEGIN; LOCK TABLE ${schema}.runs IN SHARE UPDATE EXCLUSIVE MODE`);
+  const candidate = migration(41, "retry", "ALTER TABLE runs ADD COLUMN migration_test integer");
+  const seen = track(conn, async (sql, params) => {
+    if (sql === candidate.sql) assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "150ms");
+    const result = await conn.query(sql, params);
+    if (sql === "ROLLBACK") {
+      assert.equal((await probe.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS available", [schema])).rows[0].available, true);
+      await holder.query("ROLLBACK");
+    }
+    return result;
+  });
+  assert.equal(await migrate(seen, schema, at, [...release, candidate]), 41);
+  assert.equal(seen.queries.filter((sql) => sql === "ROLLBACK").length, 1);
+  assert.equal(seen.queries.filter((sql) => sql === candidate.sql).length, 2);
+  assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "10ms");
 });
 
 test("a statement cancellation names the env override and does not retry", pgOnly, async (t) => {

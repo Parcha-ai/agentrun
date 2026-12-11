@@ -63,7 +63,7 @@ export interface OpenStoreOptions {
   /** The store's URL, for a caller that holds it itself (a test, the conformance harness). By default this process's
    *  AGENTRUN_STORE_URL secret (secrets.ts secret: as the launcher handed it over), never an environment's. */
   readonly url?: string;
-  /** The environment AGENTRUN_STORE_SCHEMA and AGENTRUN_STORE_POOL_SIZE are read from (process.env). Neither is a secret. */
+  /** The environment store settings are read from (process.env). */
   readonly env?: NodeJS.ProcessEnv;
   /** Told what a person should know at the open (a runner's clock far from Postgres's; a server waiting for another to
    *  let the Postgres schema go), or later (a SQLite purge's checkpoint that left the WAL as it was). */
@@ -78,5 +78,5 @@ export async function openStore({ dataDir, role = "server", now, url, env = proc
   const target = storeTarget(dataDir, env, url ?? storeUrl());
   const poolSize = storePoolSize(env);
   if (target.kind === "sqlite") return openSqliteStore({ dataDir, role, ...(now ? { now } : {}), ...(warn ? { warn } : {}) });
-  return openPostgresStore({ url: target.url, schema: target.schema, role, poolSize, ...(now ? { now } : {}), ...(warn ? { warn } : {}), ...(onOwnerLost ? { onOwnerLost } : {}) });
+  return openPostgresStore({ url: target.url, schema: target.schema, role, poolSize, env, ...(now ? { now } : {}), ...(warn ? { warn } : {}), ...(onOwnerLost ? { onOwnerLost } : {}) });
 }
