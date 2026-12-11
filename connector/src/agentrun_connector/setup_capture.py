@@ -390,13 +390,21 @@ def _extract_mcp_servers(data, secrets):
             continue
         url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("endpoint")
         transport = "http" if isinstance(url, str) and url.startswith(("http://", "https://")) else "stdio"
+        raw_cmd = cfg.get("command")
+        raw_args = cfg.get("args")
+        if isinstance(raw_cmd, list) and raw_cmd and isinstance(raw_cmd[0], str):
+            command = raw_cmd[0]
+            args = list(raw_cmd[1:]) + (list(raw_args) if isinstance(raw_args, list) else [])
+        else:
+            command = raw_cmd
+            args = raw_args
         servers.append(
             _classify_mcp_entry(
                 name,
                 transport=transport,
                 url=url if isinstance(url, str) else None,
-                command=cfg.get("command"),
-                args=cfg.get("args"),
+                command=command,
+                args=args,
                 secrets=secrets,
             )
         )
@@ -615,7 +623,19 @@ def _user_config_mcp_paths(harness):
     if harness == "cursor":
         return [(root, root / "mcp.json")]
     if harness == "opencode":
-        return [(root, root / "opencode.json")]
+        paths = []
+        oc_cfg_env = (os.environ.get("OPENCODE_CONFIG") or "").strip()
+        if oc_cfg_env:
+            cfg_file = Path(oc_cfg_env).expanduser()
+            if cfg_file.name and not cfg_file.is_symlink():
+                parent = cfg_file.parent.resolve()
+                paths.append((parent, parent / cfg_file.name))
+        xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")).resolve()
+        oc_xdg = xdg_config / "opencode"
+        paths.append((oc_xdg, oc_xdg / "opencode.json"))
+        if oc_xdg != root:
+            paths.append((root, root / "opencode.json"))
+        return paths
     if harness == "copilot":
         return [(root.parent, root.parent / "mcp-config.json")]
     if harness == "antigravity":
@@ -623,7 +643,7 @@ def _user_config_mcp_paths(harness):
     if harness == "goose":
         paths = [(root.parent, root.parent / "config.yaml")]
         if not os.environ.get("GOOSE_PATH_ROOT"):
-            xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).resolve()
+            xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")).resolve()
             goose_cfg = xdg_config / "goose"
             if goose_cfg != root.parent:
                 paths.append((goose_cfg, goose_cfg / "config.yaml"))
