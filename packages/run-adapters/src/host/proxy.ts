@@ -159,6 +159,11 @@ export interface ProviderPolicy {
    *  through a gateway or any other base, so the key and the request go nowhere the request itself would not. Its count,
    *  plus `margin`, is that request's input bound when it is below the byte bound. Absent: never counted. */
   countInput?: InputCounter;
+  /** The count, at the session's upstream (its gateway), of the input of a request its client stopped that reported none
+   *  and whose gateway keeps no record of it (gatewayKeepsNoStop): asked once, after the stop, to the base the request
+   *  itself went to with its own credential, so the stop's input is priced at its provider's count, not its bound.
+   *  Undefined, failed, or a count its provider did not make: the stop keeps its bound, and says so. Absent: never asked. */
+  countStoppedInput?: StoppedInputCounter;
   /** A local count of the body `apply` returned, its margin included (`responsesLocalInputTokens`), for a request the
    *  provider did not count: no `countInput`, an upstream that is not its origin (a gateway), a side or host request, or a
    *  count that failed or said none. That request's input bound when it is below the byte bound. Undefined: the body has
@@ -1566,6 +1571,48 @@ export const COUNT_TIMEOUT_MS = 3_000;
  * margin; undefined (the request keeps its byte bound) when the policy has no counter, the upstream `origin` is not
  * the counter's own, or the count fails, times out or says no count. Never throws: a count is only ever a tighter bound.
  */
+/** How a policy has a stopped request's input counted at its gateway (ProviderPolicy.countStoppedInput). */
+export interface StoppedInputCounter {
+  /** The counting endpoint's path for a request sent upstream at `path`; undefined: that request has none. */
+  path(path: string): string | undefined;
+  /** The body to count, from the request's as it was sent (the fields the endpoint takes). */
+  body(body: Record<string, unknown>): Record<string, unknown>;
+  /** The input tokens its answer says, only when the provider itself counted them; undefined otherwise (an estimate of
+   *  the gateway's own, or no count), so a stop is never priced below its bound on a guess. */
+  tokensOf(answer: unknown): number | undefined;
+}
+
+/**
+ * The input tokens of a request its client stopped, counted at its upstream by `policy.countStoppedInput` (the request
+ * sent at `path` with body `sent` and `headers`), or undefined: none to ask, or a count that failed, timed out or was
+ * not its provider's. Each outcome is said, the count beside its bound. Never throws.
+ */
+export async function stoppedInputOf(policy: ProviderPolicy, origin: string, path: string, sent: string, headers: Record<string, string>, bound: number | undefined, fetch: typeof globalThis.fetch, say: (message: string, detail?: Record<string, unknown>) => void = () => {}, timeoutMs = COUNT_TIMEOUT_MS): Promise<number | undefined> {
+  const counter = policy.countStoppedInput;
+  if (!counter) return undefined;
+  const keeps = "the stop counts its input bound";
+  try {
+    const at = counter.path(path);
+    if (at === undefined) return undefined;
+    const response = await fetch(`${origin}${at}`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(counter.body(JSON.parse(sent) as Record<string, unknown>)), signal: AbortSignal.timeout(timeoutMs) });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      say(`model proxy (${policy.id}): the gateway's count of a stopped request's input answered ${response.status}; ${keeps}`, { bound: bound ?? null });
+      return undefined;
+    }
+    const tokens = counter.tokensOf(await response.json());
+    if (!Number.isSafeInteger(tokens) || tokens! <= 0) {
+      say(`model proxy (${policy.id}): the gateway gave no provider count of a stopped request's input; ${keeps}`, { bound: bound ?? null });
+      return undefined;
+    }
+    say(`model proxy (${policy.id}): a stopped request's input, counted by its provider through the gateway`, { tokens: tokens!, bound: bound ?? null });
+    return tokens!;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the gateway's count of a stopped request's input failed; ${keeps}`, { bound: bound ?? null, error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return undefined;
+  }
+}
+
 export async function countedInputOf(policy: ProviderPolicy, origin: string, body: Record<string, unknown>, headers: Record<string, string>, fetch: typeof globalThis.fetch, say: (message: string, detail?: Record<string, unknown>) => void = () => {}, timeoutMs = COUNT_TIMEOUT_MS, signal?: AbortSignal): Promise<number | undefined> {
   const counter = policy.countInput;
   if (!counter) return undefined;
@@ -3047,6 +3094,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           stopInput = routeInput ?? inputReadOf(policy.inputReadOf?.(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`));
         } catch (error) {
           say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+        // None reported, behind a gateway that keeps no record of the stop (its figure is the one billed): its input as
+        // its provider counts it, asked at the gateway, in place of its bound. A count that fails keeps the bound.
+        if (stopInput === undefined && gatewayKeepsNoStop(ids) && policy.countStoppedInput) {
+          const tokens = await stoppedInputOf(policy, origin, route.upstreamPath ?? route.path, sent, headers, inputTokensMax, forward, say);
+          if (tokens !== undefined) stopInput = { input: tokens, cacheRead: 0 };
         }
       }
       const { stopped: bound, ended } = bookingEndOf({
