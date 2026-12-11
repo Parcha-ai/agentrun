@@ -8,7 +8,8 @@
 // code of the run reads is a name the list need not pass. No name on it is a secret's, key-shaped, the platform's, or
 // shaped like a Kubernetes service link's.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -154,11 +155,11 @@ function tableNames(source) {
 
 /** Each variable name the files read (as env.NAME, env["NAME"], a *_ENV constant or table naming it, envValue(env,
  *  "NAME") or Env("NAME")), comments left out, with the files that read it. */
-function readNames(files) {
+function readNames(files, root = PACKAGES) {
   const where = new Map();
   const add = (name, file) => where.set(name, [...(where.get(name) ?? []), file]);
   for (const file of files) {
-    const path = join(PACKAGES, file);
+    const path = join(root, file);
     const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
     const text = printer.printFile(source);
     for (const re of READS) for (const match of text.matchAll(re)) add(match[1], file);
@@ -213,6 +214,63 @@ const NOT_FOR_RUN = {
   AGENTRUN_STORE_SCHEMA: "as AGENTRUN_STORE_POOL_SIZE",
 };
 
+function unlistedReads(reads) {
+  return [...reads.entries()].flatMap(([name, files]) =>
+    forRun(name, "") || SECRET_NAMES.includes(name) || keyShaped(name) || name in NOT_FOR_RUN
+      ? [] : [`${name} (${[...new Set(files)].join(", ")})`]);
+}
+
+function lintFixture(t, entry, supporting = {}) {
+  const root = mkdtempSync(join(tmpdir(), "run-env-lint-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sources = { "entry.ts": entry, ...supporting };
+  for (const [file, source] of Object.entries(sources)) writeFileSync(join(root, file), source);
+  return unlistedReads(readNames(Object.keys(sources), root));
+}
+
+test("the env lint reports an unlisted read through a plain constant", (t) => {
+  assert.deepEqual(lintFixture(t, 'const SETTING = "FIXTURE_UNLISTED_ENV"; void env[SETTING];'),
+    ["FIXTURE_UNLISTED_ENV (entry.ts)"]);
+});
+
+test("the env lint follows an imported alias and its re-export", (t) => {
+  const result = lintFixture(t, 'import { SOURCE as SETTING } from "./barrel.js"; void env?.[SETTING];', {
+    "barrel.ts": 'export { NAME as SOURCE } from "./values.js";',
+    "values.ts": 'const VALUE = `FIXTURE_ALIAS_ENV`; export const NAME = (VALUE as string);',
+  });
+  assert.deepEqual(result, ["FIXTURE_ALIAS_ENV (entry.ts)"]);
+});
+
+test("the env lint uses the binding visible from the indexed read", (t) => {
+  const result = lintFixture(t, `
+    const SETTING = "PATH";
+    void env[SETTING];
+    function read(env) {
+      const SETTING = "FIXTURE_SHADOW_ENV";
+      return env[SETTING];
+    }
+  `);
+  assert.deepEqual(result, ["FIXTURE_SHADOW_ENV (entry.ts)"]);
+});
+
+test("the env lint refuses an unexplained runtime-indexed read", (t) => {
+  assert.deepEqual(lintFixture(t, "function read(env, name) { return env[name]; }"),
+    ["unresolved env[name] (entry.ts:1, read)"]);
+});
+
+test("the env lint permits allowed names and ignores writes, comments and strings", (t) => {
+  const result = lintFixture(t, `
+    const SETTING = "PATH";
+    void env[SETTING];
+    const WRITE = "FIXTURE_WRITE_ENV";
+    env[WRITE] = "value";
+    delete env[WRITE];
+    // void env.FIXTURE_COMMENT_ENV;
+    const words = "void env[SETTING]";
+  `);
+  assert.deepEqual(result, []);
+});
+
 /** A Kubernetes service's link variables' names: <SERVICE>_SERVICE_HOST, _SERVICE_PORT[_NAME], _PORT_<n>_<PROTO>[...]. */
 const SERVICE_LINK = /_SERVICE_HOST$|_SERVICE_PORT(_[A-Z0-9_]+)?$|_PORT_\d+_(TCP|UDP|SCTP)(_ADDR|_PORT|_PROTO)?$/;
 
@@ -227,8 +285,7 @@ test("the scan reaches the code a run's process loads, and names every module it
 });
 
 test("every variable the code a run's process loads reads by name is one it is started with, a secret, or named as no run's", () => {
-  const unlisted = [...READ.keys()].filter((name) => !forRun(name, "") && !SECRET_NAMES.includes(name) && !keyShaped(name) && !(name in NOT_FOR_RUN));
-  assert.deepEqual(unlisted.map((name) => `${name} (${[...new Set(READ.get(name))].join(", ")})`), [], "a variable a run's code reads that is neither passed to a run (run-env.ts) nor named as no run's");
+  assert.deepEqual(unlistedReads(READ), [], "a variable a run's code reads that is neither passed to a run (run-env.ts) nor named as no run's");
   for (const name of Object.keys(NOT_FOR_RUN)) {
     assert.equal(forRun(name, ""), false, `${name} is named as no run's, yet run-env.ts passes it`);
     assert.ok(READ.has(name), `${name} is named as no run's, yet no code of a run reads it: take it off the list`);
